@@ -147,14 +147,29 @@ export async function captureMobileScreenshotFallback(
   return null;
 }
 
-export async function checkMobilePageSpeed(
+/** Desktop (1280x800) Lighthouse run, used for the wide-render proof screenshot. */
+export async function checkDesktopPageSpeed(
   rawUrl: string,
   options?: { timeoutMs?: number; bypassCache?: boolean; allowScreenshotFallback?: boolean },
 ): Promise<PageSpeedMetrics | null> {
+  return checkMobilePageSpeed(rawUrl, { ...options, strategy: "desktop", allowScreenshotFallback: false });
+}
+
+export async function checkMobilePageSpeed(
+  rawUrl: string,
+  options?: {
+    timeoutMs?: number;
+    bypassCache?: boolean;
+    allowScreenshotFallback?: boolean;
+    /** Lighthouse form factor. Defaults to mobile; desktop is used for the wide render proof. */
+    strategy?: "mobile" | "desktop";
+  },
+): Promise<PageSpeedMetrics | null> {
   const url = normalizeWebsite(rawUrl);
   if (!url || !isFetchableUrl(url)) return null;
+  const strategy = options?.strategy === "desktop" ? "desktop" : "mobile";
 
-  const cacheKey = `pagespeed:v2:${url.toLowerCase().replace(/\/+$/, "")}`;
+  const cacheKey = `pagespeed:v3:${strategy}:${url.toLowerCase().replace(/\/+$/, "")}`;
   if (!options?.bypassCache) {
     const cached = await getCachedSearchEnrichment<PageSpeedMetrics>(cacheKey);
     if (cached) return cached;
@@ -167,7 +182,7 @@ export async function checkMobilePageSpeed(
   const key = keys.find((k) => k.provider === "pagespeed")?.apiKey;
   const endpoint = `https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=${encodeURIComponent(
     url,
-  )}&strategy=mobile&category=performance&category=accessibility&category=seo${
+  )}&strategy=${strategy}&category=performance&category=accessibility&category=seo${
     key ? `&key=${encodeURIComponent(key)}` : ""
   }`;
 

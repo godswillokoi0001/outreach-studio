@@ -502,12 +502,28 @@ export function mergeMicroResearch(
     website_status: websiteStatus,
     website_facts: Array.from(new Set([...(base.website_facts ?? []), ...outcome.websiteFacts])).slice(0, 12),
     findings: [...(base.findings ?? []), ...outcome.findings].slice(0, 10),
-    verified_site_issues: Array.from(
-      new Set([
-        ...((base.verified_site_issues as string[] | undefined) ?? []),
-        ...outcome.auditEvidence.map((e) => `${e.issue}: ${e.proof}`),
-      ]),
-    ).slice(0, 8),
+    verified_site_issues: [
+      ...(base.verified_site_issues ?? []),
+      ...outcome.auditEvidence.map((e) => ({
+        category:
+          e.evidence_type === "broken_link"
+            ? ("broken_link" as const)
+            : e.evidence_type === "lighthouse"
+              ? ("performance_mobile" as const)
+              : ("layout_visual" as const),
+        issue: e.issue,
+        fix: "Fix the verified issue on the live page",
+        evidence_type:
+          e.evidence_type === "broken_link"
+            ? ("http_status" as const)
+            : e.evidence_type === "lighthouse"
+              ? ("lighthouse" as const)
+              : e.evidence_type === "vision_screenshot"
+                ? ("vision_screenshot" as const)
+                : ("dom_verified" as const),
+        proof: e.proof,
+      })),
+    ].slice(0, 8),
     personalized_hook_candidates: Array.from(
       new Set([...(base.personalized_hook_candidates ?? []), ...outcome.hookCandidates]),
     ).slice(0, 6),

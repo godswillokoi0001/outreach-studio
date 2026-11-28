@@ -7,7 +7,6 @@ import {
   recordSearchProviderUsage,
   setCachedSearchEnrichment,
 } from "./quotaAndCache";
-import { checkMobilePageSpeed } from "./pagespeed";
 import {
   decodeHtmlEntities,
   fetchWithTimeout,
@@ -864,5 +863,5 @@ export const WebSearchService = {
   },
 };
 
-export { checkMobilePageSpeed };
+export { checkDesktopPageSpeed, checkMobilePageSpeed } from "./pagespeed";
 export { runForensicWebsiteAudit } from "./forensicAudit";

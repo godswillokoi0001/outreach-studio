@@ -1558,7 +1558,7 @@ function LeadDetail({
                         ) : (research.verified_site_issues?.length ?? 0) > 0 ? (
                           <ul style={{ fontSize: 12.2, paddingLeft: 16, margin: 0 }}>
                             {research.verified_site_issues!.slice(0, 3).map((issue, idx) => (
-                              <li key={idx}>{issue}</li>
+                              <li key={idx}>{issue.issue}</li>
                             ))}
                           </ul>
                         ) : (

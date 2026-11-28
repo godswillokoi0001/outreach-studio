@@ -6032,7 +6032,15 @@ function sampleVerifiedResearch(): ResearchResult {
         proof: "Live HTML contained no viewport meta tag.",
       },
     ],
-    verified_site_issues: ["Missing mobile viewport: Live HTML contained no viewport meta tag."],
+    verified_site_issues: [
+      {
+        category: "performance_mobile",
+        issue: "Missing mobile viewport",
+        fix: "Add a viewport meta tag",
+        evidence_type: "dom_verified",
+        proof: "Live HTML contained no viewport meta tag.",
+      },
+    ],
     personalized_hook_candidates: ["Their site leads with \"Sunrise Dental | Austin Family Dentist\"."],
     research_status: "verified",
   };
@@ -6288,4 +6296,88 @@ test("growth advisor prompts stay inside the 4,200 input-token budget", () => {
   assert.equal(untouched.systemPrompt, "system");
   assert.equal(untouched.userPrompt, "short user prompt");
   assert.equal(GROWTH_PROMPT_TOKEN_BUDGET, 4_200);
+});
+
+// ---------------------------------------------------------------------------
+// Deep site auditor: outdated content, navigation, and anti-hallucination gate
+// ---------------------------------------------------------------------------
+
+import {
+  buildVerifiedIssuesPromptBlock,
+  detectOutdatedSiteContent,
+  filterGroundedSiteIssues,
+  inspectNavigationStructure,
+} from "./research";
+
+test("detectOutdatedSiteContent flags past-dated events but ignores future ones", () => {
+  const html = `
+    <main>
+      <h2>Fall Festival</h2>
+      <p>Join us for the Fall Festival on September 14 2025 at the church hall.</p>
+      <p>Christmas Market on December 12 2030 - plan ahead and save the date.</p>
+    </main>`;
+  const { outdatedIssues } = detectOutdatedSiteContent(html, new Date("2026-11-28T00:00:00Z"));
+
+  const joined = outdatedIssues.map((issue) => issue.issue).join(" | ");
+  assert.match(joined, /Fall Festival/i);
+  assert.ok(!/Christmas Market/i.test(joined), "future events must not be reported as stale");
+  assert.ok(outdatedIssues.length > 0);
+  for (const issue of outdatedIssues) {
+    assert.equal(issue.category, "outdated_content");
+    assert.equal(issue.evidence_type, "date_check");
+    assert.ok(issue.proof.trim().length > 0, "every stale-content issue needs quoted proof");
+    assert.ok(issue.fix.trim().length > 0);
+  }
+});
+
+test("inspectNavigationStructure flags a Home-only navbar and a collapsed dropdown", () => {
+  const single = `<header><nav><a href="/">Home</a></nav></header>`;
+  const singleResult = inspectNavigationStructure(single, "https://example.com");
+  assert.equal(singleResult.navIssues.length, 1);
+  assert.match(singleResult.navIssues[0].issue, /only a single "Home" link/i);
+  assert.equal(singleResult.navIssues[0].evidence_type, "dom_verified");
+  assert.ok(singleResult.navIssues[0].proof.includes("Home"));
+
+  const collapsed = `<header><nav><a href="/">Home</a><a href="/about">About</a><div style="display:none"><a href="/give">Give</a></div></nav></header>`;
+  const collapsedResult = inspectNavigationStructure(collapsed, "https://example.com");
+  assert.ok(collapsedResult.navIssues.some((issue) => /collapsed/i.test(issue.issue)));
+  assert.ok(collapsedResult.navIssues.every((issue) => issue.proof.trim().length > 0));
+});
+
+test("anti-hallucination gate drops issues without concrete proof", () => {
+  const proven = {
+    category: "navigation" as const,
+    issue: "Navbar has only one link",
+    fix: "Add About, Services and Contact links",
+    evidence_type: "dom_verified" as const,
+    proof: 'Only <a href="/">Home</a> found in the header',
+  };
+  const blankProof = { ...proven, proof: "   " };
+  const incomplete = { ...proven, issue: "Navbar inspection", proof: "Screenshot capture incomplete" };
+
+  const filtered = filterGroundedSiteIssues([proven, blankProof, incomplete, { ...proven }]);
+  assert.equal(filtered.length, 1, "only the uniquely proven issue survives");
+  assert.equal(filtered[0].proof, proven.proof);
+
+  const promptBlock = buildVerifiedIssuesPromptBlock([proven, blankProof, incomplete]);
+  assert.match(promptBlock, /Navbar has only one link/);
+  assert.match(promptBlock, /Fix: Add About, Services and Contact links/);
+  assert.match(promptBlock, /Proof: Only <a href="\/">Home<\/a> found in the header/);
+  assert.ok(!promptBlock.includes("Screenshot capture incomplete"));
+  assert.equal(buildVerifiedIssuesPromptBlock([blankProof, incomplete]), "");
+});
+
+test("re-research endpoint validates its payload before touching the live site", async () => {
+  const { POST } = await import("../app/api/leads/[id]/re-research/route");
+  const res = await POST(
+    new NextRequest("http://localhost/api/leads/lead_123/re-research", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    }),
+    { params: Promise.resolve({ id: "lead_123" }) },
+  );
+  assert.equal(res.status, 400);
+  const json = (await res.json()) as { error?: string };
+  assert.match(String(json.error), /lead/i);
 });

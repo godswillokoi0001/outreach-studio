@@ -3,9 +3,10 @@ import { buildOrchestratedSystemPrompt } from "./ai/orchestrator";
 import { getActiveOwnerAiContext } from "./ai/context";
 import { normalizeWebsite } from "./columns";
 import { LLMGateway } from "./llm/gateway";
+import { isStaleResearch } from "./micro-research";
 import { isFetchableUrl } from "./outreach-utils";
-import { inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
-import type { Lead, ResearchResult } from "./types";
+import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
+import type { Lead, ResearchResult, VerifiedSiteIssue, AuditEvidenceItem, Finding } from "./types";
 
 export interface SiteSnapshot {
   url: string;
@@ -15,6 +16,8 @@ export interface SiteSnapshot {
   title: string;
   description: string;
   text: string;
+  /** Raw (truncated) HTML, used for deterministic DOM audits. */
+  html: string;
   signals: {
     https: boolean;
     hasViewport: boolean;
@@ -107,6 +110,7 @@ export async function fetchSite(website: string | null): Promise<SiteSnapshot | 
         finalUrl: res.url || url,
         title: "",
         description: "",
+        html: "",
         text: "",
         signals,
         error: `Response was not HTML (${contentType || "unknown content type"}).`,
@@ -123,7 +127,7 @@ export async function fetchSite(website: string | null): Promise<SiteSnapshot | 
       .trim()
       .slice(0, 400);
     const text = stripHtml(html).slice(0, 12_000);
-    const linkText = (html.match(/<(a|button)[^>]*>([\s\S]{0,120}?)<\/\1>/gi) ?? [])
+    const linkText = (html.match(/<(a|button)[^>]*>([\s\S]{0,120}?)<\/a>|<button[^>]*>([\s\S]{0,80}?)<\/button>/gi) ?? [])
       .map((chunk) => stripHtml(chunk).toLowerCase())
       .join(" | ");
 
@@ -154,6 +158,7 @@ export async function fetchSite(website: string | null): Promise<SiteSnapshot | 
       finalUrl: res.url || url,
       title,
       description,
+      html,
       text,
       signals,
     };
@@ -165,6 +170,7 @@ export async function fetchSite(website: string | null): Promise<SiteSnapshot | 
       finalUrl: url,
       title: "",
       description: "",
+      html: "",
       text: "",
       signals,
       error: err instanceof Error ? err.message : "Website could not be reached.",
@@ -174,6 +180,469 @@ export async function fetchSite(website: string | null): Promise<SiteSnapshot | 
   }
 }
 
+// ---------------------------------------------------------------------------
+// Anti-hallucination gate
+// ---------------------------------------------------------------------------
+
+const INCOMPLETE_MARKERS = /(incomplete|pending|unavailable|could not|couldn't|timed out|not captured)/i;
+
+/**
+ * Hard verification gate: an issue only survives when it names a real problem,
+ * a concrete fix, an evidence type, and a non-empty proof that is not marked
+ * incomplete. Anything unproven is dropped rather than presented to the founder.
+ */
+export function filterGroundedSiteIssues(issues: VerifiedSiteIssue[] | null | undefined): VerifiedSiteIssue[] {
+  const seen = new Set<string>();
+  const grounded: VerifiedSiteIssue[] = [];
+  for (const issue of issues ?? []) {
+    const category = issue?.category;
+    const text = String(issue?.issue ?? "").trim();
+    const fix = String(issue?.fix ?? "").trim();
+    const proof = String(issue?.proof ?? "").trim();
+    const evidence = String(issue?.evidence_type ?? "").trim();
+    if (!category || !text || !fix || !proof) continue;
+    if (!/^(vision_screenshot|dom_verified|lighthouse|http_status|date_check)$/.test(evidence)) continue;
+    if (INCOMPLETE_MARKERS.test(proof) || INCOMPLETE_MARKERS.test(text)) continue;
+    const key = `${category}:${text.toLowerCase().slice(0, 60)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    grounded.push({ category, issue: text, fix, evidence_type: issue.evidence_type, proof });
+  }
+  return grounded;
+}
+
+/** Only grounded findings are allowed to steer the redrafted email. */
+export function buildVerifiedIssuesPromptBlock(issues: VerifiedSiteIssue[] | null | undefined): string {
+  const grounded = filterGroundedSiteIssues(issues);
+  if (grounded.length === 0) return "";
+  return grounded
+    .slice(0, 6)
+    .map((issue, index) =>
+      [
+        `${index + 1}. [${issue.category}] ${issue.issue}`,
+        `   Fix: ${issue.fix}`,
+        `   Proof: ${issue.proof}`,
+      ].join("\n"),
+    )
+    .join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Navigation & dropdown audit
+// ---------------------------------------------------------------------------
+
+export function inspectNavigationStructure(
+  html: string,
+  baseUrl: string,
+): { navIssues: VerifiedSiteIssue[]; navHtml: string } {
+  void baseUrl;
+  const issues: VerifiedSiteIssue[] = [];
+  const headers: string[] = html.match(/<header[\s\S]*?<\/header>/gi) ?? [];
+  const navs: string[] = html.match(/<nav[\s\S]*?<\/nav>/gi) ?? [];
+  const navHtml = headers.concat(navs).join("\n");
+
+  const navLinks = navHtml.match(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]{0,80}?)<\/a>/gi) ?? [];
+  // A <header> wrapping a <nav> yields the same anchors twice; unique labels
+  // keep the "only Home" test honest.
+  const labels = Array.from(
+    new Set(
+      navLinks
+        .map((anchor) => stripHtml(anchor).trim())
+        .filter((label) => label.length > 0),
+    ),
+  );
+
+  if (labels.length === 1 && /^home$/i.test(labels[0])) {
+    issues.push({
+      category: "navigation",
+      issue: 'Navbar contains only a single "Home" link, so there is no way to reach other pages',
+      fix: "Add real navigation links (About, Services, Contact) with accessible dropdowns where needed",
+      evidence_type: "dom_verified",
+      proof: `Only one nav link found: "${labels[0]}" in ${navHtml.slice(0, 160).replace(/\s+/g, " ")}`,
+    });
+  }
+
+  const collapsed = [
+    { pattern: /display\s*:\s*none/i, label: "display:none" },
+    { pattern: /visibility\s*:\s*hidden/i, label: "visibility:hidden" },
+    { pattern: /(?:height|max-height)\s*:\s*0(?:px)?\s*[;""']/i, label: "zero height" },
+  ];
+  for (const { pattern, label } of collapsed) {
+    if (pattern.test(navHtml)) {
+      issues.push({
+        category: "navigation",
+        issue: `Navbar submenu is collapsed (${label}), so its pages are unreachable without a working trigger`,
+        fix: "Expose the dropdown on hover/focus with 44x44px tap targets, or flatten the links into the bar",
+        evidence_type: "dom_verified",
+        proof: `Header/nav markup matches ${label}`,
+      });
+      break;
+    }
+  }
+
+  if (!/<nav[\s>]/i.test(html) && !/<header[\s>]/i.test(html)) {
+    issues.push({
+      category: "navigation",
+      issue: "Page has no semantic <nav> or <header> element, so navigation is missing or unlabelled",
+      fix: "Add a semantic navigation element with links to the site's key pages",
+      evidence_type: "dom_verified",
+      proof: "No <nav> or <header> element found in the served HTML",
+    });
+  }
+
+  return { navIssues: issues, navHtml };
+}
+
+// ---------------------------------------------------------------------------
+// Layout, typography & visual hierarchy audit
+// ---------------------------------------------------------------------------
+
+export function inspectLayoutAndVisuals(
+  html: string,
+  baseUrl: string,
+): {
+  visualIssues: VerifiedSiteIssue[];
+  layoutInfo: { bodyFontSize: string; containerMaxWidth: string | null; hasHeroCTA: boolean; hasViewport: boolean };
+} {
+  void baseUrl;
+  const issues: VerifiedSiteIssue[] = [];
+  let bodyFontSize = "unknown";
+  let containerMaxWidth: string | null = null;
+  const hasViewport = /<meta[^>]+name=["']viewport["']/i.test(html);
+
+  const bodyRule = html.match(/(?:^|[\s,}])body\s*\{[^}]*font-size\s*:\s*([^;}]+)/i);
+  if (bodyRule) bodyFontSize = bodyRule[1].trim();
+
+  const containerMatch = html.match(/max-width\s*:\s*(\d{2,4})px/i);
+  if (containerMatch) {
+    const width = Number(containerMatch[1]);
+    containerMaxWidth = `${width}px`;
+    if (width > 0 && width < 800) {
+      issues.push({
+        category: "layout_visual",
+        issue: `Content column is squeezed to ${width}px, leaving a narrow unstyled single-column layout on desktop`,
+        fix: "Raise the container to 1100-1240px on desktop and let sections span the full width",
+        evidence_type: "dom_verified",
+        proof: `CSS declares max-width: ${width}px`,
+      });
+    }
+  }
+
+  const smallFont = bodyFontSize.match(/^(\d{1,2})px$/i);
+  if (smallFont && Number(smallFont[1]) < 13) {
+    issues.push({
+      category: "layout_visual",
+      issue: `Body text renders at ${bodyFontSize}, below the 13px readability floor`,
+      fix: "Set body copy to 16px with a 1.5 line-height and a clear type scale for headings",
+      evidence_type: "dom_verified",
+      proof: `body { font-size: ${bodyFontSize} } in the served CSS`,
+    });
+  }
+
+  if (!hasViewport) {
+    issues.push({
+      category: "performance_mobile",
+      issue: "No mobile viewport meta tag, so phones render a zoomed-out desktop layout",
+      fix: "Add <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+      evidence_type: "dom_verified",
+      proof: "No <meta name=\"viewport\"> tag found in the page head",
+    });
+  }
+
+  const hero = html.slice(0, 4_000).toLowerCase();
+  const heroHasCta = /(book|schedule|call now|get started|request a quote|contact us|free look|sign up)/i.test(hero);
+  if (!heroHasCta) {
+    issues.push({
+      category: "layout_visual",
+      issue: "No clear call-to-action above the fold, so visitors cannot see what to do first",
+      fix: 'Add one prominent hero button ("Book a visit" / "Get a free look") with contrasting styling',
+      evidence_type: "dom_verified",
+      proof: "No CTA wording found in the first 4000 characters of the document",
+    });
+  }
+
+  const inlineSvg = (html.match(/<svg[\s>]/gi) ?? []).length;
+  const photoFiles = (html.match(/\.(?:jpe?g|png|webp|avif)\b/gi) ?? []).length;
+  if (inlineSvg >= 3 && photoFiles <= 1) {
+    issues.push({
+      category: "layout_visual",
+      issue: `Page leans on ${inlineSvg} inline SVG clip-art graphics with almost no real imagery`,
+      fix: "Replace the clip-art with optimised photos or a cohesive illustration set",
+      evidence_type: "dom_verified",
+      proof: `${inlineSvg} inline <svg> graphics versus ${photoFiles} real image files`,
+    });
+  }
+
+  return { visualIssues: issues, layoutInfo: { bodyFontSize, containerMaxWidth, hasHeroCTA: heroHasCta, hasViewport } };
+}
+
+// ---------------------------------------------------------------------------
+// Stale / expired content detector
+// ---------------------------------------------------------------------------
+
+const MONTHS = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
+];
+
+export function detectOutdatedSiteContent(
+  html: string,
+  currentDate: Date,
+): { outdatedIssues: VerifiedSiteIssue[]; copyrightYear: number | null } {
+  const issues: VerifiedSiteIssue[] = [];
+  const text = stripHtml(html);
+  let copyrightYear: number | null = null;
+
+  const yearMatch = text.match(/(?:©|\(c\)|copyright)\s*(20\d{2})/i);
+  if (yearMatch) copyrightYear = Number(yearMatch[1]);
+  if (copyrightYear && copyrightYear < currentDate.getFullYear()) {
+    issues.push({
+      category: "outdated_content",
+      issue: `Footer copyright is still ${copyrightYear}, which makes the site look abandoned`,
+      fix: `Update the footer to © ${currentDate.getFullYear()}`,
+      evidence_type: "date_check",
+      proof: `Footer reads © ${copyrightYear}; today is ${currentDate.toISOString().slice(0, 10)}`,
+    });
+  }
+
+  const sentences = text.split(/(?<=[.!?])\s+|\n+/).map((line) => line.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    if (sentence.length < 12 || sentence.length > 400) continue;
+    const monthIndex = MONTHS.findIndex((month) => new RegExp(`\\b${month}\\b`, "i").test(sentence));
+    const explicitYear = sentence.match(/\b(20\d{2})\b/);
+    const dayMatch = sentence.match(/\b(\d{1,2})(?:st|nd|rd|th)?\b/);
+
+    let eventDate: Date | null = null;
+    const year = explicitYear ? Number(explicitYear[1]) : currentDate.getFullYear();
+    if (monthIndex >= 0) {
+      const day = dayMatch ? Math.min(28, Math.max(1, Number(dayMatch[1]))) : 15;
+      eventDate = new Date(Date.UTC(year, monthIndex, day));
+    } else if (explicitYear) {
+      eventDate = new Date(Date.UTC(Number(explicitYear[1]), 11, 31));
+    }
+    if (!eventDate || Number.isNaN(eventDate.getTime())) continue;
+    if (eventDate.getTime() >= currentDate.getTime()) continue;
+
+    issues.push({
+      category: "outdated_content",
+      issue: `Past-dated event still promoted on the homepage: "${sentence.slice(0, 110)}"`,
+      fix: "Remove or archive the expired event and feature what is actually happening now",
+      evidence_type: "date_check",
+      proof: `"${sentence.slice(0, 160)}" is dated ${eventDate.toISOString().slice(0, 10)}, before today`,
+    });
+  }
+
+  return { outdatedIssues: filterGroundedSiteIssues(issues), copyrightYear };
+}
+
+// ---------------------------------------------------------------------------
+// Deep research pipeline
+// ---------------------------------------------------------------------------
+
+const FIX_BY_EVIDENCE: Record<VerifiedSiteIssue["category"], string> = {
+  navigation: "Rebuild the navigation so every key page is one tap away",
+  layout_visual: "Fix the layout and typography so the page reads clearly on first glance",
+  outdated_content: "Replace stale content with what is current today",
+  performance_mobile: "Cut page weight and fix the mobile rendering path",
+  missing_pathway: "Add a clear above-the-fold path to enquire or book",
+  broken_link: "Repair or remove the broken link",
+};
+
+function forensicIssuesToVerified(
+  evidence: AuditEvidenceItem[],
+): VerifiedSiteIssue[] {
+  return (evidence ?? []).map((item) => {
+    const category: VerifiedSiteIssue["category"] =
+      item.evidence_type === "broken_link"
+        ? "broken_link"
+        : item.evidence_type === "lighthouse"
+          ? "performance_mobile"
+          : item.evidence_type === "vision_screenshot"
+            ? "layout_visual"
+            : "layout_visual";
+    const evidenceType: VerifiedSiteIssue["evidence_type"] =
+      item.evidence_type === "broken_link"
+        ? "http_status"
+        : item.evidence_type === "lighthouse"
+          ? "lighthouse"
+          : item.evidence_type === "vision_screenshot"
+            ? "vision_screenshot"
+            : "dom_verified";
+    return {
+      category,
+      issue: item.issue,
+      fix: FIX_BY_EVIDENCE[category],
+      evidence_type: evidenceType,
+      proof: item.proof,
+    };
+  });
+}
+
+/**
+ * Deep, multi-signal research used by BOTH first-pass research and the manual
+ * "Re-Research & Redraft" action. Every returned issue carries concrete proof.
+ */
+export async function runDeepLeadResearch(
+  lead: Lead,
+  options?: { forceRefresh?: boolean },
+): Promise<{
+  research: ResearchResult;
+  issues: VerifiedSiteIssue[];
+  mobileScreenshotUrl: string | null;
+  desktopScreenshotUrl: string | null;
+}> {
+  const currentDate = new Date();
+  const website = lead.website ?? (lead.email ? `https://${lead.email.split("@")[1]}` : null);
+
+  if (
+    !options?.forceRefresh &&
+    lead.research &&
+    lead.research.research_status !== "limited_public_info" &&
+    !isStaleResearch(lead)
+  ) {
+    const cachedIssues = filterGroundedSiteIssues(lead.research.verified_site_issues ?? []);
+    return {
+      research: lead.research,
+      issues: cachedIssues,
+      mobileScreenshotUrl: lead.research.mobile_screenshot_url ?? null,
+      desktopScreenshotUrl: lead.research.desktop_screenshot_url ?? null,
+    };
+  }
+
+  const snapshot = website ? await fetchSite(website) : null;
+
+  const [forensic, desktopMetrics] = await Promise.all([
+    website && isFetchableUrl(normalizeWebsite(website) ?? "")
+      ? runForensicWebsiteAudit(website, {
+          ownerId: lead.ownerId ?? "system",
+          runVision: true,
+          checkLinks: true,
+          timeoutMs: 9_500,
+        }).catch(() => null)
+      : Promise.resolve(null),
+    website
+      ? checkDesktopPageSpeed(website, { allowScreenshotFallback: false }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const html = snapshot?.html ?? "";
+  const navAudit = html ? inspectNavigationStructure(html, snapshot?.url ?? "") : { navIssues: [], navHtml: "" };
+  const layoutAudit = html
+    ? inspectLayoutAndVisuals(html, snapshot?.url ?? "")
+    : { visualIssues: [], layoutInfo: { bodyFontSize: "unknown", containerMaxWidth: null, hasHeroCTA: false, hasViewport: false } };
+  const dateAudit = detectOutdatedSiteContent(html, currentDate);
+
+  const mobileScreenshotUrl = forensic?.mobileScreenshotUrl ?? null;
+  const desktopScreenshotUrl = desktopMetrics?.screenshotDataUrl ?? null;
+
+  const issues = filterGroundedSiteIssues([
+    ...forensicIssuesToVerified(forensic?.auditEvidence ?? []),
+    ...navAudit.navIssues,
+    ...layoutAudit.visualIssues,
+    ...dateAudit.outdatedIssues,
+  ]);
+
+  const websiteFacts: string[] = [];
+  if (snapshot) {
+    websiteFacts.push(`Live fetch reached ${snapshot.finalUrl} (HTTP ${snapshot.status})`);
+    if (snapshot.title) websiteFacts.push(`Page title: ${snapshot.title}`);
+    if (snapshot.signals.platform) websiteFacts.push(`Platform: ${snapshot.signals.platform}`);
+    if (snapshot.signals.hasViewport) websiteFacts.push("Declares a mobile viewport");
+    if (snapshot.signals.h1) websiteFacts.push(`H1: ${snapshot.signals.h1}`);
+  }
+  if (navAudit.navHtml) {
+    const linkCount = (navAudit.navHtml.match(/<a\b/gi) ?? []).length;
+    websiteFacts.push(`Navigation contains ${linkCount} link${linkCount === 1 ? "" : "s"} in the header`);
+  }
+  if (layoutAudit.layoutInfo.containerMaxWidth) {
+    websiteFacts.push(`Content container max-width: ${layoutAudit.layoutInfo.containerMaxWidth}`);
+  }
+  if (layoutAudit.layoutInfo.bodyFontSize !== "unknown") {
+    websiteFacts.push(`Body font-size: ${layoutAudit.layoutInfo.bodyFontSize}`);
+  }
+  if (forensic?.lighthouse?.mobileScore != null) {
+    websiteFacts.push(`Mobile performance score: ${forensic.lighthouse.mobileScore}/100`);
+  }
+  if (dateAudit.copyrightYear) websiteFacts.push(`Footer copyright year: ${dateAudit.copyrightYear}`);
+
+  const findings: Finding[] = issues.map((issue) => ({
+    area: issue.category,
+    observation: issue.issue,
+    severity: issue.category === "performance_mobile" || issue.category === "broken_link" ? "high" : "medium",
+    evidence: issue.proof,
+  }));
+
+  const auditEvidence: AuditEvidenceItem[] = issues.map((issue) => ({
+    evidence_type:
+      issue.evidence_type === "vision_screenshot"
+        ? "vision_screenshot"
+        : issue.evidence_type === "lighthouse"
+          ? "lighthouse"
+          : issue.evidence_type === "http_status"
+            ? "broken_link"
+            : "dom_visible",
+    issue: issue.issue,
+    proof: issue.proof,
+  }));
+
+  const researchStatus = issues.length > 0 ? "verified" : "limited_public_info";
+
+  const research: ResearchResult = {
+    business_name_confirmed: Boolean(lead.business),
+    industry: lead.industry ?? lead.research?.industry ?? "",
+    summary:
+      issues.length > 0
+        ? `${lead.business ?? "This prospect"}'s live site shows ${issues.length} verifiable issue${
+            issues.length === 1 ? "" : "s"
+          }: ${issues
+            .slice(0, 3)
+            .map((issue) => issue.issue)
+            .join("; ")}.`
+        : lead.research?.summary || "No publicly verifiable website issue was found on the live site.",
+    website_status: snapshot?.reachable ? "reachable" : website ? "unreachable" : "no_site_known",
+    website_facts: websiteFacts,
+    verified_facts: issues.map((issue) => ({ fact: issue.issue, source: issue.proof })),
+    findings,
+    inferences: [],
+    opportunities: lead.research?.opportunities ?? [],
+    recommended_angle:
+      issues[0]?.category === "outdated_content"
+        ? "Lead with the stale content the visitor sees today, then offer the fix"
+        : issues[0]?.category === "navigation"
+          ? "Lead with the navigation problem and what it costs them"
+          : lead.research?.recommended_angle || "Lead with the single most visible verified issue and its fix",
+    confidence: issues.length >= 3 ? 82 : issues.length > 0 ? 72 : 45,
+    insufficient_data: issues.length === 0 && !snapshot?.reachable,
+    notes: [lead.research?.notes, issues.map((issue) => issue.proof).join("\n")]
+      .filter(Boolean)
+      .join("\n")
+      .slice(0, 1_500),
+    checked_at: new Date().toISOString(),
+    research_status: researchStatus,
+    audit_evidence: auditEvidence,
+    mobile_screenshot_url: mobileScreenshotUrl,
+    desktop_screenshot_url: desktopScreenshotUrl,
+    verified_site_issues: issues,
+    personalized_hook_candidates: issues.slice(0, 3).map((issue) => `${issue.category}: ${issue.issue.slice(0, 90)}`),
+    technical_signals: snapshot
+      ? {
+          ...snapshot.signals,
+          status: snapshot.status,
+          reachable: snapshot.reachable,
+          mobileScore: forensic?.lighthouse?.mobileScore ?? null,
+          lcpSeconds: forensic?.lighthouse?.lcpSeconds ?? null,
+          brokenLinksCount: forensic?.brokenLinks.length ?? 0,
+        }
+      : undefined,
+  };
+
+  return { research, issues, mobileScreenshotUrl, desktopScreenshotUrl };
+}
+
+// ---------------------------------------------------------------------------
+// LLM research workflow
+// ---------------------------------------------------------------------------
+
 const RESEARCH_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {
@@ -181,11 +650,7 @@ const RESEARCH_SCHEMA: Schema = {
     industry: { type: Type.STRING },
     summary: { type: Type.STRING, description: "2-4 sentences describing what the business does, for whom." },
     website_status: { type: Type.STRING, enum: ["no_site_known", "unreachable", "reachable", "not_checked"] },
-    website_facts: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description: "Concrete observations from the fetched website data only.",
-    },
+    website_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
     verified_facts: {
       type: Type.ARRAY,
       items: {
@@ -207,11 +672,7 @@ const RESEARCH_SCHEMA: Schema = {
         required: ["area", "observation", "severity", "evidence"],
       },
     },
-    inferences: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-      description: "Unverified reasoning, clearly labelled as inference.",
-    },
+    inferences: { type: Type.ARRAY, items: { type: Type.STRING } },
     opportunities: {
       type: Type.ARRAY,
       items: {
@@ -228,10 +689,10 @@ const RESEARCH_SCHEMA: Schema = {
     confidence: { type: Type.INTEGER },
     insufficient_data: { type: Type.BOOLEAN },
     notes: { type: Type.STRING },
-    score: { type: Type.INTEGER, description: "0-100 Module 1 quantitative fit score" },
+    score: { type: Type.INTEGER },
     tier: { type: Type.STRING, enum: ["A", "B", "C", "DISQUALIFIED"] },
     kill_switch_triggered: { type: Type.BOOLEAN },
-    disqualification_reason: { type: Type.STRING, description: "Reason if disqualified, otherwise empty" },
+    disqualification_reason: { type: Type.STRING },
     missing_data: { type: Type.ARRAY, items: { type: Type.STRING } },
     awareness_level: {
       type: Type.STRING,
@@ -242,6 +703,28 @@ const RESEARCH_SCHEMA: Schema = {
       enum: ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"],
     },
     personalized_hook_candidates: { type: Type.ARRAY, items: { type: Type.STRING } },
+    verified_site_issues: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          category: {
+            type: Type.STRING,
+            enum: ["navigation", "layout_visual", "outdated_content", "performance_mobile", "missing_pathway", "broken_link"],
+          },
+          issue: { type: Type.STRING },
+          fix: { type: Type.STRING },
+          evidence_type: {
+            type: Type.STRING,
+            enum: ["vision_screenshot", "dom_verified", "lighthouse", "http_status", "date_check"],
+          },
+          proof: { type: Type.STRING },
+        },
+        required: ["category", "issue", "fix", "evidence_type", "proof"],
+      },
+    },
+    mobile_screenshot_url: { type: Type.STRING },
+    desktop_screenshot_url: { type: Type.STRING },
   },
   required: [
     "business_name_confirmed",
@@ -264,6 +747,7 @@ const RESEARCH_SCHEMA: Schema = {
     "awareness_level",
     "recommended_template_id",
     "personalized_hook_candidates",
+    "verified_site_issues",
   ],
 };
 
@@ -275,12 +759,13 @@ Mandatory Output Rules:
 - Evaluate ALL Hard Kill-Switches (KILL-1 scope/exclusion trap, KILL-2 inactive/abandoned, KILL-3 invalid/opted-out channel, KILL-4 zero verifiable facts). If ANY triggers, set kill_switch_triggered=true, score=0, tier="DISQUALIFIED", and explain in disqualification_reason.
 - Score honestly 0-100 across Fit (0-25), WTP/Budget Proof (0-30), Trigger Timing (0-25), Reachability/Depth (0-20), mapping tier to A (80-100), B (65-79), C (50-64), or DISQUALIFIED (<50).
 - List verified facts separately from missing_data (what is still unknown) and inferences.
-- Pick exact awareness_level ("Unaware" | "Problem-Aware" | "Solution-Aware" | "Product-Aware" | "Most-Aware"), recommended_template_id ("T1"-"T12"), and 1-3 sharp personalized_hook_candidates grounded ONLY in verified facts.`;
+- verified_site_issues must be structured {category, issue, fix, evidence_type, proof} objects. Every issue needs a concrete proof grounded in the supplied HTML, HTTP status, Lighthouse metrics, or a screenshot observation.
+- If a check could not complete, leave the issue out entirely instead of guessing.`;
 
 export async function researchLeadServer(
   lead: Lead,
   knowledge: string,
-  options?: { model?: string; ownerId?: string },
+  options?: { model?: string; ownerId?: string; forceRefresh?: boolean },
 ): Promise<ResearchResult> {
   const cleanBiz = (lead.business ?? "").trim();
   const webQuery =
@@ -288,52 +773,17 @@ export async function researchLeadServer(
       ? `"${cleanBiz}" ${lead.location ? lead.location.trim() : ""} official website`
       : "";
 
-  const ownerIdForAudit = options?.ownerId ?? lead.ownerId ?? getActiveOwnerAiContext()?.ownerId ?? "anonymous";
+  const ownerId = options?.ownerId ?? lead.ownerId ?? getActiveOwnerAiContext()?.ownerId ?? "anonymous";
 
-  const [inspected, forensic, searchRes] = await Promise.all([
+  // The deep pipeline runs first so the model only reasons over verified proof.
+  const deep = await runDeepLeadResearch(lead, options?.forceRefresh ? { forceRefresh: true } : undefined);
+
+  const [inspected, searchRes] = await Promise.all([
     inspectProspectWebsite(lead.website, { timeoutMs: 5_000, checkContactPage: true }),
-    lead.website
-      ? runForensicWebsiteAudit(lead.website, {
-          ownerId: ownerIdForAudit,
-          runVision: true,
-          checkLinks: true,
-          timeoutMs: 6_500,
-        }).catch(() => null)
-      : Promise.resolve(null),
     webQuery
-      ? WebSearchService.search(webQuery, { maxResults: 5, locationHint: lead.location ?? undefined }).catch(
-          () => null,
-        )
+      ? WebSearchService.search(webQuery, { maxResults: 5, locationHint: lead.location ?? undefined }).catch(() => null)
       : Promise.resolve(null),
   ]);
-
-  const snapshot: SiteSnapshot | null = inspected
-    ? {
-        url: inspected.url,
-        reachable: inspected.reachable,
-        status: inspected.status,
-        finalUrl: inspected.finalUrl,
-        title: inspected.title,
-        description: inspected.metaDescription,
-        text: inspected.textSummary,
-        signals: {
-          https: inspected.https,
-          hasViewport: inspected.hasViewport,
-          hasContactForm: inspected.hasContactForm,
-          hasPhoneLink: inspected.phones.length > 0,
-          hasEmailLink: inspected.emails.length > 0,
-          ctaPhrases: inspected.ctaPhrases,
-          h1: inspected.h1,
-          socialLinks: inspected.socialLinks.length,
-          copyrightYear: inspected.copyrightYear,
-          platform: inspected.platform,
-          wordCount: inspected.wordCount,
-        },
-        error: inspected.error,
-      }
-    : null;
-
-  const manual = (lead.manual_research ?? "").trim();
 
   const siteBlock = inspected
     ? `WEBSITE CHECK (live fetch just now)
@@ -349,17 +799,18 @@ Contact form present: ${inspected.hasContactForm}
 Verified emails on page: ${inspected.emails.join(", ") || "(none)"}
 Telephone links: ${inspected.phones.join(", ") || "(none)"}
 Call-to-action phrases found: ${inspected.ctaPhrases.join(", ") || "(none)"}
-Social links found: ${inspected.socialLinks.map((s) => `${s.platform}: ${s.url}`).join(" | ") || "(none)"}
 Footer copyright year: ${inspected.copyrightYear ?? "(not found)"}
 Detected platform: ${inspected.platform ?? "(unknown)"}
-Visible hints: ${inspected.statusHints.join("; ") || "(none)"}
 Approximate word count on homepage: ${inspected.wordCount}
 
-${forensic ? `\nFORENSIC AUDIT MEASUREMENTS (100% deterministic / screenshot-verified — cite ONLY these metrics & proofs, NEVER invent flaws):\nOverall Verdict: ${forensic.overallVerdict}\nMobile Performance: ${forensic.lighthouse?.mobileScore ?? "n/a"}/100 (LCP: ${forensic.lighthouse?.lcpSeconds ?? "n/a"}s, CLS: ${forensic.lighthouse?.clsScore ?? "n/a"})\nFree Subdomain Platform: ${forensic.freeSubdomainPlatform ?? "none (custom domain)"}\nBroken Nav/CTA Links Checked: ${forensic.brokenLinks.length ? forensic.brokenLinks.map((b) => `${b.label} (${b.url}) -> HTTP ${b.status}`).join("; ") : "0 broken"}\nVisible Placeholders: ${forensic.dom.visiblePlaceholders.join(", ") || "none"} (hidden DOM excluded: ${forensic.dom.hiddenDomOnlyArtifacts.join(", ") || "none"})\nVerified Evidence Items: ${forensic.auditEvidence.length ? forensic.auditEvidence.map((a) => `[${a.evidence_type}] ${a.issue} — Proof: ${a.proof}`).join(" | ") : "none"}` : ""}
+DETERMINISTIC DEEP-AUDIT ISSUES (only these may be cited):
+${buildVerifiedIssuesPromptBlock(deep.issues) || "(none found)"}
 
 PAGE TEXT (truncated):
-${(forensic?.dom.visibleText || inspected.textSummary).slice(0, 2_500)}`
-    : `WEBSITE CHECK: none available. ${lead.website ? "The stored URL could not be fetched." : "No website URL is stored for this prospect."}`;
+${(inspected.textSummary || "").slice(0, 2_500)}`
+    : `WEBSITE CHECK: none available. ${
+        lead.website ? "The stored URL could not be fetched." : "No website URL is stored for this prospect."
+      }`;
 
   const searchBlock =
     searchRes && searchRes.results.length > 0
@@ -387,11 +838,10 @@ ${lead.extra ? `Extra spreadsheet data: ${lead.extra}` : ""}
 
 ${siteBlock}${searchBlock}
 
-${manual ? `OWNER-SUPPLIED RESEARCH (treat as reliable observations from the business owner):\n${manual}` : ""}
+${lead.manual_research ? `OWNER-SUPPLIED RESEARCH:\n${lead.manual_research}` : ""}
 
 Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
 
-  const ownerId = ownerIdForAudit;
   const { data: result } = await LLMGateway.completeJSON<ResearchResult>({
     ownerId,
     taskType: "balanced",
@@ -404,36 +854,24 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
 
   const killSwitch = Boolean(result.kill_switch_triggered);
   const clampedScore = killSwitch ? 0 : Math.max(0, Math.min(100, Number(result.score ?? result.confidence ?? 0)));
+  const mergedIssues = filterGroundedSiteIssues([
+    ...deep.issues,
+    ...filterGroundedSiteIssues(result.verified_site_issues ?? []),
+  ]);
 
   return {
     ...result,
-    audit_evidence: forensic?.auditEvidence ?? result.audit_evidence,
-    verified_site_issues: forensic
-      ? forensic.auditEvidence.map((e) => `${e.issue} (${e.proof})`)
-      : result.verified_site_issues,
-    mobile_screenshot_url: forensic?.mobileScreenshotUrl ?? result.mobile_screenshot_url ?? null,
+    ...deep.research,
+    // The model adds scoring and narrative; verified proof always comes from the pipeline.
+    verified_site_issues: mergedIssues,
+    audit_evidence: deep.research.audit_evidence,
+    mobile_screenshot_url: deep.mobileScreenshotUrl,
+    desktop_screenshot_url: deep.desktopScreenshotUrl,
     score: clampedScore,
     kill_switch_triggered: killSwitch,
-    disqualification_reason: killSwitch ? (result.disqualification_reason || "Hard kill-switch triggered.") : null,
-    tier: killSwitch
-      ? "DISQUALIFIED"
-      : clampedScore >= 80
-        ? "A"
-        : clampedScore >= 65
-          ? "B"
-          : clampedScore >= 50
-            ? "C"
-            : "DISQUALIFIED",
+    disqualification_reason: killSwitch ? result.disqualification_reason || "Hard kill-switch triggered." : null,
+    tier: killSwitch ? "DISQUALIFIED" : clampedScore >= 80 ? "A" : clampedScore >= 65 ? "B" : clampedScore >= 50 ? "C" : "DISQUALIFIED",
     checked_at: new Date().toISOString(),
-    technical_signals: snapshot
-      ? {
-          ...snapshot.signals,
-          status: snapshot.status,
-          reachable: snapshot.reachable,
-          mobileScore: forensic?.lighthouse?.mobileScore ?? null,
-          lcpSeconds: forensic?.lighthouse?.lcpSeconds ?? null,
-          brokenLinksCount: forensic?.brokenLinks.length ?? 0,
-        }
-      : undefined,
+    technical_signals: deep.research.technical_signals,
   };
 }

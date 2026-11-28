@@ -36,7 +36,7 @@ import {
 import { fmtDate, label, statusTone } from "@/lib/format";
 import { formatEmailHtml } from "@/lib/email-format";
 import { buildLiveKnowledgeDigest, sendMessageNow } from "@/lib/pipeline-client";
-import type { Campaign, Lead, Message } from "@/lib/types";
+import type { Campaign, Lead, Message, ReResearchResponse } from "@/lib/types";
 import { LeadResearchModal } from "@/components/LeadResearchModal";
 import {
   clearEmailDraft,
@@ -75,6 +75,7 @@ export default function ReviewPage() {
   const [page, setPage, resetPage] = usePersistedPageState<number>("review:page", 1);
   const [openEmailId, setOpenEmailId] = usePersistedPageState<string | null>("review:open", null);
   const [researchLead, setResearchLead] = useState<Lead | null>(null);
+  const [researchMessageId, setResearchMessageId] = useState<string | null>(null);
   const [review, setReview] = useState<MessageRow | null>(null);
   const [drawerMode, setDrawerMode] = useState<"review" | "rewrite" | null>(null);
   const [subject, setSubject] = useState("");
@@ -148,6 +149,43 @@ export default function ReviewPage() {
     window.addEventListener("os:data-refreshed", onRefresh);
     return () => window.removeEventListener("os:data-refreshed", onRefresh);
   }, [reload]);
+
+  /** Deep re-research on demand: refresh verified issues, then redraft this email. */
+  const reResearchLead = useCallback(
+    async (lead: Lead): Promise<ReResearchResponse> => {
+      const messageId = researchMessageId ?? (review && review.lead_id === lead.id ? review.id : null);
+      const [settings, knowledge] = await Promise.all([
+        getSettings(user.uid),
+        buildLiveKnowledgeDigest(user.uid).catch(() => ""),
+      ]);
+      const message = messageId ? messages.find((m) => m.id === messageId) : undefined;
+      const campaign =
+        campaigns.find((c) => c.id === (message?.campaign_id ?? lead.campaign_id))?.config ?? null;
+      const result = await authedPost<ReResearchResponse>(`/api/leads/${lead.id}/re-research`, {
+        lead,
+        messageId,
+        campaign,
+        settings,
+        knowledge,
+      });
+      if (messageId && result.subject && result.body) {
+        setSubject(result.subject);
+        setBody(result.body);
+      }
+      toast.success(
+        result.redrafted
+          ? "Deep research complete — verified issues updated & email redrafted."
+          : "Deep research complete — verified issues updated.",
+        result.issues.length > 0
+          ? `${result.issues.length} verified issue${result.issues.length === 1 ? "" : "s"} found on the live site.`
+          : "No verifiable issue was found on the live site.",
+      );
+      setResearchLead((prev) => (prev && prev.id === lead.id ? { ...prev, research: result.research } : prev));
+      await reload();
+      return result;
+    },
+    [campaigns, messages, reload, researchMessageId, review, toast, user.uid],
+  );
 
   const closeDrawer = useCallback(() => {
     setDrawerMode(null);
@@ -733,7 +771,10 @@ export default function ReviewPage() {
                           aria-label={`View research and contact for ${message.displayName}`}
                           onClick={() => {
                             const lead = leads.find((item) => item.id === message.lead_id);
-                            if (lead) setResearchLead(lead);
+                            if (lead) {
+                              setResearchLead(lead);
+                              setResearchMessageId(message.id);
+                            }
                           }}
                         >
                           <Info size={12} aria-hidden="true" />
@@ -843,8 +884,12 @@ export default function ReviewPage() {
                     className="btn btn-sm"
                     onClick={() => {
                       const lead = leads.find((item) => item.id === review.lead_id);
-                      if (lead) setResearchLead(lead);
-                      else setError("No research record is attached to this prospect.");
+                      if (lead) {
+                        setResearchLead(lead);
+                        setResearchMessageId(review.id);
+                      } else {
+                        setError("No research record is attached to this prospect.");
+                      }
                     }}
                   >
                     <Info size={12} aria-hidden="true" />
@@ -995,7 +1040,15 @@ export default function ReviewPage() {
       )}
 
       {researchLead && (
-        <LeadResearchModal lead={researchLead} onClose={() => setResearchLead(null)} />
+        <LeadResearchModal
+          key={researchLead.id}
+          lead={researchLead}
+          onClose={() => {
+            setResearchLead(null);
+            setResearchMessageId(null);
+          }}
+          onReResearch={reResearchLead}
+        />
       )}
     </main>
   );

@@ -30,6 +30,15 @@ export interface AuditEvidenceItem {
   proof: string;
 }
 
+/** A single verified website issue with category, description, fix, and concrete proof. */
+export interface VerifiedSiteIssue {
+  category: "navigation" | "layout_visual" | "outdated_content" | "performance_mobile" | "missing_pathway" | "broken_link";
+  issue: string;
+  fix: string;
+  evidence_type: "vision_screenshot" | "dom_verified" | "lighthouse" | "http_status" | "date_check";
+  proof: string;
+}
+
 export interface ResearchResult {
   business_name_confirmed: boolean;
   industry: string;
@@ -57,11 +66,13 @@ export interface ResearchResult {
   personalized_hook_candidates?: string[];
   socials?: { platform: string; url: string; verification_status?: string }[];
   contact_source_urls?: { channel: string; value: string; sourceUrl: string }[];
-  verified_site_issues?: string[];
+  verified_site_issues?: VerifiedSiteIssue[];
   /** "limited_public_info" when no public site could be verified live. */
   research_status?: "verified" | "limited_public_info";
   audit_evidence?: AuditEvidenceItem[];
   mobile_screenshot_url?: string | null;
+  /** Screenshot URLs captured during deep research (mobile and desktop). */
+  desktop_screenshot_url?: string | null;
   email_type?: "direct" | "role_inbox" | "invalid";
   mx_verified?: boolean;
   first_line?: string;
@@ -87,7 +98,7 @@ export interface QualificationResult {
   personalized_hook_candidates?: string[];
   socials?: { platform: string; url: string; verification_status?: string }[];
   contact_source_urls?: { channel: string; value: string; sourceUrl: string }[];
-  verified_site_issues?: string[];
+  verified_site_issues?: VerifiedSiteIssue[];
   research_status?: "verified" | "limited_public_info";
   email_type?: "direct" | "role_inbox" | "invalid";
   mx_verified?: boolean;
@@ -372,3 +383,13 @@ export const SERVICES = [
   "Digital presence audit",
   "Website maintenance",
 ];
+
+/** Response from POST /api/leads/[id]/re-research. */
+export interface ReResearchResponse {
+  research: ResearchResult;
+  issues: VerifiedSiteIssue[];
+  subject?: string | null;
+  body?: string | null;
+  /** True only when the email was actually redrafted from the verified findings. */
+  redrafted: boolean;
+}

@@ -1,13 +1,16 @@
 "use client";
 
-import type { Lead } from "@/lib/types";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, RefreshCw } from "lucide-react";
+import type { Lead, ReResearchResponse, ResearchResult, VerifiedSiteIssue } from "@/lib/types";
+import { errorMessage } from "@/lib/client";
 
 /**
- * Read-only "View Research & Contact" panel.
+ * "View Research & Contact" panel.
  *
- * Rendered above the review drawer (z-index 80) with fixed positioning, so the
- * drawer and every unsaved edit underneath stay mounted and untouched. Closing
- * this modal returns to the exact email being reviewed.
+ * Read-only summary of what was verified about the prospect, plus the on-demand
+ * "Re-Research & Redraft" action that re-inspects the live site and redrafts the
+ * email from verified findings only.
  */
 
 function hostOf(url: string | null | undefined): string {
@@ -42,17 +45,75 @@ function LinkRow({ label, href, text }: { label: string; href: string | null; te
   );
 }
 
-export function LeadResearchModal({ lead, onClose }: { lead: Lead; onClose: () => void }) {
-  const research = lead.research;
+/** Only issues with real proof are ever shown — no guesses, no placeholders. */
+function groundedIssues(research: ResearchResult | null): VerifiedSiteIssue[] {
+  return (research?.verified_site_issues ?? []).filter(
+    (issue) => issue && issue.issue?.trim() && issue.fix?.trim() && issue.proof?.trim(),
+  );
+}
+
+const STEPS = [
+  "Inspecting live desktop & mobile site…",
+  "Auditing navigation, layout, dates & visuals…",
+  "Updating verified issues, fixes & redrafting email…",
+];
+
+export function LeadResearchModal({
+  lead,
+  onClose,
+  onReResearch,
+}: {
+  lead: Lead;
+  onClose: () => void;
+  onReResearch?: (lead: Lead) => Promise<ReResearchResponse>;
+}) {
+  const [research, setResearch] = useState<ResearchResult | null>(lead.research);
+  const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const stepTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (stepTimer.current !== null) window.clearInterval(stepTimer.current);
+    };
+  }, []);
+
+  const runReResearch = useCallback(async () => {
+    if (!onReResearch || busy) return;
+    setBusy(true);
+    setError(null);
+    setStep(0);
+    // The pipeline is one request; the steps track its real stages so the modal
+    // never looks frozen while the live site is being inspected.
+    stepTimer.current = window.setInterval(() => {
+      setStep((current) => (current < 2 ? current + 1 : current));
+    }, 1800);
+    try {
+      const result = await onReResearch(lead);
+      setResearch(result.research);
+      setStep(2);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      if (stepTimer.current !== null) {
+        window.clearInterval(stepTimer.current);
+        stepTimer.current = null;
+      }
+      setBusy(false);
+    }
+  }, [busy, lead, onReResearch]);
+
   const score = research?.score ?? lead.score;
   const tier = research?.tier ?? lead.score_reason?.tier;
   const emailType = research?.email_type;
   const socials = research?.socials ?? [];
-  const evidence = research?.audit_evidence ?? [];
-  const issues = research?.verified_site_issues ?? [];
+  const issues = groundedIssues(research);
   const sources = research?.contact_source_urls ?? [];
   const websiteHref = safeHref(lead.website);
   const phoneHref = lead.phone ? `tel:${lead.phone.replace(/[^\d+]/g, "")}` : null;
+  const mobileShot = research?.mobile_screenshot_url ?? null;
+  const desktopShot = research?.desktop_screenshot_url ?? null;
 
   return (
     <div
@@ -75,7 +136,7 @@ export function LeadResearchModal({ lead, onClose }: { lead: Lead; onClose: () =
         aria-label="Lead research and contact"
         onClick={(e) => e.stopPropagation()}
         style={{
-          width: "min(720px, 100%)",
+          width: "min(760px, 100%)",
           maxHeight: "90vh",
           overflowY: "auto",
           background: "var(--surface)",
@@ -95,10 +156,51 @@ export function LeadResearchModal({ lead, onClose }: { lead: Lead; onClose: () =
                 "Research & contact details"}
             </div>
           </div>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={onClose} aria-label="Close research details">
-            Close
-          </button>
+          <div className="row" style={{ gap: 8, alignItems: "center" }}>
+            {onReResearch && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void runReResearch()}
+                disabled={busy}
+                title="Re-inspect the live site and redraft the email from verified findings"
+              >
+                {busy ? (
+                  <Loader2 size={12} className="spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw size={12} aria-hidden="true" />
+                )}
+                {busy ? "Re-researching…" : "Re-Research & Redraft"}
+              </button>
+            )}
+            <button type="button" className="btn btn-sm btn-ghost" onClick={onClose} aria-label="Close research details">
+              Close
+            </button>
+          </div>
         </div>
+
+        {busy && (
+          <div className="card" style={{ marginTop: 12, padding: 12 }} aria-live="polite">
+            {STEPS.map((label, index) => (
+              <div key={label} className="tiny" style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
+                {index < step ? (
+                  <span style={{ color: "var(--ok, #22a06b)" }}>✓</span>
+                ) : index === step ? (
+                  <Loader2 size={12} className="spin" aria-hidden="true" />
+                ) : (
+                  <span style={{ opacity: 0.4 }}>•</span>
+                )}
+                <span style={{ opacity: index <= step ? 1 : 0.55 }}>{label}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {error && (
+          <div className="card" style={{ marginTop: 12, padding: 12 }}>
+            <div className="tiny" style={{ color: "var(--bad, #d1453b)" }}>{error}</div>
+          </div>
+        )}
 
         <div className="card" style={{ marginTop: 14, padding: 12 }}>
           <div className="strong" style={{ marginBottom: 8 }}>Contact</div>
@@ -133,51 +235,81 @@ export function LeadResearchModal({ lead, onClose }: { lead: Lead; onClose: () =
         </div>
 
         <div className="card" style={{ marginTop: 12, padding: 12 }}>
-          <div className="strong" style={{ marginBottom: 8 }}>Website audit proof</div>
-          <div className="stack" style={{ gap: 6 }}>
-            <div className="tiny">
-              Website status: <strong>{research?.website_status ?? "not checked"}</strong>
-              {typeof score === "number" ? ` · Qualification score: ${score}` : ""}
-              {tier ? ` · Tier ${tier}` : ""}
-            </div>
-            {issues.length > 0 ? (
-              <ul className="tiny" style={{ margin: 0, paddingLeft: 18 }}>
-                {issues.map((issue) => (
-                  <li key={issue}>{issue}</li>
-                ))}
-              </ul>
-            ) : (
-              <div className="tiny">No verified site issues recorded.</div>
-            )}
-            {evidence.length > 0 && (
-              <div className="stack" style={{ gap: 4, marginTop: 4 }}>
-                {evidence.map((item, index) => (
-                  <div key={`${item.issue}-${index}`} className="tiny">
-                    <strong>{item.issue}</strong>{" "}
-                    <span className="badge">{item.evidence_type.replace(/_/g, " ")}</span>
-                    <div style={{ opacity: 0.85 }}>{item.proof}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-            {research?.website_facts?.length ? (
-              <div className="tiny">
-                <strong>Observed on site:</strong> {research.website_facts.slice(0, 6).join(" · ")}
-              </div>
-            ) : null}
-            {research?.mobile_screenshot_url ? (
-              <div>
-                {/* Audit capture stored by the research worker. */}
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={research.mobile_screenshot_url}
-                  alt="Captured mobile view of the prospect site"
-                  loading="lazy"
-                  style={{ width: "100%", maxWidth: 260, border: "1px solid var(--line)", borderRadius: 8 }}
-                />
-              </div>
-            ) : null}
+          <div className="strong" style={{ marginBottom: 8 }}>Verified problems &amp; fixes</div>
+          <div className="tiny" style={{ marginBottom: 8 }}>
+            Website status: <strong>{research?.website_status ?? "not checked"}</strong>
+            {typeof score === "number" ? ` · Qualification score: ${score}` : ""}
+            {tier ? ` · Tier ${tier}` : ""}
           </div>
+
+          {issues.length > 0 ? (
+            <div className="stack" style={{ gap: 8 }}>
+              {issues.map((issue, index) => (
+                <div
+                  key={`${issue.category}-${index}`}
+                  style={{
+                    border: "1px solid var(--line-soft)",
+                    borderRadius: 8,
+                    padding: "8px 10px",
+                    background: "var(--surface-2)",
+                  }}
+                >
+                  <div className="tiny" style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+                    <span className="badge">{issue.category.replace(/_/g, " ")}</span>
+                    <span className="badge">{issue.evidence_type.replace(/_/g, " ")}</span>
+                  </div>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{issue.issue}</div>
+                  <div className="tiny" style={{ marginTop: 3 }}>
+                    <strong>Fix:</strong> {issue.fix}
+                  </div>
+                  <div className="tiny" style={{ marginTop: 2, opacity: 0.85 }}>
+                    <strong>Proof:</strong> {issue.proof}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="tiny">
+              {busy
+                ? "Inspecting the live site now…"
+                : "No verifiable issue was found on the live site — nothing is invented to fill the gap."}
+            </div>
+          )}
+
+          {(mobileShot || desktopShot) && (
+            <div className="row" style={{ gap: 10, marginTop: 10, flexWrap: "wrap" }}>
+              {mobileShot && (
+                <figure style={{ margin: 0 }}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={mobileShot}
+                    alt="Captured mobile view of the prospect site"
+                    loading="lazy"
+                    style={{ width: 132, border: "1px solid var(--line)", borderRadius: 8 }}
+                  />
+                  <figcaption className="tiny">Mobile capture</figcaption>
+                </figure>
+              )}
+              {desktopShot && (
+                <figure style={{ margin: 0 }}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={desktopShot}
+                    alt="Captured desktop view of the prospect site"
+                    loading="lazy"
+                    style={{ width: 260, border: "1px solid var(--line)", borderRadius: 8 }}
+                  />
+                  <figcaption className="tiny">Desktop capture</figcaption>
+                </figure>
+              )}
+            </div>
+          )}
+
+          {research?.website_facts?.length ? (
+            <div className="tiny" style={{ marginTop: 8 }}>
+              <strong>Observed on site:</strong> {research.website_facts.slice(0, 6).join(" · ")}
+            </div>
+          ) : null}
         </div>
 
         <div className="card" style={{ marginTop: 12, padding: 12 }}>
