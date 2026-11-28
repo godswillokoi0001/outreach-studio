@@ -33,6 +33,7 @@ import {
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
 import { ensureLeadMicroResearch } from "./micro-research";
+import { applyCanonicalSignOff, splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
 import { supabaseServer } from "./supabase-server";
 import type { Campaign, EmailOpen, Lead, Message, Reply, Settings } from "./types";
@@ -724,6 +725,30 @@ ${verifiedFactsList.length > 0 ? verifiedFactsList.map((v) => `  * ${v}`).join("
   return { dossier, hasVerifiedEvidence, pastEngagement };
 }
 
+const researchRefreshCache = new Map<string, { at: number; lead: Lead }>();
+const RESEARCH_REFRESH_TTL_MS = 10 * 60_000;
+
+/**
+ * Rewrites always start from fresh forensic research, but a job that rewrites
+ * five emails for the same lead must not hit their site five times: the first
+ * refresh is reused for ten minutes.
+ */
+async function refreshLeadResearchForRewrite(ownerId: string, lead: Lead): Promise<Lead> {
+  const cached = researchRefreshCache.get(lead.id);
+  if (cached && Date.now() - cached.at < RESEARCH_REFRESH_TTL_MS) return cached.lead;
+  try {
+    const refreshed = await ensureLeadMicroResearch(ownerId, lead, { forceRefresh: true });
+    researchRefreshCache.set(lead.id, { at: Date.now(), lead: refreshed });
+    return refreshed;
+  } catch {
+    return lead;
+  }
+}
+
+export function __clearRewriteResearchCacheForTests(): void {
+  researchRefreshCache.clear();
+}
+
 async function rewriteAndSelfCheckOneMessage(input: {
   ownerId: string;
   message: Message;
@@ -734,7 +759,9 @@ async function rewriteAndSelfCheckOneMessage(input: {
   instruction?: string;
   onProgressStep?: (phaseLabel: string) => Promise<void>;
 }): Promise<EmailRewriteItem> {
-  const { ownerId, message, lead, snap, kb, existingItem } = input;
+  const { ownerId, message, snap, kb, existingItem } = input;
+  // Fresh forensic evidence before the prompt is built, never a stale record.
+  const lead = await refreshLeadResearchForRewrite(ownerId, input.lead);
   const nowIso = new Date().toISOString();
 
   const originalSubject = existingItem?.originalSubject ?? (message.subject ?? "");
@@ -777,7 +804,9 @@ async function rewriteAndSelfCheckOneMessage(input: {
 HARD GROUNDING & ANTI-HALLUCINATION RULES:
 1. NEVER invent offers, prices, results, testimonials, case studies, company events, hooks, or first names missing from the KB or lead's verified record.
 2. If verified hooks/facts say NONE FOUND, return verifiedHooks: [] and write naturally from verified role/industry/business reality without fabricating hooks.
-3. Learn from Sample Emails in KB (tone, cadence, sentence structure) WITHOUT copying them word for word.
+3. Learn from Sample Emails in KB (tone, cadence, sentence structure) WITHOUT copying them word for word. Mirror their proof style and paragraph rhythm exactly.
+3b. The FIRST LINE after the greeting must be hyper-specific: cite a concrete verified observation from LEAD VERIFIED RECORD (a measured site issue, their own wording, a real gap). If verified hooks are NONE FOUND, write from verified role/industry reality with zero invented site claims.
+3c. Write ONE sign-off only. Never repeat the sender's name in the body — the account signature adds it once, and both first and full name must never appear together.
 4. No placeholders ([Name], [Company], {{...}}), no banned clichés ("hope this email finds you well", "came across your website", "game-changer", "synergy", "delve").
 5. End cold outreach emails naturally with sender identity (${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""})${snap.settings.include_opt_out_footer === true ? ` and one brief plain opt-out line (${compliance.frameworkName})` : " — do NOT add generic unsubscribe or opt-out footers unless the account enables them"}.
 6. Produce 2-3 subjectOptions AND plain-language reasoning for every chosen pattern field.`;
@@ -877,10 +906,21 @@ Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human em
     );
 
     candidateSubject = stripUnresolvedPlaceholders(String(generated.subject ?? "")).split("\n")[0].trim();
-    candidateBody = normalizeEmailGreeting(
-      stripUnresolvedPlaceholders(String(generated.body ?? "")),
-      lead.contact_name,
-      lead.role,
+    const sender = splitSenderName(
+      snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
+    );
+    candidateBody = applyCanonicalSignOff(
+      normalizeEmailGreeting(
+        stripUnresolvedPlaceholders(String(generated.body ?? "")),
+        lead.contact_name,
+        lead.role,
+      ),
+      {
+        fullName: sender.full,
+        firstName: sender.first,
+        company: snap.settings.sender_company,
+        role: snap.settings.sender_role,
+      },
     );
     subjectOptions = Array.from(
       new Set(

@@ -69,6 +69,17 @@ export function isThinResearch(research?: ResearchResult | null): boolean {
   );
 }
 
+/** Research older than this is re-checked before it can ground a new email. */
+export const RESEARCH_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
+
+/** A stored record that was verified long ago is stale even when it is rich. */
+export function isStaleResearch(lead: Pick<Lead, "research" | "research_at">): boolean {
+  const at = lead.research_at ?? lead.research?.checked_at;
+  if (!at) return false;
+  const ts = Date.parse(at);
+  return Number.isFinite(ts) && Date.now() - ts > RESEARCH_MAX_AGE_MS;
+}
+
 export function domainFromEmail(email?: string | null): string | null {
   const clean = (email ?? "").trim().toLowerCase();
   const at = clean.lastIndexOf("@");
@@ -171,6 +182,77 @@ export interface MicroResearchInput {
   fetchImpl?: typeof fetch;
   nowYear?: number;
   timeoutMs?: number;
+  /** Internal pages to check after the homepage (about/services/contact…). */
+  maxInternalPages?: number;
+}
+
+const INTERNAL_PAGE_RE = /(?:^|\/)(?:about|about-us|services|service|what-we-do|contact|contact-us|book|booking|appointments|menu|pricing)(?:\/|$|\.)/i;
+
+/** Up to `max` same-host links worth inspecting beyond the homepage. */
+export function internalPageLinks(html: string, baseUrl: string, max = 3): string[] {
+  const out: string[] = [];
+  let base: URL;
+  try {
+    base = new URL(baseUrl);
+  } catch {
+    return out;
+  }
+  for (const match of (html ?? "").matchAll(/href=["']([^"'#]+)["']/gi)) {
+    const href = (match[1] ?? "").trim();
+    if (!href || /^(?:mailto:|tel:|javascript:)/i.test(href)) continue;
+    let url: URL;
+    try {
+      url = new URL(href, base);
+    } catch {
+      continue;
+    }
+    if (url.hostname.replace(/^www\./, "") !== base.hostname.replace(/^www\./, "")) continue;
+    if (!INTERNAL_PAGE_RE.test(url.pathname)) continue;
+    const clean = `${url.origin}${url.pathname}`.replace(/\/$/, "");
+    if (clean === `${base.origin}${base.pathname}`.replace(/\/$/, "")) continue;
+    if (!out.includes(clean)) out.push(clean);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+export interface InternalPageResult {
+  url: string;
+  status: number;
+  ok: boolean;
+}
+
+/**
+ * Check up to four real pages. A 404/5xx on /about or /contact is a concrete,
+ * verifiable defect a first line can honestly reference.
+ */
+export async function inspectInternalPages(input: {
+  html: string;
+  baseUrl: string;
+  fetchImpl?: typeof fetch;
+  maxPages?: number;
+  timeoutMs?: number;
+}): Promise<InternalPageResult[]> {
+  const links = internalPageLinks(input.html, input.baseUrl, Math.max(0, Math.min(3, input.maxPages ?? 3)));
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const results: InternalPageResult[] = [];
+  for (const url of links) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? 3_500);
+    try {
+      const response = await fetchImpl(url, {
+        redirect: "follow",
+        signal: controller.signal,
+        headers: { "User-Agent": BROWSER_UA, Accept: "text/html,application/xhtml+xml" },
+      });
+      results.push({ url, status: response.status, ok: response.status >= 200 && response.status < 400 });
+    } catch {
+      results.push({ url, status: 0, ok: false });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return results;
 }
 
 /**
@@ -251,6 +333,33 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
   const websiteFacts: string[] = [];
   const findings: ResearchResult["findings"] = [];
   const auditEvidence: NonNullable<ResearchResult["audit_evidence"]> = [];
+
+  // A broken /about or /contact page is a real, citable defect — never a guess.
+  const internalPages = await inspectInternalPages({
+    html,
+    baseUrl: finalUrl,
+    fetchImpl: input.fetchImpl,
+    maxPages: input.maxInternalPages ?? 3,
+  });
+  const brokenPages = internalPages.filter((page) => !page.ok);
+  for (const page of brokenPages.slice(0, 2)) {
+    findings.push({
+      area: "Navigation",
+      observation: `An internal page (${page.url}) did not load.`,
+      severity: "medium",
+      evidence: `Fetched ${page.url} and received HTTP ${page.status || "no response"}.`,
+    });
+    auditEvidence.push({
+      evidence_type: "dom_visible",
+      issue: `Broken internal page (${new URL(page.url).pathname})`,
+      proof: `${page.url} returned HTTP ${page.status || "no response"} during a live check.`,
+    });
+  }
+  if (internalPages.some((page) => page.ok)) {
+    websiteFacts.push(
+      `Internal pages checked: ${internalPages.map((p) => `${new URL(p.url).pathname} (${p.status || "no response"})`).join(", ")}.`,
+    );
+  }
 
   websiteFacts.push(`Live site reachable at ${finalUrl} (HTTP ${httpStatus}).`);
   if (parsed.title) websiteFacts.push(`Page title: ${parsed.title}.`);
@@ -424,8 +533,12 @@ export function mergeMicroResearch(
  * findings, and return the enriched lead. Best-effort persistence: a mirror
  * table without the research columns must never block drafting.
  */
-export async function ensureLeadMicroResearch(ownerId: string, lead: Lead): Promise<Lead> {
-  if (!isThinResearch(lead.research)) return lead;
+export async function ensureLeadMicroResearch(
+  ownerId: string,
+  lead: Lead,
+  options?: { forceRefresh?: boolean },
+): Promise<Lead> {
+  if (!options?.forceRefresh && !isThinResearch(lead.research) && !isStaleResearch(lead)) return lead;
   let outcome: MicroResearchOutcome;
   try {
     outcome = await microResearchSite({

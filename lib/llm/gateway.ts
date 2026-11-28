@@ -51,6 +51,8 @@ const AUTO_WALL_BUDGET_MS = 42_000;
 const MAX_TRANSIENT_COOLDOWN_MS = 120_000;
 /** A burst cooldown this short is worth waiting out silently. */
 const SHORT_BURST_WAIT_MS = 15_000;
+/** Any cooldown at or below this is a burst, not an outage. */
+const SHORT_BURST_COOLDOWN_MAX_MS = 25_000;
 
 /** Upstream wording for a model that no longer exists. */
 const RETIRED_MODEL_RE =
@@ -76,6 +78,64 @@ export function sanitizeGatewayErrorMessage(err: unknown): string {
     return "The AI provider rejected this request. An administrator needs to check the platform key.";
   }
   return "The AI service could not complete this request. Please try again in a moment.";
+}
+
+export interface GatewayHop {
+  keyId: string;
+  provider: string;
+  model: string;
+  status: number;
+  reason: string;
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  google: "Google",
+  cerebras: "Cerebras",
+  groq: "Groq",
+  nvidia: "NVIDIA",
+  cloudflare: "Cloudflare",
+};
+
+/**
+ * Turn the per-hop record of a failed request into one actionable sentence.
+ * "The AI service could not complete this request" tells the user nothing; the
+ * actual cause (all keys rate limited / structured JSON rejected / timeouts)
+ * does, and it never leaks raw provider payloads.
+ */
+export function summarizeGatewayFailure(
+  hops: GatewayHop[],
+  opts: { keyCount?: number; soonestCooldownMs?: number | null } = {},
+): string {
+  if (hops.length === 0) return "The AI service could not complete this request. Please try again in a moment.";
+  const providers = Array.from(new Set(hops.map((h) => PROVIDER_LABELS[h.provider] ?? h.provider)));
+  const across = providers.join(" & ");
+  const reset =
+    typeof opts.soonestCooldownMs === "number" && opts.soonestCooldownMs > 0
+      ? ` (resets in ${Math.max(1, Math.ceil(opts.soonestCooldownMs / 1000))}s)`
+      : "";
+  const isRate = (h: GatewayHop) => h.status === 429 || /rate limit|quota|too many requests/i.test(h.reason);
+  const isJson = (h: GatewayHop) =>
+    /json|parse|structured|empty (?:subject|body|completion|rewrite|response)/i.test(h.reason);
+  const isTimeout = (h: GatewayHop) =>
+    h.status === 504 || h.status === 408 || /timed out|timeout|aborted|abort/i.test(h.reason);
+  const rate = hops.filter(isRate);
+  const json = hops.filter(isJson);
+  const timeout = hops.filter(isTimeout);
+  const keys = opts.keyCount ?? new Set(hops.map((h) => h.keyId)).size;
+
+  if (rate.length === hops.length) {
+    return `All ${Math.max(1, keys)} active AI keys hit rate limits${reset} — click Retry.`;
+  }
+  if (json.length === hops.length) {
+    return `Structured JSON failed across ${across} — click Retry.`;
+  }
+  if (timeout.length === hops.length) {
+    return `${across} timed out on ${hops.length} attempt${hops.length === 1 ? "" : "s"}${reset} — click Retry.`;
+  }
+  if (rate.length + timeout.length === hops.length) {
+    return `${hops.length} AI attempts across ${across} were rate limited or timed out${reset} — click Retry.`;
+  }
+  return `Tried ${hops.length} AI attempt${hops.length === 1 ? "" : "s"} across ${across}; none returned a usable answer — click Retry.`;
 }
 
 export class LLMGatewayError extends Error {
@@ -150,6 +210,8 @@ async function runPooledAutoFailover<T>(input: {
   requestedModel: string | null;
   fallbackUsedFromByok: boolean;
   initialHops: number;
+  /** One automatic wait + retry pass after a short burst cooldown. */
+  cooldownRetryDone?: boolean;
   parseResult: (raw: Awaited<ReturnType<typeof dispatchProviderCall>>) => T;
 }): Promise<{ parsed: T; raw: Awaited<ReturnType<typeof dispatchProviderCall>>; receipt: GatewayReceipt }> {
   const [adminSettings, adminKeys] = await Promise.all([
@@ -187,7 +249,7 @@ async function runPooledAutoFailover<T>(input: {
   // instead of failing the user's message.
   if (ranked.length === 0 && adminKeys.length > 0) {
     const soonestMs = getSoonestCooldownRemainingMs();
-    if (soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_WAIT_MS) {
+    if (soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_COOLDOWN_MAX_MS) {
       await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
       ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: wantsTools });
       if (ranked.length === 0 && wantsTools) {
@@ -245,6 +307,8 @@ async function runPooledAutoFailover<T>(input: {
   const keyFailures = new Map<string, number>();
   const hasMultipleKeys = new Set(ranked.map((c) => c.key.id)).size > 1;
   const MAX_FAILURES_PER_KEY = 3;
+  // Exact per-hop record: drives the actionable error sentence and the log.
+  const hops: GatewayHop[] = [];
 
   const maxAttempts = Math.min(MAX_AUTO_ATTEMPTS, budget.maxAttempts);
   for (let i = 0; i < ranked.length && attempts < maxAttempts; i++) {
@@ -366,6 +430,13 @@ async function runPooledAutoFailover<T>(input: {
         void quarantineAdminKeyModel(candidate.key.id, candidate.model.id).catch(() => {});
       }
       recordCandidateFailure(candidate.key, candidate.model.id, gErr);
+      hops.push({
+        keyId: candidate.key.id,
+        provider: candidate.key.provider,
+        model: candidate.model.id,
+        status: gErr.status,
+        reason: (gErr.message || "").replace(/\s+/g, " ").slice(0, 160),
+      });
       // On upstream timeout (504), immediately skip remaining models on this stalled provider key in this request
       keyFailures.set(
         candidate.key.id,
@@ -391,7 +462,39 @@ async function runPooledAutoFailover<T>(input: {
     }
   }
 
-  const finalErrMsg = sanitizeGatewayErrorMessage(lastErr);
+  // Every attempt failed on a *burst* condition (429/timeout/JSON) and the
+  // soonest cooldown is short: wait once, automatically, then run the same
+  // failover pass again. The user should never have to click Retry for a
+  // 10-second rate-limit window.
+  if (!input.cooldownRetryDone && hops.length > 0) {
+    const transientOnly = hops.every(
+      (hop) =>
+        hop.status === 429 ||
+        hop.status === 504 ||
+        hop.status === 408 ||
+        /rate limit|quota|too many requests|timed out|timeout|json|parse|empty/i.test(hop.reason),
+    );
+    const soonestMs = transientOnly ? getSoonestCooldownRemainingMs() : null;
+    if (transientOnly && soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_WAIT_MS) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
+      return runPooledAutoFailover({
+        ...input,
+        initialHops: input.initialHops + Math.max(0, attempts - 1),
+        cooldownRetryDone: true,
+        parseResult: input.parseResult,
+      });
+    }
+  }
+
+  const soonestCooldown = hops.length > 0 ? getSoonestCooldownRemainingMs() : null;
+  const finalErrMsg = summarizeGatewayFailure(hops, {
+    keyCount: new Set(hops.map((hop) => hop.keyId)).size,
+    soonestCooldownMs: soonestCooldown,
+  });
+  const hopSummary = hops
+    .map((hop) => `${hop.provider}/${hop.model}:${hop.status} ${hop.reason}`)
+    .join(" | ")
+    .slice(0, 1_500);
   const failReceipt: GatewayReceipt = {
     ownerId: input.req.ownerId,
     taskType: input.req.taskType,
@@ -406,7 +509,7 @@ async function runPooledAutoFailover<T>(input: {
     grounded: false,
     latencyMs: Date.now() - input.startedAt,
     status: "failed",
-    errorSummary: finalErrMsg,
+    errorSummary: hopSummary ? `${finalErrMsg} [${hopSummary}]` : finalErrMsg,
   };
   void appendAiExecutionLog(failReceipt).catch(() => {});
 

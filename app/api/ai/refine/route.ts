@@ -3,7 +3,8 @@ import { Type } from "@google/genai";
 import { handleApiError } from "@/lib/api-helpers";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "@/lib/ai/orchestrator";
 import { LLMGateway } from "@/lib/llm/gateway";
-import { ensureLeadMicroResearch, isThinResearch } from "@/lib/micro-research";
+import { ensureLeadMicroResearch } from "@/lib/micro-research";
+import { stripTrailingSignOff } from "@/lib/signoff";
 import type { Lead } from "@/lib/types";
 import { verifyRequest } from "@/lib/server-auth";
 
@@ -47,9 +48,11 @@ export async function POST(req: NextRequest) {
 
     // Rewrites about a real prospect get the same mandatory micro-research as
     // fresh drafts, with an explicit honest fallback when no site is reachable.
-    const lead = payload.lead && typeof payload.lead === "object" ? payload.lead : null;
-    if (lead && isThinResearch(lead.research)) {
-      await ensureLeadMicroResearch(user.ownerId, lead);
+    let lead = payload.lead && typeof payload.lead === "object" ? payload.lead : null;
+    if (lead) {
+      // A rewrite is a new claim about the prospect: re-check the live site
+      // instead of trusting a months-old research record.
+      lead = await ensureLeadMicroResearch(user.ownerId, lead, { forceRefresh: true });
     }
     const research = lead?.research ?? null;
     const researchContext = research
@@ -99,7 +102,10 @@ export async function POST(req: NextRequest) {
       },
     );
 
-    const refined = typeof result.text === "string" ? stripUnresolvedPlaceholders(result.text.trim()) : "";
+    const rewritten = typeof result.text === "string" ? stripUnresolvedPlaceholders(result.text.trim()) : "";
+    // One canonical sign-off: drop the builder's own name lines so it cannot
+    // stack "Godswill" on top of "Godswill Okoi" from the signature.
+    const refined = rewritten ? stripTrailingSignOff(rewritten, {}) : "";
     if (!refined) {
       return NextResponse.json(
         { error: "The rewrite service is briefly unavailable. Retry in a moment." },

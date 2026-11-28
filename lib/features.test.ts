@@ -57,7 +57,11 @@ import {
   normalizeModelId,
 } from "./llm/types";
 import { dispatchProviderCall } from "./llm/providers";
-import { sanitizeGatewayErrorMessage } from "./llm/gateway";
+import { sanitizeGatewayErrorMessage, summarizeGatewayFailure } from "./llm/gateway";
+import { applyCanonicalSignOff, bodyEndsWithSenderName, stripTrailingSignOff } from "./signoff";
+import { GROWTH_PROMPT_TOKEN_BUDGET, compactGrowthPrompt } from "./growth-advisor-server";
+import { inspectInternalPages, internalPageLinks } from "./micro-research";
+import { buildOutgoingEmailHtml } from "./email-template";
 import { ADMIN_TRUSTED_SESSION_TTL_SECONDS } from "./platform/admin-session";
 import { getPlatformAuthPolicy, isLoginMethodAllowed } from "./platform/store-server";
 import { looksLikeInternalJson, sanitizeOperatorReply, shouldSkipToolCall, toolCallSignature } from "./operator-guard";
@@ -5389,8 +5393,12 @@ test("the greeting fast path stays tiny and needs no tools", async () => {
 
   const prompt = buildFastChatSystemPrompt({ userName: "Ada", currentPath: "/review" });
   assert.ok(estimateTokens(prompt) < 500);
-  assert.ok(getBudgetProfile("operator_chat").attemptMs <= 6_000);
-  assert.ok(getBudgetProfile("operator_chat").wallMs <= 20_000);
+  assert.ok(getBudgetProfile("operator_chat").attemptMs <= 7_000);
+  assert.ok(getBudgetProfile("operator_chat").wallMs <= 24_000);
+  // Heavy drafting seats need a real 12s window or a healthy slow provider is
+  // mistaken for an outage while other keys sit idle.
+  assert.equal(getBudgetProfile("compose_initial").attemptMs, 12_000);
+  assert.equal(getBudgetProfile("growth_advisor").attemptMs, 12_000);
 });
 
 test("Curated allowlist bans 1T/calibration/specialist models and ranks Tier-1 first", () => {
@@ -5984,4 +5992,300 @@ test("admin DB health migration defines the live telemetry and prune RPCs", () =
   assert.match(sql, /grant execute on function public\.get_admin_db_health\(\) to service_role/i);
   assert.match(sql, /prune_admin_expired_cache/i);
   assert.ok(!/grant execute on function public\.get_admin_db_health\(\) to (?:anon|authenticated)/i.test(sql));
+});
+
+// ---------------------------------------------------------------------------
+// Resilient AI recovery, grounded copy and single sign-off
+// ---------------------------------------------------------------------------
+
+function sampleVerifiedResearch(): ResearchResult {
+  return {
+    business_name_confirmed: true,
+    industry: "Dental",
+    summary: "Sunrise Dental is a family practice in Austin.",
+    website_status: "reachable",
+    website_facts: [
+      "Page title: Sunrise Dental | Austin Family Dentist",
+      "Live site reachable at https://sunrise-dental.test (HTTP 200).",
+    ],
+    verified_facts: [
+      { fact: "Sunrise Dental lists six providers on the team page.", source: "https://sunrise-dental.test/team" },
+    ],
+    findings: [
+      {
+        area: "Mobile",
+        observation: "No viewport meta tag, so the page is not mobile-optimised.",
+        severity: "high",
+        evidence: "The served HTML has no viewport meta tag.",
+      },
+    ],
+    inferences: [],
+    opportunities: [],
+    recommended_angle: "Lead with the missing mobile viewport and a concrete fix.",
+    confidence: 78,
+    insufficient_data: false,
+    notes: "",
+    audit_evidence: [
+      {
+        evidence_type: "dom_visible",
+        issue: "Missing mobile viewport",
+        proof: "Live HTML contained no viewport meta tag.",
+      },
+    ],
+    verified_site_issues: ["Missing mobile viewport: Live HTML contained no viewport meta tag."],
+    personalized_hook_candidates: ["Their site leads with \"Sunrise Dental | Austin Family Dentist\"."],
+    research_status: "verified",
+  };
+}
+
+test("sender sign-off dedupe never stacks the first name on top of the full name", () => {
+  const identity = { fullName: "Godswill Okoi", firstName: "Godswill", company: "Knowrevo" };
+  const body =
+    "Hi Sarah,\n\nYour contact page returns a 404 from the header menu.\n\nWorth a two-minute look?\n\nBest,\nGodswill\nGodswill Okoi";
+
+  const once = applyCanonicalSignOff(body, identity);
+  assert.equal((once.match(/Godswill Okoi/g) ?? []).length, 1);
+  assert.equal(
+    once.split("\n").filter((line) => line.trim() === "Godswill").length,
+    0,
+    "the bare first name must not survive above the full name",
+  );
+  assert.ok(bodyEndsWithSenderName(once, identity));
+
+  // Configured first-name-only sender stays first-name-only.
+  const firstOnly = applyCanonicalSignOff(body, { fullName: "Godswill", firstName: "Godswill" });
+  assert.ok(!firstOnly.includes("Godswill Okoi"));
+  assert.equal((firstOnly.match(/Godswill/g) ?? []).length, 1);
+
+  // Running it twice is idempotent (no second appended block).
+  assert.equal(applyCanonicalSignOff(firstOnly, { fullName: "Godswill" }), firstOnly);
+
+  // The HTML signature must not repeat the name the body already carries.
+  const html = buildOutgoingEmailHtml({
+    body: once,
+    senderName: "Godswill Okoi",
+    senderRole: "Founder",
+    senderCompany: "Knowrevo",
+    template: "executive_clean",
+  });
+  assert.equal((html.match(/Godswill Okoi/g) ?? []).length, 1);
+
+  // A message without an identity block is left alone.
+  const plain = "Hi Sarah,\n\nWorth a quick look?\n\nBest,";
+  assert.equal(stripTrailingSignOff(plain, identity), "Hi Sarah,\n\nWorth a quick look?");
+});
+
+test("validateEmailQuality rejects a generic opener when verified research exists", () => {
+  const research = sampleVerifiedResearch();
+  const generic =
+    "Hi Sarah,\n\nI wanted to reach out about your website and how it could work harder for you. Most practices lose enquiries because their site is hard to use on a phone. I build fast, simple sites that turn visitors into booked appointments without adding work for your team. Would you be open to a short call next week to see whether it fits?\n\nBest,";
+  const grounded =
+    "Hi Sarah,\n\nSunrise Dental's homepage ships without a mobile viewport, so every phone visitor gets a shrunken desktop layout instead of your booking form. I rebuild practice sites so the first screen loads clean and books appointments on a phone. Would it help if I sent the two-line fix first?\n\nBest,";
+
+  const base = {
+    subject: "mobile booking gap",
+    kind: "initial" as const,
+    leadBusiness: "Sunrise Dental",
+    leadContactName: "Sarah",
+    includeOptOutFooter: false,
+  };
+
+  const genericReport = validateEmailQuality({ ...base, body: generic, research });
+  assert.ok(
+    genericReport.issues.some((issue) => /Opening line is generic/i.test(issue)),
+    "a generic opener must be flagged when research exists",
+  );
+
+  const groundedReport = validateEmailQuality({ ...base, body: grounded, research });
+  assert.ok(!groundedReport.issues.some((issue) => /Opening line is generic/i.test(issue)));
+
+  // With no research there is nothing to ground against: no false accusation.
+  const noResearch = validateEmailQuality({ ...base, body: generic });
+  assert.ok(!noResearch.issues.some((issue) => /Opening line is generic/i.test(issue)));
+});
+
+test("micro-research inspects internal pages and reports only real broken links", async () => {
+  const home = `<html><head><title>Sunrise Dental</title><meta name="viewport" content="width=device-width"></head><body><h1>Sunrise Dental</h1><a href="/about">About</a><a href="/contact">Contact</a><p>Book a call</p></body></html>`;
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith("/about")) return new Response("missing", { status: 404 });
+    return new Response(home, { status: 200, headers: { "Content-Type": "text/html" } });
+  }) as typeof fetch;
+
+  const links = internalPageLinks(home, "https://sunrise-dental.test", 3);
+  assert.deepEqual(links, ["https://sunrise-dental.test/about", "https://sunrise-dental.test/contact"]);
+
+  const pages = await inspectInternalPages({ html: home, baseUrl: "https://sunrise-dental.test", fetchImpl });
+  assert.deepEqual(pages.map((p) => p.status).sort(), [200, 404]);
+
+  const outcome = await microResearchSite({
+    website: "https://sunrise-dental.test",
+    fetchImpl,
+    maxInternalPages: 2,
+    nowYear: 2026,
+  });
+  assert.equal(outcome.status, "verified");
+  assert.ok(outcome.auditEvidence.some((e) => /Broken internal page/.test(e.issue)));
+  assert.ok(outcome.websiteFacts.some((f) => /Internal pages checked/.test(f)));
+});
+
+test("ensureLeadMicroResearch forceRefresh re-checks the site even when research looks complete", async () => {
+  const { ensureLeadMicroResearch } = await import("./micro-research");
+  const lead = {
+    id: "lead_refresh",
+    ownerId: "owner_refresh",
+    business: "Sunrise Dental",
+    website: "https://sunrise-dental.test",
+    email: "sarah@sunrise-dental.test",
+    research: sampleVerifiedResearch(),
+  } as unknown as Lead;
+
+  const prevFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return new Response(`<html><head><title>Sunrise Dental</title></head><body>Fresh</body></html>`, {
+      status: 200,
+      headers: { "Content-Type": "text/html" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const cached = await ensureLeadMicroResearch("owner_refresh", lead);
+    assert.equal(calls, 0, "a complete record is not re-fetched on the draft path");
+    assert.equal(cached.research?.summary, lead.research?.summary);
+
+    const refreshed = await ensureLeadMicroResearch("owner_refresh", lead, { forceRefresh: true });
+    assert.ok(calls >= 1, "forceRefresh must run a live check");
+    assert.ok(refreshed.research?.checked_at);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("gateway walks to the next provider on empty output and 5xx instead of stopping", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevMessages = console.error;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: "   " } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (calls === 2) {
+      return new Response(JSON.stringify({ error: { message: "upstream exploded" } }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: "Answer from the third key." } }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  console.error = () => {};
+
+  const models = (id: string) => [
+    {
+      id,
+      displayName: id,
+      enabled: true,
+      seats: ["fast" as const, "balanced" as const],
+      capabilities: { json: true, tools: true, vision: false, reasoning: false },
+    },
+  ];
+
+  const owner = "owner-multi-provider";
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings(),
+      adminKeys: [
+        makeSampleAdminKey("adm_empty_groq", "groq", "gsk-empty", { models: models("llama-3.3-70b-versatile") }),
+        makeSampleAdminKey("adm_500_cerebras", "cerebras", "csk-boom", { models: models("llama-3.3-70b") }),
+        makeSampleAdminKey("adm_ok_nvidia", "nvidia", "nvapi-ok", { models: models("meta/llama-3.3-70b-instruct") }),
+      ],
+      userSettings: {
+        [owner]: {
+          ownerId: owner,
+          mode: "system_auto",
+          activeKeyId: null,
+          activeProvider: null,
+          activeModel: null,
+          fallbackToSystemAuto: false,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      userKeys: { [owner]: [] },
+    });
+
+    const result = await LLMGateway.complete({
+      ownerId: owner,
+      taskType: "balanced",
+      feature: "compose_initial",
+      messages: [{ role: "user", content: "Draft a cold email." }],
+    });
+    assert.equal(result.text, "Answer from the third key.");
+    assert.equal(calls, 3, "an empty body and a 500 each fail over to the next key");
+    assert.ok(result.receipt.fallbackHops >= 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+    console.error = prevMessages;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});
+
+test("gateway failure messages name the real cause instead of a blind dead end", () => {
+  const hop = (provider: string, status: number, reason: string) => ({
+    keyId: `k_${provider}`,
+    provider,
+    model: "m",
+    status,
+    reason,
+  });
+
+  assert.equal(
+    summarizeGatewayFailure(
+      [hop("google", 429, "rate limit exceeded"), hop("cerebras", 429, "quota"), hop("groq", 429, "too many requests")],
+      { keyCount: 4, soonestCooldownMs: 22_000 },
+    ),
+    "All 4 active AI keys hit rate limits (resets in 22s) — click Retry.",
+  );
+
+  assert.equal(
+    summarizeGatewayFailure([hop("google", 502, "Unexpected token < in JSON"), hop("cerebras", 502, "empty completion")]),
+    "Structured JSON failed across Google & Cerebras — click Retry.",
+  );
+
+  assert.match(
+    summarizeGatewayFailure([hop("nvidia", 504, "request timed out")]),
+    /NVIDIA timed out on 1 attempt — click Retry\./,
+  );
+
+  assert.match(
+    summarizeGatewayFailure([hop("google", 500, "boom"), hop("groq", 401, "bad key")]),
+    /none returned a usable answer — click Retry\./,
+  );
+});
+
+test("growth advisor prompts stay inside the 4,200 input-token budget", () => {
+  const hugeUser = `${"buyer pain evidence ".repeat(4_000)}`;
+  const hugeSystem = `${"master knowledge block ".repeat(3_000)}`;
+
+  const compact = compactGrowthPrompt(hugeSystem, hugeUser);
+  assert.ok(
+    compact.estimatedTokens <= GROWTH_PROMPT_TOKEN_BUDGET,
+    `compacted prompt must fit the budget, got ${compact.estimatedTokens}`,
+  );
+  assert.ok(compact.userPrompt.length > 0 && compact.systemPrompt.length > 0);
+
+  const untouched = compactGrowthPrompt("system", "short user prompt");
+  assert.equal(untouched.systemPrompt, "system");
+  assert.equal(untouched.userPrompt, "short user prompt");
+  assert.equal(GROWTH_PROMPT_TOKEN_BUDGET, 4_200);
 });

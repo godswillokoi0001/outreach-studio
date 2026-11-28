@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "./ai/orchestrator";
 import { getActiveOwnerAiContext } from "./ai/context";
 import { getRegionalComplianceGuidance } from "./compliance/regionalRules";
-import { LLMGateway } from "./llm/gateway";
+import { LLMGateway, type GatewayJsonResult, type GatewayRequest } from "./llm/gateway";
+import { estimateRequestInputTokens } from "./llm/budget";
 import {
   type ExecutedCampaignBlueprint,
   type ExecutedProspect,
@@ -33,6 +34,74 @@ import type { Settings } from "./types";
 
 const MAX_STAGE_SEARCH_QUERIES = 4;
 const MAX_STAGE_INSPECT_SITES = 10;
+
+/**
+ * Free-tier seats (Groq/Cerebras) reject anything over ~5k input tokens, so a
+ * Growth Advisor prompt must stay well inside it: 4.2k is the hard ceiling.
+ */
+export const GROWTH_PROMPT_TOKEN_BUDGET = 4_200;
+
+export interface CompactGrowthPrompt {
+  systemPrompt: string;
+  userPrompt: string;
+  estimatedTokens: number;
+}
+
+/**
+ * Trim a Growth Advisor prompt to the input budget deterministically: the
+ * per-request dossier first, then the static knowledge prefix. Never throws and
+ * never returns something larger than the budget when the budget is reachable.
+ */
+export function compactGrowthPrompt(
+  systemPrompt: string,
+  userPrompt: string,
+  budget = GROWTH_PROMPT_TOKEN_BUDGET,
+): CompactGrowthPrompt {
+  let system = systemPrompt ?? "";
+  let user = userPrompt ?? "";
+  const estimate = () =>
+    estimateRequestInputTokens({ systemPrompt: system, messages: [{ content: user }] });
+  let tokens = estimate();
+
+  while (tokens > budget && user.length > 800) {
+    user = user.slice(0, Math.floor(user.length * 0.7));
+    tokens = estimate();
+  }
+  while (tokens > budget && system.length > 600) {
+    system = system.slice(0, Math.floor(system.length * 0.75));
+    tokens = estimate();
+  }
+  return { systemPrompt: system, userPrompt: user, estimatedTokens: tokens };
+}
+
+/**
+ * One Growth Advisor JSON call with a compact-context retry. A timeout or a
+ * malformed-JSON reply gets a second, smaller attempt instead of handing the
+ * founder a dead step they must re-run by hand.
+ */
+async function completeGrowthJson<T>(
+  req: GatewayRequest,
+  opts?: { validate?: (data: T) => void },
+): Promise<GatewayJsonResult<T>> {
+  const userContent = String(
+    (Array.isArray(req.messages) ? req.messages[0]?.content : "") ?? "",
+  );
+  const compact = compactGrowthPrompt(req.systemPrompt ?? "", userContent);
+  try {
+    return await LLMGateway.completeJSON<T>(req, opts);
+  } catch (err) {
+    if (compact.estimatedTokens >= estimateRequestInputTokens(req)) throw err;
+    return LLMGateway.completeJSON<T>(
+      {
+        ...req,
+        systemPrompt: compact.systemPrompt,
+        messages: [{ role: "user", content: compact.userPrompt }],
+        maxTokens: Math.min(req.maxTokens ?? 2_000, 2_000),
+      },
+      opts,
+    );
+  }
+}
 
 // Fast in-memory fallback run store (mirrors growth_execute_runs DB table)
 const memoryRunStore = new Map<string, GrowthExecuteRunState>();
@@ -272,6 +341,12 @@ MANDATORY RULES:
 2. Cover ALL 5 recommendation categories: location, niche, messaging, channels_timing, offer_strategy.
 3. Respect compliance rules for ${compliance.region} (${compliance.frameworkName}): ${compliance.requirements.slice(0, 2).join("; ")}.
 4. Rate each recommendation with impact ("high" | "medium" | "low"), confidence (0-100), and priorityOrder.
+4b. Structure the report as a strategist would brief the founder:
+   - saturatedAngles = "What's saturated & failing right now": name the exact commoditized angle/niche, why buyers ignore it today, and the sharper replacement.
+   - topPlays (exactly 3) = "High-leverage opportunities": each needs a concrete micro-niche, real demand evidence from the live sources, why buyers are hurting now, and the exact wedgeOffer that makes THIS user indispensable.
+   - messaging recommendations + topPlays.openingHook/channelSequence = "Winning outreach angle & proof playbook": exact first-line hooks in the user's voice, the positioning angle, and an Email → LinkedIn/Social → follow-up sequence built from their Master Knowledge proof.
+   - pipelineDiagnosis.quickWinAction = "Pipeline action plan": the specific moves to make on existing leads first. Never imply prospects were auto-enrolled: proposing a play is manual approval only.
+4c. Quote the user's own wording from the Knowledge Base when naming their offer/proof. No generic agency advice, no invented case studies or metrics.
 5. ${
     hasAnalytics
       ? "Populate postAnalysisInsights summarizing what worked, what didn't work in the measured numbers, and concrete next moves, flagging relevant recommendations with basedOnAnalytics: true."
@@ -398,7 +473,8 @@ Generate marketPulse (3-4 demand signals with verified sources), saturatedAngles
   await input.onStageProgress?.("checking_niche", "in_progress", `Scoring ${primaryIndustry} niche opportunities`);
 
   void input.model;
-  const { data } = await LLMGateway.completeJSON<{
+  const compact = compactGrowthPrompt(orchestrated.system, user);
+  const { data } = await completeGrowthJson<{
     overallStrategy?: string;
     marketPulse?: Record<string, unknown>[];
     pipelineDiagnosis?: Record<string, unknown>;
@@ -414,8 +490,8 @@ Generate marketPulse (3-4 demand signals with verified sources), saturatedAngles
     ownerId: input.ownerId || getActiveOwnerAiContext()?.ownerId || "anonymous",
     taskType: "balanced",
     feature: "growth_advisor",
-    systemPrompt: orchestrated.system,
-    messages: [{ role: "user", content: user }],
+    systemPrompt: compact.systemPrompt,
+    messages: [{ role: "user", content: compact.userPrompt }],
     maxTokens: 2800,
   });
 
@@ -1058,12 +1134,13 @@ ${siteDossier}
 
 Score, prioritize highest buying intent first, and draft non-hallucinated outreach JSON.`;
 
-  const { data } = await LLMGateway.completeJSON<{ prospects?: Record<string, unknown>[] }>({
+  const compact = compactGrowthPrompt(orchestrated.system, user);
+  const { data } = await completeGrowthJson<{ prospects?: Record<string, unknown>[] }>({
     ownerId: input.ownerId,
     taskType: "balanced",
     feature: "growth_execute_score",
-    systemPrompt: orchestrated.system,
-    messages: [{ role: "user", content: user }],
+    systemPrompt: compact.systemPrompt,
+    messages: [{ role: "user", content: compact.userPrompt }],
     maxTokens: 2200,
   });
 

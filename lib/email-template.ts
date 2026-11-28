@@ -8,6 +8,7 @@
  */
 
 import { escapeEmailHtml, formatEmailHtml, formatEmailText } from "./email-format";
+import { bodyEndsWithSenderName } from "./signoff";
 
 export type EmailTemplateStyle = "plain_personal" | "executive_clean" | "accent_bar";
 
@@ -121,10 +122,15 @@ function renderSignature(input: OutgoingEmailInput, links: SignatureLink[], appU
   const name = (input.senderName ?? "").trim();
   const role = (input.senderRole ?? "").trim();
   const company = (input.senderCompany ?? "").trim();
-  const identity = [name, role && company ? `${role}, ${company}` : role || company]
-    .filter(Boolean)
-    .map((line) => `<div style="font-size:14px;line-height:1.5;color:#111827;">${escapeEmailHtml(line)}</div>`)
-    .join("");
+  // The body already carries the configured sign-off: repeating it here is
+  // exactly the "Godswill" + "Godswill Okoi" stack prospects were seeing.
+  const alreadySigned = name ? bodyEndsWithSenderName(input.body ?? "", { fullName: name }) : false;
+  const identity = alreadySigned
+    ? ""
+    : [name, role && company ? `${role}, ${company}` : role || company]
+        .filter(Boolean)
+        .map((line) => `<div style="font-size:14px;line-height:1.5;color:#111827;">${escapeEmailHtml(line)}</div>`)
+        .join("");
 
   if (style === "accent_bar") {
     return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:22px;"><tr>
