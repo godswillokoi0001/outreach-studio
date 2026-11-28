@@ -67,6 +67,16 @@ export interface ResearchResult {
   socials?: { platform: string; url: string; verification_status?: string }[];
   contact_source_urls?: { channel: string; value: string; sourceUrl: string }[];
   verified_site_issues?: VerifiedSiteIssue[];
+  /**
+   * Verified, quotable facts about the prospect's mission, community and craft.
+   * Used for the warm God-Level opening line — never for fault-finding.
+   */
+  appreciation_hooks?: string[];
+  /**
+   * Verified visible gaps, kept separate from appreciation so the draft cannot
+   * mistake a warm hook for the problem it bridges into.
+   */
+  opportunity_findings?: VerifiedSiteIssue[];
   /** "limited_public_info" when no public site could be verified live. */
   research_status?: "verified" | "limited_public_info";
   audit_evidence?: AuditEvidenceItem[];

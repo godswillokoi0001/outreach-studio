@@ -1,4 +1,12 @@
+import { OUTREACH_PLAYBOOK_CONTENT } from "./playbook";
 import { MODULE_TITLES, type GlobalKnowledgeSeedEntry } from "./types";
+
+/**
+ * The universal playbook is prepended so it survives per-module prompt
+ * budgeting (each module is capped when several are combined).
+ */
+const withPlaybook = (moduleContent: string): string =>
+  `${OUTREACH_PLAYBOOK_CONTENT}\n\n---\n\n${moduleContent}`;
 
 const MODULE_1_CONTENT = `# ==============================================================================
 # GLOBAL SALES & OUTREACH INTELLIGENCE — MODULE 1 OF 4
@@ -833,26 +841,26 @@ export const GLOBAL_KNOWLEDGE_SEED: GlobalKnowledgeSeedEntry[] = [
   {
     module_key: "module_1_prospecting_research_qualification",
     title: MODULE_TITLES.module_1_prospecting_research_qualification,
-    version: 1,
-    content: MODULE_1_CONTENT,
+    version: 2,
+    content: withPlaybook(MODULE_1_CONTENT),
   },
   {
     module_key: "module_2_copywriting_psychology_deliverability",
     title: MODULE_TITLES.module_2_copywriting_psychology_deliverability,
-    version: 1,
-    content: MODULE_2_CONTENT,
+    version: 2,
+    content: withPlaybook(MODULE_2_CONTENT),
   },
   {
     module_key: "module_3_routing_templates_cadence",
     title: MODULE_TITLES.module_3_routing_templates_cadence,
-    version: 1,
-    content: MODULE_3_CONTENT,
+    version: 2,
+    content: withPlaybook(MODULE_3_CONTENT),
   },
   {
     module_key: "module_4_replies_objections_closing_compliance",
     title: MODULE_TITLES.module_4_replies_objections_closing_compliance,
-    version: 1,
-    content: MODULE_4_CONTENT,
+    version: 2,
+    content: withPlaybook(MODULE_4_CONTENT),
   },
 ];
 

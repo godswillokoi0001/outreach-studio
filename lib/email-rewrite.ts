@@ -233,6 +233,13 @@ export function diffEmailText(before: string, after: string): DiffToken[] {
 const BANNED_REWRITE_SLOP_RE =
   /\b(?:hope this (?:email|note|message) finds you well|i came across your website|i was browsing your site|game[- ]changer|synergy|delve into|unlock your potential|revolutionize your|circle back|touch base)\b/i;
 
+function firstParagraph(body: string): string {
+  const lines = (body ?? "").replace(/\r\n/g, "\n").split("\n");
+  const greetingIdx = lines.findIndex((line) => /^\s*(?:hi|hello|hey|dear)\b/i.test(line));
+  const rest = lines.slice(greetingIdx >= 0 ? greetingIdx + 1 : 0).join("\n").trim();
+  return (rest.split(/\n\s*\n/)[0] ?? rest).slice(0, 400);
+}
+
 const OPTOUT_PHRASE_RE =
   /\b(?:opt[\s-]?out|unsubscribe|stop|no longer|prefer not|let me know if (?:not|you'?d rather)|say (?:no|stop)|drop me a no)\b/i;
 
@@ -252,6 +259,11 @@ export function runDeterministicRewriteAudit(input: {
   includeOptOutFooter?: boolean;
   /** Knowledge base + verified lead record: claims must be traceable to it. */
   groundingText?: string;
+  /** Verified mission/craft facts — appreciation must come before fault-finding. */
+  appreciationHooks?: string[];
+  /** The draft being replaced, so a rewrite cannot recycle its opener or subject. */
+  previousSubject?: string;
+  previousBody?: string;
 }): {
   passed: boolean;
   noPlaceholdersOrWrongNames: boolean;
@@ -346,6 +358,41 @@ export function runDeterministicRewriteAudit(input: {
   if (!body.includes("?") && !/\b(?:worth a|open to|make sense|send over|reply|let me know|happy to share)\b/i.test(body)) {
     clearCtaAndLengthFit = false;
     issues.push("Missing a clear low-friction call to action or question.");
+  }
+
+  // God-Level first line: warm appreciation before any fault-finding.
+  const opener = firstParagraph(body);
+  const hasHooks = (input.appreciationHooks ?? []).length > 0;
+  if (hasHooks && /^\s*(?:your|the)\s+(?:site|website|page|homepage|nav|navigation|menu|design|form|booking|link)\b[^.!?]{0,90}\b(?:broken|missing|fails?|doesn'?t work|isn'?t working|404|slow|outdated|unstyled|tiny|lacks?|confus\w*)/i.test(opener)) {
+    clearCtaAndLengthFit = false;
+    issues.push("Opens with a fault report; lead with genuine appreciation of their work first.");
+  }
+  if (/\b(?:i came across your (?:website|site|page)|i saw your listing|i left a comment on your (?:post|profile)|love your brand|amazing website)\b/i.test(opener)) {
+    clearCtaAndLengthFit = false;
+    issues.push("Opener is a banned meta-opener or generic compliment; use a specific verified appreciation.");
+  }
+
+  // A rewrite must beat the previous draft, not reskin its opening.
+  if (input.previousBody) {
+    const nextWords = new Set(opener.toLowerCase().match(/[a-z][a-z0-9'-]{3,}/g) ?? []);
+    const previousWords = new Set(
+      firstParagraph(input.previousBody).toLowerCase().match(/[a-z][a-z0-9'-]{3,}/g) ?? [],
+    );
+    if (nextWords.size > 0 && previousWords.size > 0) {
+      let shared = 0;
+      for (const word of nextWords) if (previousWords.has(word)) shared += 1;
+      const overlap = shared / nextWords.size;
+      if (overlap >= 0.6) {
+        clearCtaAndLengthFit = false;
+        issues.push(
+          `Rewrite repeats ${Math.round(overlap * 100)}% of the previous opening line; pick a fresher verified appreciation hook.`,
+        );
+      }
+    }
+    if (input.previousSubject && subj && input.previousSubject.trim().toLowerCase() === subj.toLowerCase()) {
+      clearCtaAndLengthFit = false;
+      issues.push("Rewrite reused the previous subject line; write a fresh subject.");
+    }
   }
 
   // Ensure sample emails were NOT copied verbatim

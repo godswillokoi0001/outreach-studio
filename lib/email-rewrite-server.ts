@@ -698,10 +698,15 @@ function buildLeadDossier(input: {
   const verifiedFactsList = [
     ...(r?.verified_facts?.map((f) => `${f.fact} [source: ${f.source}]`) ?? []),
     ...(r?.website_facts?.map((w) => `${w} [source: ${lead.website || "website inspection"}]`) ?? []),
-    ...(r?.verified_site_issues?.map((i) => `${i} [source: ${lead.website || "site check"}]`) ?? []),
+    ...(r?.verified_site_issues?.map((i) => `${i.issue} (proof: ${i.proof}) [source: ${lead.website || "site check"}]`) ?? []),
     ...(r?.findings?.map((f) => `${f.area}: ${f.observation} (${f.evidence}) [source: ${lead.website || "research"}]`) ?? []),
     ...(r?.personalized_hook_candidates?.map((h) => `${h} [source: ${lead.website || lead.source_ref || "research"}]`) ?? []),
   ].slice(0, 10);
+
+  const appreciationHooks = (r?.appreciation_hooks ?? []).slice(0, 6);
+  const opportunityFindings = (r?.opportunity_findings ?? r?.verified_site_issues ?? [])
+    .slice(0, 6)
+    .map((issue) => `${issue.issue} (proof: ${issue.proof})`);
 
   const hasVerifiedEvidence =
     verifiedFactsList.length > 0 || Boolean(r?.summary?.trim()) || Boolean(lead.manual_research?.trim());
@@ -719,6 +724,10 @@ function buildLeadDossier(input: {
 - Research Summary: ${r?.summary?.slice(0, 600) || "(sparse / no website summary)"}
 - Verified Hooks & Facts (USE ONLY THESE — NEVER INVENT HOOKS):
 ${verifiedFactsList.length > 0 ? verifiedFactsList.map((v) => `  * ${v}`).join("\n") : "  * NONE FOUND — do not invent any hook, recent event, or website observation."}
+- Appreciation Hooks (build the warm first line from ONE of these, verbatim-grounded):
+${appreciationHooks.length > 0 ? appreciationHooks.map((h) => `  * ${h}`).join("\n") : "  * NONE — write an honest observation-free opening; never invent praise."}
+- Opportunity Findings (mention at most ONE, only AFTER the appreciation):
+${opportunityFindings.length > 0 ? opportunityFindings.map((h) => `  * ${h}`).join("\n") : "  * NONE"}
 - User Manual Notes: ${lead.manual_research?.slice(0, 400) || lead.notes?.slice(0, 350) || "(none)"}
 - Past Engagement: ${pastEngagement.summary}`;
 
@@ -805,7 +814,8 @@ HARD GROUNDING & ANTI-HALLUCINATION RULES:
 1. NEVER invent offers, prices, results, testimonials, case studies, company events, hooks, or first names missing from the KB or lead's verified record.
 2. If verified hooks/facts say NONE FOUND, return verifiedHooks: [] and write naturally from verified role/industry/business reality without fabricating hooks.
 3. Learn from Sample Emails in KB (tone, cadence, sentence structure) WITHOUT copying them word for word. Mirror their proof style and paragraph rhythm exactly.
-3b. The FIRST LINE after the greeting must be hyper-specific: cite a concrete verified observation from LEAD VERIFIED RECORD (a measured site issue, their own wording, a real gap). If verified hooks are NONE FOUND, write from verified role/industry reality with zero invented site claims.
+3b. Follow this exact 4-step flow: (1) first-name greeting; (2) God-Level warm appreciation — 1-2 sentences of genuine, specific recognition of their work drawn from an Appreciation Hook, read naturally face to face; (3) slippery-slope bridge into ONE Opportunity Finding, translated into a plain-English "so what?" for their visitors/customers; (4) concise offer grounded in the Master Knowledge + Sample Emails, closing with one low-friction reply question. A site flaw or bug report must NEVER be sentence 1, and never open with "I came across your website", "I saw your listing", "Love your brand" or "Amazing website".
+3d. Do not reuse the previous draft's opening line or subject. Pick a different, deeper appreciation hook and a sharper angle so this rewrite is measurably warmer and more persuasive than the draft below.
 3c. Write ONE sign-off only. Never repeat the sender's name in the body — the account signature adds it once, and both first and full name must never appear together.
 4. No placeholders ([Name], [Company], {{...}}), no banned clichés ("hope this email finds you well", "came across your website", "game-changer", "synergy", "delve").
 5. End cold outreach emails naturally with sender identity (${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""})${snap.settings.include_opt_out_footer === true ? ` and one brief plain opt-out line (${compliance.frameworkName})` : " — do NOT add generic unsubscribe or opt-out footers unless the account enables them"}.
@@ -998,6 +1008,9 @@ Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human em
       sampleEmails: kb.sampleEmails,
       includeOptOutFooter: snap.settings.include_opt_out_footer === true,
       groundingText: `${kb.groundedKbDossier}\n${dossier}`,
+      appreciationHooks: lead.research?.appreciation_hooks ?? [],
+      previousSubject: originalSubject,
+      previousBody: originalBody,
     });
 
     // Quality is judged deterministically (zero extra LLM calls). Each rewrite

@@ -15,7 +15,10 @@ export type OrchestratorWorkflow =
   | "assistant_chat";
 
 export const WORKFLOW_MODULES: Record<OrchestratorWorkflow, GlobalKnowledgeModuleKey[]> = {
-  research_and_qualify: ["module_1_prospecting_research_qualification"],
+  research_and_qualify: [
+    "module_1_prospecting_research_qualification",
+    "module_2_copywriting_psychology_deliverability",
+  ],
   draft_outreach: [
     "module_1_prospecting_research_qualification",
     "module_2_copywriting_psychology_deliverability",
@@ -29,7 +32,10 @@ export const WORKFLOW_MODULES: Record<OrchestratorWorkflow, GlobalKnowledgeModul
     "module_1_prospecting_research_qualification",
     "module_3_routing_templates_cadence",
   ],
-  growth_advisor: ["module_1_prospecting_research_qualification"],
+  growth_advisor: [
+    "module_1_prospecting_research_qualification",
+    "module_2_copywriting_psychology_deliverability",
+  ],
   assistant_chat: [],
 };
 

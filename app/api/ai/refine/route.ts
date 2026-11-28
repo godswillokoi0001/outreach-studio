@@ -56,7 +56,7 @@ export async function POST(req: NextRequest) {
     }
     const research = lead?.research ?? null;
     const researchContext = research
-      ? `\n\nPROSPECT RESEARCH (${research.research_status ?? "stored"})\nSummary: ${research.summary}\nVerified facts: ${(research.verified_facts ?? []).map((f) => f.fact).join(" | ") || "(none)"}\nWebsite observations: ${(research.website_facts ?? []).join(" | ") || "(none)"}${
+      ? `\n\nPROSPECT RESEARCH (${research.research_status ?? "stored"})\nSummary: ${research.summary}\nVerified facts: ${(research.verified_facts ?? []).map((f) => f.fact).join(" | ") || "(none)"}\nAppreciation hooks (open with genuine, specific appreciation of one of these BEFORE any gap): ${(research.appreciation_hooks ?? []).join(" | ") || "(none - do not invent praise)"}\nOpportunity findings (mention at most one, only after the appreciation): ${(research.opportunity_findings ?? []).map((i) => `${i.issue} (proof: ${i.proof})`).join(" | ") || "(none)"}\nWebsite observations: ${(research.website_facts ?? []).join(" | ") || "(none)"}${
           research.research_status === "limited_public_info"
             ? "\nNo live website could be verified: never claim a website flaw or pretend you viewed the site."
             : ""
@@ -67,7 +67,10 @@ export async function POST(req: NextRequest) {
       workflow: isReply ? "handle_reply" : "draft_outreach",
       ownerId: user.ownerId,
       taskInstructions:
-        "Rewrite the supplied message faithfully according to the user's instruction without inventing claims or leaving placeholders.",
+        "Rewrite the supplied message faithfully according to the user's instruction without inventing claims or leaving placeholders. " +
+        "Follow the warm first-line flow: greeting, then 1-2 sentences of genuine specific appreciation of their work from the verified appreciation hooks, then at most one verified opportunity translated into a plain-English benefit, then a low-friction reply question. " +
+        "A website flaw or bug report must never be sentence 1, and never open with 'I came across your website', 'I saw your listing', 'Love your brand' or 'Amazing website'. " +
+        "Do NOT reuse the previous draft's opening line or subject: choose a different, deeper appreciation hook so this rewrite is measurably warmer and more persuasive."
     });
 
     const { data: result } = await LLMGateway.completeJSON<{ text?: unknown }>(

@@ -36,6 +36,16 @@ const FORCED_OPTOUT_FOOTER_RE =
 
 const EMPTY_GREETING_RE = /^(?:hi|hello|hey|dear)\s*[,:]?\s*$/im;
 
+/** Negative fault-finding that must never be sentence 1 when warm hooks exist. */
+const FAULT_FIRST_RE =
+  /^\s*(?:your|the)\s+(?:site|website|page|homepage|nav|navigation|menu|logo|design|form|booking|checkout|link|footer)\b[^.!?]{0,90}\b(?:broken|missing|fails?|failing|doesn'?t work|isn'?t working|returns? a? ?404|slow|outdated|unstyled|tiny|broken|no |lacks?|confus\w*)/i;
+
+/** Generic praise and awkward meta-openers the playbook bans. */
+const GENERIC_PRAISE_RE =
+  /\b(?:love (?:your|the) (?:brand|website|site|work)|amazing (?:website|site|brand|work)|great (?:website|site)|beautiful (?:website|site)|impressive (?:website|site|brand))\b/i;
+const META_OPENER_RE =
+  /\b(?:i came across your (?:website|site|page)|i was browsing your (?:site|website)|i saw your listing|i left a comment on your (?:post|profile)|i stumbled (?:up)?on your (?:site|website)|i found your (?:site|website|profile))\b/i;
+
 export interface EmailQualityInput {
   subject: string;
   body: string;
@@ -47,6 +57,9 @@ export interface EmailQualityInput {
   identity?: "personal" | "company";
   /** Verified research used to judge whether the opening line is grounded. */
   research?: ResearchResult | null;
+  /** The draft being rewritten, so a rewrite cannot reuse its opener or subject. */
+  previousSubject?: string | null;
+  previousBody?: string | null;
 }
 
 const GROUNDING_STOPWORDS = new Set([
@@ -91,6 +104,22 @@ export function openingParagraph(body: string): string {
   const rest = lines.slice(start).join("\n").trim();
   const firstBlock = rest.split(/\n\s*\n/)[0] ?? rest;
   return firstBlock.slice(0, 400);
+}
+
+/** Share of meaningful words in the new opener that already appeared in the old one. */
+export function openingLineOverlap(nextBody: string, previousBody: string): number {
+  const words = (text: string) =>
+    new Set(
+      openingParagraph(text)
+        .toLowerCase()
+        .match(/[a-z][a-z0-9'-]{3,}/g) ?? [],
+    );
+  const next = words(nextBody);
+  const previous = words(previousBody);
+  if (next.size === 0 || previous.size === 0) return 0;
+  let shared = 0;
+  for (const word of next) if (previous.has(word)) shared += 1;
+  return shared / next.size;
 }
 
 /**
@@ -209,6 +238,35 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     );
   }
 
+  // God-Level warm first line: appreciation comes before any fault-finding.
+  const opener = openingParagraph(body);
+  if (input.kind === "initial" && opener) {
+    if ((input.research?.appreciation_hooks ?? []).length > 0 && FAULT_FIRST_RE.test(opener)) {
+      issues.push(
+        "Open with warm, specific appreciation of their work first — a website flaw or bug report cannot be sentence 1.",
+      );
+    }
+    if (META_OPENER_RE.test(opener)) {
+      issues.push('Remove the awkward meta-opener ("I came across your website" / "I saw your listing"); start with real appreciation of their work.');
+    }
+    if (GENERIC_PRAISE_RE.test(opener)) {
+      issues.push('Replace generic praise ("Love your brand" / "Amazing website") with a specific, verified appreciation.');
+    }
+  }
+
+  // Every rewrite must beat the previous draft instead of reskinning it.
+  if (input.kind === "initial" && input.previousBody) {
+    const overlap = openingLineOverlap(body, input.previousBody);
+    if (overlap >= 0.6) {
+      issues.push(
+        `Rewrite repeats ${Math.round(overlap * 100)}% of the previous opening line — select a fresher verified appreciation hook.`,
+      );
+    }
+  }
+  if (input.previousSubject && subj && input.previousSubject.trim().toLowerCase() === subj.toLowerCase()) {
+    issues.push("Rewrite reused the previous subject line — write a fresh subject.");
+  }
+
   const contactFirst = (input.leadContactName ?? "").trim().split(/\s+/)[0] ?? "";
   if (contactFirst.length >= 2 && /^[A-Za-z]+$/.test(contactFirst)) {
     const firstGreet = body.slice(0, 90).toLowerCase();
@@ -306,8 +364,12 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
 - Strictly follow USER_SENDING_TIER deliverability rules:
   * If free_gmail_starter: 0 links ideal (max 1 clean signature link only if verified in USER_PROOF/USER_LEAD_MAGNET), never calendar links, plain text only.
 - NEVER emit unresolved {{...}} placeholders, an empty greeting ("Hi ,"), or banned AI slop. Pass ALL 8 Module 2 Quality Gate points in this single draft.
-- FIRST PASS MUST BE SEND-READY: open with the contact's real first name (or "Hi there," when unknown), lead with ONE concrete verified hook from the research JSON, say what the sender does in one plain sentence, and close with a single low-friction question. No meta commentary, no bracketed notes, no draft disclaimers.
-- The FIRST LINE after the greeting must be hyper-specific: name the exact verified issue, their own words, or the measured observation from the research JSON, and connect it in one clause to why this sender can fix it. Never open with "I wanted to reach out", "I came across your website", or a compliment.
+- FIRST PASS MUST BE SEND-READY. Follow this exact 4-step flow:
+  1) Greeting with the contact's real first name (or "Hi there," when unknown).
+  2) God-Level warm appreciation: 1–2 sentences of genuine, specific recognition of their work/mission drawn from appreciation_hooks in the research JSON. It must read naturally face to face, and it is ALWAYS the first thing after the greeting.
+  3) Slippery-slope bridge into ONE verified opportunity_findings item, translated into a plain-English "so what?" for their visitors, members, donors or customers. The site flaw NEVER appears before the appreciation.
+  4) Concise offer grounded in the user's Master Knowledge + Sample Emails, closing with one low-friction reply question (e.g. offering a quick free look).
+- Never open with a bug report, "I wanted to reach out", "I came across your website", "I saw your listing", or generic praise like "Love your brand".
 - Mirror the cadence, paragraph length, sentence rhythm and proof style of the SAMPLE EMAILS supplied below without copying their wording.
 - Never write the sender's name at the end: the account signature adds it once. At most one short closing line such as "Best,".`;
 
@@ -347,12 +409,14 @@ Website status: ${research.website_status}
 Awareness level: ${research.awareness_level || "(infer from facts)"}
 Recommended template ID: ${research.recommended_template_id || "(route via Module 3 Step B)"}
 Hook candidates: ${(research.personalized_hook_candidates ?? []).join(" | ") || "(none)"}
+Appreciation hooks (USE THESE for the warm first line — quote one, never invent): ${(research.appreciation_hooks ?? []).join(" | ") || "(none — write an honest observation-free opening)"}
+Opportunity findings (mention only AFTER the appreciation, one max): ${(research.opportunity_findings ?? []).map((issue) => `${issue.issue} (proof: ${issue.proof})`).join(" | ") || "(none)"}
   Verified facts: ${research.verified_facts.map((f) => `${f.fact} [${f.source}]`).join(" | ") || "(none)"}
   Website observations: ${research.website_facts.join(" | ") || "(none)"}
   Verified forensic audit proof (PRIORITY — use these concrete measured facts for first line instead of generic guesses): ${
     research.audit_evidence?.length
       ? research.audit_evidence.map((e) => `[${e.evidence_type}] ${e.issue} (Proof: ${e.proof})`).join(" | ")
-      : research.verified_site_issues?.join(" | ") || "(none)"
+      : research.verified_site_issues?.map((issue) => `${issue.issue} (proof: ${issue.proof})`).join(" | ") || "(none)"
   }
   Findings: ${research.findings.map((f) => `[${f.severity}] ${f.area}: ${f.observation} (evidence: ${f.evidence})`).join(" | ") || "(none)"}
 Missing data (DO NOT GUESS): ${(research.missing_data ?? []).join(" | ") || "(none)"}

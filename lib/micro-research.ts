@@ -30,6 +30,8 @@ export interface MicroResearchOutcome {
   findings: ResearchResult["findings"];
   auditEvidence: NonNullable<ResearchResult["audit_evidence"]>;
   hookCandidates: string[];
+  /** Verified, quotable mission/craft facts for the warm opening line. */
+  appreciationHooks: string[];
   summary: string;
   confidence: number;
 }
@@ -174,6 +176,57 @@ export function analyseSiteHtml(html: string): ParsedSite {
   };
 }
 
+/**
+ * Pull verifiable appreciation material straight from the page: the headline,
+ * the meta description, real section headings and mission/program sentences.
+ * Everything returned is quoted from fetched HTML — nothing is invented.
+ */
+export function extractAppreciationHooks(html: string, parsed: ParsedSite): string[] {
+  const hooks: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string) => {
+    const clean = value.replace(/\s+/g, " ").trim();
+    if (clean.length < 12 || clean.length > 190) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    hooks.push(clean);
+  };
+
+  if (parsed.heading && parsed.heading.length >= 8) {
+    push(`Their homepage leads with "${parsed.heading}".`);
+  }
+  if (parsed.description && parsed.description.length >= 20) {
+    push(`They describe their work as: "${parsed.description.slice(0, 150)}".`);
+  }
+
+  for (const match of (html ?? "").matchAll(/<h[23][^>]*>([\s\S]{0,160}?)<\/h[23]>/gi)) {
+    const text = decodeEntities((match[1] ?? "").replace(/<[^>]+>/g, " "))
+      .replace(/\s+/g, " ")
+      .trim();
+    if (text.length >= 4 && text.length <= 90 && !/^(?:menu|home|contact|login|search)$/i.test(text)) {
+      push(`Their site highlights "${text}".`);
+    }
+    if (hooks.length >= 5) break;
+  }
+
+  const APPRECIATION_RE =
+    /\b(?:mission|vision|values?|serve|serving|community|families|children|students|youth|worship|ministr(?:y|ies)|programs?|outreach|volunteers?|donors?|clients?|patients?|craft|handmade|speciali[sz](?:e|ed|ing)|award|celebrat(?:e|ing)|since\s+(?:19|20)\d{2}|years? of)\b/i;
+  const NEGATIVE_RE = /\b(?:broken|error|404|sorry|closed|coming soon|under construction|out of stock|maintenance)\b/i;
+  const sentences = visibleText(html ?? "")
+    .split(/(?<=[.!?])\s+|\.\s+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const sentence of sentences) {
+    if (sentence.length < 24 || sentence.length > 190) continue;
+    if (!APPRECIATION_RE.test(sentence) || NEGATIVE_RE.test(sentence)) continue;
+    push(`On their site: "${sentence}"`);
+    if (hooks.length >= 6) break;
+  }
+
+  return hooks.slice(0, 6);
+}
+
 export interface MicroResearchInput {
   business?: string | null;
   website?: string | null;
@@ -276,6 +329,7 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       findings: [],
       auditEvidence: [],
       hookCandidates: [],
+      appreciationHooks: [],
       summary:
         "No public website was available for this prospect, so no website observations were made. Write an honest, respectful note without inventing site flaws.",
       confidence: 30,
@@ -324,6 +378,7 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       findings: [],
       auditEvidence: [],
       hookCandidates: [],
+      appreciationHooks: [],
       summary: `The prospect's website (${website}) could not be reached during a live check (HTTP ${httpStatus || "no response"}). Use only public directory facts; do not claim anything about the site.`,
       confidence: 35,
     };
@@ -429,6 +484,8 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
     });
   }
 
+  const appreciationHooks = extractAppreciationHooks(html, parsed);
+
   const hookCandidates: string[] = [];
   if (parsed.heading && parsed.heading.length >= 8) {
     hookCandidates.push(`Their site leads with "${parsed.heading.slice(0, 90)}".`);
@@ -452,6 +509,7 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
     findings,
     auditEvidence,
     hookCandidates,
+    appreciationHooks,
     summary:
       [
         parsed.title ? `${parsed.title}.` : "",
@@ -494,6 +552,30 @@ export function mergeMicroResearch(
         : "no_site_known"
       : "reachable";
 
+  // Two distinct buckets: warm appreciation material never doubles as a problem.
+  const verifiedIssues: NonNullable<ResearchResult["verified_site_issues"]> = [
+    ...(base.verified_site_issues ?? []),
+    ...outcome.auditEvidence.map((e) => ({
+      category:
+        e.evidence_type === "broken_link"
+          ? ("broken_link" as const)
+          : e.evidence_type === "lighthouse"
+            ? ("performance_mobile" as const)
+            : ("layout_visual" as const),
+      issue: e.issue,
+      fix: "Fix the verified issue on the live page",
+      evidence_type:
+        e.evidence_type === "broken_link"
+          ? ("http_status" as const)
+          : e.evidence_type === "lighthouse"
+            ? ("lighthouse" as const)
+            : e.evidence_type === "vision_screenshot"
+              ? ("vision_screenshot" as const)
+              : ("dom_verified" as const),
+      proof: e.proof,
+    })),
+  ].slice(0, 8);
+
   return {
     ...base,
     business_name_confirmed: base.business_name_confirmed || Boolean(lead.business),
@@ -502,28 +584,11 @@ export function mergeMicroResearch(
     website_status: websiteStatus,
     website_facts: Array.from(new Set([...(base.website_facts ?? []), ...outcome.websiteFacts])).slice(0, 12),
     findings: [...(base.findings ?? []), ...outcome.findings].slice(0, 10),
-    verified_site_issues: [
-      ...(base.verified_site_issues ?? []),
-      ...outcome.auditEvidence.map((e) => ({
-        category:
-          e.evidence_type === "broken_link"
-            ? ("broken_link" as const)
-            : e.evidence_type === "lighthouse"
-              ? ("performance_mobile" as const)
-              : ("layout_visual" as const),
-        issue: e.issue,
-        fix: "Fix the verified issue on the live page",
-        evidence_type:
-          e.evidence_type === "broken_link"
-            ? ("http_status" as const)
-            : e.evidence_type === "lighthouse"
-              ? ("lighthouse" as const)
-              : e.evidence_type === "vision_screenshot"
-                ? ("vision_screenshot" as const)
-                : ("dom_verified" as const),
-        proof: e.proof,
-      })),
-    ].slice(0, 8),
+    verified_site_issues: verifiedIssues,
+    opportunity_findings: verifiedIssues,
+    appreciation_hooks: Array.from(
+      new Set([...(base.appreciation_hooks ?? []), ...outcome.appreciationHooks]),
+    ).slice(0, 6),
     personalized_hook_candidates: Array.from(
       new Set([...(base.personalized_hook_candidates ?? []), ...outcome.hookCandidates]),
     ).slice(0, 6),

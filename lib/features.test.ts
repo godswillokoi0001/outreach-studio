@@ -654,7 +654,10 @@ test("Phase 7 (1, 2 & 3): Zero-setup new user routing, LLM prefix caching & tena
   );
 
   // Workflow task module isolation: strictly scoped per task
-  assert.deepEqual(WORKFLOW_MODULES.research_and_qualify, ["module_1_prospecting_research_qualification"]);
+  assert.deepEqual(WORKFLOW_MODULES.research_and_qualify, [
+    "module_1_prospecting_research_qualification",
+    "module_2_copywriting_psychology_deliverability",
+  ]);
   assert.deepEqual(WORKFLOW_MODULES.draft_outreach, [
     "module_1_prospecting_research_qualification",
     "module_2_copywriting_psychology_deliverability",
@@ -6380,4 +6383,164 @@ test("re-research endpoint validates its payload before touching the live site",
   assert.equal(res.status, 400);
   const json = (await res.json()) as { error?: string };
   assert.match(String(json.error), /lead/i);
+});
+
+// ---------------------------------------------------------------------------
+// Universal playbook, warm first lines and progressive rewrites
+// ---------------------------------------------------------------------------
+
+test("global brain seeds the universal playbook into every module and workflow", async () => {
+  const { GLOBAL_KNOWLEDGE_SEED } = await import("./global-knowledge/seed");
+  const { OUTREACH_PLAYBOOK_MARKER, OUTREACH_PLAYBOOK_CONTENT } = await import("./global-knowledge/playbook");
+  const { WORKFLOW_MODULES, buildOrchestratedSystemPrompt } = await import("./ai/orchestrator");
+
+  assert.equal(GLOBAL_KNOWLEDGE_SEED.length, 4);
+  for (const seed of GLOBAL_KNOWLEDGE_SEED) {
+    assert.equal(seed.version, 2, `${seed.module_key} should be the playbook version`);
+    assert.ok(
+      seed.content.startsWith(OUTREACH_PLAYBOOK_MARKER),
+      `${seed.module_key} must lead with the playbook so prompt budgeting cannot drop it`,
+    );
+    assert.ok(seed.content.includes("God-Level warm-appreciation first line"));
+  }
+  assert.ok(OUTREACH_PLAYBOOK_CONTENT.includes("A-C-A"));
+
+  // Compose, rewrite, research and Growth Advisor each receive global modules.
+  for (const workflow of ["research_and_qualify", "draft_outreach", "handle_reply", "plan_campaign", "growth_advisor"] as const) {
+    assert.ok(WORKFLOW_MODULES[workflow].length > 0, `${workflow} must receive a global module`);
+  }
+
+  const prompt = await buildOrchestratedSystemPrompt({
+    workflow: "draft_outreach",
+    taskInstructions: "draft one email",
+  });
+  assert.ok(prompt.system.includes(OUTREACH_PLAYBOOK_MARKER), "the playbook must reach the system prompt");
+});
+
+test("micro-research keeps appreciation hooks and opportunity findings in separate buckets", async () => {
+  const { analyseSiteHtml, extractAppreciationHooks, mergeMicroResearch } = await import("./micro-research");
+
+  const html = `<html><head><title>Grace Church Austin</title>
+    <meta name="description" content="A church serving families in East Austin since 1998."></head>
+    <body><h1>Welcome home</h1><h2>Our food pantry ministry</h2>
+    <p>Our mission is to serve families across East Austin with dignity.</p>
+    <footer>&copy; 2019 Grace Church</footer></body></html>`;
+  const parsed = analyseSiteHtml(html);
+  const hooks = extractAppreciationHooks(html, parsed);
+  assert.ok(hooks.length > 0);
+  assert.ok(hooks.some((hook) => /mission|families|ministry|Grace Church/i.test(hook)));
+  assert.equal(hooks.some((hook) => /viewport|copyright|broken/i.test(hook)), false);
+
+  const merged = mergeMicroResearch(
+    null,
+    {
+      status: "verified",
+      reachable: true,
+      httpStatus: 200,
+      finalUrl: "https://grace.example",
+      title: parsed.title,
+      https: true,
+      hasViewport: false,
+      websiteFacts: [],
+      findings: [],
+      auditEvidence: [
+        { evidence_type: "dom_visible", issue: "Missing mobile viewport", proof: "Live HTML had no viewport meta tag." },
+      ],
+      hookCandidates: [],
+      appreciationHooks: hooks,
+      summary: "Grace Church serves East Austin families.",
+      confidence: 72,
+    },
+    { business: "Grace Church", industry: "Church", location: "Austin" },
+  );
+
+  assert.ok((merged.appreciation_hooks ?? []).length > 0, "appreciation hooks must persist");
+  assert.equal((merged.appreciation_hooks ?? []).some((hook) => /viewport/i.test(hook)), false);
+  assert.equal(merged.opportunity_findings?.[0]?.issue, "Missing mobile viewport");
+  assert.ok((merged.opportunity_findings?.[0]?.proof ?? "").length > 0, "opportunities keep their proof");
+});
+
+test("quality gate requires warm appreciation first and rejects repeated rewrites", async () => {
+  const { validateEmailQuality } = await import("./compose");
+  const research = {
+    business_name_confirmed: true,
+    industry: "Church",
+    summary: "Grace Church serves East Austin families through its food pantry ministry.",
+    website_status: "reachable" as const,
+    website_facts: ["Live fetch reached https://grace.example (HTTP 200)"],
+    verified_facts: [],
+    findings: [],
+    inferences: [],
+    opportunities: [],
+    recommended_angle: "Lead with the pantry ministry, then the mobile gap.",
+    confidence: 80,
+    insufficient_data: false,
+    notes: "",
+    research_status: "verified" as const,
+    appreciation_hooks: ['On their site: "Our mission is to serve families across East Austin with dignity."'],
+    opportunity_findings: [
+      {
+        category: "performance_mobile" as const,
+        issue: "No mobile viewport, so phones render a zoomed-out page",
+        fix: "Add a viewport meta tag",
+        evidence_type: "dom_verified" as const,
+        proof: "Live HTML contained no viewport meta tag.",
+      },
+    ],
+    verified_site_issues: [
+      {
+        category: "performance_mobile" as const,
+        issue: "No mobile viewport, so phones render a zoomed-out page",
+        fix: "Add a viewport meta tag",
+        evidence_type: "dom_verified" as const,
+        proof: "Live HTML contained no viewport meta tag.",
+      },
+    ],
+  };
+
+  const warm =
+    "Hi Sarah,\n\n" +
+    "The food pantry ministry at Grace Church stood out to me — serving East Austin families with dignity is real community care, and it shows.\n\n" +
+    "One thing I noticed: the site has no mobile viewport, so families checking service times on a phone get a zoomed-out page instead of a clean read.\n\n" +
+    "I help churches fix exactly that. Want a quick free look at how the homepage could read on a phone?\n\n" +
+    "Best,";
+
+  const accepted = validateEmailQuality({
+    subject: "quick note on Grace Church",
+    body: warm,
+    kind: "initial",
+    leadContactName: "Sarah",
+    research,
+  });
+  assert.equal(accepted.issues.some((issue) => /appreciation|fault/i.test(issue)), false);
+  assert.equal(accepted.passed, true);
+
+  const faultFirst =
+    "Hi Sarah,\n\n" +
+    "Your website is broken on mobile and missing a viewport tag, which is costing you visitors.\n\n" +
+    "I fix church websites quickly and would love to help you out with that today.\n\n" +
+    "Want a quick free look at how the homepage could read on a phone?\n\n" +
+    "Best,";
+  const rejected = validateEmailQuality({
+    subject: "quick note on Grace Church",
+    body: faultFirst,
+    kind: "initial",
+    leadContactName: "Sarah",
+    research,
+  });
+  assert.equal(rejected.passed, false);
+  assert.ok(rejected.issues.some((issue) => /appreciation/i.test(issue)));
+
+  const repeated = validateEmailQuality({
+    subject: "quick note on Grace Church",
+    body: warm,
+    kind: "initial",
+    leadContactName: "Sarah",
+    research,
+    previousSubject: "quick note on Grace Church",
+    previousBody: warm,
+  });
+  assert.equal(repeated.passed, false);
+  assert.ok(repeated.issues.some((issue) => /previous opening line/i.test(issue)));
+  assert.ok(repeated.issues.some((issue) => /previous subject line/i.test(issue)));
 });
