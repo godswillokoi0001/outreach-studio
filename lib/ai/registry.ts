@@ -212,7 +212,7 @@ export function pickRecommendedModel(meta: AiProviderMeta, models: AiModelOption
   if (models.length === 0) return meta.defaultModel;
   const ids = models.map((m) => m.id);
   const preferred: Record<string, string[]> = {
-    gemini: ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-flash", "gemini"],
+    gemini: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-flash", "gemini"],
     openai: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o", "gpt-4.1", "gpt-5"],
     anthropic: ["claude-sonnet-4-5", "claude-sonnet-4", "claude-3-7-sonnet", "claude-3-5-sonnet", "claude"],
     openrouter: ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4", "google/gemini", "meta-llama/llama-3.3-70b"],
