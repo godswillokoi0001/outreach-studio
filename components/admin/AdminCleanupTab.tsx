@@ -19,6 +19,7 @@ import type {
   CleanupScheduleConfig,
 } from "@/lib/platform/cleanup";
 import { Badge, Banner, Card, Empty, Modal } from "../ui";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { BrandLoader } from "../BrandLoader";
 import { useToast } from "../Feedback";
 import { AdminClientError, adminFetch } from "./admin-client";
@@ -249,48 +250,72 @@ export function AdminCleanupTab({
               )}
             </div>
 
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th style={{ width: 34 }}>Pick</th>
-                    <th>Category</th>
-                    <th className="num">Items</th>
-                    <th className="num">Est. Size</th>
-                    <th>What is included</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {scan.categories.map((cat) => {
-                    const checked = selectedCategories.includes(cat.category);
-                    return (
-                      <tr key={cat.category}>
-                        <td>
-                          <input
-                            type="checkbox"
-                            disabled={!canExecute || cat.count === 0}
-                            checked={checked}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setSelectedCategories((prev) => [...prev, cat.category]);
-                              } else {
-                                setSelectedCategories((prev) =>
-                                  prev.filter((x) => x !== cat.category),
-                                );
-                              }
-                            }}
-                          />
-                        </td>
-                        <td className="strong tiny">{cat.label}</td>
-                        <td className="num strong tiny">{cat.count}</td>
-                        <td className="num tiny muted">{fmtBytes(cat.estimatedBytes)}</td>
-                        <td className="tiny muted">{cat.description}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <ResponsiveDataList
+              rows={scan.categories}
+              getKey={(cat) => cat.category}
+              ariaLabel="Cleanup categories"
+              leading={(cat) => (
+                <input
+                  type="checkbox"
+                  disabled={!canExecute || cat.count === 0}
+                  checked={selectedCategories.includes(cat.category)}
+                  aria-label={`Select ${cat.label}`}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedCategories((prev) => [...prev, cat.category]);
+                    } else {
+                      setSelectedCategories((prev) => prev.filter((x) => x !== cat.category));
+                    }
+                  }}
+                />
+              )}
+              columns={[
+                {
+                  key: "pick",
+                  header: "Pick",
+                  hideOnMobile: true,
+                  width: "34px",
+                  render: (cat) => (
+                    <input
+                      type="checkbox"
+                      disabled={!canExecute || cat.count === 0}
+                      checked={selectedCategories.includes(cat.category)}
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          setSelectedCategories((prev) => [...prev, cat.category]);
+                        } else {
+                          setSelectedCategories((prev) => prev.filter((x) => x !== cat.category));
+                        }
+                      }}
+                    />
+                  ),
+                },
+                { key: "label", header: "Category", primary: true, render: (cat) => cat.label },
+                {
+                  key: "count",
+                  header: "Items",
+                  align: "right",
+                  side: true,
+                  meta: true,
+                  width: "80px",
+                  render: (cat) => cat.count,
+                },
+                {
+                  key: "size",
+                  header: "Est. Size",
+                  align: "right",
+                  meta: true,
+                  width: "110px",
+                  render: (cat) => fmtBytes(cat.estimatedBytes),
+                },
+                {
+                  key: "description",
+                  header: "What is included",
+                  meta: true,
+                  render: (cat) => cat.description,
+                },
+              ]}
+            />
           </div>
         )}
 

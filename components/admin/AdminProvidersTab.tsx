@@ -39,6 +39,7 @@ import type { AdminRole } from "@/lib/platform/types";
 import type { SearchQuotaRecord } from "@/lib/search/quotaAndCache";
 import { Badge, Banner, Card, Empty, Field, Modal } from "../ui";
 import { MobileFeedRow } from "../ui/MobileFeedRow";
+import { MobileSafeTabs } from "../ui/MobileSafeTabs";
 import { BrandLoader } from "../BrandLoader";
 import { useToast } from "../Feedback";
 import { AdminClientError, adminFetch } from "./admin-client";
@@ -565,35 +566,19 @@ export function AdminProvidersTab({
           <span className="pill pill-info">{summary.cacheHits} Cache Hits Saved</span>
         </div>
 
-        <div className="category-tabs" role="tablist" aria-label="Provider categories">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeCategory === "all"}
-            className={`category-tab${activeCategory === "all" ? " is-active" : ""}`}
-            onClick={() => setActiveCategory("all")}
-          >
-            All Categories
-          </button>
-          {PROVIDER_CATEGORY_ORDER.map((category) => {
-            const counts = categoryCounts(category);
-            return (
-              <button
-                key={category}
-                type="button"
-                role="tab"
-                aria-selected={activeCategory === category}
-                className={`category-tab${activeCategory === category ? " is-active" : ""}`}
-                onClick={() => setActiveCategory(category)}
-              >
-                {PROVIDER_CATEGORY_LABELS[category]}
-                <em>
-                  {counts.active} active · {counts.paused} paused · {counts.notConfigured} not set
-                </em>
-              </button>
-            );
-          })}
-        </div>
+        <MobileSafeTabs
+          ariaLabel="Provider categories"
+          value={activeCategory}
+          onChange={(next) => setActiveCategory(next as CategoryTab)}
+          options={[
+            { value: "all" as CategoryTab, label: "All", count: summary.active },
+            ...PROVIDER_CATEGORY_ORDER.map((category) => ({
+              value: category as CategoryTab,
+              label: PROVIDER_CATEGORY_LABELS[category],
+              count: categoryCounts(category).active,
+            })),
+          ]}
+        />
       </Card>
 
       {/* Routing (AI category only) */}

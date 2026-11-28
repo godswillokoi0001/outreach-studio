@@ -23,6 +23,7 @@ import {
 import { fmtDate } from "@/lib/format";
 import { DEFAULT_SETTINGS, type Settings, type Suppression } from "@/lib/types";
 import { AiProviderSettingsCard } from "@/components/AiProviderSettingsCard";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { EMAIL_TEMPLATE_OPTIONS, buildOutgoingEmailHtml, normalizeEmailTemplate } from "@/lib/email-template";
 import { ClearActivityModal } from "@/components/ClearActivityModal";
 import {
@@ -724,36 +725,36 @@ export default function SettingsPage() {
               Addresses are added here automatically when replies are synced and a prospect asks you to stop.
             </Empty>
           ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Email</th>
-                    <th>Reason</th>
-                    <th>Added</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {suppressions.map((entry) => (
-                    <tr key={entry.email}>
-                      <td className="strong">{entry.email}</td>
-                      <td className="tiny">{entry.reason}</td>
-                      <td className="tiny nowrap">{fmtDate(entry.created_at)}</td>
-                      <td>
-                        <button
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => void unblock(entry.email)}
-                          type="button"
-                        >
-                          Allow again
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ResponsiveDataList
+              rows={suppressions}
+              getKey={(entry) => entry.email}
+              ariaLabel="Suppressed addresses"
+              columns={[
+                { key: "email", header: "Email", primary: true, render: (entry) => entry.email },
+                {
+                  key: "reason",
+                  header: "Reason",
+                  secondary: true,
+                  render: (entry) => entry.reason,
+                },
+                {
+                  key: "added",
+                  header: "Added",
+                  meta: true,
+                  width: "150px",
+                  render: (entry) => <span className="nowrap">{fmtDate(entry.created_at)}</span>,
+                },
+              ]}
+              actions={(entry) => (
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => void unblock(entry.email)}
+                  type="button"
+                >
+                  Allow again
+                </button>
+              )}
+            />
           )}
         </Card>
 

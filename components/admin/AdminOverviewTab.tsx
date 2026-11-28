@@ -1,9 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Activity, AlertTriangle, CheckCircle2, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, CheckCircle2, RefreshCw, Trash2 } from "lucide-react";
 import type { AdminRole, PlatformAlert } from "@/lib/platform/types";
 import { Badge, Banner, Card, Empty, Stat } from "../ui";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { BrandLoader } from "../BrandLoader";
 import { useToast } from "../Feedback";
 import { AdminClientError, adminFetch } from "./admin-client";
@@ -372,37 +373,42 @@ export function AdminOverviewTab({
               <Empty title="No matching activity recorded" />
             ) : (
               <>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Time</th>
-                        <th>User</th>
-                        <th>Action</th>
-                        <th>Target</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.liveFeed.map((item) => (
-                        <tr key={item.id}>
-                          <td className="tiny nowrap">
-                            {new Date(item.createdAt).toLocaleString()}
-                          </td>
-                          <td className="tiny strong">{item.userEmail}</td>
-                          <td>
-                            <Badge>
-                              <Activity size={10} style={{ marginRight: 4 }} />
-                              {item.action.replace(/_/g, " ")}
-                            </Badge>
-                          </td>
-                          <td className="tiny muted">
-                            {item.entity} · {item.entityId}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <ResponsiveDataList
+                  rows={data.liveFeed}
+                  getKey={(item) => item.id}
+                  ariaLabel="Live activity feed"
+                  columns={[
+                    {
+                      key: "action",
+                      header: "Action",
+                      primary: true,
+                      width: "26%",
+                      render: (item) => item.action.replace(/_/g, " "),
+                    },
+                    {
+                      key: "user",
+                      header: "User",
+                      secondary: true,
+                      width: "28%",
+                      render: (item) => item.userEmail,
+                    },
+                    {
+                      key: "time",
+                      header: "Time",
+                      meta: true,
+                      width: "180px",
+                      render: (item) => (
+                        <span className="nowrap">{new Date(item.createdAt).toLocaleString()}</span>
+                      ),
+                    },
+                    {
+                      key: "target",
+                      header: "Target",
+                      side: true,
+                      render: (item) => `${item.entity} · ${item.entityId}`,
+                    },
+                  ]}
+                />
 
                 <AdminPaginationBar
                   page={feedPage}

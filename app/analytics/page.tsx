@@ -5,6 +5,7 @@ import { BrandLoader } from "@/components/BrandLoader";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { NarratorControl } from "@/components/NarratorControl";
 import { SuggestionsPanel } from "@/components/SuggestionsPanel";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -180,38 +181,68 @@ export default function AnalyticsPage() {
               {data.campaigns.length === 0 ? (
                 <Empty title="No campaigns yet" />
               ) : (
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Campaign</th>
-                        <th>Status</th>
-                        <th className="num">Leads</th>
-                        <th className="num">Sent</th>
-                        <th className="num">Replies</th>
-                        <th className="num">Positive</th>
-                        <th className="num">Reply rate</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.campaigns.map((campaign) => (
-                        <tr key={campaign.id}>
-                          <td className="strong">{campaign.name}</td>
-                          <td>
-                            <Badge>{label(campaign.status)}</Badge>
-                          </td>
-                          <td className="num">{campaign.leads}</td>
-                          <td className="num">{campaign.sent}</td>
-                          <td className="num">{campaign.replies}</td>
-                          <td className="num">{campaign.positive}</td>
-                          <td className="num">
-                            {campaign.sent ? `${Math.round((campaign.replies / campaign.sent) * 100)}%` : "—"}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                <ResponsiveDataList
+                  rows={data.campaigns}
+                  getKey={(campaign) => campaign.id}
+                  ariaLabel="Campaign performance"
+                  columns={[
+                    {
+                      key: "name",
+                      header: "Campaign",
+                      primary: true,
+                      width: "30%",
+                      render: (campaign) => campaign.name,
+                    },
+                    {
+                      key: "status",
+                      header: "Status",
+                      secondary: true,
+                      width: "120px",
+                      render: (campaign) => <Badge>{label(campaign.status)}</Badge>,
+                    },
+                    {
+                      key: "replies",
+                      header: "Replies",
+                      align: "right",
+                      side: true,
+                      width: "84px",
+                      render: (campaign) => campaign.replies,
+                    },
+                    {
+                      key: "leads",
+                      header: "Leads",
+                      align: "right",
+                      meta: true,
+                      width: "76px",
+                      render: (campaign) => campaign.leads,
+                    },
+                    {
+                      key: "sent",
+                      header: "Sent",
+                      align: "right",
+                      meta: true,
+                      width: "76px",
+                      render: (campaign) => campaign.sent,
+                    },
+                    {
+                      key: "positive",
+                      header: "Positive",
+                      align: "right",
+                      meta: true,
+                      width: "88px",
+                      render: (campaign) => campaign.positive,
+                    },
+                    {
+                      key: "rate",
+                      header: "Reply rate",
+                      align: "right",
+                      meta: true,
+                      width: "110px",
+                      render: (campaign) =>
+                        campaign.sent ? `${Math.round((campaign.replies / campaign.sent) * 100)}%` : "—",
+                    },
+                  ]}
+                />
               )}
             </Card>
 
@@ -220,28 +251,17 @@ export default function AnalyticsPage() {
                 {data.industries.length === 0 ? (
                   <Empty title="No industry data yet" />
                 ) : (
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Industry</th>
-                          <th className="num">Leads</th>
-                          <th className="num">Contacted</th>
-                          <th className="num">Replied</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.industries.map((row) => (
-                          <tr key={row.industry}>
-                            <td>{row.industry}</td>
-                            <td className="num">{row.leads}</td>
-                            <td className="num">{row.contacted}</td>
-                            <td className="num">{row.replied}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <ResponsiveDataList
+                    rows={data.industries}
+                    getKey={(row) => row.industry}
+                    ariaLabel="Performance by industry"
+                    columns={[
+                      { key: "industry", header: "Industry", primary: true, render: (row) => row.industry },
+                      { key: "leads", header: "Leads", align: "right", side: true, meta: true, width: "76px", render: (row) => row.leads },
+                      { key: "contacted", header: "Contacted", align: "right", meta: true, width: "100px", render: (row) => row.contacted },
+                      { key: "replied", header: "Replied", align: "right", meta: true, width: "88px", render: (row) => row.replied },
+                    ]}
+                  />
                 )}
               </Card>
 
@@ -249,26 +269,16 @@ export default function AnalyticsPage() {
                 {data.angles.length === 0 ? (
                   <Empty title="No sent emails yet" />
                 ) : (
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Angle</th>
-                          <th className="num">Sent</th>
-                          <th className="num">Replied</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.angles.map((row) => (
-                          <tr key={row.angle}>
-                            <td className="wrap">{row.angle}</td>
-                            <td className="num">{row.sent}</td>
-                            <td className="num">{row.replied}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <ResponsiveDataList
+                    rows={data.angles}
+                    getKey={(row) => row.angle}
+                    ariaLabel="Performance by approach"
+                    columns={[
+                      { key: "angle", header: "Angle", primary: true, render: (row) => row.angle },
+                      { key: "sent", header: "Sent", align: "right", side: true, meta: true, width: "76px", render: (row) => row.sent },
+                      { key: "replied", header: "Replied", align: "right", meta: true, width: "88px", render: (row) => row.replied },
+                    ]}
+                  />
                 )}
               </Card>
             </div>

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type { AdminRole } from "@/lib/platform/types";
 import { Badge, Banner, Card, Empty } from "../ui";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { BrandLoader } from "../BrandLoader";
 import { useToast } from "../Feedback";
 import { AdminClientError, adminFetch } from "./admin-client";
@@ -386,85 +387,96 @@ export function AdminSystemCheckTab({
               </span>
             </div>
 
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Status</th>
-                    <th>Module / Check</th>
-                    <th>Category</th>
-                    <th>Diagnostic Output</th>
-                    <th className="num">Duration</th>
-                    <th>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleItems.map((item) => (
-                    <tr key={item.id}>
-                      <td>
-                        <Badge
-                          tone={
-                            item.status === "pass"
-                              ? "ok"
-                              : item.status === "warning"
-                                ? "warn"
-                                : "bad"
-                          }
-                        >
-                          {item.status === "pass" ? (
-                            <CheckCircle2 size={11} style={{ marginRight: 4 }} />
-                          ) : item.status === "warning" ? (
-                            <AlertTriangle size={11} style={{ marginRight: 4 }} />
-                          ) : (
-                            <XCircle size={11} style={{ marginRight: 4 }} />
-                          )}
-                          {item.status.toUpperCase()}
-                        </Badge>
-                      </td>
-                      <td className="strong">{item.name}</td>
-                      <td className="tiny muted">{item.category}</td>
-                      <td className="tiny wrap">{item.detail}</td>
-                      <td className="num tiny muted">{item.durationMs}ms</td>
-                      <td>
-                        <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
-                          {canRun && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              disabled={running || runningModuleId !== null}
-                              onClick={() => void rerunModule(item.id, item.name)}
-                              title="Re-run this module"
-                            >
-                              {runningModuleId === item.id ? (
-                                <Loader2 size={12} className="spin" />
-                              ) : (
-                                <RotateCcw size={12} />
-                              )}
-                              <span>Re-run this module</span>
-                            </button>
-                          )}
-                          {item.status !== "pass" && onAskAiDiagnose && (
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              onClick={() =>
-                                onAskAiDiagnose(
-                                  `Diagnose diagnostic failure on "${item.name}" (${item.id}): ${item.detail}`,
-                                )
-                              }
-                              title="Ask Admin AI Assistant to investigate"
-                            >
-                              <Bot size={12} />
-                              <span>Ask AI</span>
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ResponsiveDataList
+              rows={visibleItems}
+              getKey={(item) => item.id}
+              ariaLabel="Diagnostic checks"
+              columns={[
+                {
+                  key: "status",
+                  header: "Status",
+                  side: true,
+                  width: "120px",
+                  render: (item) => (
+                    <Badge
+                      tone={
+                        item.status === "pass"
+                          ? "ok"
+                          : item.status === "warning"
+                            ? "warn"
+                            : "bad"
+                      }
+                    >
+                      {item.status === "pass" ? (
+                        <CheckCircle2 size={11} style={{ marginRight: 4 }} />
+                      ) : item.status === "warning" ? (
+                        <AlertTriangle size={11} style={{ marginRight: 4 }} />
+                      ) : (
+                        <XCircle size={11} style={{ marginRight: 4 }} />
+                      )}
+                      {item.status.toUpperCase()}
+                    </Badge>
+                  ),
+                },
+                { key: "name", header: "Module / Check", primary: true, render: (item) => item.name },
+                {
+                  key: "category",
+                  header: "Category",
+                  secondary: true,
+                  width: "160px",
+                  render: (item) => item.category,
+                },
+                {
+                  key: "detail",
+                  header: "Diagnostic Output",
+                  meta: true,
+                  render: (item) => item.detail,
+                },
+                {
+                  key: "duration",
+                  header: "Duration",
+                  align: "right",
+                  meta: true,
+                  width: "100px",
+                  render: (item) => `${item.durationMs}ms`,
+                },
+              ]}
+              actions={(item) => (
+                <>
+                  {canRun && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={running || runningModuleId !== null}
+                      onClick={() => void rerunModule(item.id, item.name)}
+                      title="Re-run this module"
+                      aria-label={`Re-run ${item.name}`}
+                    >
+                      {runningModuleId === item.id ? (
+                        <Loader2 size={12} className="spin" />
+                      ) : (
+                        <RotateCcw size={12} />
+                      )}
+                    </button>
+                  )}
+                  {item.status !== "pass" && onAskAiDiagnose && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        onAskAiDiagnose(
+                          `Diagnose diagnostic failure on "${item.name}" (${item.id}): ${item.detail}`,
+                        )
+                      }
+                      title="Ask Admin AI Assistant to investigate"
+                      aria-label={`Ask AI about ${item.name}`}
+                    >
+                      <Bot size={12} />
+                    </button>
+                  )}
+                </>
+              )}
+            />
           </div>
         )}
       </Card>

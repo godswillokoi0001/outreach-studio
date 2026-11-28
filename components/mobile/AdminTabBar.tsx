@@ -1,8 +1,8 @@
 "use client";
 
-import { BarChart3, Brain, Cpu, LayoutGrid, Users } from "lucide-react";
+import { BarChart3, Cpu, HeartPulse, LayoutGrid, Users } from "lucide-react";
 
-export type AdminTabSection = "overview" | "providers" | "users" | "brain";
+export type AdminTabSection = "overview" | "providers" | "users" | "health";
 
 /** Admin console bottom navigation; the fifth slot opens the admin menu sheet. */
 export function AdminTabBar({
@@ -22,7 +22,7 @@ export function AdminTabBar({
     { id: "overview", label: "Overview", icon: BarChart3 },
     { id: "providers", label: "Providers", icon: Cpu, hidden: !providersAllowed },
     { id: "users", label: "Users", icon: Users },
-    { id: "brain", label: "Brain", icon: Brain },
+    { id: "health", label: "Health", icon: HeartPulse },
   ];
 
   return (

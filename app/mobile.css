@@ -104,7 +104,9 @@ canvas {
   .page {
     width: 100%;
     max-width: 100%;
-    padding: 14px 16px calc(28px + env(safe-area-inset-bottom));
+    /* 112px total clearance so the fixed tab bar never covers the last row,
+       a pagination control or a Save button. */
+    padding: 14px 16px calc(48px + env(safe-area-inset-bottom));
   }
 
   .page-head {
@@ -117,8 +119,16 @@ canvas {
     flex: 1 1 100%;
     min-width: 0;
   }
+  /* One clear primary action, the rest share the row underneath instead of
+     five buttons each stretching to a full line. */
   .page-head .row-end {
-    flex: 1 1 auto;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .page-head .row-end .btn:first-child {
+    flex: 1 1 100%;
+    justify-content: center;
   }
   .page-head .row-end .btn {
     flex: 1 1 auto;
@@ -959,4 +969,206 @@ html[data-theme="dark"] .m-header,
 html[data-theme="dark"] .m-tabbar,
 html[data-theme="dark"] .m-sheet-head {
   background: color-mix(in srgb, var(--surface) 92%, transparent);
+}
+
+/* ===========================================================================
+   ResponsiveDataList: phone rows + desktop table from one column definition.
+   No multi-column table is ever rendered on a phone.
+=========================================================================== */
+.dl {
+  min-width: 0;
+  width: 100%;
+}
+
+.dl-list {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.dl-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: 56px;
+  padding: 12px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft, var(--line));
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+button.dl-row {
+  cursor: pointer;
+}
+
+.dl-row:last-child {
+  border-bottom: 0;
+}
+
+button.dl-row:hover,
+.dl-row:active {
+  background: var(--surface-2);
+}
+
+.dl-row-main {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dl-row-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dl-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dl-row-title .badge {
+  max-width: 100%;
+}
+
+.dl-row-side {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dl-row-sub {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dl-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.dl-row-meta-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dl-row-meta-label {
+  color: var(--muted);
+}
+
+.dl-row-meta-label::after {
+  content: ":";
+}
+
+.dl-row-meta-value {
+  color: var(--ink-2);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dl-row-meta-value .badge {
+  margin: 0;
+}
+
+.dl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.dl-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.dl-table td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line-soft, var(--line));
+  color: var(--ink-2);
+  vertical-align: middle;
+}
+
+.dl-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.dl-table tbody tr:hover td {
+  background: var(--surface-2);
+}
+
+.dl-table th.num,
+.dl-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-row-leading {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding-top: 1px;
+}
+
+.dl-row-leading input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
+.dl-row-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dl-actions-cell {
+  text-align: right;
+  white-space: nowrap;
 }

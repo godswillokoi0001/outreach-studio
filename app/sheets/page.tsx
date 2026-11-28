@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useAuth } from "@/components/AuthProvider";
 import { Banner, Card, Empty, Field } from "@/components/ui";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { BrandLoader } from "@/components/BrandLoader";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -269,27 +270,19 @@ export default function SheetsPage() {
                     );
                   })}
                 </div>
-                <div className="table-wrap" style={{ marginBottom: 14 }}>
-                  <table>
-                    <thead>
-                      <tr>
-                        {preview.headers.map((header, index) => (
-                          <th key={index}>{header}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {preview.rows.map((row, rowIndex) => (
-                        <tr key={rowIndex}>
-                          {preview.headers.map((_, cellIndex) => (
-                            <td key={cellIndex} className="tiny">
-                              {row[cellIndex] ?? ""}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <div style={{ marginBottom: 14 }}>
+                  <ResponsiveDataList
+                    rows={preview.rows}
+                    getKey={(_row, index) => String(index)}
+                    ariaLabel="Worksheet preview"
+                    columns={preview.headers.map((header, cellIndex) => ({
+                      key: `col_${cellIndex}`,
+                      header: header || `Column ${cellIndex + 1}`,
+                      primary: cellIndex === 0,
+                      meta: cellIndex > 0,
+                      render: (row: (typeof preview.rows)[number]) => row[cellIndex] ?? "",
+                    }))}
+                  />
                 </div>
                 {busy === "import" && (
                   <div style={{ marginBottom: 14 }}>

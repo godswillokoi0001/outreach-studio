@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { BrandLoader } from "@/components/BrandLoader";
 import { Badge, Banner, Card } from "@/components/ui";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import type { AdminRole, PlatformAlert } from "@/lib/platform/types";
 import { adminFetch } from "./admin-client";
 
@@ -265,34 +266,47 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
           </p>
         )}
 
-        <div className="table-wrap" style={{ marginTop: 14 }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Largest table</th>
-                <th className="num">Estimated rows</th>
-                <th className="num">Data + indexes</th>
-                <th className="num">Indexes</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(db?.tables ?? []).map((t) => (
-                <tr key={t.tableName}>
-                  <td className="strong">{t.tableName}</td>
-                  <td className="num">{t.estimatedRows.toLocaleString()}</td>
-                  <td className="num">{t.totalMb} MB</td>
-                  <td className="num">{t.indexMb} MB</td>
-                </tr>
-              ))}
-              {(db?.tables ?? []).length === 0 && (
-                <tr>
-                  <td colSpan={4} className="tiny muted">
-                    {db?.migrationRequired ? "Apply the DB health migration to list table sizes." : "No tables reported yet."}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+        <div style={{ marginTop: 14 }}>
+          <ResponsiveDataList
+            rows={db?.tables ?? []}
+            getKey={(t) => t.tableName}
+            ariaLabel="Largest database tables"
+            empty={
+              <p className="tiny muted" style={{ margin: 0 }}>
+                {db?.migrationRequired
+                  ? "Apply the DB health migration to list table sizes."
+                  : "No tables reported yet."}
+              </p>
+            }
+            columns={[
+              { key: "table", header: "Largest table", primary: true, render: (t) => t.tableName },
+              {
+                key: "total",
+                header: "Data + indexes",
+                align: "right",
+                side: true,
+                meta: true,
+                width: "150px",
+                render: (t) => `${t.totalMb} MB`,
+              },
+              {
+                key: "rows",
+                header: "Estimated rows",
+                align: "right",
+                meta: true,
+                width: "150px",
+                render: (t) => t.estimatedRows.toLocaleString(),
+              },
+              {
+                key: "indexes",
+                header: "Indexes",
+                align: "right",
+                meta: true,
+                width: "110px",
+                render: (t) => `${t.indexMb} MB`,
+              },
+            ]}
+          />
         </div>
       </Card>
 
@@ -305,38 +319,58 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
           </button>
         }
       >
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Provider</th>
-                <th>Key Configured</th>
-                <th>Status</th>
-                <th>Requests (24h)</th>
-                <th>Failures</th>
-                <th>Avg Latency</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data?.providerStatus ?? []).map((p) => (
-                <tr key={p.provider}>
-                  <td className="strong">{p.label}</td>
-                  <td>
-                    <Badge tone={p.hasKey ? "ok" : undefined}>{p.hasKey ? "Yes" : "No"}</Badge>
-                  </td>
-                  <td>
-                    <Badge tone={p.status === "healthy" ? "ok" : p.status === "degraded" ? "bad" : undefined}>
-                      {p.status}
-                    </Badge>
-                  </td>
-                  <td className="num">{p.requests}</td>
-                  <td className="num">{p.errors}</td>
-                  <td className="num">{p.avgLatencyMs}ms</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ResponsiveDataList
+          rows={data?.providerStatus ?? []}
+          getKey={(p) => p.provider}
+          ariaLabel="Provider health"
+          empty={<p className="tiny muted">No providers reported yet.</p>}
+          columns={[
+            { key: "provider", header: "Provider", primary: true, render: (p) => p.label },
+            {
+              key: "latency",
+              header: "Avg Latency",
+              align: "right",
+              side: true,
+              meta: true,
+              width: "120px",
+              render: (p) => `${p.avgLatencyMs}ms`,
+            },
+            {
+              key: "status",
+              header: "Status",
+              meta: true,
+              width: "120px",
+              render: (p) => (
+                <Badge tone={p.status === "healthy" ? "ok" : p.status === "degraded" ? "bad" : undefined}>
+                  {p.status}
+                </Badge>
+              ),
+            },
+            {
+              key: "key",
+              header: "Key Configured",
+              meta: true,
+              width: "140px",
+              render: (p) => <Badge tone={p.hasKey ? "ok" : undefined}>{p.hasKey ? "Yes" : "No"}</Badge>,
+            },
+            {
+              key: "requests",
+              header: "Requests (24h)",
+              align: "right",
+              meta: true,
+              width: "140px",
+              render: (p) => p.requests,
+            },
+            {
+              key: "errors",
+              header: "Failures",
+              align: "right",
+              meta: true,
+              width: "100px",
+              render: (p) => p.errors,
+            },
+          ]}
+        />
       </Card>
 
       <Card title="Recent Failures & Alerts" sub="Threshold spikes, lockouts, and provider degradations">

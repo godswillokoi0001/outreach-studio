@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Download, Lock, Megaphone, Search, Trash2 } from "lucide-react";
 import type { AdminAuditEntry, AdminRole, PlatformAnnouncement } from "@/lib/platform/types";
 import { Badge, Banner, Card, Empty, Field } from "../ui";
+import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { BrandLoader } from "../BrandLoader";
 import { useConfirm, useToast } from "../Feedback";
 import { AdminClientError, adminFetch } from "./admin-client";
@@ -430,45 +431,59 @@ export function AdminAuditAndNoticesTab({
             <Empty title={search || roleFilter !== "all" ? "No matching audit entries" : "No admin audit entries recorded yet"} />
           ) : (
             <>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>When</th>
-                      <th>Actor</th>
-                      <th>Role</th>
-                      <th>Action</th>
-                      <th>Target</th>
-                      <th>IP</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {logs.map((entry) => (
-                      <tr key={entry.id}>
-                        <td className="tiny nowrap">
-                          {new Date(entry.createdAt).toLocaleString()}
-                        </td>
-                        <td className="tiny strong">{entry.actorEmail}</td>
-                        <td>
-                          <Badge>{entry.actorRole.replace("_", " ")}</Badge>
-                        </td>
-                        <td className="tiny">
-                          <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                            <span>{entry.action.replace(/_/g, " ")}</span>
-                            {entry.isPermanent && <Badge tone="warn">Permanent</Badge>}
-                          </div>
-                        </td>
-                        <td className="tiny muted">
-                          {typeof entry.details?.summary === "string"
-                            ? entry.details.summary
-                            : `${entry.targetType}: ${entry.targetId}`}
-                        </td>
-                        <td className="tiny muted">{entry.ipAddress}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <ResponsiveDataList
+                rows={logs}
+                getKey={(entry) => entry.id}
+                ariaLabel="Admin audit log"
+                columns={[
+                  {
+                    key: "action",
+                    header: "Action",
+                    primary: true,
+                    width: "24%",
+                    render: (entry) => entry.action.replace(/_/g, " "),
+                  },
+                  {
+                    key: "actor",
+                    header: "Actor",
+                    secondary: true,
+                    width: "26%",
+                    render: (entry) => entry.actorEmail,
+                  },
+                  {
+                    key: "when",
+                    header: "When",
+                    meta: true,
+                    width: "170px",
+                    render: (entry) => (
+                      <span className="nowrap">{new Date(entry.createdAt).toLocaleString()}</span>
+                    ),
+                  },
+                  {
+                    key: "role",
+                    header: "Role",
+                    side: true,
+                    width: "120px",
+                    render: (entry) => <Badge>{entry.actorRole.replace("_", " ")}</Badge>,
+                  },
+                  {
+                    key: "target",
+                    header: "Target",
+                    meta: true,
+                    render: (entry) =>
+                      typeof entry.details?.summary === "string"
+                        ? entry.details.summary
+                        : `${entry.targetType}: ${entry.targetId}`,
+                  },
+                  {
+                    key: "ip",
+                    header: "IP",
+                    hideOnMobile: true,
+                    width: "130px",
+                    render: (entry) => entry.ipAddress,
+                  },
+                ]}
+              />
 
               <AdminPaginationBar
                 page={page}
