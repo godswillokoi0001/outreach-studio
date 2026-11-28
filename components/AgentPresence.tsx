@@ -57,12 +57,14 @@ let enabledSnapshot: string | null = null;
 function readEnabled(): boolean {
   if (enabledSnapshot === null) {
     try {
-      enabledSnapshot = window.localStorage.getItem(ENABLED_KEY) ?? "true";
+      // Off by default: a floating cursor over a normal chat is visual noise.
+      // It only appears when the user explicitly turns it on.
+      enabledSnapshot = window.localStorage.getItem(ENABLED_KEY) ?? "false";
     } catch {
-      enabledSnapshot = "true";
+      enabledSnapshot = "false";
     }
   }
-  return enabledSnapshot !== "false";
+  return enabledSnapshot === "true";
 }
 
 function subscribeEnabled(listener: () => void): () => void {
@@ -98,7 +100,7 @@ interface Point {
 }
 
 export function AgentPresenceProvider({ children }: { children: ReactNode }) {
-  const enabled = useSyncExternalStore(subscribeEnabled, readEnabled, () => true);
+  const enabled = useSyncExternalStore(subscribeEnabled, readEnabled, () => false);
   const [busy, setBusy] = useState(false);
   const [pos, setPos] = useState<Point>({ x: 0, y: 0 });
   const [trail, setTrail] = useState<Point[]>([]);
@@ -109,7 +111,7 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
   const [placed, setPlaced] = useState(false);
 
   const mounted = useRef(true);
-  const enabledRef = useRef(true);
+  const enabledRef = useRef(false);
   const posRef = useRef<Point>({ x: 0, y: 0 });
   const rafRef = useRef<number | null>(null);
   const settleRef = useRef<(() => void) | null>(null);

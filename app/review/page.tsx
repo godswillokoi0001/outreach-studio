@@ -8,6 +8,7 @@ import { useAuth } from "@/components/AuthProvider";
 import { BatchRunner } from "@/components/Runner";
 import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
+import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
 import type { RewriteScope } from "@/lib/email-rewrite";
@@ -561,27 +562,22 @@ export default function ReviewPage() {
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
+        <MobileSafeTabs
+          ariaLabel="Email review filters"
+          value={tab}
+          onChange={(next) => {
+            setTab(next);
+            setPage(1);
+          }}
+          options={TABS.map(([value, label]) => ({
+            value,
+            label,
+            count: value === "all" ? undefined : tabCount(value),
+          }))}
+        />
+
         <Card tight>
           <div style={{ padding: "12px 16px 0" }}>
-            <div className="tabs">
-              {TABS.map(([value, text]) => {
-                const count = tabCount(value);
-                return (
-                  <button
-                    key={value}
-                    className={`tab${tab === value ? " active" : ""}`}
-                    onClick={() => {
-                      setTab(value);
-                      setPage(1);
-                    }}
-                    type="button"
-                  >
-                    {text}
-                    {value !== "all" && count > 0 ? ` (${count})` : ""}
-                  </button>
-                );
-              })}
-            </div>
             <div className="row" style={{ paddingBottom: 14 }}>
               <select
                 className="select"

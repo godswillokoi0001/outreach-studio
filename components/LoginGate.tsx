@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
@@ -71,6 +71,24 @@ export function LoginGate({
   const [localError, setLocalError] = useState<string | null>(null);
   const [forgotMode, setForgotMode] = useState(false);
   const [resetSentMsg, setResetSentMsg] = useState<string | null>(null);
+  // The admin can lock sign-in to one method; the panel must match exactly.
+  const [loginMethods, setLoginMethods] = useState<"both" | "google_only" | "email_password_only">("both");
+
+  useEffect(() => {
+    let active = true;
+    void fetch("/api/auth/policy", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { loginMethods?: string } | null) => {
+        if (!active || !data?.loginMethods) return;
+        if (data.loginMethods === "google_only" || data.loginMethods === "email_password_only") {
+          setLoginMethods(data.loginMethods);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const effectiveError = localError || error;
   const domainIssue =
@@ -246,6 +264,7 @@ export function LoginGate({
             className="gsi-material-button auth-google"
             type="button"
             disabled={busy}
+            style={loginMethods === "email_password_only" ? { display: "none" } : undefined}
             onClick={() => void onGoogleAuth()}
           >
             <span className="gsi-material-button-state" />
@@ -291,7 +310,7 @@ export function LoginGate({
             revoked any time from your Google account.
           </p>
 
-          {!isSignup && (
+          {!isSignup && loginMethods !== "google_only" && (
             <div
               style={{
                 marginTop: 14,

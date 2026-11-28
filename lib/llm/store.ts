@@ -524,6 +524,29 @@ export async function saveAdminAiKey(rec: AdminAiKeyRecord): Promise<AdminAiKeyR
   return next;
 }
 
+/**
+ * Permanently disable one model on one pooled key after the provider said it
+ * was retired (404/410). Written to admin_ai_keys so a dead catalog entry is
+ * never routed to again, even after a process restart.
+ */
+export async function quarantineAdminKeyModel(keyId: string, modelId: string): Promise<void> {
+  const keys = await listAdminAiKeys();
+  const key = keys.find((k) => k.id === keyId);
+  if (!key) return;
+  if (!key.models.some((m) => m.id === modelId && m.enabled)) return;
+  const nextModels = key.models.map((m) =>
+    m.id === modelId ? { ...m, enabled: false } : m,
+  );
+  await saveAdminAiKey({
+    ...key,
+    models: nextModels,
+    lastError: `Model "${modelId}" was retired by ${key.provider} and has been disabled automatically.`.slice(
+      0,
+      260,
+    ),
+  });
+}
+
 export async function deleteAdminAiKey(id: string): Promise<void> {
   deletedAdminKeyIdsMemory.add(id);
   await markAdminKeysInitialized();

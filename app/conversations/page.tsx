@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Save, Sparkles, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
+import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -505,31 +506,23 @@ export default function ConversationsPage() {
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
-        <Card tight>
-          <div style={{ padding: "12px 16px 0" }}>
-            <div className="tabs">
-              {[
-                ["all", "All replies"],
-                ["needs_attention", "Needs attention"],
-                ["positive", "Positive"],
-                ["pricing", "Pricing"],
-                ["objection", "Objections"],
-              ].map(([value, text]) => (
-                <button
-                  key={value}
-                  className={`tab${filter === value ? " active" : ""}`}
-                  onClick={() => {
-                    setFilter(value);
-                    setPage(1);
-                  }}
-                  type="button"
-                >
-                  {text}
-                </button>
-              ))}
-            </div>
-          </div>
+        <MobileSafeTabs
+          ariaLabel="Reply filters"
+          value={filter}
+          onChange={(next) => {
+            setFilter(next);
+            setPage(1);
+          }}
+          options={[
+            { value: "all", label: "All replies" },
+            { value: "needs_attention", label: "Needs attention" },
+            { value: "positive", label: "Positive" },
+            { value: "pricing", label: "Pricing" },
+            { value: "objection", label: "Objections" },
+          ] as { value: typeof filter; label: string; count?: number }[]}
+        />
 
+        <Card tight>
           {loading && replies.length === 0 ? (
             <div style={{ padding: 18 }}>
               <BrandLoader />

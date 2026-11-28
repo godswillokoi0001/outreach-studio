@@ -3,8 +3,10 @@ import { resolveInputTokenCap } from "./budget";
 import { persistAdminKeyHealth } from "./store";
 import {
   getModelContextWindow,
+  isDeprecatedModelId,
   isSlowMegaModel,
   isTinyModelId,
+  normalizeModelId,
   type AdminAiKeyRecord,
   type AdminAiSettings,
   type GatewayModelConfig,
@@ -121,6 +123,7 @@ export function clearRouterStateForTests(): void {
   keyModelCooldowns.clear();
   googleGroundingBlockedKeys.clear();
   latencyEwma.clear();
+  quarantinedModels.clear();
 }
 
 /**
@@ -164,6 +167,7 @@ export function getSoonestCooldownRemainingMs(now = Date.now()): number | null {
 export function isCandidateCoolingDown(key: AdminAiKeyRecord, modelId: string, now = Date.now()): boolean {
   if (!key.enabled) return true;
   if (key.healthStatus === "invalid") return true;
+  if (isCandidateQuarantined(key.id, modelId)) return true;
 
   if (key.healthStatus === "cooldown" && key.cooldownUntil) {
     const dbUntil = Date.parse(key.cooldownUntil);
@@ -329,25 +333,25 @@ export function isBannedAutoModelId(modelId: string): boolean {
 const CURATED_AUTO_TIERS: Record<string, { tier1: RegExp[]; tier2: RegExp[] }> = {
   google: {
     tier1: [
+      /^gemini-3(?:\.\d+)?-flash-lite(?:-|$)/i,
+      /^gemini-3(?:\.\d+)?-flash(?:-|$)/i,
       /^gemini-2\.5-flash-lite(?:-|$)/i,
       /^gemini-flash-lite-latest$/i,
-      /^gemini-2\.5-flash(?:-|$)/i,
-      /^gemini-2\.0-flash(?:-|$)/i,
     ],
-    tier2: [/^gemini-2\.5-pro(?:-|$)/i, /^gemini-2\.0-flash-lite(?:-|$)/i, /^gemma-3-27b-it$/i],
+    tier2: [/^gemini-3\.\d+-pro(?:-|$)/i, /^gemma-3-27b-it$/i, /^gemini-2\.5-flash-lite(?:-|$)/i],
   },
   cerebras: {
-    tier1: [/^gpt-oss-120b$/i, /^qwen-3-32b$/i, /^llama-3\.3-70b$/i, /^llama3?\.1-8b$/i],
-    tier2: [/^llama3\.1-70b$/i, /^qwen-3-235b-a22b-instruct$/i],
+    tier1: [/^gpt-oss-120b$/i, /^qwen-3(?:\.\d+)?-\d+b$/i, /^llama-3\.3-70b$/i],
+    tier2: [/^llama3?\.1-8b$/i, /^qwen-3-235b-a22b-instruct$/i],
   },
   groq: {
     tier1: [
       /^(?:openai\/)?gpt-oss-120b$/i,
       /^(?:openai\/)?gpt-oss-20b$/i,
-      /^llama-3\.3-70b-versatile$/i,
-      /^(?:qwen\/)?qwen3?-32b$/i,
+      /^(?:qwen\/)?qwen3?(?:\.\d+)?-\d+b$/i,
     ],
-    tier2: [/^llama-3\.1-8b-instant$/i],
+    // Only reachable when the key's own /models endpoint still lists them.
+    tier2: [/^llama-4[\w.-]*$/i, /^llama-3\.3-70b[\w.-]*$/i, /^llama-3\.1-8b-instant$/i],
   },
   nvidia: {
     tier1: [],
@@ -389,16 +393,50 @@ const CURATED_AUTO_TIERS: Record<string, { tier1: RegExp[]; tier2: RegExp[] }> =
   },
 };
 
+/**
+ * Upgrade a saved catalog entry to the live model id it was replaced by. A key
+ * saved before the 2.5 -> 3.x migration keeps working instead of routing to a
+ * dead id forever.
+ */
+export function normalizeCandidateModel(
+  provider: string,
+  model: GatewayModelConfig,
+): GatewayModelConfig {
+  const id = normalizeModelId(provider, model.id);
+  return id === model.id ? model : { ...model, id };
+}
+
 /** 1 = ultra-fast primary, 2 = verified general fallback, null = never auto. */
 export function autoModelTier(provider: string, modelId: string): 1 | 2 | null {
   const id = modelId.trim();
   if (!id || isBannedAutoModelId(id)) return null;
+  // Retired Google/Groq ids must never be auto-routed: they answer 404.
+  if (isDeprecatedModelId(id)) return null;
   if (provider === "custom") return 2;
   const tiers = CURATED_AUTO_TIERS[provider];
   if (!tiers) return null;
   if (tiers.tier1.some((re) => re.test(id))) return 1;
   if (tiers.tier2.some((re) => re.test(id))) return 2;
   return null;
+}
+
+/**
+ * Models quarantined for the life of this process after an upstream 404/410
+ * or a "no longer available" style error. Keyed by `keyId:modelId` so one
+ * dead catalog entry never bans another healthy key.
+ */
+const quarantinedModels = new Set<string>();
+
+export function quarantineCandidateModel(keyId: string, modelId: string): void {
+  quarantinedModels.add(`${keyId}:${modelId}`);
+}
+
+export function isCandidateQuarantined(keyId: string, modelId: string): boolean {
+  return quarantinedModels.has(`${keyId}:${modelId}`);
+}
+
+export function clearQuarantinedModelsForTests(): void {
+  quarantinedModels.clear();
 }
 
 
@@ -413,7 +451,7 @@ const TOOL_UNSAFE_PROVIDERS = new Set(["cloudflare"]);
 const FAST_PROVIDERS = new Set(["groq", "cerebras", "cloudflare", "google", "zai"]);
 const SMART_PROVIDERS = new Set(["google", "nvidia", "anthropic", "openai", "openrouter", "zai"]);
 const FAST_RESPONSIVE_MODEL_RE =
-  /(flash\b|llama-3\.3-70b|llama-3\.1-8b|llama3\.1-8b|gpt-4o|claude-haiku|claude-sonnet|glm-4(?:\.5)?-flash|deepseek-chat|deepseek-v3|qwen-?2\.5-72b)/i;
+  /(flash\b|gpt-oss-(?:20b|120b)|qwen3?|llama-3\.3-70b|llama-3\.1-8b|llama3\.1-8b|gpt-4o|claude-haiku|claude-sonnet|glm-4(?:\.5)?-flash|deepseek-chat|deepseek-v3|qwen-?2\.5-72b)/i;
 
 export function rankPoolCandidates(input: {
   keys: AdminAiKeyRecord[];
@@ -454,8 +492,11 @@ export function rankPoolCandidates(input: {
     const headroom = evaluateKeyHeadroom(key);
     if (!headroom.allowed) continue;
 
-    for (const model of key.models) {
-      if (!model.enabled) continue;
+    for (const rawModel of key.models) {
+      if (!rawModel.enabled) continue;
+      // Retired ids are upgraded to their live replacement before ranking, so
+      // a key saved before the 2.5 -> 3.x migration keeps serving.
+      const model = normalizeCandidateModel(key.provider, rawModel);
       if (/nemotron-3-ultra-550b|550b/i.test(model.id)) continue;
       // Specialised/audio/safety models are never valid chat candidates in any seat.
       if (!isChatCapableModelId(model.id)) continue;
@@ -517,8 +558,21 @@ export function rankPoolCandidates(input: {
       } else if (FAST_RESPONSIVE_MODEL_RE.test(model.id)) {
         score += input.taskType === "fast" ? 85 : 75;
       }
+
+      // 2c. Free-tier TPM protection. Groq's 8K input-tokens-per-minute budget
+      // cannot carry Growth Advisor / Research / Compose payloads, so large
+      // requests prefer Google + Cerebras and only fall to Groq for failover.
+      // Short snappy turns (< 2K estimated tokens) prefer Groq's low latency.
+      const heavyPayload = (input.estimatedTokens ?? 0) > 2_000;
+      if (key.provider === "groq") score += heavyPayload ? -140 : 60;
+      if (heavyPayload && (key.provider === "google" || key.provider === "cerebras")) {
+        score += 110;
+      }
       if (key.provider === "groq" || key.provider === "google") {
-        if (!model.capabilities.reasoning && /(flash\b|llama-3\.3-70b|llama-3\.1-8b)/i.test(model.id)) {
+        if (
+          !model.capabilities.reasoning &&
+          /(flash\b|gpt-oss-(?:20b|120b)|qwen3?|llama-3\.3-70b|llama-3\.1-8b)/i.test(model.id)
+        ) {
           score += 50;
         }
       }

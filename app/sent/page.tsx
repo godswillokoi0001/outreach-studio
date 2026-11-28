@@ -7,6 +7,7 @@ import { RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
+import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
 import {
@@ -229,31 +230,22 @@ export default function SentPage() {
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
-        <Card tight>
-          <div style={{ padding: "12px 16px 0" }}>
-            <div className="tabs">
-              {[
-                ["sent", "Sent"],
-                ["failed", "Failed"],
-                ["cancelled", "Cancelled"],
-                ["sending", "In flight"],
-              ].map(([value, text]) => (
-                <button
-                  key={value}
-                  className={`tab${tab === value ? " active" : ""}`}
-                  onClick={() => {
-                    setTab(value);
-                    setPage(1);
-                  }}
-                  type="button"
-                >
-                  {text}
-                  {counts[value] ? ` (${counts[value]})` : ""}
-                </button>
-              ))}
-            </div>
-          </div>
+        <MobileSafeTabs
+          ariaLabel="Sent email filters"
+          value={tab}
+          onChange={(next) => {
+            setTab(next);
+            setPage(1);
+          }}
+          options={[
+            { value: "sent", label: "Sent", count: counts.sent },
+            { value: "failed", label: "Failed", count: counts.failed },
+            { value: "cancelled", label: "Cancelled", count: counts.cancelled },
+            { value: "sending", label: "In flight", count: counts.sending },
+          ] as { value: typeof tab; label: string; count?: number }[]}
+        />
 
+        <Card tight>
           {loading && messages.length === 0 ? (
             <div style={{ padding: 18 }}>
               <BrandLoader />

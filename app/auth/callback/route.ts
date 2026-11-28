@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { resolveOwnerId } from "@/lib/server-auth";
 import { userHasPasswordServer } from "@/lib/server-password";
 import { supabaseServer } from "@/lib/supabase-server";
+import { getPlatformAuthPolicy } from "@/lib/platform/store-server";
 
 export const dynamic = "force-dynamic";
 
@@ -46,6 +47,16 @@ export async function GET(request: Request) {
     back.searchParams.set("reason", friendlyAuthError(reason));
     return NextResponse.redirect(back);
   };
+
+  // Server-side enforcement of the admin's Allowed Login Methods policy.
+  if (type !== "recovery") {
+    const authPolicy = await getPlatformAuthPolicy();
+    if (authPolicy.loginMethods === "email_password_only" && (code || errorDescription)) {
+      return backWithError(
+        "Google sign-in is disabled for this workspace. Sign in with your email and password instead.",
+      );
+    }
+  }
 
   if (errorDescription) {
     const { data } = await supabase.auth.getUser();

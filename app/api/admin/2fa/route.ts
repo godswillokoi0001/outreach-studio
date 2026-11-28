@@ -19,13 +19,18 @@ import {
   saveAdminAccountRecord,
 } from "@/lib/platform/admin-credentials";
 import {
+  ADMIN_TRUSTED_SESSION_TTL_SECONDS,
   clearAdminCookies,
   readAdminChallengeFromRequest,
   readAdminSessionFromRequest,
   setAdminReauthCookie,
   setAdminSessionCookies,
 } from "@/lib/platform/admin-session";
-import { appendAdminAuditLog, extractRequestMeta } from "@/lib/platform/store-server";
+import {
+  appendAdminAuditLog,
+  extractRequestMeta,
+  getPlatformAuthPolicy,
+} from "@/lib/platform/store-server";
 
 export const dynamic = "force-dynamic";
 
@@ -333,7 +338,17 @@ export async function POST(req: NextRequest) {
       { headers: { "Cache-Control": "private, no-store, max-age=0" } },
     );
     clearAdminCookies(res);
-    setAdminSessionCookies(res, account, { totpVerified: true, includeReauth: true });
+    // "Ask at login only" keeps this verified session for 7 days so /admin
+    // opens immediately on every later visit.
+    const authPolicy = await getPlatformAuthPolicy();
+    setAdminSessionCookies(res, account, {
+      totpVerified: true,
+      includeReauth: true,
+      ttlSeconds:
+        authPolicy.adminTwoFactor === "login_only"
+          ? ADMIN_TRUSTED_SESSION_TTL_SECONDS
+          : undefined,
+    });
     return res;
   } catch (err) {
     return handleApiError(err);

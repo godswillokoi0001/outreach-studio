@@ -12,6 +12,7 @@ import {
   isGoogleGroundingBlocked,
   markGoogleGroundingBlocked,
   MAX_AUTO_ATTEMPTS,
+  quarantineCandidateModel,
   rankPoolCandidates,
   recordCandidateFailure,
   recordCandidateLatency,
@@ -33,10 +34,13 @@ import {
   getUserAiSettings,
   listAdminAiKeys,
   listUserAiKeys,
+  quarantineAdminKeyModel,
 } from "./store";
 import {
+  GEMINI_CURRENT_MODELS,
   getProviderMeta,
   normalizeGatewayProviderId,
+  normalizeModelId,
   type GatewayModelConfig,
   type GatewayProviderId,
   type GatewayReceipt,
@@ -45,6 +49,34 @@ import {
 
 const AUTO_WALL_BUDGET_MS = 42_000;
 const MAX_TRANSIENT_COOLDOWN_MS = 120_000;
+/** A burst cooldown this short is worth waiting out silently. */
+const SHORT_BURST_WAIT_MS = 15_000;
+
+/** Upstream wording for a model that no longer exists. */
+const RETIRED_MODEL_RE =
+  /no longer available|deprecated|shut down|decommissioned|has been retired|model.*not found|not found.*model|does not exist/i;
+
+/**
+ * Never hand a raw upstream error to a chat bubble. The full technical detail
+ * is already written to ai_execution_logs for Admin; the user gets one calm,
+ * actionable line.
+ */
+export function sanitizeGatewayErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (/rate limit|quota|too many requests|429/i.test(raw)) {
+    return "The AI service is briefly rate limited. Please try again in a moment.";
+  }
+  if (/timed out|timeout|504/i.test(raw)) {
+    return "The AI service is taking longer than usual. Please try again in a moment.";
+  }
+  if (/no longer available|deprecated|not found|decommissioned|404/i.test(raw)) {
+    return "A configured AI model was retired and has been replaced automatically. Please try again.";
+  }
+  if (/api key|unauthor|forbidden|401|403/i.test(raw)) {
+    return "The AI provider rejected this request. An administrator needs to check the platform key.";
+  }
+  return "The AI service could not complete this request. Please try again in a moment.";
+}
 
 export class LLMGatewayError extends Error {
   status: number;
@@ -131,16 +163,39 @@ async function runPooledAutoFailover<T>(input: {
   const budget = getBudgetProfile(input.req.feature);
   const disableThinking = shouldDisableThinking(input.req.feature, input.req.taskType);
 
-  const ranked = rankPoolCandidates({
+  const wantsTools = Boolean(input.req.tools && input.req.tools.length > 0);
+  const baseRankInput = {
     keys: adminKeys,
     settings: adminSettings,
     taskType: input.req.taskType,
-    requiresTools: Boolean(input.req.tools && input.req.tools.length > 0),
     requiresVision: input.req.requiresVision,
     requiresGrounding: input.req.useGrounding,
     estimatedTokens,
     feature: input.req.feature,
-  });
+  };
+  let ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: wantsTools });
+  // Strict tool seats must not dead-end: relax the tool requirement to the
+  // highest-capacity healthy general model instead of returning
+  // "No tool-capable AI model …" while healthy Google keys sit idle.
+  let toolsRelaxed = false;
+  if (ranked.length === 0 && wantsTools) {
+    ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: false });
+    toolsRelaxed = ranked.length > 0;
+  }
+
+  // Every healthy key is in a short burst cooldown: wait it out silently once
+  // instead of failing the user's message.
+  if (ranked.length === 0 && adminKeys.length > 0) {
+    const soonestMs = getSoonestCooldownRemainingMs();
+    if (soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_WAIT_MS) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
+      ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: wantsTools });
+      if (ranked.length === 0 && wantsTools) {
+        ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: false });
+        toolsRelaxed = ranked.length > 0;
+      }
+    }
+  }
 
   if (ranked.length === 0) {
     // A short RPM/TPM cooldown is not an outage: answer once with the exact
@@ -260,11 +315,12 @@ async function runPooledAutoFailover<T>(input: {
         maxTokens: input.req.maxTokens,
         responseFormat: input.req.responseFormat,
         schema: input.req.schema,
-        tools: input.req.tools,
+        tools: toolsRelaxed ? undefined : input.req.tools,
         agentContents: input.req.agentContents,
         useGrounding: isGoogleGrounding,
         timeoutMs: attemptTimeout,
         disableThinking,
+        feature: input.req.feature,
       });
 
       const parsed = input.parseResult(raw);
@@ -302,6 +358,13 @@ async function runPooledAutoFailover<T>(input: {
       if (isGoogleGrounding && (gErr.status === 400 || gErr.status === 403 || /search|grounding|billing|permission/i.test(gErr.message))) {
         markGoogleGroundingBlocked(candidate.key.id);
       }
+      // A retired/decommissioned model (404/410 or explicit wording) is dead
+      // for good: quarantine it in memory AND in admin_ai_keys so it is never
+      // picked again, then fail over inside this same request.
+      if (gErr.status === 404 || gErr.status === 410 || RETIRED_MODEL_RE.test(gErr.message)) {
+        quarantineCandidateModel(candidate.key.id, candidate.model.id);
+        void quarantineAdminKeyModel(candidate.key.id, candidate.model.id).catch(() => {});
+      }
       recordCandidateFailure(candidate.key, candidate.model.id, gErr);
       // On upstream timeout (504), immediately skip remaining models on this stalled provider key in this request
       keyFailures.set(
@@ -328,8 +391,7 @@ async function runPooledAutoFailover<T>(input: {
     }
   }
 
-  const finalErrMsg =
-    lastErr instanceof Error ? lastErr.message : "All pooled AI providers failed to answer in time.";
+  const finalErrMsg = sanitizeGatewayErrorMessage(lastErr);
   const failReceipt: GatewayReceipt = {
     ownerId: input.req.ownerId,
     taskType: input.req.taskType,
@@ -378,11 +440,16 @@ async function executeGatewayCore<T>(
     const meta = provider ? getProviderMeta(provider) : null;
     // The saved model may belong to a previously selected key/provider. Never
     // call this key with a model it does not own.
-    const preferredModel = (userSettings.activeModel ?? "").trim();
+    const rawPreferred = (userSettings.activeModel ?? "").trim();
+    const normalizedPreferred = rawPreferred
+      ? normalizeModelId(provider ?? "google", rawPreferred)
+      : "";
     const model =
-      (preferredModel && chosenKey?.models.some((m) => m.id === preferredModel)
-        ? preferredModel
+      (normalizedPreferred &&
+      chosenKey?.models.some((m) => normalizeModelId(provider ?? "google", m.id) === normalizedPreferred)
+        ? normalizedPreferred
         : "") ||
+      (rawPreferred && chosenKey?.models.some((m) => m.id === rawPreferred) ? rawPreferred : "") ||
       chosenKey?.models.find((m) => m.enabled)?.id ||
       meta?.defaultModels[0]?.id ||
       "";
@@ -431,6 +498,7 @@ async function executeGatewayCore<T>(
         agentContents: req.agentContents,
         useGrounding: useGoogleGrounding,
         timeoutMs: useGoogleGrounding ? 26_000 : 22_000,
+        feature: req.feature,
       });
 
       const parsed = parseResult(raw);
@@ -486,8 +554,8 @@ async function executeGatewayCore<T>(
       const unsupported = err instanceof GatewayProviderError && err.modelUnsupported;
       throw new LLMGatewayError(
         unsupported
-          ? `Your ${meta?.label ?? provider} model "${model}" cannot handle this request (${errMsg}). Pick a different model in Settings → AI Engine, or switch to Managed Auto.`
-          : `Your selected ${meta?.label ?? provider} (${model}) key failed: ${errMsg}`,
+          ? `Your ${meta?.label ?? provider} model "${model}" cannot handle this request. Pick a different model in Settings → AI Engine, or switch to Managed Auto.`
+          : sanitizeGatewayErrorMessage(err),
         {
           status: err instanceof GatewayProviderError ? err.status : 502,
           code: unsupported ? "BYOK_MODEL_UNSUPPORTED" : "BYOK_CALL_FAILED",
@@ -713,7 +781,7 @@ export const LLMGateway = {
             provider: "google",
             keyId: chosen.id,
             apiKey,
-            model: userSettings.activeModel || chosen.models[0]?.id || "gemini-2.5-flash",
+            model: normalizeModelId("google", userSettings.activeModel || chosen.models[0]?.id || GEMINI_CURRENT_MODELS.flashLite),
             baseUrl: chosen.baseUrl,
           });
         } else if (chosen.provider === "openai" || chosen.provider === "groq") {
@@ -742,7 +810,10 @@ export const LLMGateway = {
               apiKey,
               model:
                 k.provider === "google"
-                  ? k.models.find((m) => m.enabled)?.id || "gemini-2.5-flash"
+                  ? normalizeModelId(
+                      "google",
+                      k.models.find((m) => m.enabled)?.id || GEMINI_CURRENT_MODELS.flashLite,
+                    )
                   : k.provider === "groq"
                     ? "whisper-large-v3"
                     : "whisper-1",

@@ -21,6 +21,7 @@ import { useConfirm, useToast } from "@/components/Feedback";
 import type { AdminRole } from "@/lib/platform/types";
 import type { AuthenticatedAdminSummary } from "./AdminLoginScreen";
 import { AdminClientError, adminFetch } from "./admin-client";
+import { AdminAuthPolicyCard } from "./AdminAuthPolicyCard";
 
 interface AdminAccountPublic {
   id: string;
@@ -276,6 +277,8 @@ export function AdminSecurityTab({
 
   return (
     <div className="stack" style={{ gap: 16 }}>
+      <AdminAuthPolicyCard isSuperAdmin={isSuperAdmin} />
+
       {/* Current Admin Session & Authentication Summary */}
       <Card
         title="Current Admin Session"

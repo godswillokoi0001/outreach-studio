@@ -1,7 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Activity, AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  HardDrive,
+  MemoryStick,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import { BrandLoader } from "@/components/BrandLoader";
 import { Badge, Banner, Card } from "@/components/ui";
 import type { AdminRole, PlatformAlert } from "@/lib/platform/types";
@@ -26,9 +35,46 @@ interface HealthOverviewPayload {
   };
 }
 
+interface DbHealthPayload {
+  generatedAt: string;
+  database: {
+    name: string;
+    sizeMb: number;
+    freeQuotaMb: number;
+    diskCeilingMb: number;
+    usedPctOfQuota: number;
+    usedPctOfDisk: number;
+    warning: boolean;
+  } | null;
+  bufferCache: { hitRatioPct: number } | null;
+  connections: { active: number; idle: number; max: number } | null;
+  tables: { tableName: string; estimatedRows: number; totalMb: number; indexMb: number }[];
+  searchCache: { totalRows: number; expiredRows: number; payloadMb: number } | null;
+  server: {
+    rssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    uptimeSeconds: number;
+    nodeVersion: string;
+  };
+  vm: { configured: boolean; ramPct: number | null; swapPct: number | null; cpuPct: number | null; note: string };
+  migrationRequired: boolean;
+  note?: string;
+}
+
+function pctTone(value: number): "bad" | "warn" | "ok" | undefined {
+  if (value >= 90) return "bad";
+  if (value >= 80) return "warn";
+  return "ok";
+}
+
 export function AdminHealthTab({ role }: { role: AdminRole }) {
   const [data, setData] = useState<HealthOverviewPayload["health"] | null>(null);
+  const [db, setDb] = useState<DbHealthPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [dbLoading, setDbLoading] = useState(true);
+  const [pruning, setPruning] = useState(false);
+  const [pruneResult, setPruneResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadHealth = useCallback(async () => {
@@ -44,16 +90,54 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
     }
   }, []);
 
-  useEffect(() => {
-    const t = window.setTimeout(() => void loadHealth(), 0);
-    return () => window.clearTimeout(t);
-  }, [loadHealth, role]);
+  const loadDbHealth = useCallback(async () => {
+    setDbLoading(true);
+    try {
+      const res = await adminFetch<DbHealthPayload>("/api/admin/db-health");
+      setDb(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load database health.");
+    } finally {
+      setDbLoading(false);
+    }
+  }, []);
 
-  if (loading && !data) return <BrandLoader />;
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      void loadHealth();
+      void loadDbHealth();
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [loadDbHealth, loadHealth, role]);
+
+  const prune = async () => {
+    setPruning(true);
+    setPruneResult(null);
+    try {
+      const res = await adminFetch<{ deletedCacheRows: number; deletedLogRows: number }>(
+        "/api/admin/db-health",
+        { method: "POST", body: { action: "prune" } },
+      );
+      setPruneResult(
+        `Removed ${res.deletedCacheRows} expired cache row(s) and ${res.deletedLogRows} old log row(s).`,
+      );
+      await loadDbHealth();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Cleanup failed.");
+    } finally {
+      setPruning(false);
+    }
+  };
+
+  if (loading && !data && dbLoading && !db) return <BrandLoader />;
+
+  const dbCard = db?.database;
+  const dbPct = dbCard?.usedPctOfQuota ?? 0;
 
   return (
     <div className="stack" style={{ gap: 16 }}>
       {error && <Banner tone="bad">{error}</Banner>}
+      {pruneResult && <Banner tone="ok">{pruneResult}</Banner>}
 
       <div className="grid grid-3" style={{ gap: 12 }}>
         <div className="stat">
@@ -72,6 +156,145 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
           <div className="stat-note">Provider / timeout / fallback events</div>
         </div>
       </div>
+
+      <Card
+        title="Database & Cache Telemetry"
+        sub="Live Postgres storage, buffer-cache hit ratio, connections and app-server memory."
+        actions={
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn btn-sm" onClick={() => void loadDbHealth()} disabled={dbLoading}>
+              <RefreshCw size={12} /> Refresh
+            </button>
+            <button type="button" className="btn btn-sm btn-danger" onClick={() => void prune()} disabled={pruning}>
+              <Trash2 size={12} /> {pruning ? "Pruning…" : "Prune expired cache & old logs"}
+            </button>
+          </div>
+        }
+      >
+        {db?.migrationRequired && <Banner tone="warn">{db.note}</Banner>}
+        {db?.note && !db.migrationRequired && <Banner tone="muted">{db.note}</Banner>}
+
+        <div className="grid grid-3" style={{ gap: 12, marginBottom: 14 }}>
+          <div className="stat">
+            <div className="stat-label">
+              <Database size={12} /> Database storage
+            </div>
+            <div className="stat-value">{dbCard ? `${dbCard.sizeMb} MB` : "—"}</div>
+            <div className="stat-note">
+              {dbCard
+                ? `${dbCard.usedPctOfQuota}% of 500 MB free quota · ${dbCard.usedPctOfDisk}% of 2 GB disk ceiling`
+                : "Awaiting telemetry"}
+            </div>
+            {dbCard && (
+              <Badge tone={pctTone(dbPct)}>{dbCard.warning ? "Above 80% — prune soon" : "Healthy"}</Badge>
+            )}
+          </div>
+          <div className="stat">
+            <div className="stat-label">
+              <Activity size={12} /> Buffer cache hit ratio
+            </div>
+            <div className="stat-value">{db?.bufferCache ? `${db.bufferCache.hitRatioPct}%` : "—"}</div>
+            <div className="stat-note">pg_stat_database blks_hit ratio (higher is better)</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">
+              <HardDrive size={12} /> Active DB connections
+            </div>
+            <div className="stat-value">
+              {db?.connections ? `${db.connections.active} / ${db.connections.max}` : "—"}
+            </div>
+            <div className="stat-note">
+              {db?.connections ? `${db.connections.idle} idle · max_connections ${db.connections.max}` : "—"}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-2" style={{ gap: 12, marginBottom: 14 }}>
+          <div className="stat">
+            <div className="stat-label">
+              <MemoryStick size={12} /> App server memory
+            </div>
+            <div className="stat-value">{db ? `${db.server.heapUsedMb} MB` : "—"}</div>
+            <div className="stat-note">
+              {db
+                ? `Heap ${db.server.heapUsedMb}/${db.server.heapTotalMb} MB · RSS ${db.server.rssMb} MB · uptime ${Math.round(db.server.uptimeSeconds / 60)}m`
+                : "—"}
+            </div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">Search & site cache</div>
+            <div className="stat-value">{db?.searchCache ? `${db.searchCache.totalRows} rows` : "—"}</div>
+            <div className="stat-note">
+              {db?.searchCache
+                ? `${db.searchCache.expiredRows} expired · ${db.searchCache.payloadMb} MB payload`
+                : "—"}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-3" style={{ gap: 12 }}>
+          <div className="stat">
+            <div className="stat-label">Host VM RAM</div>
+            <div className="stat-value">{db?.vm.ramPct != null ? `${db.vm.ramPct}%` : "—"}</div>
+            <div className="stat-note">Supabase host memory utilisation</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">Host Swap</div>
+            <div className="stat-value">{db?.vm.swapPct != null ? `${db.vm.swapPct}%` : "—"}</div>
+            <div className="stat-note">Swap usage on the database host</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">Host CPU</div>
+            <div className="stat-value">{db?.vm.cpuPct != null ? `${db.vm.cpuPct}%` : "—"}</div>
+            <div className="stat-note">Live CPU utilisation</div>
+          </div>
+        </div>
+
+        {!db?.vm.configured && (
+          <p className="tiny muted" style={{ marginTop: 10, lineHeight: 1.6 }}>
+            {db?.vm.note}{" "}
+            <a
+              className="link"
+              href="https://supabase.com/dashboard/project/_/observability/database"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open Supabase Observability → Database Health
+            </a>
+            . Postgres buffer-cache and app-server memory above are live and need no extra credentials.
+          </p>
+        )}
+
+        <div className="table-wrap" style={{ marginTop: 14 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Largest table</th>
+                <th className="num">Estimated rows</th>
+                <th className="num">Data + indexes</th>
+                <th className="num">Indexes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(db?.tables ?? []).map((t) => (
+                <tr key={t.tableName}>
+                  <td className="strong">{t.tableName}</td>
+                  <td className="num">{t.estimatedRows.toLocaleString()}</td>
+                  <td className="num">{t.totalMb} MB</td>
+                  <td className="num">{t.indexMb} MB</td>
+                </tr>
+              ))}
+              {(db?.tables ?? []).length === 0 && (
+                <tr>
+                  <td colSpan={4} className="tiny muted">
+                    {db?.migrationRequired ? "Apply the DB health migration to list table sizes." : "No tables reported yet."}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
 
       <Card
         title="Provider Health Status"
@@ -102,11 +325,7 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
                     <Badge tone={p.hasKey ? "ok" : undefined}>{p.hasKey ? "Yes" : "No"}</Badge>
                   </td>
                   <td>
-                    <Badge
-                      tone={
-                        p.status === "healthy" ? "ok" : p.status === "degraded" ? "bad" : undefined
-                      }
-                    >
+                    <Badge tone={p.status === "healthy" ? "ok" : p.status === "degraded" ? "bad" : undefined}>
                       {p.status}
                     </Badge>
                   </td>

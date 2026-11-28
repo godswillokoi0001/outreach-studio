@@ -3,12 +3,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { buildTotpUri, decryptSecret } from "@/lib/key-vault";
 import { findAdminAccountById } from "@/lib/platform/admin-credentials";
 import {
+  ADMIN_TRUSTED_SESSION_TTL_SECONDS,
   clearAdminCookies,
   readAdminChallengeFromRequest,
   readAdminReauthFromRequest,
   readAdminSessionFromRequest,
   setAdminSessionCookies,
 } from "@/lib/platform/admin-session";
+import { getPlatformAuthPolicy } from "@/lib/platform/store-server";
 
 export const dynamic = "force-dynamic";
 
@@ -31,8 +33,16 @@ export async function GET(req: NextRequest) {
         },
         { headers: { "Cache-Control": "private, no-store, max-age=0" } },
       );
-      // Sliding 12-hour idle refresh while active
-      setAdminSessionCookies(res, account, { totpVerified: true });
+      // Sliding refresh while active. "Ask at login only" keeps the trusted
+      // 7-day window so navigating back to /admin never re-challenges.
+      const authPolicy = await getPlatformAuthPolicy();
+      setAdminSessionCookies(res, account, {
+        totpVerified: true,
+        ttlSeconds:
+          authPolicy.adminTwoFactor === "login_only"
+            ? ADMIN_TRUSTED_SESSION_TTL_SECONDS
+            : undefined,
+      });
       return res;
     }
   }

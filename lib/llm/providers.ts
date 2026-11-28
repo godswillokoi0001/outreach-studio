@@ -3,8 +3,10 @@ import type { AgentContent, AgentFunctionCall } from "../agent-meta";
 import { isInputLimitErrorMessage } from "./budget";
 import {
   getProviderMeta,
+  isGemini3Model,
   isSlowMegaModel,
   normalizeGatewayProviderId,
+  normalizeModelId,
   type GatewayModelConfig,
   type GatewayProviderId,
   type TaskSeat,
@@ -88,6 +90,10 @@ export interface AdapterCallInput {
   timeoutMs?: number;
   /** Interactive/fast work: ask the provider for zero visible reasoning. */
   disableThinking?: boolean;
+  /** Feature id (compose, growth_advisor, reply_triage, ...) for thinking depth. */
+  feature?: string;
+  /** Explicit Gemini 3 thinking depth when the caller knows better. */
+  thinkingLevel?: "low" | "medium";
 }
 
 export interface AdapterCallOutput {
@@ -488,6 +494,122 @@ function agentContentsToAnthropic(contents: AgentContent[]): { role: "user" | "a
 }
 
 // ---------------------------------------------------------------------------
+// Gemini history hygiene + model-family request rules
+// ---------------------------------------------------------------------------
+
+/**
+ * Gemini 3.x accepts only a thinking level (never a budget) and ignores
+ * sampling knobs; sending temperature/top_p/top_k/penalties/candidate_count
+ * returns HTTP 400 on the newest Flash builds. These features are the ones
+ * that must answer fast, so they get the LOW level.
+ */
+const GEMINI_FAST_THINKING_FEATURES = new Set([
+  "fast",
+  "chat",
+  "dashboard_chat",
+  "operator_chat",
+  "operator_chat_fast",
+  "compose",
+  "rewrite",
+  "email_rewrite",
+  "review_rewrite",
+  "reply_triage",
+  "analyse_reply",
+  "followup_draft",
+]);
+
+function geminiThinkingLevel(input: AdapterCallInput): "LOW" | "MEDIUM" {
+  if (input.thinkingLevel) return input.thinkingLevel.toUpperCase() as "LOW" | "MEDIUM";
+  const feature = input.feature ?? "";
+  if (feature === "growth_advisor" || feature === "growth_execute_score") return "MEDIUM";
+  if (GEMINI_FAST_THINKING_FEATURES.has(feature)) return "LOW";
+  if (feature.startsWith("compose") || feature.startsWith("rewrite") || feature.startsWith("review_rewrite")) {
+    return "LOW";
+  }
+  return input.disableThinking ? "LOW" : "MEDIUM";
+}
+
+interface GeminiTurn {
+  role: "user" | "model";
+  parts: Record<string, unknown>[];
+}
+
+/**
+ * Gemini 3.x rejects an empty turn or a history that ends on a model turn.
+ * It also requires every FunctionResponse to carry the exact id + name of the
+ * FunctionCall it answers, so they are backfilled here from the preceding
+ * calls. Nothing is invented: an orphan response is dropped.
+ */
+export function sanitizeGeminiContents(raw: unknown): GeminiTurn[] {
+  const turns = Array.isArray(raw) ? (raw as { role?: unknown; parts?: unknown }[]) : [];
+  const callIndex = new Map<string, string>();
+  const pending: { id: string; name: string }[] = [];
+  const out: GeminiTurn[] = [];
+
+  for (const turn of turns) {
+    const isModel = turn?.role === "model";
+    const rawParts = Array.isArray(turn?.parts) ? (turn.parts as Record<string, unknown>[]) : [];
+    const parts: Record<string, unknown>[] = [];
+
+    for (const part of rawParts) {
+      if (!part || typeof part !== "object") continue;
+      const fnCall = part.functionCall as { id?: string; name?: string } | undefined;
+      const fnResp = part.functionResponse as
+        | { id?: string; name?: string; response?: unknown }
+        | undefined;
+
+      if (fnCall && typeof fnCall.name === "string" && fnCall.name) {
+        const id = typeof fnCall.id === "string" && fnCall.id ? fnCall.id : `call_${fnCall.name}_${parts.length}`;
+        callIndex.set(id, fnCall.name);
+        pending.push({ id, name: fnCall.name });
+        parts.push({ functionCall: { ...fnCall, id, name: fnCall.name } });
+        continue;
+      }
+
+      if (fnResp && typeof fnResp.name === "string" && fnResp.name) {
+        let id = typeof fnResp.id === "string" ? fnResp.id : "";
+        if (!id) {
+          const byName = pending.find((c) => c.name === fnResp.name);
+          id = byName?.id ?? pending[0]?.id ?? "";
+        }
+        const name = fnResp.name || callIndex.get(id) || "";
+        const matchIdx = pending.findIndex((c) => c.id === id);
+        // An orphan tool result makes the whole payload invalid: skip it.
+        if (!id || !name || matchIdx < 0) continue;
+        pending.splice(matchIdx, 1);
+        parts.push({ functionResponse: { id, name, response: fnResp.response ?? {} } });
+        continue;
+      }
+
+      if (typeof part.text === "string") {
+        if (part.thought === true) continue;
+        const text = part.text;
+        if (!text.trim()) continue;
+        parts.push({ text });
+        continue;
+      }
+
+      const inline = part.inlineData as { mimeType?: string; data?: string } | undefined;
+      if (inline?.data && inline.mimeType) {
+        parts.push({ inlineData: { mimeType: inline.mimeType, data: inline.data } });
+      }
+    }
+
+    if (parts.length === 0) continue;
+    const role: "user" | "model" = isModel ? "model" : "user";
+    const last = out[out.length - 1];
+    if (last && last.role === role) last.parts.push(...parts);
+    else out.push({ role, parts });
+  }
+
+  // Gemini requires the conversation to open with the user and end with the
+  // user: a trailing model turn (or a stale functionCall) is dropped.
+  while (out.length > 0 && out[0].role !== "user") out.shift();
+  while (out.length > 0 && out[out.length - 1].role === "model") out.pop();
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Google Adapter (Native Gemini REST v1beta)
 // ---------------------------------------------------------------------------
 
@@ -503,7 +625,7 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
       : "";
   const sysText = [input.systemPrompt?.trim(), schemaAppendix].filter(Boolean).join("\n").trim();
 
-  const contents =
+  const contents = sanitizeGeminiContents(
     input.agentContents && input.agentContents.length > 0
       ? input.agentContents
       : input.messages
@@ -526,10 +648,16 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
               role: m.role === "assistant" ? "model" : "user",
               parts: msgParts,
             };
-          });
+          }),
+  );
+
+  const gemini3 = isGemini3Model(cleanModel);
+  const legacyFlashLite = /^gemini-2\.5-flash-lite/i.test(cleanModel);
 
   const genConfig: Record<string, unknown> = {};
-  if (typeof input.temperature === "number") genConfig.temperature = input.temperature;
+  // Gemini 3.x ignores sampling knobs and rejects the penalty/candidate fields
+  // outright with HTTP 400, so none of them are ever attached.
+  if (!gemini3 && typeof input.temperature === "number") genConfig.temperature = input.temperature;
   if (typeof input.maxTokens === "number" && input.maxTokens > 0) {
     genConfig.maxOutputTokens = input.maxTokens;
   }
@@ -537,10 +665,14 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
     genConfig.responseMimeType = "application/json";
     if (input.schema) genConfig.responseSchema = input.schema;
   }
-  // Interactive/fast calls must answer, not think. Gemini 2.5 Flash accepts a
-  // zero thinking budget; if a model rejects it we retry without the field.
-  if (input.disableThinking) {
-    genConfig.thinkingConfig = { thinkingBudget: 0, includeThoughts: false };
+  // Gemini 3.x takes a thinking LEVEL only (never a budget). Legacy
+  // 2.5-flash-lite is the one model that still accepts thinkingBudget: 0.
+  if (gemini3) {
+    genConfig.thinkingConfig = { thinkingLevel: geminiThinkingLevel(input) };
+  } else if (input.disableThinking) {
+    genConfig.thinkingConfig = legacyFlashLite
+      ? { thinkingBudget: 0, includeThoughts: false }
+      : { thinkingBudget: 0 };
   }
 
   const body: Record<string, unknown> = {
@@ -568,10 +700,16 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
     timeoutMs ?? (input.useGrounding ? GROUNDED_ATTEMPT_TIMEOUT_MS : DEFAULT_ATTEMPT_TIMEOUT_MS),
   );
 
-  // A model that does not support thinkingConfig rejects the whole payload.
-  // Retry the same call without it instead of failing the request.
+  // A model that does not support thinkingConfig (or wants the lowercase
+  // level enum) rejects the whole payload. Retry with the tolerated shape
+  // instead of failing the request with a raw 400.
   if (!res.ok && res.status === 400 && genConfig.thinkingConfig && /thinking|thought/i.test(raw)) {
-    delete genConfig.thinkingConfig;
+    const thinkingConfig = genConfig.thinkingConfig as { thinkingLevel?: string; thinkingBudget?: number };
+    if (gemini3 && typeof thinkingConfig.thinkingLevel === "string") {
+      genConfig.thinkingConfig = { thinkingLevel: thinkingConfig.thinkingLevel.toLowerCase() };
+    } else {
+      delete genConfig.thinkingConfig;
+    }
     const retried = await fetchWithDeadline(
       url,
       {
@@ -584,6 +722,23 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
     res = retried.res;
     raw = retried.raw;
     parsed = retried.parsed;
+
+    // Last resort: no thinkingConfig at all (older 3.x preview builds).
+    if (!res.ok && res.status === 400 && /thinking|thought/i.test(raw)) {
+      delete genConfig.thinkingConfig;
+      const finalTry = await fetchWithDeadline(
+        url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+        timeoutMs ?? (input.useGrounding ? GROUNDED_ATTEMPT_TIMEOUT_MS : DEFAULT_ATTEMPT_TIMEOUT_MS),
+      );
+      res = finalTry.res;
+      raw = finalTry.raw;
+      parsed = finalTry.parsed;
+    }
   }
 
   if (!res.ok) {
@@ -974,13 +1129,21 @@ async function callAnthropicAdapter(input: AdapterCallInput): Promise<AdapterCal
 export async function dispatchProviderCall(input: AdapterCallInput): Promise<AdapterCallOutput> {
   const { provider } = normalizeGatewayProviderId(input.cfg.provider);
   const meta = getProviderMeta(provider);
+  // Single choke point for the global model-ID normalizer: no caller (Chat,
+  // Operator, Discovery, Forensic Vision, Compose, Rewrite, Triage, Growth)
+  // can send a retired id upstream.
+  const normalizedModel = normalizeModelId(provider, input.cfg.model);
+  const normalizedInput: AdapterCallInput = {
+    ...input,
+    cfg: { ...input.cfg, model: normalizedModel },
+  };
   if (meta.style === "google") {
-    return callGoogleAdapter(input);
+    return callGoogleAdapter(normalizedInput);
   }
   if (meta.style === "anthropic") {
-    return callAnthropicAdapter(input);
+    return callAnthropicAdapter(normalizedInput);
   }
-  return callOpenAICompatAdapter(input);
+  return callOpenAICompatAdapter(normalizedInput);
 }
 
 // ---------------------------------------------------------------------------

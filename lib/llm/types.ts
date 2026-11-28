@@ -418,6 +418,106 @@ export function getSearchProviderMeta(id: SearchProviderId): SearchProviderMeta 
   return SEARCH_PROVIDER_CATALOG.find((p) => p.id === id) ?? SEARCH_PROVIDER_CATALOG[0];
 }
 
+/**
+ * Current Gemini families (Nov 2026). Google retired gemini-2.5-pro and
+ * gemini-2.5-flash, so the catalog and every saved setting must point at
+ * live 3.x ids instead of the dead ones.
+ */
+export const GEMINI_CURRENT_MODELS = {
+  flash: "gemini-3.8-flash",
+  flashLite: "gemini-3.5-flash-lite",
+  flashLiteSmall: "gemini-3.1-flash-lite",
+  pro: "gemini-3.1-pro-preview",
+} as const;
+
+/** Every Gemini generation that must not be sent to Google any more. */
+/** True for model ids Google/Groq have retired (a call with them returns 404). */
+export function isDeprecatedModelId(modelId: string): boolean {
+  const clean = modelId.trim().replace(/^models\//i, "");
+  if (!clean) return false;
+  if (/^gemini-(?:1\.\d|2\.0)(?:-|$)/i.test(clean)) return true;
+  // gemini-2.5-flash-lite stays supported; only pro/flash (and their pinned
+  // -001 / -latest / -exp variants) are retired.
+  if (/^gemini-2\.5-(?:pro|flash)(?:-(?:\d{3}|latest|exp[\w.]*))?$/i.test(clean)) return true;
+  if (/^(?:bison|chat-bison|text-(?:bison|unicorn))$/i.test(clean)) return true;
+  return /^(?:llama-?3\.?1-?8b-instant|llama-?3\.?3-?70b-versatile|llama3-70b-8192|llama3-8b-8192|mixtral-8x7b-32768)$/i.test(
+    clean,
+  );
+}
+
+/** A Gemini 3.x model: strict payload rules apply (no sampling knobs). */
+export function isGemini3Model(modelId: string): boolean {
+  return /^(?:models\/)?gemini-3(?:\.\d+)?-(?:flash|pro|flash-lite)/i.test(modelId.trim());
+}
+
+const GOOGLE_MODEL_UPGRADES: { pattern: RegExp; replacement: string }[] = [
+  { pattern: /^(?:models\/)?gemini-2\.5-pro(?:-[\w.]+)?$/i, replacement: GEMINI_CURRENT_MODELS.flash },
+  { pattern: /^(?:models\/)?gemini-2\.0-flash-lite(?:-[\w.]+)?$/i, replacement: GEMINI_CURRENT_MODELS.flashLiteSmall },
+  { pattern: /^(?:models\/)?gemini-2\.5-flash(?:-[\w.]+)?$/i, replacement: GEMINI_CURRENT_MODELS.flashLite },
+  { pattern: /^(?:models\/)?gemini-2\.0-flash(?:-[\w.]+)?$/i, replacement: GEMINI_CURRENT_MODELS.flash },
+  { pattern: /^(?:models\/)?gemini-1\.\d+-\w+(?:-[\w.]+)?$/i, replacement: GEMINI_CURRENT_MODELS.flashLite },
+  { pattern: /^(?:models\/)?gemini-pro(?:-[\w.]+)?$/i, replacement: GEMINI_CURRENT_MODELS.pro },
+];
+
+const OTHER_MODEL_UPGRADES: Record<string, { pattern: RegExp; replacement: string }[]> = {
+  groq: [
+    { pattern: /^(?:meta-llama\/)?llama-?3\.?3-?70b(?:-versatile|-instruct)?$/i, replacement: "openai/gpt-oss-120b" },
+    { pattern: /^llama3-70b-8192$/i, replacement: "openai/gpt-oss-120b" },
+    { pattern: /^(?:meta-llama\/)?llama-?3\.?1-?8b(?:-instant|-instruct)?$/i, replacement: "openai/gpt-oss-20b" },
+    { pattern: /^llama3-8b-8192$/i, replacement: "openai/gpt-oss-20b" },
+    { pattern: /^mixtral-8x7b-32768$/i, replacement: "openai/gpt-oss-20b" },
+  ],
+  cerebras: [
+    { pattern: /^llama3?\.?1-70b$/i, replacement: "llama-3.3-70b" },
+    { pattern: /^qwen-3-235b-a22b-instruct$/i, replacement: "qwen-3-32b" },
+  ],
+};
+
+/**
+ * Single source of truth for dead model ids. Every provider call and every
+ * loaded AI setting passes through here, so a stale saved id (or an old admin
+ * fallback chain) silently upgrades instead of returning HTTP 404 to the user.
+ */
+export function normalizeModelId(provider: GatewayProviderId | string, modelId: string): string {
+  const clean = (modelId ?? "").trim();
+  if (!clean) return clean;
+  const { provider: canonical } = normalizeGatewayProviderId(provider);
+
+  if (canonical === "google") {
+    const stripped = clean.replace(/^models\//i, "");
+    // Media/specialist variants (gemini-2.5-flash-image, tts, live, embedding)
+    // share a family prefix but are not chat models: never "upgrade" them into
+    // one, or a banned media entry would turn into a valid chat candidate.
+    if (/(?:^|[-/])(?:image|imagen|tts|audio|live|embedding|vision|computer-use|robotics)(?:[-/]|$)/i.test(stripped)) {
+      return stripped;
+    }
+    for (const rule of GOOGLE_MODEL_UPGRADES) {
+      if (rule.pattern.test(clean)) return rule.replacement;
+    }
+    return stripped;
+  }
+
+  for (const rule of OTHER_MODEL_UPGRADES[canonical] ?? []) {
+    if (rule.pattern.test(clean)) return rule.replacement;
+  }
+
+  return clean;
+}
+
+/** Normalize a saved model list in place: upgrade ids, drop duplicates/empties. */
+export function normalizeGatewayModelList(models: GatewayModelConfig[]): GatewayModelConfig[] {
+  const seen = new Set<string>();
+  const out: GatewayModelConfig[] = [];
+  for (const model of models ?? []) {
+    if (!model?.id) continue;
+    const id = model.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ ...model, id });
+  }
+  return out;
+}
+
 export function isSlowMegaModel(modelId: string): boolean {
   return /(?:550b|480b|405b|397b|235b|nemotron-3-ultra|ernie-5\.5|ernie-.*preview|step-3|trinity-large|deep-research|thinking-pro)/i.test(
     modelId.trim(),
@@ -509,27 +609,35 @@ export const PROVIDER_CATALOG: ProviderCatalogMeta[] = [
     defaultRpdLimit: 1500,
     defaultModels: [
       {
-        id: "gemini-2.5-flash",
-        displayName: "Gemini 2.5 Flash",
+        id: GEMINI_CURRENT_MODELS.flashLite,
+        displayName: "Gemini 3.5 Flash Lite",
+        enabled: true,
+        seats: ["fast", "balanced"],
+        capabilities: { json: true, tools: true, vision: true, reasoning: false, grounding: true },
+        isFreeTier: true,
+      },
+      {
+        id: GEMINI_CURRENT_MODELS.flash,
+        displayName: "Gemini 3.8 Flash",
         enabled: true,
         seats: ["balanced", "fast", "smart"],
         capabilities: { json: true, tools: true, vision: true, reasoning: true, grounding: true },
         isFreeTier: true,
       },
       {
-        id: "gemini-2.5-pro",
-        displayName: "Gemini 2.5 Pro",
+        id: GEMINI_CURRENT_MODELS.flashLiteSmall,
+        displayName: "Gemini 3.1 Flash Lite",
         enabled: true,
-        seats: ["smart"],
-        capabilities: { json: true, tools: true, vision: true, reasoning: true, grounding: true },
+        seats: ["fast"],
+        capabilities: { json: true, tools: true, vision: true, reasoning: false, grounding: true },
         isFreeTier: true,
       },
       {
-        id: "gemini-2.0-flash",
-        displayName: "Gemini 2.0 Flash",
+        id: GEMINI_CURRENT_MODELS.pro,
+        displayName: "Gemini 3.1 Pro (Preview)",
         enabled: true,
-        seats: ["fast", "balanced"],
-        capabilities: { json: true, tools: true, vision: true, reasoning: false, grounding: true },
+        seats: ["smart"],
+        capabilities: { json: true, tools: true, vision: true, reasoning: true, grounding: true },
         isFreeTier: true,
       },
       {
@@ -768,6 +876,22 @@ export const PROVIDER_CATALOG: ProviderCatalogMeta[] = [
     defaultRpmLimit: 30,
     defaultRpdLimit: 1000,
     defaultModels: [
+      {
+        id: "gpt-oss-120b",
+        displayName: "GPT-OSS 120B (Cerebras)",
+        enabled: true,
+        seats: ["smart", "balanced"],
+        capabilities: { json: true, tools: true, vision: false, reasoning: true },
+        isFreeTier: true,
+      },
+      {
+        id: "qwen-3-32b",
+        displayName: "Qwen 3 32B (Cerebras)",
+        enabled: true,
+        seats: ["balanced", "smart"],
+        capabilities: { json: true, tools: true, vision: false, reasoning: false },
+        isFreeTier: true,
+      },
       {
         id: "llama-3.3-70b",
         displayName: "Llama 3.3 70B (Cerebras)",

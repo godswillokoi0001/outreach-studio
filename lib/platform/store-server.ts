@@ -9,6 +9,7 @@ import {
 } from "../key-vault";
 import { supabaseServer } from "../supabase-server";
 import { listAdminAiKeys, listAiExecutionLogs } from "../llm/store";
+import { GEMINI_CURRENT_MODELS } from "../llm/types";
 import {
   DEFAULT_PLATFORM_QUOTAS,
   type AdminAuditEntry,
@@ -33,6 +34,81 @@ const PLATFORM_AUDIT_OWNER = "__platform_admin__";
 const DOC_PLATFORM_POLICY = "system_platform_policy";
 const DOC_PLATFORM_KEYS = "system_platform_keys";
 const DOC_PLATFORM_ANNOUNCEMENTS = "system_platform_announcements";
+const DOC_PLATFORM_AUTH_POLICY = "system_platform_auth_policy";
+
+/** How often the admin console re-challenges for the authenticator code. */
+export type AdminTwoFactorPolicy = "login_only" | "every_visit" | "off";
+export type LoginMethodsPolicy = "both" | "google_only" | "email_password_only";
+
+export interface PlatformAuthPolicy {
+  /** login_only (default, 7-day trusted session) | every_visit | off */
+  adminTwoFactor: AdminTwoFactorPolicy;
+  /** both (default) | google_only | email_password_only */
+  loginMethods: LoginMethodsPolicy;
+  updatedAt: string;
+}
+
+export const DEFAULT_AUTH_POLICY: PlatformAuthPolicy = {
+  adminTwoFactor: "login_only",
+  loginMethods: "both",
+  updatedAt: new Date(0).toISOString(),
+};
+
+/** True when the requested sign-in method is allowed by the current policy. */
+export function isLoginMethodAllowed(
+  policy: Pick<PlatformAuthPolicy, "loginMethods">,
+  method: "google" | "password",
+): boolean {
+  if (policy.loginMethods === "both") return true;
+  if (policy.loginMethods === "google_only") return method === "google";
+  return method === "password";
+}
+
+export async function getPlatformAuthPolicy(): Promise<PlatformAuthPolicy> {
+  const stored = await readSystemJson<Partial<PlatformAuthPolicy>>(PLATFORM_OWNER, DOC_PLATFORM_AUTH_POLICY);
+  const adminTwoFactor: AdminTwoFactorPolicy =
+    stored?.adminTwoFactor === "every_visit" || stored?.adminTwoFactor === "off"
+      ? stored.adminTwoFactor
+      : "login_only";
+  const loginMethods: LoginMethodsPolicy =
+    stored?.loginMethods === "google_only" || stored?.loginMethods === "email_password_only"
+      ? stored.loginMethods
+      : "both";
+  return {
+    adminTwoFactor,
+    loginMethods,
+    updatedAt: stored?.updatedAt || DEFAULT_AUTH_POLICY.updatedAt,
+  };
+}
+
+export async function savePlatformAuthPolicy(
+  patch: Partial<Pick<PlatformAuthPolicy, "adminTwoFactor" | "loginMethods">>,
+): Promise<PlatformAuthPolicy> {
+  const current = await getPlatformAuthPolicy();
+  const adminTwoFactor: AdminTwoFactorPolicy =
+    patch.adminTwoFactor === "every_visit" || patch.adminTwoFactor === "off" || patch.adminTwoFactor === "login_only"
+      ? patch.adminTwoFactor
+      : current.adminTwoFactor;
+  const loginMethods: LoginMethodsPolicy =
+    patch.loginMethods === "google_only" ||
+    patch.loginMethods === "email_password_only" ||
+    patch.loginMethods === "both"
+      ? patch.loginMethods
+      : current.loginMethods;
+  const next: PlatformAuthPolicy = {
+    adminTwoFactor,
+    loginMethods,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeSystemJson(
+    PLATFORM_OWNER,
+    DOC_PLATFORM_AUTH_POLICY,
+    "system_platform",
+    "Platform authentication policy",
+    next,
+  );
+  return next;
+}
 
 export interface InternalPlatformProviderRecord {
   id: AiProviderId;
@@ -265,7 +341,7 @@ function buildDefaultPlatformPolicy(): InternalPlatformPolicy {
     };
   });
 
-  const defaultModel = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+  const defaultModel = process.env.GEMINI_MODEL?.trim() || GEMINI_CURRENT_MODELS.flashLite;
   return {
     providers,
     featureDefaults: {
@@ -278,8 +354,8 @@ function buildDefaultPlatformPolicy(): InternalPlatformPolicy {
       operator_chat: { provider: "gemini", model: defaultModel },
     },
     fallbackChain: [
-      { provider: "gemini", model: "gemini-2.5-flash" },
-      { provider: "gemini", model: "gemini-2.5-pro" },
+      { provider: "gemini", model: GEMINI_CURRENT_MODELS.flashLite },
+      { provider: "gemini", model: GEMINI_CURRENT_MODELS.flash },
     ],
     quotas: { ...DEFAULT_PLATFORM_QUOTAS },
     updatedAt: new Date().toISOString(),

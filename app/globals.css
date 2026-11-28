@@ -283,6 +283,75 @@ table td.truncate, table td .truncate { display: block; }
 .tab:hover { color: var(--ink); background: rgba(0,0,0,0.03); }
 .tab.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
 
+/* Mobile-safe tab strip: one scrollable row, no wrapping, no clipped counts. */
+.mobile-safe-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity;
+  padding: 2px 0 10px;
+  margin-bottom: 12px;
+  border-bottom: none;
+}
+.mobile-safe-tabs::-webkit-scrollbar { display: none; }
+.mobile-safe-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  scroll-snap-align: start;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.mobile-safe-tab:hover { color: var(--ink); }
+.mobile-safe-tab[aria-selected="true"],
+.mobile-safe-tab.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.mobile-safe-tab-label { white-space: nowrap; }
+.mobile-safe-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.mobile-safe-tab[aria-selected="true"] .mobile-safe-tab-count,
+.mobile-safe-tab.active .mobile-safe-tab-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+@media (max-width: 1023px) {
+  .mobile-safe-tabs { margin: 0 -16px 12px; padding: 2px 16px 10px; width: auto; }
+}
+
 .pager { display: flex; align-items: center; gap: 10px; margin-top: 14px; justify-content: flex-end; font-size: 12.5px; color: var(--muted); }
 
 .badge[data-tone="neutral"] { background: var(--surface-2); color: var(--ink-2); border-color: var(--line); }

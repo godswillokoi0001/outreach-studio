@@ -8,6 +8,11 @@ export const ADMIN_REAUTH_COOKIE = "os_admin_reauth";
 
 export const ADMIN_CHALLENGE_TTL_SECONDS = 10 * 60; // 10 minutes to finish TOTP
 export const ADMIN_SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours session timeout
+/**
+ * "Ask at login only" keeps the signed, encrypted HttpOnly session for a week,
+ * so navigating between the user app and /admin never re-prompts for TOTP.
+ */
+export const ADMIN_TRUSTED_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
 export const ADMIN_REAUTH_TTL_SECONDS = 5 * 60; // 5 minutes for sensitive actions
 
 export interface AdminCookiePayload {
@@ -92,9 +97,11 @@ export function verifyAdminCookieToken(
 function cookieBaseOptions(maxAge: number) {
   return {
     httpOnly: true,
-    sameSite: "strict" as const,
+    // Lax (not Strict) so a normal in-app link to /admin still carries the
+    // trusted session cookie instead of looking signed out and re-prompting.
+    sameSite: "lax" as const,
     secure: process.env.NODE_ENV === "production",
-    path: "/api/admin",
+    path: "/",
     maxAge,
   };
 }
@@ -116,17 +123,18 @@ export function setAdminChallengeCookie(
 export function setAdminSessionCookies(
   res: NextResponse,
   account: { id: string; email: string; role: AdminRole },
-  options?: { includeReauth?: boolean; totpVerified?: boolean },
+  options?: { includeReauth?: boolean; totpVerified?: boolean; ttlSeconds?: number },
 ): { sessionExpiresAt: string } {
+  const ttlSeconds = options?.ttlSeconds ?? ADMIN_SESSION_TTL_SECONDS;
   const session = signAdminCookieToken({
     kind: "session",
     adminId: account.id,
     email: account.email,
     role: account.role,
     totpVerified: options?.totpVerified ?? true,
-    ttlSeconds: ADMIN_SESSION_TTL_SECONDS,
+    ttlSeconds,
   });
-  res.cookies.set(ADMIN_SESSION_COOKIE, session.token, cookieBaseOptions(ADMIN_SESSION_TTL_SECONDS));
+  res.cookies.set(ADMIN_SESSION_COOKIE, session.token, cookieBaseOptions(ttlSeconds));
 
   if (options?.includeReauth) {
     const reauth = signAdminCookieToken({

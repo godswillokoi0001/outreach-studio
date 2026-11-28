@@ -7,6 +7,7 @@ import { Badge, Banner, Card, Empty, Stat } from "../ui";
 import { BrandLoader } from "../BrandLoader";
 import { useToast } from "../Feedback";
 import { AdminClientError, adminFetch } from "./admin-client";
+import { AdminDbHealthSummaryCard } from "./AdminDbHealthSummaryCard";
 import {
   AdminClearConfirmModal,
   AdminPaginationBar,
@@ -302,6 +303,8 @@ export function AdminOverviewTab({
                   ))}
               </div>
             </Card>
+
+            <AdminDbHealthSummaryCard />
           </div>
 
           {/* Live Platform Activity Feed */}

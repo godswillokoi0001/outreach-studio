@@ -7,10 +7,13 @@ import { buildOrchestratedSystemPrompt } from "@/lib/ai/orchestrator";
 import { LLMGateway } from "@/lib/llm/gateway";
 import {
   buildFastChatSystemPrompt,
+  classifyChatIntent,
   isPipelineSummaryTurn,
   isTrivialChatTurn,
   lastUserText,
+  parseDiscoveryIntent,
 } from "@/lib/llm/fast-path";
+import { discoverProspectsServer } from "@/lib/intelligence";
 import { verifyRequest } from "@/lib/server-auth";
 
 // Node runtime is required: the gateway and key vault use node:crypto.
@@ -19,6 +22,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 type OperatorMode = "chat" | "agent" | "developer";
+type RequestedMode = OperatorMode | "auto";
 
 interface ChatContext {
   currentPath?: string;
@@ -141,7 +145,7 @@ export async function POST(req: NextRequest) {
     const body = (await req.json()) as {
       contents?: Content[];
       context?: ChatContext;
-      mode?: OperatorMode;
+      mode?: RequestedMode;
     };
 
     const trimmedContents = sanitizeAgentContents(body.contents, 48) as Content[];
@@ -149,13 +153,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Conversation contents are required." }, { status: 400 });
     }
 
+    const requested: RequestedMode =
+      body.mode === "chat" || body.mode === "developer" || body.mode === "agent"
+        ? body.mode
+        : "auto";
+    const lastUserMessage = lastUserText(trimmedContents as never);
+    const intent = classifyChatIntent(lastUserMessage);
+    // Auto (default) classifies every message BEFORE a model is picked: a
+    // conversation gets no tool schemas, an app action gets the Operator.
     const mode: OperatorMode =
-      body.mode === "chat" || body.mode === "developer" ? body.mode : "agent";
+      requested === "auto" ? (intent === "operator" ? "agent" : "chat") : requested;
 
     // Deterministic fast path: pipeline/status questions are answered from the
     // exact snapshot the client computed. Zero LLM calls, zero tools, <1s — the
     // old path could sit 30s+ waiting on a model to read counts it was handed.
-    const lastText = lastUserText(trimmedContents as never);
+    const lastText = lastUserMessage;
     if (isPipelineSummaryTurn(lastText) && body.context?.summary?.trim()) {
       const text = `Here is your live workspace snapshot (computed from your records, not estimated):\n\n${body.context.summary.trim()}`;
       return NextResponse.json(
@@ -169,24 +181,72 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Deterministic prospect discovery: the pipeline is web search + contact
+    // verification, so it must never fail because a tool-calling LLM is in a
+    // cooldown. Runs before any model is chosen.
+    if (intent === "discovery" && requested !== "chat") {
+      const parsed = parseDiscoveryIntent(lastText);
+      if (parsed) {
+        try {
+          const discovery = await discoverProspectsServer({
+            ownerId: authUser.ownerId,
+            industry: parsed.industry,
+            location: parsed.location,
+            count: parsed.count,
+            focus: "",
+            knowledge: body.context?.knowledge,
+          });
+          const candidates = discovery.candidates ?? [];
+          const lines = candidates.slice(0, parsed.count).map((candidate, index) => {
+            const contact = candidate.contact?.email || candidate.contact?.phone || "no contact yet";
+            return `${index + 1}. ${candidate.business}${candidate.location ? ` — ${candidate.location}` : ""} (${contact})`;
+          });
+          const text = candidates.length > 0
+            ? `Found ${candidates.length} contactable ${parsed.industry} prospect(s) in ${parsed.location}:\n\n${lines.join("\n")}\n\n${discovery.notes}\n\nOpen Discovery to save them to Leads in one click.`
+            : `No contactable ${parsed.industry} prospects came back for ${parsed.location}. ${discovery.notes}`;
+          return NextResponse.json(
+            {
+              text,
+              functionCalls: [],
+              modelContent: { role: "model", parts: [{ text }] },
+              modelUsed: "discovery-pipeline",
+            },
+            { headers: { "Cache-Control": "no-store" } },
+          );
+        } catch {
+          // Fall through to the normal operator path: a discovery failure must
+          // not swallow the user's request.
+        }
+      }
+    }
+
     // Fast path: a greeting or a short product question must never load the
     // knowledge base, memory, tool schemas or a reasoning model. Lean prompt,
     // no tools, fastest seat: answers in a second or two instead of forty.
-    const trivialTurn = isTrivialChatTurn(lastText);
-    if (trivialTurn) {
+    const trivialTurn = isTrivialChatTurn(lastText) || mode === "chat";
+    if (trivialTurn && !(body.context?.knowledge?.trim() && mode === "chat" && lastText.length > 300)) {
       const fastPrompt = buildFastChatSystemPrompt({
         userName: body.context?.userName ?? authUser.email ?? null,
         currentPath: body.context?.currentPath ?? "/",
       });
+      const summary = body.context?.summary?.trim();
+      const knowledge = mode === "chat" ? body.context?.knowledge?.trim() : "";
+      const chatPrompt = [
+        fastPrompt,
+        knowledge ? `Business knowledge — source of truth (never invent offers, prices or claims):\n${knowledge.slice(0, 1_500)}` : "",
+        summary ? `Live workspace snapshot:\n${summary.slice(0, 1_200)}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
       const result = await LLMGateway.agentTurn({
         ownerId: authUser.ownerId,
         taskType: "fast",
         feature: "operator_chat_fast",
-        maxTokens: 220,
+        maxTokens: mode === "chat" ? 700 : 220,
         temperature: 0.4,
-        systemPrompt: fastPrompt,
+        systemPrompt: chatPrompt,
         messages: [],
-        agentContents: trimmedContents.slice(-6) as unknown as AgentContent[],
+        agentContents: trimmedContents.slice(-8) as unknown as AgentContent[],
         tools: [],
       });
       return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });

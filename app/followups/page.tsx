@@ -8,6 +8,7 @@ import { Check, Clock, Mail, PauseCircle, Send } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { BatchRunner } from "@/components/Runner";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
+import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
 import { loadFollowupBoard, updateLeadFields } from "@/lib/store";
@@ -164,23 +165,12 @@ export default function FollowupsPage() {
           </p>
         </Card>
 
-        <div className="tabs" role="tablist" aria-label="Follow-up queues">
-          {tabs.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.key}
-              className={`tab${tab === item.key ? " active" : ""}`}
-              onClick={() => setTab(item.key)}
-            >
-              {item.label}
-              <span className="badge" style={{ marginLeft: 6 }}>
-                {item.count}
-              </span>
-            </button>
-          ))}
-        </div>
+        <MobileSafeTabs
+          ariaLabel="Follow-up queues"
+          value={tab}
+          onChange={setTab}
+          options={tabs.map((item) => ({ value: item.key, label: item.label, count: item.count }))}
+        />
 
         {loading && !board ? (
           <BrandLoader />
@@ -210,7 +200,23 @@ export default function FollowupsPage() {
             {(board?.sent.length ?? 0) === 0 ? (
               <Empty title="No follow-ups sent yet" />
             ) : (
-              <div className="table-wrap">
+              <>
+              <div className="mobile-only stack" style={{ gap: 8 }}>
+                {board?.sent.map((item) => (
+                  <div
+                    key={item.messageId}
+                    className="card"
+                    style={{ padding: 12, borderRadius: 12, display: "grid", gap: 4, minWidth: 0 }}
+                  >
+                    <div className="strong truncate">{item.business ?? item.email ?? "—"}</div>
+                    <div className="tiny muted truncate">{item.subject ?? "No subject"}</div>
+                    <div className="tiny muted">
+                      Step {item.step} · {item.sentAt ? fmtDate(item.sentAt) : "—"}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="table-wrap desktop-only">
                 <table>
                   <thead>
                     <tr>
@@ -235,6 +241,7 @@ export default function FollowupsPage() {
                   </tbody>
                 </table>
               </div>
+              </>
             )}
           </Card>
         ) : (

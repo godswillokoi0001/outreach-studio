@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { GEMINI_CURRENT_MODELS } from "../llm/types";
 import { getProvider } from "../ai/registry";
 import type { AiConfig, AiProviderId } from "../ai/types";
 import { AuthError, type AuthUser } from "../server-auth";
@@ -101,7 +102,7 @@ function buildConfigForPlatform(
   const baseUrl = prov?.baseUrl || meta?.baseUrl;
   return {
     provider: providerId,
-    model: modelId || meta?.defaultModel || "gemini-2.5-flash",
+    model: modelId || meta?.defaultModel || GEMINI_CURRENT_MODELS.flashLite,
     apiKey,
     ...(baseUrl ? { baseUrl } : {}),
   };
@@ -148,7 +149,8 @@ export async function resolveRoutedAiPlan(input: {
     const provMeta = getProvider(chosen.provider);
     const primary: AiConfig = {
       provider: chosen.provider,
-      model: input.requestedModel?.trim() || chosen.model || provMeta?.defaultModel || "gemini-2.5-flash",
+      model:
+        input.requestedModel?.trim() || chosen.model || provMeta?.defaultModel || GEMINI_CURRENT_MODELS.flashLite,
       apiKey: personalKey,
       ...(chosen.baseUrl ? { baseUrl: chosen.baseUrl } : {}),
     };
@@ -215,7 +217,7 @@ export async function resolveRoutedAiPlan(input: {
   // Determine model: respect user's platform model preference ONLY if admin enabled it;
   // otherwise use admin's feature default, or first enabled platform model.
   let chosenProvider: AiProviderId = policy.featureDefaults[feature]?.provider ?? "gemini";
-  let chosenModel: string = policy.featureDefaults[feature]?.model ?? "gemini-2.5-flash";
+  let chosenModel: string = policy.featureDefaults[feature]?.model ?? GEMINI_CURRENT_MODELS.flashLite;
 
   if (
     vault.selectedPlatformModel &&

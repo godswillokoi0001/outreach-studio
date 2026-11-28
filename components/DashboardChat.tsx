@@ -34,6 +34,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Sparkles,
   ShieldCheck,
   Square,
   Trash2,
@@ -76,7 +77,12 @@ import {
   type OperatorMemoryRecord,
 } from "@/lib/operator-memory";
 
-type OperatorMode = "chat" | "agent" | "developer";
+/**
+ * Auto classifies every message server-side: conversation stays a fast, tiny
+ * no-tools reply, app actions load the Operator tools. Chat/Agent/Developer
+ * are explicit locks the user can pick.
+ */
+type OperatorMode = "auto" | "chat" | "agent" | "developer";
 type DockMode = "floating" | "docked";
 
 interface ActionStep {
@@ -183,6 +189,7 @@ interface PendingConfirmation {
 const MAX_TOOL_ROUNDS = 60;
 const SESSION_INACTIVITY_MS = 15 * 60 * 1000;
 const CONFIRM_KEY = "agent-operator-confirm-risky";
+const LIVE_KEY = "agent-operator-live-monitoring";
 const RECENT_KEY = "agent-operator-recent";
 const DOCK_KEY = "agent-operator-dock";
 const MODE_KEY = "agent-operator-mode";
@@ -386,7 +393,11 @@ export function DashboardChat({
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [elapsed, setElapsed] = useState(0);
-  const [live, setLive] = useState(true);
+  const [live, setLive] = useState(() => {
+    if (typeof window === "undefined") return true;
+    const stored = readStored<boolean>(userScopedKey(LIVE_KEY, user.uid));
+    return stored === null ? true : stored;
+  });
   const [liveNote, setLiveNote] = useState<string | null>(null);
   const [view, setView] = useState<"chat" | "history">("chat");
   // The panel only exists in the browser: its saved position and work log come
@@ -438,7 +449,9 @@ export function DashboardChat({
   // diagnoses and proposes patches.
   const [mode, setMode] = useState<OperatorMode>(() => {
     const stored = typeof window === "undefined" ? null : readStored<OperatorMode>(userScopedKey(MODE_KEY, user.uid));
-    return stored === "chat" || stored === "agent" || stored === "developer" ? stored : "agent";
+    return stored === "auto" || stored === "chat" || stored === "agent" || stored === "developer"
+      ? stored
+      : "auto";
   });
   // Developer mode is switched on from Settings, never from the operator menu.
   const [developerEnabled, setDeveloperEnabled] = useState(() => {
@@ -485,12 +498,36 @@ export function DashboardChat({
         if (!active) return;
         try {
           const prefs = settings.ui_prefs
-            ? (JSON.parse(settings.ui_prefs) as { dockMode?: DockMode; x?: number; y?: number })
+            ? (JSON.parse(settings.ui_prefs) as {
+                dockMode?: DockMode;
+                x?: number;
+                y?: number;
+                operatorMode?: OperatorMode;
+                liveMonitoring?: boolean;
+                confirmRiskyActions?: boolean;
+                showCursor?: boolean;
+              })
             : null;
           if (prefs?.dockMode === "docked" || prefs?.dockMode === "floating") setDockMode(prefs.dockMode);
           if (Number.isFinite(prefs?.x) && Number.isFinite(prefs?.y)) {
             setDockPos({ x: Number(prefs?.x), y: Number(prefs?.y) });
           }
+          // Saved operator switches win over this browser's local copy, so a
+          // toggle turned off on one device stays off everywhere.
+          if (
+            prefs?.operatorMode === "auto" ||
+            prefs?.operatorMode === "chat" ||
+            prefs?.operatorMode === "agent" ||
+            prefs?.operatorMode === "developer"
+          ) {
+            setMode(prefs.operatorMode);
+          }
+          if (typeof prefs?.liveMonitoring === "boolean") setLive(prefs.liveMonitoring);
+          if (typeof prefs?.confirmRiskyActions === "boolean") {
+            confirmRiskyRef.current = prefs.confirmRiskyActions;
+            setConfirmRisky(prefs.confirmRiskyActions);
+          }
+          if (typeof prefs?.showCursor === "boolean") setCursorEnabled(prefs.showCursor);
         } catch {
           /* a corrupt preference falls back to the defaults */
         }
@@ -502,16 +539,20 @@ export function DashboardChat({
     return () => {
       active = false;
     };
-  }, [user.uid]);
+  }, [setCursorEnabled, user.uid]);
 
   useEffect(() => {
     if (!prefsReadyRef.current) return;
     const prefs = {
       dockMode,
+      operatorMode: mode,
+      liveMonitoring: live,
+      confirmRiskyActions: confirmRisky,
+      showCursor: cursorEnabled,
       ...(dockPos ? { x: dockPos.x, y: dockPos.y } : {}),
     };
     void saveSettings(user.uid, { ui_prefs: JSON.stringify(prefs) }).catch(() => undefined);
-  }, [dockMode, dockPos, user.uid]);
+  }, [dockMode, dockPos, user.uid, mode, live, confirmRisky, cursorEnabled]);
   const [conversations, setConversations] = useState<Conversation[]>(() => {
     if (typeof window === "undefined") return [];
     const stored = readStored<Conversation[]>(userScopedKey(CONV_KEY, user.uid));
@@ -633,6 +674,23 @@ export function DashboardChat({
       /* storage unavailable */
     }
   }, [mode, user.uid]);
+
+  // Live monitoring and confirmation preferences must survive a refresh too.
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(userScopedKey(LIVE_KEY, user.uid), JSON.stringify(live));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [live, user.uid]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(userScopedKey(CONFIRM_KEY, user.uid), JSON.stringify(confirmRisky));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [confirmRisky, user.uid]);
 
   useEffect(() => {
     try {
@@ -1767,6 +1825,12 @@ export function DashboardChat({
 
   const modeOptions: { value: OperatorMode; label: string; icon: typeof MessageSquare; hint: string }[] = [
     {
+      value: "auto",
+      label: "Auto",
+      icon: Sparkles,
+      hint: "Picks Chat for conversation and Operator for app actions automatically",
+    },
+    {
       value: "chat",
       label: "Chat",
       icon: MessageSquare,
@@ -1959,7 +2023,14 @@ export function DashboardChat({
                   hint={confirmRisky ? "on" : "off"}
                 >
                   {confirmRisky ? <ShieldAlert size={13} /> : <ShieldCheck size={13} />}
-                  <span>Confirm risky actions</span>
+                  <span style={{ display: "grid", gap: 2, textAlign: "left" }}>
+                    <span>Confirm risky actions</span>
+                    <span className="tiny muted" style={{ fontWeight: 400 }}>
+                      {confirmRisky
+                        ? "Pauses before sending, deleting or writing to Sheets"
+                        : "Autopilot: external actions run without asking"}
+                    </span>
+                  </span>
                 </MenuItem>
                 <MenuItem
                   onClick={() => {
@@ -1971,7 +2042,12 @@ export function DashboardChat({
                   hint={cursorEnabled ? "on" : "off"}
                 >
                   <MousePointer2 size={13} />
-                  <span>Show AI cursor</span>
+                  <span style={{ display: "grid", gap: 2, textAlign: "left" }}>
+                    <span>Show AI cursor</span>
+                    <span className="tiny muted" style={{ fontWeight: 400 }}>
+                      Draws a pointer while the Operator navigates pages
+                    </span>
+                  </span>
                 </MenuItem>
                 <MenuItem
                   onClick={() => {
@@ -1986,7 +2062,12 @@ export function DashboardChat({
                   hint={live ? "on" : "paused"}
                 >
                   {live ? <Pause size={13} /> : <Play size={13} />}
-                  <span>Live monitoring</span>
+                  <span style={{ display: "grid", gap: 2, textAlign: "left" }}>
+                    <span>Live monitoring</span>
+                    <span className="tiny muted" style={{ fontWeight: 400 }}>
+                      Keeps the Operator watching workspace changes as you work
+                    </span>
+                  </span>
                 </MenuItem>
                 {messages.length > 0 ? (
                   <>

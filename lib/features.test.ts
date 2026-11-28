@@ -45,7 +45,21 @@ import {
   recordCandidateFailure,
   recordKeyUsageHit,
 } from "./llm/router";
-import { isPipelineSummaryTurn } from "./llm/fast-path";
+import {
+  classifyChatIntent,
+  isPipelineSummaryTurn,
+  parseDiscoveryIntent,
+} from "./llm/fast-path";
+import { isCandidateQuarantined, quarantineCandidateModel } from "./llm/router";
+import {
+  isDeprecatedModelId,
+  isGemini3Model,
+  normalizeModelId,
+} from "./llm/types";
+import { dispatchProviderCall } from "./llm/providers";
+import { sanitizeGatewayErrorMessage } from "./llm/gateway";
+import { ADMIN_TRUSTED_SESSION_TTL_SECONDS } from "./platform/admin-session";
+import { getPlatformAuthPolicy, isLoginMethodAllowed } from "./platform/store-server";
 import { looksLikeInternalJson, sanitizeOperatorReply, shouldSkipToolCall, toolCallSignature } from "./operator-guard";
 import {
   analyseSiteHtml,
@@ -1221,7 +1235,8 @@ test("BYOK mode switches models immediately across task seats and enforces stric
       },
     });
 
-    // 1. Owner A runs "smart" seat (research) -> strictly hits gemini-2.5-pro
+    // 1. Owner A runs "smart" seat (research). The saved 2.5-pro id is retired,
+    // so the global normalizer silently upgrades it to the live 3.8 Flash.
     const res1 = await LLMGateway.completeJSON<{ engine: string }>({
       ownerId: ownerA,
       taskType: "smart",
@@ -1229,8 +1244,8 @@ test("BYOK mode switches models immediately across task seats and enforces stric
       messages: [{ role: "user", content: "Research Acme" }],
     });
     assert.equal(res1.receipt.actualProvider, "google");
-    assert.equal(res1.receipt.actualModel, "gemini-2.5-pro");
-    assert.ok(calls[0].url.includes("gemini-2.5-pro"));
+    assert.equal(res1.receipt.actualModel, "gemini-3.8-flash");
+    assert.ok(calls[0].url.includes("gemini-3.8-flash"));
 
     // 2. Owner A switches immediately to OpenAI gpt-4o-mini
     seedGatewayCachesForTests({
@@ -1385,7 +1400,10 @@ test("Admin AUTO mode fails over silently on a burst 429 without multi-hour lock
     // must stay healthy so other models on the same key keep answering.
     assert.equal(groqKey.healthStatus, "healthy");
     assert.equal(groqKey.cooldownUntil, null);
-    assert.equal(isCandidateCoolingDown(groqKey, groqKey.models[0].id), true);
+    assert.equal(
+      isCandidateCoolingDown(groqKey, normalizeModelId("groq", groqKey.models[0].id)),
+      true,
+    );
 
     // Call #2 skips groq completely because it is now in cooldown
     hitProviders.length = 0;
@@ -2962,8 +2980,13 @@ test("router enforces pre-flight context window safety, tool-calling exclusions,
   ]);
 
   // 1. Pre-flight context window guard skips 24k Cloudflare models when prompt estimates 25k tokens
+  const googleOversizedKey = makeKey("k_google_ctx", "google", [
+    { id: "gemini-3.8-flash", tools: true, contextWindow: 1_000_000 },
+  ]);
   const oversizedPool = rankPoolCandidates({
-    keys: [cfKey, groqKey],
+    // Groq's free tier caps input at ~6.5K tokens, so a 25K payload is
+    // correctly pre-flighted away from it; Google carries it instead.
+    keys: [cfKey, googleOversizedKey],
     settings,
     taskType: "balanced",
     estimatedTokens: 25_000,
@@ -4461,7 +4484,9 @@ test("BYOK personal model switching applies immediately on the very next gateway
       feature: "chat",
       messages: [{ role: "user", content: "ping 1" }],
     });
-    assert.equal(r1.receipt.actualModel, "llama-3.3-70b-versatile");
+    // Groq retired llama-3.3-70b-versatile: the normalizer upgrades it to the
+    // live GPT-OSS 120B before the call leaves the process.
+    assert.equal(r1.receipt.actualModel, "openai/gpt-oss-120b");
 
     // Switch immediately to custom/unlisted model on same key (select_key_and_model registers it in key.models)
     const keyWithCustom = makeKey("ukey_1", "llama-3.1-8b-instant", "mixtral-8x7b-custom");
@@ -4486,7 +4511,7 @@ test("BYOK personal model switching applies immediately on the very next gateway
       messages: [{ role: "user", content: "ping 2" }],
     });
     assert.equal(r2.receipt.actualModel, "mixtral-8x7b-custom");
-    assert.deepEqual(seenModels, ["llama-3.3-70b-versatile", "mixtral-8x7b-custom"]);
+    assert.deepEqual(seenModels, ["openai/gpt-oss-120b", "mixtral-8x7b-custom"]);
   } finally {
     globalThis.fetch = prevFetch;
     resetGatewayCachesForTests();
@@ -4827,7 +4852,7 @@ test("router excludes allam/audio/safety models, skips paused keys, and caps fai
           ? ["meta/llama-3.3-70b-instruct", "meta/llama-3.1-70b-instruct"]
           : provider === "openai"
             ? ["gpt-4o-mini", "gpt-4o"]
-            : ["llama-3.3-70b", "llama3.1-70b"];
+            : ["llama-3.3-70b", "qwen-3-32b"];
       return ids.map((id) => ({
         id,
         displayName: id,
@@ -5378,10 +5403,15 @@ test("Curated allowlist bans 1T/calibration/specialist models and ranks Tier-1 f
   assert.equal(autoModelTier("nvidia", "nvidia/ising-calibration-1.5-31b"), null);
   assert.equal(autoModelTier("nvidia", "meta/llama-3.3-70b-instruct"), 2);
   assert.equal(autoModelTier("google", "gemini-2.5-flash-lite"), 1);
-  assert.equal(autoModelTier("google", "gemini-2.5-flash"), 1);
+  // Retired Google/Groq ids are hard-banned from auto routing...
+  assert.equal(autoModelTier("google", "gemini-2.5-flash"), null);
   assert.equal(autoModelTier("google", "gemini-3-pro-preview"), null);
+  assert.equal(autoModelTier("groq", "llama-3.3-70b-versatile"), null);
+  // ...while the live families they were replaced by rank Tier-1.
+  assert.equal(autoModelTier("google", "gemini-3.8-flash"), 1);
+  assert.equal(autoModelTier("google", "gemini-3.5-flash-lite"), 1);
+  assert.equal(autoModelTier("groq", "openai/gpt-oss-120b"), 1);
   assert.equal(autoModelTier("cerebras", "gpt-oss-120b"), 1);
-  assert.equal(autoModelTier("groq", "llama-3.3-70b-versatile"), 1);
   assert.equal(autoModelTier("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"), 2);
   assert.equal(autoModelTier("openrouter", "some/random-model:free"), null);
 
@@ -5717,4 +5747,241 @@ test("compose runs micro-research before drafting when the lead research is thin
     resetGatewayCachesForTests();
     clearRouterStateForTests();
   }
+});
+
+// ============================================================================
+// Phase 1 add-on: Gemini 3.x compatibility, model normalizer, chat vs operator
+// ============================================================================
+
+test("Gemini 3.8 Flash payload strips retired sampling knobs and never sends minimal thinking", async () => {
+  const prevFetch = globalThis.fetch;
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+    return new Response(
+      JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "ok" }] } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    await dispatchProviderCall({
+      cfg: { provider: "google", model: "gemini-3.8-flash", apiKey: "AIza-test" },
+      systemPrompt: "Draft a reply",
+      messages: [{ role: "user", content: "hello" }],
+      temperature: 0.9,
+      maxTokens: 256,
+      feature: "compose_initial",
+      disableThinking: true,
+    });
+
+    const body = bodies[0] as {
+      generationConfig: Record<string, unknown>;
+      contents: { role: string; parts: Record<string, unknown>[] }[];
+    };
+    const config = body.generationConfig;
+    for (const banned of [
+      "temperature",
+      "top_p",
+      "top_k",
+      "topP",
+      "topK",
+      "frequency_penalty",
+      "presence_penalty",
+      "candidate_count",
+      "candidateCount",
+    ]) {
+      assert.equal(banned in config, false, `${banned} must never be sent to Gemini 3.x`);
+    }
+    const thinking = config.thinkingConfig as { thinkingLevel?: string; thinkingBudget?: number };
+    assert.equal(thinking.thinkingLevel, "LOW");
+    assert.equal("thinkingBudget" in thinking, false);
+    assert.notEqual(String(thinking.thinkingLevel).toLowerCase(), "minimal");
+
+    // Growth Advisor is the one seat allowed the deeper level.
+    await dispatchProviderCall({
+      cfg: { provider: "google", model: "gemini-3.8-flash", apiKey: "AIza-test" },
+      messages: [{ role: "user", content: "Plan growth" }],
+      feature: "growth_advisor",
+    });
+    const growthConfig = (bodies[1] as { generationConfig: { thinkingConfig: { thinkingLevel: string } } })
+      .generationConfig;
+    assert.equal(growthConfig.thinkingConfig.thinkingLevel, "MEDIUM");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Gemini 3.x history keeps exact FunctionCall/FunctionResponse id + name and never ends on a model turn", async () => {
+  const prevFetch = globalThis.fetch;
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+    return new Response(
+      JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "done" }] } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    await dispatchProviderCall({
+      cfg: { provider: "google", model: "gemini-3.8-flash", apiKey: "AIza-test" },
+      messages: [],
+      feature: "operator_chat",
+      agentContents: [
+        { role: "user", parts: [{ text: "Add the lead" }] },
+        { role: "model", parts: [{ functionCall: { id: "call_abc", name: "add_lead", args: { name: "Acme" } } }] },
+        { role: "user", parts: [] },
+        {
+          role: "user",
+          parts: [{ functionResponse: { id: "call_abc", name: "add_lead", response: { ok: true } } }],
+        },
+        { role: "model", parts: [{ text: "Saved." }] },
+      ] as never,
+    });
+
+    const contents = (bodies[0] as { contents: { role: string; parts: Record<string, unknown>[] }[] }).contents;
+    assert.ok(contents.length > 0);
+    assert.equal(contents[contents.length - 1].role, "user", "history must not end on a model turn");
+    assert.ok(contents.every((turn) => turn.parts.length > 0), "empty turns must be stripped");
+
+    const serialized = JSON.stringify(contents);
+    assert.ok(serialized.includes("call_abc"));
+    const responseTurn = contents.find((turn) => JSON.stringify(turn).includes("functionResponse"));
+    const fnResp = responseTurn?.parts.find((part) => "functionResponse" in part)?.functionResponse as
+      | { id: string; name: string }
+      | undefined;
+    assert.equal(fnResp?.id, "call_abc");
+    assert.equal(fnResp?.name, "add_lead");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("normalizeModelId upgrades every retired Google and Groq id across features", () => {
+  assert.equal(normalizeModelId("google", "gemini-2.5-pro"), "gemini-3.8-flash");
+  assert.equal(normalizeModelId("google", "gemini-2.5-flash"), "gemini-3.5-flash-lite");
+  assert.equal(normalizeModelId("google", "gemini-2.0-flash"), "gemini-3.8-flash");
+  assert.equal(normalizeModelId("google", "gemini-2.0-flash-lite"), "gemini-3.1-flash-lite");
+  assert.equal(normalizeModelId("google", "models/gemini-2.5-pro"), "gemini-3.8-flash");
+  assert.equal(normalizeModelId("groq", "llama-3.3-70b-versatile"), "openai/gpt-oss-120b");
+  assert.equal(normalizeModelId("groq", "llama-3.1-8b-instant"), "openai/gpt-oss-20b");
+  // Live ids, media variants and unknown custom ids are untouched.
+  assert.equal(normalizeModelId("google", "gemini-3.8-flash"), "gemini-3.8-flash");
+  assert.equal(normalizeModelId("google", "gemini-2.5-flash-image"), "gemini-2.5-flash-image");
+  assert.equal(normalizeModelId("groq", "mixtral-8x7b-custom"), "mixtral-8x7b-custom");
+
+  assert.equal(isDeprecatedModelId("gemini-2.5-pro"), true);
+  assert.equal(isDeprecatedModelId("gemini-2.5-flash"), true);
+  assert.equal(isDeprecatedModelId("gemini-2.5-flash-lite"), false);
+  assert.equal(isGemini3Model("gemini-3.8-flash"), true);
+  assert.equal(isGemini3Model("gemini-2.5-flash"), false);
+});
+
+test("a retired model is quarantined and never ranked again", () => {
+  clearRouterStateForTests();
+  const key = makeSampleAdminKey("adm_quarantine", "google", "AIzaQuarantineKey", {
+    models: [
+      {
+        id: "gemini-3.8-flash",
+        displayName: "Gemini 3.8 Flash",
+        enabled: true,
+        seats: ["balanced", "fast"],
+        capabilities: { json: true, tools: true, vision: true, reasoning: true, grounding: true },
+      },
+    ],
+  });
+  const before = rankPoolCandidates({
+    keys: [key],
+    settings: makeSampleAdminSettings(),
+    taskType: "balanced",
+  });
+  assert.equal(before.length, 1);
+
+  quarantineCandidateModel(key.id, "gemini-3.8-flash");
+  assert.equal(isCandidateQuarantined(key.id, "gemini-3.8-flash"), true);
+  const after = rankPoolCandidates({
+    keys: [key],
+    settings: makeSampleAdminSettings(),
+    taskType: "balanced",
+  });
+  assert.equal(after.length, 0);
+  clearRouterStateForTests();
+});
+
+test("gateway error sanitizer never leaks raw provider/model-migration text", () => {
+  const retired = sanitizeGatewayErrorMessage(
+    new Error("models/gemini-2.5-pro is no longer available. See https://ai.google.dev/migrate"),
+  );
+  assert.ok(!/gemini|ai\.google\.dev|migrate|no longer available/i.test(retired));
+  assert.match(retired, /replaced automatically/i);
+
+  const rateLimited = sanitizeGatewayErrorMessage(new Error("429 rate limit exceeded for org_abc"));
+  assert.ok(!/org_abc|429/i.test(rateLimited));
+
+  const timeout = sanitizeGatewayErrorMessage(new Error("Request timed out waiting for upstream AI provider."));
+  assert.match(timeout, /longer than usual/i);
+});
+
+test("auto mode classifies conversation as chat and app work as operator", () => {
+  assert.equal(classifyChatIntent("hi"), "chat");
+  assert.equal(classifyChatIntent("What should I say to a dental clinic owner?"), "chat");
+  assert.equal(classifyChatIntent("Summarise my pipeline for this week"), "chat");
+  assert.equal(classifyChatIntent("Delete every rejected email"), "operator");
+  assert.equal(classifyChatIntent("Create a campaign for unprocessed leads"), "operator");
+  assert.equal(
+    classifyChatIntent("Find 5 dental clinics in Austin with outdated websites and save them to Leads"),
+    "discovery",
+  );
+
+  const parsed = parseDiscoveryIntent("Find 5 dental clinics in Austin with outdated websites");
+  assert.deepEqual(parsed, { industry: "dental clinics", location: "Austin", count: 5 });
+  assert.equal(parseDiscoveryIntent("how do I find leads"), null);
+});
+
+test("admin 2FA login-only policy issues a 7-day trusted session and login methods are enforced", async () => {
+  assert.equal(ADMIN_TRUSTED_SESSION_TTL_SECONDS, 7 * 24 * 60 * 60);
+
+  const policy = await getPlatformAuthPolicy();
+  assert.equal(policy.adminTwoFactor, "login_only");
+  assert.equal(policy.loginMethods, "both");
+
+  assert.equal(isLoginMethodAllowed({ loginMethods: "both" }, "google"), true);
+  assert.equal(isLoginMethodAllowed({ loginMethods: "both" }, "password"), true);
+  assert.equal(isLoginMethodAllowed({ loginMethods: "google_only" }, "password"), false);
+  assert.equal(isLoginMethodAllowed({ loginMethods: "google_only" }, "google"), true);
+  assert.equal(isLoginMethodAllowed({ loginMethods: "email_password_only" }, "google"), false);
+  assert.equal(isLoginMethodAllowed({ loginMethods: "email_password_only" }, "password"), true);
+
+  const { token } = signAdminCookieToken({
+    kind: "session",
+    adminId: "admin_1",
+    email: "founder@example.com",
+    role: "super_admin",
+    totpVerified: true,
+    ttlSeconds: ADMIN_TRUSTED_SESSION_TTL_SECONDS,
+  });
+  const verified = verifyAdminCookieToken(token, "session");
+  assert.equal(verified?.adminId, "admin_1");
+  const ttl = (verified?.exp ?? 0) - (verified?.iat ?? 0);
+  assert.equal(ttl, ADMIN_TRUSTED_SESSION_TTL_SECONDS);
+});
+
+test("admin DB health migration defines the live telemetry and prune RPCs", () => {
+  const sql = readFileSync("supabase/migrations/20261130010000_admin_db_health_rpc.sql", "utf8");
+  assert.match(sql, /function public\.get_admin_db_health\(\)/i);
+  assert.match(sql, /security definer/i);
+  for (const metric of [
+    "pg_database_size",
+    "blks_hit",
+    "blks_read",
+    "pg_stat_activity",
+    "pg_total_relation_size",
+    "search_enrichment_cache",
+  ]) {
+    assert.ok(sql.includes(metric), `migration must expose ${metric}`);
+  }
+  assert.match(sql, /grant execute on function public\.get_admin_db_health\(\) to service_role/i);
+  assert.match(sql, /prune_admin_expired_cache/i);
+  assert.ok(!/grant execute on function public\.get_admin_db_health\(\) to (?:anon|authenticated)/i.test(sql));
 });
