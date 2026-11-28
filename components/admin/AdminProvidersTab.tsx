@@ -273,6 +273,55 @@ export function AdminProvidersTab({
     }
   };
 
+  // Re-fetch a saved key's live model catalog from the provider and keep every
+  // open view (drawer badge, model health list, Configure Key modal) in step,
+  // instead of making the admin close and reopen the panel to see new models.
+  const syncKeyModels = async (keyId: string, tokenOverride?: string): Promise<boolean> => {
+    setError(null);
+    try {
+      const res = await adminFetch<{ models: GatewayModelConfig[]; payload: GatewayAdminPayload }>(
+        "/api/admin/gateway",
+        {
+          method: "POST",
+          sessionToken,
+          reauthToken: tokenOverride ?? reauthToken,
+          body: { action: "fetch_models", keyId },
+        },
+      );
+      const freshKey = res.payload?.keys.find((k) => k.id === keyId) ?? null;
+      if (res.payload) applyPayload(res.payload);
+      if (freshKey) {
+        setDrawer((prev) =>
+          prev && prev.kind === "llm" && prev.key?.id === keyId ? { ...prev, key: freshKey } : prev,
+        );
+        if (editingKey?.id === keyId) {
+          setEditingKey(freshKey);
+          setEditModels(freshKey.models.map((m) => ({ ...m, seats: [...m.seats] })));
+        }
+      }
+      const count = res.models?.length ?? 0;
+      const providerLabel = freshKey ? getProviderMeta(freshKey.provider).label : "the provider";
+      toast.success(
+        "Models synced",
+        count > 0
+          ? `${count} ${count === 1 ? "model" : "models"} fetched from ${providerLabel}.`
+          : `${providerLabel} returned no models; the saved catalog was kept.`,
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof AdminClientError && err.code === "ADMIN_REAUTH_REQUIRED") {
+        onNeedReauth("Sync models", async (fresh) => {
+          await syncKeyModels(keyId, fresh);
+        });
+        return false;
+      }
+      const msg = err instanceof Error ? err.message : "Could not fetch models.";
+      setError(msg);
+      toast.error("Model sync failed", msg);
+      return false;
+    }
+  };
+
   const openAddModalForProvider = (providerId: GatewayProviderId) => {
     const meta = getProviderMeta(providerId);
     setNewProvider(providerId);
@@ -1277,6 +1326,7 @@ export function AdminProvidersTab({
         busy={busy}
         onClose={() => setDrawer(null)}
         onMutate={mutateGateway}
+        onSyncModels={syncKeyModels}
         onRequestEdit={(key) => {
           setDrawer(null);
           openEditModal(key);

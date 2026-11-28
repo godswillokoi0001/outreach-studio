@@ -9,6 +9,7 @@ import {
   Loader2,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   TestTube2,
@@ -94,6 +95,7 @@ export function ApiKeyAnalyticsDrawer({
   onClose,
   onMutate,
   onRequestEdit,
+  onSyncModels,
 }: {
   open: boolean;
   target: DrawerTarget | null;
@@ -103,6 +105,7 @@ export function ApiKeyAnalyticsDrawer({
   onClose: () => void;
   onMutate: (label: string, payload: Record<string, unknown>, busyKey: string) => Promise<boolean>;
   onRequestEdit: (key: AdminAiKeyPublic) => void;
+  onSyncModels: (keyId: string) => Promise<boolean>;
 }) {
   const [llmStats, setLlmStats] = useState<KeyAnalyticsSnapshot | null>(null);
   const [searchStats, setSearchStats] = useState<SearchKeyAnalyticsSnapshot | null>(null);
@@ -111,6 +114,7 @@ export function ApiKeyAnalyticsDrawer({
   const [expandedLog, setExpandedLog] = useState<string | null>(null);
   const [probe, setProbe] = useState<{ ok: boolean; text: string } | null>(null);
   const [probing, setProbing] = useState(false);
+  const [syncingModels, setSyncingModels] = useState(false);
   const confirmDialog = useConfirm();
 
   const [rotateOpen, setRotateOpen] = useState(false);
@@ -284,6 +288,22 @@ export function ApiKeyAnalyticsDrawer({
               >
                 {probing ? <Loader2 size={12} className="spin" /> : <TestTube2 size={12} />}
                 Test Connection
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy !== null || syncingModels}
+                onClick={async () => {
+                  setSyncingModels(true);
+                  try {
+                    await onSyncModels(key.id);
+                  } finally {
+                    setSyncingModels(false);
+                  }
+                }}
+              >
+                {syncingModels ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                Fetch / Sync Models
               </button>
               <button
                 type="button"
