@@ -488,9 +488,73 @@ html[data-theme="dark"] .theme-check {
   color: var(--teal);
 }
 
+/* Segmented switcher used inside the mobile sheets: all three choices stay
+   visible, every target is at least 44px tall. */
+.theme-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+}
+.theme-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 4px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition), border-color var(--transition);
+}
+.theme-seg-btn span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.theme-seg-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.theme-seg-btn[aria-checked="true"] {
+  background: color-mix(in srgb, var(--teal) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--teal) 42%, var(--line));
+  color: var(--ink);
+}
+.theme-seg-btn:focus-visible {
+  outline: 2px solid var(--color-teal);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-seg-btn {
+    transition: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .theme-toggle-btn {
     transition: none;
+  }
+}
+
+/* Phone widths: the compact header toggle keeps a full 44px hit area. */
+@media (max-width: 1023px) {
+  .theme-toggle-btn {
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
   }
 }
 

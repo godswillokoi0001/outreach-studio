@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { UserAvatar } from "@/components/UserAvatar";
+import { ThemeSegmented } from "@/components/ThemeToggle";
 
 const GROUPS: {
   label: string;
@@ -116,6 +117,11 @@ export function MobileMenuSheet({
             </span>
             <ChevronRight size={18} aria-hidden="true" style={{ marginLeft: "auto" }} />
           </Link>
+
+          <div className="m-menu-group">
+            <div className="m-menu-group-label">Appearance</div>
+            <ThemeSegmented />
+          </div>
 
           <div className="m-menu-list" style={{ marginBottom: 18 }}>
             <button type="button" className="m-menu-item" onClick={onSync} disabled={syncing}>

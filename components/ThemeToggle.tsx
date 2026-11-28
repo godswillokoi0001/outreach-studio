@@ -13,6 +13,53 @@ const OPTIONS = [
 const ICONS = { light: Sun, dark: Moon, system: Monitor } as const;
 
 /**
+ * Mobile-friendly switcher: all three choices visible at once, each a 44px
+ * target, so the theme is one tap away inside a sheet instead of behind a
+ * hover menu that only exists on desktop.
+ */
+export function ThemeSegmented() {
+  const choice = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+
+  // Follow the OS while "System" is picked, even if the desktop toggle is the
+  // only other place the choice can be made.
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      if (readThemeChoice() !== "system") return;
+      applyTheme("system");
+      notify();
+    };
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  return (
+    <div className="theme-seg" role="radiogroup" aria-label="Colour theme">
+      {OPTIONS.map((option) => {
+        const OptionIcon = option.icon;
+        const active = choice === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            className="theme-seg-btn"
+            onClick={() => {
+              applyTheme(option.value);
+              notify();
+            }}
+          >
+            <OptionIcon size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span>{option.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
  * The stored choice lives on <html data-theme-choice> (set before paint by the
  * inline script). A tiny external store reads it without an effect, so the
  * component hydrates straight into the right icon.

@@ -15,6 +15,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { ThemeSegmented } from "@/components/ThemeToggle";
 
 export type AdminMenuSection =
   | "notifications"
@@ -91,6 +92,11 @@ export function AdminMenuSheet({
               <span className="m-profile-name">{role.replace("_", " ")}</span>
               <span className="m-profile-meta">{email ?? "Signed in"}</span>
             </span>
+          </div>
+
+          <div className="m-menu-group">
+            <div className="m-menu-group-label">Appearance</div>
+            <ThemeSegmented />
           </div>
 
           <div className="m-menu-group">
