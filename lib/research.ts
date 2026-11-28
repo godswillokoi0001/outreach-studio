@@ -4,6 +4,7 @@ import { getActiveOwnerAiContext } from "./ai/context";
 import { normalizeWebsite } from "./columns";
 import { LLMGateway } from "./llm/gateway";
 import { isStaleResearch } from "./micro-research";
+import { supabaseServer } from "./supabase-server";
 import { isFetchableUrl } from "./outreach-utils";
 import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
 import type { Lead, ResearchResult, VerifiedSiteIssue, AuditEvidenceItem, Finding } from "./types";
@@ -209,6 +210,146 @@ export function filterGroundedSiteIssues(issues: VerifiedSiteIssue[] | null | un
     grounded.push({ category, issue: text, fix, evidence_type: issue.evidence_type, proof });
   }
   return grounded;
+}
+
+/**
+ * Issue categories ordered by how obvious they are to a first-time visitor.
+ * Stale/expired content and broken navigation beat performance trivia.
+ */
+const CATEGORY_PRIORITY: VerifiedSiteIssue["category"][] = [
+  "outdated_content",
+  "navigation",
+  "layout_visual",
+  "missing_pathway",
+  "broken_link",
+  "performance_mobile",
+];
+
+/** The single strongest, non-stale angle a draft should lead with. */
+export function strongestVerifiedIssue(
+  issues: VerifiedSiteIssue[] | null | undefined,
+): VerifiedSiteIssue | null {
+  const grounded = filterGroundedSiteIssues(issues);
+  if (grounded.length === 0) return null;
+  return [...grounded].sort((a, b) => {
+    const rank = CATEGORY_PRIORITY.indexOf(a.category) - CATEGORY_PRIORITY.indexOf(b.category);
+    return rank !== 0 ? rank : b.proof.length - a.proof.length;
+  })[0];
+}
+
+/** Compose/rewrite research older than this is always re-inspected live. */
+export const DRAFT_RESEARCH_MAX_AGE_MS = 24 * 60 * 60_000;
+const DEEP_REFRESH_REUSE_MS = 10 * 60_000;
+const DEEP_REFRESH_TIMEOUT_MS = 25_000;
+
+/**
+ * True when a draft/rewrite must re-inspect the live site: no research, older
+ * than 24 hours, or a single shallow note with no navigation/layout/date proof.
+ * This is what kept "Sunday School (coming soon)" coming back forever.
+ */
+export function researchNeedsDeepRefresh(
+  lead: Pick<Lead, "website" | "research" | "research_at">,
+  now = Date.now(),
+): boolean {
+  if (!(lead.website ?? "").trim()) return false;
+  const research = lead.research;
+  if (!research) return true;
+
+  const checked = Date.parse(lead.research_at ?? research.checked_at ?? "");
+  if (!Number.isFinite(checked) || now - checked > DRAFT_RESEARCH_MAX_AGE_MS) return true;
+
+  const issues = research.verified_site_issues ?? [];
+  const evidence = research.audit_evidence ?? [];
+  if (issues.length === 0 || evidence.length === 0) return true;
+
+  const hasObviousSignal = issues.some((issue) =>
+    ["navigation", "outdated_content", "layout_visual", "missing_pathway", "broken_link"].includes(
+      issue.category,
+    ),
+  );
+  return issues.length < 2 || !hasObviousSignal;
+}
+
+const deepRefreshCache = new Map<string, { at: number; research: ResearchResult }>();
+
+/** Test hook: drop the short-lived reuse cache between cases. */
+export function __clearDeepResearchRefreshCacheForTests(): void {
+  deepRefreshCache.clear();
+}
+
+async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Deep research timed out")), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Guarantee compose and rewrite run on fresh, multi-signal evidence. Replaces
+ * the shallow micro-research call: when the stored record is missing, older
+ * than 24 hours, or only a single shallow note, the full deep audit (nav,
+ * layout, outdated dates, vision, Lighthouse) runs instead, with a deadline so
+ * drafting never stalls. The refreshed record is persisted and returned.
+ */
+export async function ensureFreshResearchForDraft(
+  ownerId: string,
+  lead: Lead,
+  options?: {
+    now?: number;
+    forceRefresh?: boolean;
+    persist?: boolean;
+    runDeep?: (lead: Lead) => Promise<{ research: ResearchResult }>;
+  },
+): Promise<Lead> {
+  const now = options?.now ?? Date.now();
+  if (!options?.forceRefresh && !researchNeedsDeepRefresh(lead, now)) return lead;
+
+  const cacheKey = `${ownerId}:${lead.id}`;
+  const cached = deepRefreshCache.get(cacheKey);
+  if (!options?.forceRefresh && cached && now - cached.at < DEEP_REFRESH_REUSE_MS) {
+    return {
+      ...lead,
+      research: cached.research,
+      research_at: new Date(now).toISOString(),
+      research_ok: cached.research.research_status === "verified",
+    };
+  }
+
+  try {
+    const target: Lead = { ...lead, ownerId: lead.ownerId ?? ownerId };
+    const run =
+      options?.runDeep ?? ((input: Lead) => runDeepLeadResearch(input, { forceRefresh: true }));
+    const { research } = await withDeadline(run(target), DEEP_REFRESH_TIMEOUT_MS);
+    if (!research) return lead;
+
+    deepRefreshCache.set(cacheKey, { at: now, research });
+    const stamp = new Date(now).toISOString();
+    const researchOk = research.research_status === "verified";
+
+    if (options?.persist !== false && supabaseServer) {
+      try {
+        await supabaseServer
+          .from("leads")
+          .update({ research, research_at: stamp, research_ok: researchOk } as never)
+          .eq("id", lead.id)
+          .eq("owner_id", ownerId);
+      } catch {
+        /* mirror table or offline: the fresh record still grounds this draft */
+      }
+    }
+
+    return { ...lead, research, research_at: stamp, research_ok: researchOk };
+  } catch {
+    // A timed-out refresh must not block the draft: fall back to stored evidence.
+    return lead;
+  }
 }
 
 /** Only grounded findings are allowed to steer the redrafted email. */
@@ -605,12 +746,19 @@ export async function runDeepLeadResearch(
     findings,
     inferences: [],
     opportunities: lead.research?.opportunities ?? [],
-    recommended_angle:
-      issues[0]?.category === "outdated_content"
-        ? "Lead with the stale content the visitor sees today, then offer the fix"
-        : issues[0]?.category === "navigation"
-          ? "Lead with the navigation problem and what it costs them"
-          : lead.research?.recommended_angle || "Lead with the single most visible verified issue and its fix",
+    recommended_angle: (() => {
+      const strongest = strongestVerifiedIssue(issues);
+      if (!strongest) return "Lead with a specific observation about their work, not generic praise.";
+      const framing: Record<VerifiedSiteIssue["category"], string> = {
+        outdated_content: "Lead with the stale content a visitor sees today, then offer the fix",
+        navigation: "Lead with the navigation problem and what it costs their visitors",
+        layout_visual: "Lead with the cramped layout/typography a visitor notices instantly",
+        missing_pathway: "Lead with the missing path to enquire/book",
+        broken_link: "Lead with the broken link and the trust it costs",
+        performance_mobile: "Lead with the mobile rendering problem and its visitor cost",
+      };
+      return `${framing[strongest.category]}: ${strongest.issue}`;
+    })(),
     confidence: issues.length >= 3 ? 82 : issues.length > 0 ? 72 : 45,
     insufficient_data: issues.length === 0 && !snapshot?.reachable,
     notes: [lead.research?.notes, issues.map((issue) => issue.proof).join("\n")]

@@ -32,7 +32,7 @@ import {
 } from "./email-rewrite";
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
-import { ensureLeadMicroResearch } from "./micro-research";
+import { ensureFreshResearchForDraft } from "./research";
 import { applyCanonicalSignOff, splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
 import { supabaseServer } from "./supabase-server";
@@ -746,7 +746,7 @@ async function refreshLeadResearchForRewrite(ownerId: string, lead: Lead): Promi
   const cached = researchRefreshCache.get(lead.id);
   if (cached && Date.now() - cached.at < RESEARCH_REFRESH_TTL_MS) return cached.lead;
   try {
-    const refreshed = await ensureLeadMicroResearch(ownerId, lead, { forceRefresh: true });
+    const refreshed = await ensureFreshResearchForDraft(ownerId, lead, { forceRefresh: true });
     researchRefreshCache.set(lead.id, { at: Date.now(), lead: refreshed });
     return refreshed;
   } catch {
@@ -816,6 +816,7 @@ HARD GROUNDING & ANTI-HALLUCINATION RULES:
 3. Learn from Sample Emails in KB (tone, cadence, sentence structure) WITHOUT copying them word for word. Mirror their proof style and paragraph rhythm exactly.
 3b. Follow this exact 4-step flow: (1) first-name greeting; (2) God-Level warm appreciation — 1-2 sentences of genuine, specific recognition of their work drawn from an Appreciation Hook, read naturally face to face; (3) slippery-slope bridge into ONE Opportunity Finding, translated into a plain-English "so what?" for their visitors/customers; (4) concise offer grounded in the Master Knowledge + Sample Emails, closing with one low-friction reply question. A site flaw or bug report must NEVER be sentence 1, and never open with "I came across your website", "I saw your listing", "Love your brand" or "Amazing website".
 3d. Do not reuse the previous draft's opening line or subject. Pick a different, deeper appreciation hook and a sharper angle so this rewrite is measurably warmer and more persuasive than the draft below.
+3e. Lead with the strongest, most visually obvious, currently-true finding (missing/broken navigation, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.
 3c. Write ONE sign-off only. Never repeat the sender's name in the body — the account signature adds it once, and both first and full name must never appear together.
 4. No placeholders ([Name], [Company], {{...}}), no banned clichés ("hope this email finds you well", "came across your website", "game-changer", "synergy", "delve").
 5. End cold outreach emails naturally with sender identity (${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""})${snap.settings.include_opt_out_footer === true ? ` and one brief plain opt-out line (${compliance.frameworkName})` : " — do NOT add generic unsubscribe or opt-out footers unless the account enables them"}.
@@ -1395,7 +1396,7 @@ export async function runEmailRewriteJobPipeline(input: {
         // Mandatory micro-research before rewriting: never rewrite from a thin
         // record. Unreachable sites are marked limited_public_info instead of
         // letting the model invent website flaws.
-        const enrichedLead = await ensureLeadMicroResearch(input.ownerId, lead);
+        const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead);
         leadMap.set(lead.id, enrichedLead);
         const rewrittenItem = await rewriteAndSelfCheckOneMessage({
           ownerId: input.ownerId,

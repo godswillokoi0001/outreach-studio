@@ -3,7 +3,7 @@ import { getActiveOwnerAiContext } from "./ai/context";
 import { buildOrchestratedSystemPrompt, findUnresolvedPlaceholders, stripUnresolvedPlaceholders } from "./ai/orchestrator";
 import { checkSendingTierDeliverability } from "./guardrails";
 import { LLMGateway } from "./llm/gateway";
-import { ensureLeadMicroResearch } from "./micro-research";
+import { ensureFreshResearchForDraft, strongestVerifiedIssue } from "./research";
 import { cleanEmailText, normalizeEmailGreeting } from "./outreach-utils";
 import { applyCanonicalSignOff, splitSenderName, type SenderIdentity } from "./signoff";
 import type { CampaignConfig, Lead, Message, ResearchResult, Settings } from "./types";
@@ -370,6 +370,7 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
   3) Slippery-slope bridge into ONE verified opportunity_findings item, translated into a plain-English "so what?" for their visitors, members, donors or customers. The site flaw NEVER appears before the appreciation.
   4) Concise offer grounded in the user's Master Knowledge + Sample Emails, closing with one low-friction reply question (e.g. offering a quick free look).
 - Never open with a bug report, "I wanted to reach out", "I came across your website", "I saw your listing", or generic praise like "Love your brand".
+- Pick the strongest, most visually obvious, currently-true finding from the research JSON (navigation/dropdown gaps, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.
 - Mirror the cadence, paragraph length, sentence rhythm and proof style of the SAMPLE EMAILS supplied below without copying their wording.
 - Never write the sender's name at the end: the account signature adds it once. At most one short closing line such as "Best,".`;
 
@@ -422,6 +423,13 @@ Opportunity findings (mention only AFTER the appreciation, one max): ${(research
 Missing data (DO NOT GUESS): ${(research.missing_data ?? []).join(" | ") || "(none)"}
 Best opportunity: ${research.opportunities.map((o) => `${o.opportunity} (${o.service})`).join(" | ") || "(none)"}
 Recommended angle: ${research.recommended_angle}
+Strongest non-stale angle to lead with: ${
+    (() => {
+      const strongest = strongestVerifiedIssue(research.verified_site_issues);
+      return strongest ? `${strongest.issue} (proof: ${strongest.proof})` : "(none — stay observation-free)";
+    })()
+  }
+Do NOT recycle an older single note (e.g. "coming soon", a stray menu label, or a seasonal item already gone). Prefer the strongest, most visually obvious, currently-true finding above.
 Research confidence: ${research.confidence}/100${research.insufficient_data ? " - INSUFFICIENT DATA, stay honest and ultra-brief (no invented claims)" : ""}`;
 }
 
@@ -471,7 +479,7 @@ export async function composeInitialServer(
   if (!lead.research && research) lead = { ...lead, research };
   // Mandatory micro-research before the first draft: thin research gets a real
   // live DOM check so the hook is evidence-backed (or explicitly absent).
-  lead = await ensureLeadMicroResearch(ownerId, lead);
+  lead = await ensureFreshResearchForDraft(ownerId, lead);
   // Draft from the enriched record, not the stale argument.
   research = lead.research ?? research;
   const orchestrated = await buildOrchestratedSystemPrompt({
@@ -575,7 +583,7 @@ export async function composeFollowUpServer(
 ): Promise<ComposedEmail> {
   const ownerId = options?.ownerId ?? lead.ownerId ?? getActiveOwnerAiContext()?.ownerId ?? "anonymous";
   if (!lead.research && research) lead = { ...lead, research };
-  lead = await ensureLeadMicroResearch(ownerId, lead);
+  lead = await ensureFreshResearchForDraft(ownerId, lead);
   research = lead.research ?? research;
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "draft_outreach",

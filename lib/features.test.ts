@@ -5046,7 +5046,31 @@ test("email drafting still runs exactly ONE LLM call when the deterministic gate
       personalized_hook_candidates: ["booking page takes six taps"],
       verified_facts: [{ fact: "Six taps to book on mobile", source: "site check" }],
       website_facts: ["No viewport meta tag"],
-      verified_site_issues: ["missing viewport"],
+      verified_site_issues: [
+        {
+          category: "performance_mobile",
+          issue: "No mobile viewport",
+          fix: "Add a viewport meta tag",
+          evidence_type: "dom_verified",
+          proof: "Live HTML had no viewport meta tag.",
+        },
+        {
+          category: "layout_visual",
+          issue: "Booking takes six taps on mobile",
+          fix: "Shorten the booking path",
+          evidence_type: "dom_verified",
+          proof: "Booking flow measured at six taps from the hero.",
+        },
+      ],
+      audit_evidence: [
+        {
+          evidence_type: "dom_visible",
+          issue: "No mobile viewport",
+          proof: "Live HTML had no viewport meta tag.",
+        },
+      ],
+      research_status: "verified",
+      checked_at: new Date().toISOString(),
       findings: [],
       missing_data: [],
       opportunities: [{ opportunity: "mobile booking friction", service: "site audit" }],
@@ -5746,7 +5770,7 @@ test("compose runs micro-research before drafting when the lead research is thin
     await composeInitialServer(lead, thinResearch, campaign, DEFAULT_SETTINGS, "", undefined, { ownerId });
     assert.equal(siteFetched, true, "the live site must be inspected before drafting");
     assert.ok(
-      llmPayloads.some((payload) => payload.includes("Live site reachable")),
+      llmPayloads.some((payload) => /Live (?:site reachable|fetch reached)/.test(payload)),
       "the verified DOM facts must reach the drafting prompt",
     );
     assert.ok(
@@ -6543,4 +6567,168 @@ test("quality gate requires warm appreciation first and rejects repeated rewrite
   assert.equal(repeated.passed, false);
   assert.ok(repeated.issues.some((issue) => /previous opening line/i.test(issue)));
   assert.ok(repeated.issues.some((issue) => /previous subject line/i.test(issue)));
+});
+
+// ---------------------------------------------------------------------------
+// Fresh multi-signal research on compose / rewrite
+// ---------------------------------------------------------------------------
+
+test("compose and rewrite re-run deep research instead of recycling a stale single note", async () => {
+  const {
+    __clearDeepResearchRefreshCacheForTests,
+    ensureFreshResearchForDraft,
+    researchNeedsDeepRefresh,
+    strongestVerifiedIssue,
+  } = await import("./research");
+
+  __clearDeepResearchRefreshCacheForTests();
+  const now = Date.parse("2026-11-28T12:00:00.000Z");
+
+  const staleResearch = {
+    business_name_confirmed: true,
+    industry: "Church",
+    summary: "Addicks United Methodist Church website.",
+    website_status: "reachable" as const,
+    website_facts: ["Sunday School (coming soon)"],
+    verified_facts: [],
+    findings: [],
+    inferences: [],
+    opportunities: [],
+    recommended_angle: "Mention the Sunday School (coming soon) note.",
+    confidence: 70,
+    insufficient_data: false,
+    notes: "",
+    research_status: "verified" as const,
+    checked_at: "2026-01-02T00:00:00.000Z",
+    audit_evidence: [
+      { evidence_type: "dom_visible" as const, issue: "Sunday School (coming soon)", proof: "Homepage says Sunday School (coming soon)." },
+    ],
+    verified_site_issues: [
+      {
+        category: "layout_visual" as const,
+        issue: "Sunday School (coming soon) is the only fresh-looking block",
+        fix: "Update the homepage",
+        evidence_type: "dom_verified" as const,
+        proof: "Homepage text reads Sunday School (coming soon).",
+      },
+    ],
+    personalized_hook_candidates: ["Sunday School (coming soon)"],
+  };
+
+  const lead = {
+    id: "lead_addicks",
+    ownerId: "owner_addicks",
+    campaign_id: null,
+    business: "Addicks United Methodist Church",
+    contact_name: null,
+    role: null,
+    email: "office@addicksumc.com",
+    email_norm: null,
+    website: "https://addicksumc.com",
+    phone: null,
+    location: "Houston, TX",
+    industry: "Church",
+    notes: null,
+    extra: null,
+    source: null,
+    source_ref: null,
+    sheet_row: null,
+    status: "researched" as const,
+    score: 72,
+    priority: "medium" as const,
+    score_reason: null,
+    research: staleResearch,
+    research_at: "2026-01-02T00:00:00.000Z",
+    research_ok: true,
+    manual_research: null,
+    last_contacted_at: null,
+    created_at: "2026-01-02T00:00:00.000Z",
+    updated_at: "2026-01-02T00:00:00.000Z",
+  };
+
+  assert.equal(researchNeedsDeepRefresh(lead, now), true, "a single stale note must trigger a deep refresh");
+
+  const freshIssues = [
+    {
+      category: "outdated_content" as const,
+      issue: "Past Fall Festival flyer from September 2025 is still on the homepage",
+      fix: "Remove the expired flyer",
+      evidence_type: "date_check" as const,
+      proof: '"Fall Festival on September 14 2025" is dated before today.',
+    },
+    {
+      category: "navigation" as const,
+      issue: 'Desktop navbar only offers "Home", so subpages are unreachable',
+      fix: "Build real navigation",
+      evidence_type: "dom_verified" as const,
+      proof: 'Only one nav link found: "Home"',
+    },
+    {
+      category: "layout_visual" as const,
+      issue: "Content column is squeezed to 520px with 11px body text",
+      fix: "Widen the container and raise the font size",
+      evidence_type: "dom_verified" as const,
+      proof: "CSS declares max-width: 520px and body font-size: 11px",
+    },
+    {
+      category: "performance_mobile" as const,
+      issue: "No mobile viewport",
+      fix: "Add a viewport meta tag",
+      evidence_type: "dom_verified" as const,
+      proof: "No viewport meta tag in the HTML",
+    },
+  ];
+  const freshResearch = {
+    ...staleResearch,
+    summary: "Addicks UMC shows an expired Fall Festival flyer, a Home-only navbar and a cramped layout.",
+    checked_at: new Date(now).toISOString(),
+    research_status: "verified" as const,
+    audit_evidence: freshIssues.map((issue) => ({
+      evidence_type: "dom_visible" as const,
+      issue: issue.issue,
+      proof: issue.proof,
+    })),
+    verified_site_issues: freshIssues,
+    opportunity_findings: freshIssues,
+    appreciation_hooks: ['On their site: "We are a community of faith serving West Houston families."'],
+    personalized_hook_candidates: freshIssues.map((issue) => `${issue.category}: ${issue.issue.slice(0, 80)}`),
+    recommended_angle: "Lead with the expired Fall Festival flyer.",
+  };
+
+  let calls = 0;
+  const refreshed = await ensureFreshResearchForDraft("owner_addicks", lead, {
+    now,
+    persist: false,
+    runDeep: async () => {
+      calls += 1;
+      return { research: freshResearch };
+    },
+  });
+
+  assert.equal(calls, 1, "the deep audit must run once for a stale record");
+  const issues = refreshed.research?.verified_site_issues ?? [];
+  assert.ok(issues.some((issue) => issue.category === "navigation"));
+  assert.ok(issues.some((issue) => issue.category === "outdated_content"));
+
+  const hooks = (refreshed.research?.personalized_hook_candidates ?? []).join(" | ");
+  assert.equal(/Sunday School/i.test(hooks), false, "the stale single note must not survive the refresh");
+  assert.ok(/Fall Festival|navbar|layout/i.test(hooks));
+
+  // A second draft within ten minutes reuses the fresh audit instead of refetching.
+  await ensureFreshResearchForDraft("owner_addicks", lead, {
+    now: now + 60_000,
+    persist: false,
+    runDeep: async () => {
+      calls += 1;
+      return { research: freshResearch };
+    },
+  });
+  assert.equal(calls, 1, "the fresh audit is reused for the next draft");
+
+  // Rich, recent, multi-signal research needs no refresh.
+  const richLead = { ...lead, research: freshResearch, research_at: new Date(now).toISOString() };
+  assert.equal(researchNeedsDeepRefresh(richLead, now), false);
+
+  // Expired content outranks performance trivia when picking the angle.
+  assert.equal(strongestVerifiedIssue(issues)?.category, "outdated_content");
 });
