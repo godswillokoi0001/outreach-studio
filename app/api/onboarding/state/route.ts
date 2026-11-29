@@ -58,11 +58,24 @@ export async function loadOnboardingStateServer(
         ...basePrefill,
         ...(parsed.answers ?? {}),
       };
+      let status: OnboardingState["status"] =
+        parsed.status === "completed" || parsed.status === "in_progress" || parsed.status === "not_started"
+          ? parsed.status
+          : "not_started";
+      // Self-heal: the structured Knowledge Base exists only after a finished
+      // build, so a progress row that says otherwise was downgraded by an old
+      // autosave. A completed account must never be sent back to setup.
+      if (status !== "completed") {
+        const { data: built } = await supabaseServer
+          .from("knowledge")
+          .select("id")
+          .eq("id", `system_kb_structured_${ownerId}`)
+          .eq("owner_id", ownerId)
+          .maybeSingle();
+        if (built) status = "completed";
+      }
       return {
-        status:
-          parsed.status === "completed" || parsed.status === "in_progress" || parsed.status === "not_started"
-            ? parsed.status
-            : "not_started",
+        status,
         currentStep:
           typeof parsed.currentStep === "number"
             ? Math.max(1, Math.min(12, Math.floor(parsed.currentStep)))

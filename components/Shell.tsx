@@ -158,9 +158,9 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [signals, setSignals] = useState<SignalToast[]>([]);
   const [latest, setLatest] = useState<{ open: string; reply: string }>({ open: "", reply: "" });
   const [onboardingChecked, setOnboardingChecked] = useState(() => Boolean(user.onboardingStatus));
-  const [onboardingDone, setOnboardingDone] = useState(
-    () => user.onboardingStatus === "completed" && user.hasPassword !== false,
-  );
+  // Completion of the onboarding form is the only requirement. A password is an
+  // optional account extra (Settings → Set password) and must never gate the app.
+  const [onboardingDone, setOnboardingDone] = useState(() => user.onboardingStatus === "completed");
   const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState<string[]>([]);
   const uid = user?.uid ?? "";
 
@@ -196,7 +196,7 @@ function ShellInner({ children }: { children: ReactNode }) {
       .catch(() => getOnboardingState(uid, user))
       .then((state) => {
         if (!active) return;
-        const done = state.status === "completed" && user.hasPassword !== false;
+        const done = state.status === "completed";
         setOnboardingDone(done);
         setOnboardingChecked(true);
         if (!done && !isOnboardingRoute) {

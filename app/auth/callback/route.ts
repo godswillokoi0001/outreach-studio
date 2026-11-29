@@ -2,7 +2,6 @@ import { createServerClient } from "@supabase/ssr";
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { resolveOwnerId } from "@/lib/server-auth";
-import { userHasPasswordServer } from "@/lib/server-password";
 import { supabaseServer } from "@/lib/supabase-server";
 import { getPlatformAuthPolicy } from "@/lib/platform/store-server";
 
@@ -76,15 +75,14 @@ export async function GET(request: Request) {
     return NextResponse.redirect(new URL("/auth/reset-password", url.origin));
   }
 
-  // Determine right on the server whether user needs password setup or onboarding,
-  // so brand-new sign-ups land directly on /onboarding and never flash the dashboard.
+  // Determine right on the server whether the account still needs onboarding, so
+  // brand-new sign-ups land directly on /onboarding and never flash the dashboard.
   let destination = next.startsWith("/") ? next : "/";
   try {
     const { data } = await supabase.auth.getUser();
     const email = (data.user?.email ?? "").trim().toLowerCase();
     if (data.user && email) {
       const ownerId = await resolveOwnerId(data.user.id, email);
-      const hasPassword = await userHasPasswordServer(ownerId);
       let onboardingDone = false;
       if (supabaseServer) {
         const { data: onbRow } = await supabaseServer
@@ -99,7 +97,7 @@ export async function GET(request: Request) {
           onboardingDone = parsed.status === "completed";
         }
       }
-      if (!hasPassword || !onboardingDone) {
+      if (!onboardingDone) {
         destination = "/onboarding";
       }
     }

@@ -195,6 +195,9 @@ export default function OnboardingPage() {
   const [customOutcome, setCustomOutcome] = useState("");
   const [wasCompleted, setWasCompleted] = useState(false);
   const startedAtRef = useRef<string | undefined>(undefined);
+  // Snapshot of the answers the page loaded, so an untouched page never rewrites
+  // the saved state (that used to downgrade "completed" back to "in_progress").
+  const loadedAnswersRef = useRef<string>("");
   const topRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -212,13 +215,16 @@ export default function OnboardingPage() {
           preferredHook: restored.preferredHook || "free_look",
         };
         setInput(next);
+        loadedAnswersRef.current = JSON.stringify(quickAnswersFromInput(next));
         setWasCompleted(state.status === "completed");
         startedAtRef.current = state.startedAt;
         setLoading(false);
       })
       .catch(() => {
         if (!active) return;
-        setInput({ ...EMPTY_QUICK_INPUT, displayName: user.displayName || "" });
+        const fallback = { ...EMPTY_QUICK_INPUT, displayName: user.displayName || "" };
+        setInput(fallback);
+        loadedAnswersRef.current = JSON.stringify(quickAnswersFromInput(fallback));
         setLoading(false);
       });
     return () => {
@@ -230,15 +236,23 @@ export default function OnboardingPage() {
   // Silent autosave: every tap survives a refresh or a closed tab.
   useEffect(() => {
     if (loading || result) return;
+    // Nothing changed: leave the saved status alone. Without this an autosave on
+    // an untouched page rewrote "completed" as "in_progress".
+    const answers = quickAnswersFromInput(input);
+    if (JSON.stringify(answers) === loadedAnswersRef.current) return;
     const timer = window.setTimeout(() => {
       void authedPut<{ state: OnboardingState }>("/api/onboarding/state", {
         status: "in_progress",
         currentStep: typeof screen === "number" ? screen : 3,
-        answers: quickAnswersFromInput(input),
+        answers,
         startedAt: startedAtRef.current || new Date().toISOString(),
-      }).catch(() => {
-        /* autosave never interrupts the flow */
-      });
+      })
+        .then(() => {
+          loadedAnswersRef.current = JSON.stringify(answers);
+        })
+        .catch(() => {
+          /* autosave never interrupts the flow */
+        });
     }, 700);
     return () => window.clearTimeout(timer);
   }, [input, screen, loading, result]);
