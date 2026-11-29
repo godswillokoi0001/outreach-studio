@@ -738,6 +738,7 @@ test("Phase 7 (4 & 5): Hard qualification/self-send/sending-tier guardrails, rep
     campaign_id: "c1",
     business: "Apex Clinic",
     contact_name: "Dr. Lee",
+    contact_name_verified: false,
     role: "Owner",
     email: "lee@apexclinic.com",
     email_norm: "lee@apexclinic.com",
@@ -4955,13 +4956,13 @@ test("key analytics aggregates real receipts per key (calls, success rate, laten
 });
 
 test("placeholder stripping can never leave an empty greeting in a draft", () => {
-  assert.equal(normalizeEmailGreeting("Hi {{first_name}},\n\nBody here.", null, null), "Hi there,\n\nBody here.");
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, null).startsWith("Hi there,"), true);
-  assert.equal(normalizeEmailGreeting("Hi N/A,\n\nBody.", null, null).startsWith("Hi there,"), true);
-  assert.equal(normalizeEmailGreeting("Hi Church Office,\n\nBody.", null, "Church Office").startsWith("Hi there,"), true);
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor").startsWith("Hi Pastor,"), true);
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor").startsWith("Hi Dana,"), true);
-  assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null), "Hi Dana,\n\nBody.");
+  assert.equal(normalizeEmailGreeting("Hi {{first_name}},\n\nBody here.", null, null, false), "Hi there,\n\nBody here.");
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, null, false).startsWith("Hi there,"), true);
+  assert.equal(normalizeEmailGreeting("Hi N/A,\n\nBody.", null, null, false).startsWith("Hi there,"), true);
+  assert.equal(normalizeEmailGreeting("Hi Church Office,\n\nBody.", null, "Church Office", false).startsWith("Hi there,"), true);
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor", false).startsWith("Hi Pastor,"), true);
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hi Dana,"), true);
+  assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, false), "Hi Dana,\n\nBody.");
 
   assert.equal(isUsableContactName("jbw2xmu5GVR"), false);
   assert.equal(isUsableContactName("Church Office"), false);
@@ -5612,6 +5613,7 @@ test("Follow-up board separates due/upcoming/sent/stopped and pauses on reply", 
   const baseLead = {
     id: "l1",
     business: "Bright Dental",
+    contact_name_verified: false,
     email: "hello@brightdental.example",
     status: "sent",
     campaign_id: "c1",

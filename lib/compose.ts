@@ -77,6 +77,8 @@ export interface EmailQualityInput {
   kind: "initial" | "followup";
   leadBusiness?: string | null;
   leadContactName?: string | null;
+  contact_name_verified?: boolean;
+  contact_name_evidence?: { sourceUrl: string; quote: string; matchedRole: string; method: "live_site_quote" | "work_email" | "linkedin_match" } | null;
   wordsToAvoid?: string[];
   includeOptOutFooter?: boolean;
   identity?: "personal" | "company";
@@ -362,10 +364,17 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
   }
 
   const contactFirst = (input.leadContactName ?? "").trim().split(/\s+/)[0] ?? "";
+  // Only prompt for verified name; unverified names must fall back to safe greeting
+  const nameIsVerified = input.contact_name_verified ?? false;
   if (contactFirst.length >= 2 && /^[A-Za-z]+$/.test(contactFirst)) {
     const firstGreet = body.slice(0, 90).toLowerCase();
     if (!firstGreet.includes(contactFirst.toLowerCase()) && /^(?:hi|hello|hey)\s+(?:there|team)/i.test(body.trim())) {
-      issues.push(`Use verified first name "${contactFirst}" in greeting instead of "Hi team/there".`);
+      if (nameIsVerified) {
+        issues.push(`Use verified first name "${contactFirst}" in greeting instead of "Hi team/there".`);
+      } else {
+        // Name not 100% verified — do not use it; fall back to safe greeting silently
+        issues.push(`Unverified decision-maker name — using safe greeting instead of "${contactFirst}".`);
+      }
     }
   }
 
@@ -529,13 +538,14 @@ function sanitizeComposedDraft(
   raw: ComposedEmail,
   isColdTouch1: boolean,
   sendingTier: "free_gmail_starter" | "authenticated_custom_domain",
-  greeting?: { contactName?: string | null; role?: string | null },
+  greeting?: { contactName?: string | null; role?: string | null; contact_name_verified?: boolean },
   sender?: SenderIdentity,
 ): ComposedEmail {
   const greeted = normalizeEmailGreeting(
     cleanEmailText(stripUnresolvedPlaceholders(raw.body)),
     greeting?.contactName,
     greeting?.role,
+    greeting?.contact_name_verified,
   );
   // The AI's own "Best,\nGodswill" plus the signature's "Godswill Okoi" is the
   // duplicate prospects see. Keep exactly the configured display name once.
@@ -631,6 +641,7 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
   const greeting = {
     contactName: lead.contact_name ?? research.decision_maker?.name ?? null,
     role: lead.role ?? research.decision_maker?.role ?? null,
+    contact_name_verified: lead.contact_name_verified,
   };
   const cleaned = sanitizeComposedDraft(draft, true, sendingTier, greeting, sender);
 
@@ -736,7 +747,7 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
       }
     },
   });
-  const greeting = { contactName: lead.contact_name, role: lead.role };
+  const greeting = { contactName: lead.contact_name, role: lead.role, contact_name_verified: lead.contact_name_verified };
   const cleaned = sanitizeComposedDraft(draft, false, sendingTier, greeting, sender);
 
   return finalizeDraft(

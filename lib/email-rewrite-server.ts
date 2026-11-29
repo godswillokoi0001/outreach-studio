@@ -926,6 +926,7 @@ Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human em
         stripUnresolvedPlaceholders(String(generated.body ?? "")),
         lead.contact_name,
         lead.role,
+        lead.contact_name_verified,
       ),
       {
         fullName: sender.full,

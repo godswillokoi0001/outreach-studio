@@ -75,6 +75,7 @@ export function normalizeEmailGreeting(
   body: string,
   contactName?: string | null,
   role?: string | null,
+  contact_name_verified?: boolean,
 ): string {
   if (!body.trim()) return body;
   const lines = body.split("\n");
@@ -95,6 +96,14 @@ export function normalizeEmailGreeting(
   if (/^(?:there|again|all)$/i.test(namePart)) return body;
   if (!namePart && !restTrimmed) return body;
   if (!namePart && /\.$/.test(restTrimmed)) return body;
+
+  // If the name is not 100% verified, never use it in the greeting.
+  if (contact_name_verified === false) {
+    const isPastor = /\b(?:pastor|pastoral|reverend|rev\.?|minister|deacon|elder|father)\b/i.test(role ?? "");
+    const greeting = isPastor ? "Hi Pastor" : "Hi there";
+    lines[idx] = `${indent}${trailing ? `${greeting}, ${trailing}` : `${greeting},`}`;
+    return lines.join("\n");
+  }
 
   const first = contactFirstName(contactName);
   const isPastor = /\b(?:pastor|pastoral|reverend|rev\.?|minister|deacon|elder|father)\b/i.test(role ?? "");
