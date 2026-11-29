@@ -1050,6 +1050,303 @@
   .legal-footer { align-items: flex-start; flex-direction: column; justify-content: center; gap: 10px; padding: 16px 0; }
 }
 
+/* ---------- proof comparison (hero) ---------- */
+
+.site-cta-note {
+  margin: 12px 0 0;
+  max-width: 46ch;
+  font-size: 11.6px;
+  line-height: 1.55;
+  color: var(--site-muted);
+}
+
+.proof-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.proof-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border-radius: 12px;
+  border: 1px solid var(--site-line);
+  background: #fff;
+}
+
+.proof-card[data-kind="bad"] {
+  background: var(--site-band);
+}
+
+.proof-card[data-kind="bad"] .proof-quote {
+  color: var(--site-muted);
+}
+
+.proof-card[data-kind="good"] {
+  border-color: #c2eeec;
+  background: #f3fbfa;
+  box-shadow: 0 1px 2px rgba(8, 22, 37, 0.04), 0 30px 60px -52px rgba(8, 22, 37, 0.5);
+}
+
+.proof-label {
+  font-size: 9.6px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--site-muted);
+}
+
+.proof-card[data-kind="bad"] .proof-label::before {
+  content: "";
+  display: inline-block;
+  width: 14px;
+  height: 1px;
+  margin-right: 7px;
+  vertical-align: middle;
+  background: #c3cedb;
+}
+
+.proof-card[data-kind="good"] .proof-label {
+  color: #0a6b69;
+}
+
+.proof-quote {
+  margin: 0;
+  font-size: 12.4px;
+  line-height: 1.68;
+  letter-spacing: -0.005em;
+  color: var(--site-ink);
+}
+
+.proof-card[data-kind="bad"] .proof-quote {
+  text-decoration: line-through;
+  text-decoration-color: #c3cedb;
+  text-decoration-thickness: 1px;
+}
+
+.proof-caption {
+  font-size: 10.6px;
+  line-height: 1.5;
+  color: #93a2b5;
+  padding-top: 10px;
+  border-top: 1px solid var(--site-line);
+}
+
+.proof-tags {
+  list-style: none;
+  margin: 0;
+  padding: 10px 0 0;
+  border-top: 1px solid #d3efed;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.proof-tags li {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.4px;
+  font-weight: 600;
+  color: #0a6b69;
+}
+
+.proof-tags svg {
+  flex: 0 0 12px;
+}
+
+/* ---------- four-step grid ---------- */
+
+.site-steps-four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.site-steps-four .site-step p {
+  max-width: 32ch;
+}
+
+/* ---------- growth advisor ---------- */
+
+.site-advisor {
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
+  padding: 26px 28px;
+  border: 1px solid var(--site-line);
+  border-left: 3px solid var(--teal);
+  border-radius: 12px;
+  background: var(--site-band);
+}
+
+.site-advisor-icon {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: #fff;
+  border: 1px solid var(--site-line);
+  color: var(--teal-deep);
+}
+
+.site-advisor h2 {
+  margin: 0 0 8px;
+  font-size: clamp(20px, 2.1vw, 26px);
+  line-height: 1.2;
+  letter-spacing: -0.035em;
+  font-weight: 700;
+}
+
+.site-advisor p {
+  margin: 0;
+  max-width: 76ch;
+  font-size: 13.2px;
+  line-height: 1.68;
+  color: var(--site-ink-2);
+}
+
+/* ---------- benefits ---------- */
+
+.site-benefits {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.site-benefit {
+  min-width: 0;
+  padding: 22px;
+  border: 1px solid var(--site-line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.site-benefit-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: var(--site-band);
+  border: 1px solid var(--site-line);
+  color: var(--teal-deep);
+}
+
+.site-benefit h3 {
+  margin: 0 0 6px;
+  font-size: 15.4px;
+  line-height: 1.32;
+  letter-spacing: -0.028em;
+  font-weight: 700;
+}
+
+.site-benefit p {
+  margin: 0;
+  font-size: 12.8px;
+  line-height: 1.66;
+  color: var(--site-ink-2);
+  max-width: 46ch;
+}
+
+.site-final-note {
+  font-size: 10.6px;
+  line-height: 1.5;
+  color: #8fa2b8;
+}
+
+.site .site-cta,
+.site .site-cta-ghost,
+.site .site-final-cta .btn {
+  min-height: 44px;
+}
+
+.site-nav-actions .btn,
+.site-nav .theme-toggle-btn {
+  min-height: 44px;
+}
+
+.site-hero h1,
+.site-section-head h2,
+.site-advisor h2,
+.site-benefit h3 {
+  text-wrap: balance;
+}
+
+.site-section-head p + p {
+  margin-top: 12px;
+}
+
+.site-nav .site-brand {
+  min-height: 44px;
+}
+
+.site-footer-links {
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+.site-footer-links a,
+.site-footer-links button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+@media (max-width: 1080px) {
+  .site-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .site-steps-four {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .site-steps-four .site-step:nth-child(2) {
+    border-right: none;
+    padding-right: 0;
+  }
+  .site-steps-four .site-step:nth-child(3),
+  .site-steps-four .site-step:nth-child(4) {
+    border-top: 1px solid var(--site-line);
+    padding-top: 20px;
+  }
+}
+
+@media (max-width: 760px) {
+  .proof-pair {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .site-advisor {
+    flex-direction: column;
+    gap: 14px;
+    padding: 20px 18px;
+  }
+  .site-benefits {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .site-steps-four {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .site-steps-four .site-step {
+    border-right: none;
+    border-top: 1px solid var(--site-line);
+    padding: 20px 0;
+  }
+  .site-steps-four .site-step:first-child {
+    border-top: none;
+  }
+}
+
 /* ---------- footer ---------- */
 
 .site-footer {
@@ -1688,12 +1985,18 @@
   .site-hero h1 {
     font-size: clamp(30px, 9.6vw, 38px);
   }
+  .site-nav-actions {
+    gap: 2px;
+  }
   .site-nav-actions .btn-ghost {
-    display: none;
+    padding: 8px 7px;
+    font-size: 12px;
+    min-height: 44px;
   }
   .site-nav-cta {
     padding: 7px 12px;
     font-size: 12.2px;
+    min-height: 44px;
   }
   .site-assurances {
     gap: 6px 14px;
