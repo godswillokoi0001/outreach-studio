@@ -800,6 +800,9 @@ export async function runDeepLeadResearch(
 
   const research: ResearchResult = {
     business_name_confirmed: Boolean(lead.business),
+    // Never lose a stored verification when a refresh rebuilds the research object.
+    contact_name_verified: lead.contact_name_verified ?? false,
+    contact_name_evidence: lead.contact_name_evidence ?? null,
     industry: lead.industry ?? lead.research?.industry ?? "",
     summary:
       issues.length > 0

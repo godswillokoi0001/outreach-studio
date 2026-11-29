@@ -124,6 +124,8 @@ function mapSqlLead(row: Record<string, unknown>): Lead {
     campaign_id: row.campaign_id ? String(row.campaign_id) : null,
     business: row.business ? String(row.business) : null,
     contact_name: row.contact_name ? String(row.contact_name) : null,
+    contact_name_verified:
+      typeof row.contact_name_verified === "boolean" ? row.contact_name_verified : undefined,
     role: row.role ? String(row.role) : null,
     email: row.email ? String(row.email) : null,
     email_norm: row.email_norm ? String(row.email_norm) : null,

@@ -644,6 +644,8 @@ function mapLead(id: string, data: Record<string, unknown>): Lead {
     campaign_id: data.campaign_id ? String(data.campaign_id) : null,
     business: data.business ? String(data.business) : null,
     contact_name: data.contact_name ? String(data.contact_name) : null,
+    contact_name_verified:
+      typeof data.contact_name_verified === "boolean" ? data.contact_name_verified : undefined,
     role: data.role ? String(data.role) : null,
     email: data.email ? String(data.email) : null,
     email_norm: data.email_norm ? String(data.email_norm) : null,

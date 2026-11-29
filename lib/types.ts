@@ -50,7 +50,6 @@ export interface ResearchProvenance {
 
 export interface ResearchResult {
   business_name_confirmed: boolean;
-  contact_name_verified: boolean;
   industry: string;
   summary: string;
   website_status: "no_site_known" | "unreachable" | "reachable" | "not_checked";
@@ -105,7 +104,7 @@ export interface ResearchResult {
   needs_manual_research?: boolean;
   manual_research_reason?: string | null;
   /** 100% verified decision-maker name with stored proof. Only set when at least ONE of Proof A/B/C exists. */
-  contact_name_verified: boolean;
+  contact_name_verified?: boolean;
   /** Stored evidence for the verified name: { sourceUrl, quote, matchedRole, method }. */
   contact_name_evidence?: { sourceUrl: string; quote: string; matchedRole: string; method: "live_site_quote" | "work_email" | "linkedin_match" } | null;
 }
@@ -143,7 +142,7 @@ export interface Lead {
   campaign_id: string | null;
   business: string | null;
   contact_name: string | null;
-  contact_name_verified: boolean;
+  contact_name_verified?: boolean;
   contact_name_evidence?: { sourceUrl: string; quote: string; matchedRole: string; method: "live_site_quote" | "work_email" | "linkedin_match" } | null;
   role: string | null;
   email: string | null;

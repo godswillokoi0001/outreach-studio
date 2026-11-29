@@ -4961,7 +4961,9 @@ test("placeholder stripping can never leave an empty greeting in a draft", () =>
   assert.equal(normalizeEmailGreeting("Hi N/A,\n\nBody.", null, null, false).startsWith("Hi there,"), true);
   assert.equal(normalizeEmailGreeting("Hi Church Office,\n\nBody.", null, "Church Office", false).startsWith("Hi there,"), true);
   assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor", false).startsWith("Hi Pastor,"), true);
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hi Dana,"), true);
+  // An unverified name must never reach the greeting, even with a pastoral role.
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hi Pastor,"), true);
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", true).startsWith("Hi Dana,"), true);
   assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, false), "Hi Dana,\n\nBody.");
 
   assert.equal(isUsableContactName("jbw2xmu5GVR"), false);
