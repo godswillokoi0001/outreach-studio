@@ -3,7 +3,7 @@
 import { BrandLoader } from "@/components/BrandLoader";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Save, Sparkles, Trash2 } from "lucide-react";
+import { Lightbulb, Save, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
@@ -631,7 +631,7 @@ export default function ConversationsPage() {
                         type="button"
                         title="Ask AI for subject lines based on this reply"
                       >
-                        <Sparkles size={12} aria-hidden="true" />
+                        <Lightbulb size={12} aria-hidden="true" />
                         {subjectBusy === reply.id ? "Thinking…" : "Suggest"}
                       </button>
                     </div>

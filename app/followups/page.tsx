@@ -120,8 +120,8 @@ export default function FollowupsPage() {
         <div>
           <h1 className="page-title">Follow-ups</h1>
           <p className="page-sub">
-            Every follow-up is scheduled from the campaign cadence, stops the moment a prospect replies or opts out,
-            and always adds a new reason to respond instead of repeating the first email.
+            The next touch, timed by your campaign. It stops the moment someone replies or opts out, and always
+            adds a new reason to answer.
           </p>
         </div>
       </div>
@@ -145,23 +145,23 @@ export default function FollowupsPage() {
           <Stat label="Stopped" value={board?.stopped.length ?? 0} note="Replied or opted out" />
         </div>
 
-        <Card title="Run the follow-up queue" sub="Drafts the next scheduled message for every due prospect.">
+        <Card title="The follow-up queue" sub="Prepares the next message for everyone who's due.">
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            <BatchRunner type="followup" label="Prepare due follow-ups" limit={2} variant="primary" onDone={reload} />
+            <BatchRunner type="followup" label="Prepare due" limit={2} variant="primary" onDone={reload} />
             <BatchRunner
               type="send"
-              label="Send approved emails"
+              label="Send approved"
               limit={2}
               confirmText="Send every approved email now, including follow-ups, from your connected Gmail account? They go to real prospects."
               onDone={reload}
             />
             <Link className="btn btn-sm" href="/review">
-              Review drafted follow-ups
+              Review drafts
             </Link>
           </div>
           <p className="hint" style={{ marginTop: 8 }}>
-            Gaps default to Day +3, +7 and +14 and are configurable per campaign. Replying, bouncing or opting out
-            removes a prospect automatically.
+            Gaps default to Day +3, +7 and +14, configurable per campaign. A reply, bounce or opt-out removes
+            someone automatically.
           </p>
         </Card>
 
@@ -177,7 +177,9 @@ export default function FollowupsPage() {
         ) : tab === "due" ? (
           <Card title="Due now" sub="Overdue first, then due today">
             {dueRows.length === 0 ? (
-              <Empty title="Nothing due">Prospects become eligible after the campaign follow-up gap with no reply.</Empty>
+              <Empty title="Nothing due right now">
+                You're all caught up. A prospect becomes due once the campaign gap passes with no reply.
+              </Empty>
             ) : (
               <FollowupList
                 items={dueRows}
@@ -190,7 +192,9 @@ export default function FollowupsPage() {
         ) : tab === "upcoming" ? (
           <Card title="Upcoming" sub="Scheduled but not due yet">
             {upcomingRows.length === 0 ? (
-              <Empty title="No upcoming follow-ups" />
+              <Empty title="Nothing queued yet">
+                Approve a few drafts and the next touches will line up here.
+              </Empty>
             ) : (
               <FollowupList items={upcomingRows} busy={busy} onSnooze={snooze} onStop={stop} />
             )}
@@ -198,7 +202,7 @@ export default function FollowupsPage() {
         ) : tab === "sent" ? (
           <Card title="Sent follow-ups" sub="Already delivered on the same thread">
             {(board?.sent.length ?? 0) === 0 ? (
-              <Empty title="No follow-ups sent yet" />
+              <Empty title="None sent yet">Delivered follow-ups appear here on the original thread.</Empty>
             ) : (
               <>
               <div className="mobile-only stack" style={{ gap: 8 }}>
@@ -247,7 +251,7 @@ export default function FollowupsPage() {
         ) : (
           <Card title="Stopped" sub="Sequences ended by a reply, bounce or opt-out">
             {(board?.stopped.length ?? 0) === 0 ? (
-              <Empty title="No stopped sequences" />
+              <Empty title="Nothing stopped">Every sequence is still running.</Empty>
             ) : (
               <div className="stack" style={{ gap: 8 }}>
                 {board?.stopped.map((item) => (
@@ -346,7 +350,7 @@ function FollowupList({
                 </td>
                 <td className="num">{item.daysSince}</td>
                 <td>
-                  <FollowupActions item={item} busy={busy} onSnooze={onSnooze} onStop={onStop} />
+                  <FollowupActions item={item} busy={busy} onSnooze={onSnooze} onStop={onStop} iconOnly />
                 </td>
               </tr>
             ))}
@@ -362,46 +366,65 @@ function FollowupActions({
   busy,
   onSnooze,
   onStop,
+  iconOnly = false,
 }: {
   item: FollowupBoard["due"][number];
   busy: string | null;
   onSnooze: (leadId: string, lastContactedAt: string | null, gapDays: number) => Promise<void>;
   onStop: (leadId: string, name: string | null) => Promise<void>;
+  /** Table rows show icons only; the phone cards keep their labels. */
+  iconOnly?: boolean;
 }) {
   const disabled = busy === item.leadId;
+  const who = item.business ?? item.email ?? "this prospect";
+  const buttonStyle = {
+    minHeight: iconOnly ? 32 : 44,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: iconOnly ? 0 : 6,
+    padding: iconOnly ? "4px 8px" : undefined,
+  } as const;
   return (
-    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+    <div className="row" style={{ gap: iconOnly ? 4 : 6, flexWrap: iconOnly ? "nowrap" : "wrap" }}>
       <Link
         className="btn btn-sm btn-primary"
         href="/review"
-        style={{ minHeight: 44, display: "inline-flex", alignItems: "center", gap: 6 }}
+        title="Draft, review and send"
+        aria-label={`Draft, review and send to ${who}`}
+        style={buttonStyle}
       >
         <Mail size={14} />
-        Draft / Review &amp; Send
+        {iconOnly ? null : "Draft / Review & Send"}
       </Link>
       <button
         type="button"
         className="btn btn-sm"
         disabled={disabled}
+        title="Snooze two days"
+        aria-label={`Snooze ${who} for two days`}
         onClick={() => void onSnooze(item.leadId, item.lastContactedAt, item.gapDays)}
-        style={{ minHeight: 44, display: "inline-flex", alignItems: "center", gap: 6 }}
+        style={buttonStyle}
       >
         <Clock size={14} />
-        Snooze +2d
+        {iconOnly ? null : "Snooze +2d"}
       </button>
       <button
         type="button"
         className="btn btn-sm btn-ghost"
         disabled={disabled}
+        title="Stop follow-ups"
+        aria-label={`Stop follow-ups for ${who}`}
         onClick={() => void onStop(item.leadId, item.business)}
-        style={{ minHeight: 44, display: "inline-flex", alignItems: "center", gap: 6 }}
+        style={buttonStyle}
       >
         {disabled ? <PauseCircle size={14} /> : <Check size={14} />}
-        Mark done / Stop
+        {iconOnly ? null : "Mark done / Stop"}
       </button>
-      <span className="tiny muted row" style={{ gap: 4 }}>
-        <Send size={12} /> due {item.dueDate}
-      </span>
+      {iconOnly ? null : (
+        <span className="tiny muted row" style={{ gap: 4 }}>
+          <Send size={12} /> due {item.dueDate}
+        </span>
+      )}
     </div>
   );
 }

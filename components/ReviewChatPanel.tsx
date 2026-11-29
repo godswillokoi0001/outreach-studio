@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Loader2, Send, ShieldCheck, Sparkles } from "lucide-react";
+import { Check, Loader2, Send, ShieldCheck } from "lucide-react";
 import { authedPost, errorMessage } from "@/lib/client";
 import { REVIEW_CHAT_QUICK_PROMPTS } from "@/lib/review-chat";
 
@@ -121,7 +121,7 @@ export function ReviewChatPanel({
                   style={{ marginTop: 8 }}
                   onClick={() => onApplyDraft(turn.proposed?.subject || subject, turn.proposed?.body || body)}
                 >
-                  <Sparkles size={12} aria-hidden="true" />
+                  <Check size={12} aria-hidden="true" />
                   Apply to Draft
                 </button>
               </div>

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Check, Loader2, Sparkles, X } from "lucide-react";
+import { Check, Lightbulb, Loader2, X } from "lucide-react";
 import { authedPost, errorMessage } from "@/lib/client";
 
 export function ImproveAnswerControl({
@@ -48,7 +48,7 @@ export function ImproveAnswerControl({
           disabled={loading || value.trim().length < 6}
           title={value.trim().length < 6 ? "Type a quick draft first to improve it" : "Get an AI clarity suggestion"}
         >
-          {loading ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} style={{ color: "var(--teal-deep)" }} />}
+          {loading ? <Loader2 size={12} className="spin" /> : <Lightbulb size={12} style={{ color: "var(--teal-deep)" }} />}
           {loading ? "Polishing…" : "Improve my answer"}
         </button>
         {error && <span className="tiny" style={{ color: "var(--bad, #b91c1c)" }}>{error}</span>}

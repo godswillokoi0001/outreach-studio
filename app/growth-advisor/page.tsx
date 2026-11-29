@@ -10,7 +10,6 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
-  Sparkles,
   TrendingUp,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
@@ -100,11 +99,10 @@ function GrowthAdvisorContent() {
     <main className="page">
       <div className="page-head">
         <div>
-          <div className="page-eyebrow">Personalized Market Intelligence</div>
+          <div className="page-eyebrow">Your market, read for you</div>
           <h1 className="page-title">Growth Advisor</h1>
           <p className="page-sub">
-            Live internet research tailored to your offer, price point, location, and campaign metrics — ready to turn
-            into a high-intent campaign in one click.
+            Live research on your offer, price point and location — turned into campaigns you can run today.
           </p>
         </div>
 
@@ -573,8 +571,8 @@ function GrowthAdvisorContent() {
 
         {/* Recommendations List */}
         {completeness.complete && !researching && (!report || report.recommendations.length === 0) && !error && (
-          <Empty title="No recommendations generated yet">
-            Click <strong>Refresh research</strong> to analyse current market trends and build your recommendations.
+          <Empty title="Nothing yet">
+            Hit <strong>Refresh research</strong> and we'll read the market for you.
           </Empty>
         )}
 
@@ -690,7 +688,7 @@ function GrowthAdvisorContent() {
                         className="btn btn-primary btn-sm"
                         onClick={() => openExecute(rec)}
                       >
-                        <Sparkles size={12} />
+                        <Play size={12} />
                         Execute
                       </button>
                     </div>

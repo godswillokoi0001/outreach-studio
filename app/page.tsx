@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowRight, ArrowUpRight, Check, RotateCcw, Trash2 } from "lucide-react";
+import { ArrowRight, ArrowUpRight, CalendarClock, Check, Clock, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
 import { BrandLoader } from "@/components/BrandLoader";
@@ -17,6 +17,7 @@ import {
 } from "@/lib/onboarding";
 import { getOnboardingState, getStructuredKnowledgeBase, loadDashboardBundle } from "@/lib/store";
 import { label, statusTone } from "@/lib/format";
+import { formatInTimeZone } from "@/lib/send-timing";
 
 type DashboardData = Awaited<ReturnType<typeof loadDashboardBundle>>;
 
@@ -120,12 +121,12 @@ export default function DashboardPage() {
                 : { href: "/campaigns", label: "Plan your next campaign" };
 
     const summary = data.leads.total === 0 && data.campaigns.length === 0
-      ? "Your workspace is ready and empty. Add your business knowledge, then bring in your first prospects."
+      ? "Your workspace is ready. Add your business knowledge, then bring in your first prospects — we'll take it from there."
       : pending > 0
-        ? `${pending} email${pending === 1 ? "" : "s"} waiting for your approval and ${data.followupsDue} follow-up${data.followupsDue === 1 ? "" : "s"} due.`
+        ? `${pending} draft${pending === 1 ? " is" : "s are"} waiting for a quick look, and ${data.followupsDue} follow-up${data.followupsDue === 1 ? " is" : "s are"} due.`
         : data.replies.positive > 0
-          ? `${data.replies.positive} interested prospect${data.replies.positive === 1 ? "" : "s"} replied. That is the part of this job worth doing.`
-          : `${data.leads.qualified} qualified prospect${data.leads.qualified === 1 ? "" : "s"} in play, ${data.emails.sent} email${data.emails.sent === 1 ? "" : "s"} sent.`;
+          ? `${data.replies.positive} interested prospect${data.replies.positive === 1 ? "" : "s"} replied — that's the part of this job worth doing.`
+          : `${data.leads.qualified} qualified prospect${data.leads.qualified === 1 ? "" : "s"} in play and ${data.emails.sent} email${data.emails.sent === 1 ? "" : "s"} sent. Everything else is moving on its own.`;
 
     const setup = [
       {
@@ -255,6 +256,36 @@ export default function DashboardPage() {
                   Discover prospects
                 </Link>
               </div>
+
+              {data.nextScheduledAt ? (
+                <div
+                  className="tiny"
+                  style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 12, maxWidth: 640, color: "var(--ink-2)" }}
+                >
+                  <CalendarClock size={13} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    Next scheduled send: <strong>{formatInTimeZone(data.nextScheduledAt, data.userTimeZone)}</strong>{" "}
+                    your time, landing in each prospect's local morning.
+                  </span>
+                </div>
+              ) : data.sendWindow.leadCount > 0 ? (
+                <div
+                  className="tiny"
+                  style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 12, maxWidth: 640, color: "var(--ink-2)" }}
+                >
+                  <Clock size={13} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>
+                    <strong>{data.sendWindow.headline}</strong>
+                    {data.sendWindow.detail ? ` ${data.sendWindow.detail}` : ""}
+                  </span>
+                </div>
+              ) : null}
+
+              {data.bestTime ? (
+                <div className="tiny muted" style={{ marginTop: 6, maxWidth: 640 }}>
+                  {data.bestTime.sentence}
+                </div>
+              ) : null}
             </div>
 
             <div className="wk-date">
@@ -274,7 +305,7 @@ export default function DashboardPage() {
                     {data.followupsDue} follow-up{data.followupsDue === 1 ? "" : "s"} due today
                   </strong>
                   <div className="tiny">
-                    Prospects with no reply are waiting for the next touch. Sequences stop automatically on a reply.
+                    No reply yet, so these are ready for the next touch. A reply stops the sequence on its own.
                   </div>
                 </div>
                 <Link href="/followups" className="btn btn-primary btn-sm" style={{ minHeight: 44 }}>
@@ -396,7 +427,7 @@ export default function DashboardPage() {
           <div className="wk-split rise rise-1">
             <Card
               title="Needs your attention"
-              sub="The next four decisions in the pipeline."
+              sub="Four things worth a look, in order."
               actions={
                 <Link className="btn btn-sm btn-ghost" href="/review">
                   Open review
@@ -426,7 +457,7 @@ export default function DashboardPage() {
 
             <Card
               title="Pipeline"
-              sub="Where every prospect currently sits"
+              sub="Where everyone stands right now"
               actions={
                 <Link className="btn btn-sm btn-ghost" href="/leads">
                   All leads
@@ -486,8 +517,8 @@ export default function DashboardPage() {
           >
             {data.campaigns.length === 0 ? (
               <Empty title="No campaigns yet">
-                Plan one from the <Link href="/campaigns">campaigns page</Link>, or import a sheet to get prospects
-                first.
+                Nothing here yet. Plan one from the <Link href="/campaigns">campaigns page</Link> and this fills
+                itself in.
               </Empty>
             ) : (
               <div className="table-wrap">
@@ -534,7 +565,7 @@ export default function DashboardPage() {
             >
               {data.sends.length === 0 ? (
                 <Empty title="Nothing sent yet">
-                  Approved emails appear here once Gmail confirms the send.
+                  No sends yet. Approved emails show up here once Gmail confirms them.
                 </Empty>
               ) : (
                 <>
@@ -564,7 +595,7 @@ export default function DashboardPage() {
 
             <Card
               title="Recent activity"
-              sub="Audit trail of what the system did"
+              sub="What the system has been up to"
               actions={
                 <button
                   type="button"
@@ -579,7 +610,7 @@ export default function DashboardPage() {
             >
               {data.activity.length === 0 ? (
                 <Empty title="No activity yet">
-                  Imports, research runs, approvals and sends are logged here.
+                  Nothing yet. Imports, research, approvals and sends are logged here.
                 </Empty>
               ) : (
                 <ul className="wk-feed">

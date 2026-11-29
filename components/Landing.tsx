@@ -8,7 +8,7 @@ import {
   MessageSquare,
   Search,
   ShieldCheck,
-  Sparkles,
+  Rocket,
 } from "lucide-react";
 import { BrandLockup } from "./BrandMark";
 import { ThemeToggle } from "./ThemeToggle";
@@ -53,7 +53,7 @@ const BENEFITS = [
     body: "Skip the tab-switching, website digging and spreadsheet hunting. Spend that time talking to interested people.",
   },
   {
-    icon: Sparkles,
+    icon: Rocket,
     title: "Works right out of the box",
     body: "No prompt engineering, no uploading piles of documents just to get a decent first draft.",
   },

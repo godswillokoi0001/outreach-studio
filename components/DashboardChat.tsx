@@ -34,7 +34,7 @@ import {
   Search,
   Send,
   ShieldAlert,
-  Sparkles,
+  Compass,
   ShieldCheck,
   Square,
   Trash2,
@@ -1827,7 +1827,7 @@ export function DashboardChat({
     {
       value: "auto",
       label: "Auto",
-      icon: Sparkles,
+      icon: Compass,
       hint: "Picks Chat for conversation and Operator for app actions automatically",
     },
     {

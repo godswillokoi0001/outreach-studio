@@ -3,9 +3,9 @@
 import { BrandLoader } from "@/components/BrandLoader";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, Info, Loader2, Save, Sparkles, Trash2, Undo2, X } from "lucide-react";
+import { Check, ChevronLeft, Info, Lightbulb, Loader2, Pencil, RefreshCw, Save, Trash2, Undo2, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { BatchRunner } from "@/components/Runner";
+import { SendConfirmModal, SendWindowStrip, useSendTiming, useUserTimeZone } from "@/components/SendTimingPanel";
 import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
@@ -37,7 +37,8 @@ import {
 } from "@/lib/store";
 import { fmtDate, label, statusTone } from "@/lib/format";
 import { formatEmailHtml } from "@/lib/email-format";
-import { buildLiveKnowledgeDigest, sendMessageNow } from "@/lib/pipeline-client";
+import { buildLiveKnowledgeDigest, drainSendQueue, scheduleApprovedMessages, sendMessageNow } from "@/lib/pipeline-client";
+import { formatInTimeZone } from "@/lib/send-timing";
 import type { Campaign, Lead, Message, ReResearchResponse } from "@/lib/types";
 import { LeadResearchModal } from "@/components/LeadResearchModal";
 import {
@@ -59,7 +60,7 @@ interface MessageRow extends Message {
 
 const TABS = [
   ["pending_approval", "Awaiting approval"],
-  ["approved", "Approved, ready to send"],
+  ["approved", "Approved & scheduled"],
   ["sent", "Sent"],
   ["cancelled,failed", "Rejected / failed"],
   ["missing_email", "Missing email (cannot send)"],
@@ -88,6 +89,7 @@ export default function ReviewPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [sendOpen, setSendOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [rewriteTrigger, setRewriteTrigger] = useState<{
     scope: RewriteScope;
@@ -241,7 +243,8 @@ export default function ReviewPage() {
     const sendable = inCampaign.filter((m) => hasSendableEmail(m.lead_email));
     return {
       pending: sendable.filter((m) => m.status === "pending_approval").length,
-      approved: sendable.filter((m) => m.status === "approved").length,
+      approved: sendable.filter((m) => m.status === "approved" || m.status === "scheduled").length,
+      scheduled: sendable.filter((m) => m.status === "scheduled").length,
       sent: inCampaign.filter((m) => m.status === "sent").length,
       rejected: inCampaign.filter((m) => m.status === "cancelled" || m.status === "failed").length,
       missingEmail: inCampaign.filter(
@@ -264,7 +267,8 @@ export default function ReviewPage() {
     if (tab === "missing_email") {
       return inCampaign.filter((m) => !hasSendableEmail(m.lead_email) && m.status !== "sent");
     }
-    const allowed = tab === "all" ? null : new Set(tab.split(","));
+    const allowed =
+      tab === "all" ? null : new Set(tab === "approved" ? ["approved", "scheduled"] : tab.split(","));
     return inCampaign.filter((m) => {
       // An email without an address can never be sent: keep it out of the
       // approval queue so review time is never spent on it.
@@ -278,6 +282,15 @@ export default function ReviewPage() {
     () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
     [filtered, page],
   );
+
+  // Live send-window read for exactly what is about to go out.
+  const sendTiming = useSendTiming({
+    messages,
+    leads,
+    campaigns,
+    campaignId: campaign || undefined,
+  });
+  const userTimeZone = useUserTimeZone();
 
   const nextBatchIds = useMemo(
     () =>
@@ -493,6 +506,75 @@ export default function ReviewPage() {
     }
   };
 
+  /** Send the whole approved queue now, whatever the clock says. */
+  const sendAllNow = async () => {
+    setBusy("send");
+    setError(null);
+    setNotice(null);
+    try {
+      if (!workspaceToken) {
+        const ok = await reconnectWorkspace();
+        if (!ok) throw new Error("Connect Google before sending emails.");
+      }
+      const result = await drainSendQueue(user.uid, { campaignId: campaign || undefined, limit: 2 });
+      setSendOpen(false);
+      await reload();
+      if (result.processed > 0) {
+        toast.success(
+          `Sent ${result.processed} email${result.processed === 1 ? "" : "s"}`,
+          result.errors[0] ?? "Gmail confirmed every send.",
+        );
+      } else {
+        setNotice(result.info ?? result.errors[0] ?? "Nothing was sent.");
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Queue the approved queue for each prospect's next local prime window. */
+  const scheduleAll = async () => {
+    setBusy("schedule");
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await scheduleApprovedMessages(user.uid, { campaignId: campaign || undefined });
+      setSendOpen(false);
+      await reload();
+      if (result.scheduled > 0) {
+        toast.success(
+          result.info,
+          result.nextAt
+            ? `First one goes out ${formatInTimeZone(result.nextAt, userTimeZone)} your time.`
+            : undefined,
+        );
+      } else {
+        setNotice(result.info);
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Cancel one queued send and put it back in the approved queue. */
+  const cancelSchedule = async (messageId: string) => {
+    setBusy(`cancel-schedule:${messageId}`);
+    setError(null);
+    try {
+      await updateMessageStatus(user.uid, messageId, "approved", { scheduled_for: null });
+      toast.info("Schedule cancelled", "It stays approved and will not send on its own.");
+      await reload();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const act = async (action: "approve_all" | "reject" | "regenerate", id?: string) => {
     setBusy(action);
     setError(null);
@@ -620,8 +702,8 @@ export default function ReviewPage() {
         <div>
           <h1 className="page-title">Email review</h1>
           <p className="page-sub">
-            Read, edit, and approve. Only approved emails can be sent, and only inside your sending
-            window and limits.
+            Read, edit, approve. Nothing goes out until you say so — and we'll tell you when the
+            timing is on your side.
           </p>
         </div>
         <div className="row-end" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -632,8 +714,8 @@ export default function ReviewPage() {
             onClick={() => launchRewrite(selectedIds)}
             title={`Deep re-research and rewrite up to ${MAX_REWRITE_BATCH} selected emails, one at a time`}
           >
-            <Sparkles size={13} aria-hidden="true" />
-            Re-Research & Rewrite Selected ({Math.min(selectedIds.length, MAX_REWRITE_BATCH)})
+            <RefreshCw size={13} aria-hidden="true" />
+            Rewrite selected ({Math.min(selectedIds.length, MAX_REWRITE_BATCH)})
           </button>
           <button
             type="button"
@@ -642,8 +724,8 @@ export default function ReviewPage() {
             onClick={() => launchRewrite(nextBatchIds)}
             title={`Deep re-research and rewrite the next ${QUICK_REWRITE_BATCH} emails awaiting approval, sequentially`}
           >
-            <Sparkles size={13} aria-hidden="true" />
-            Re-Research & Rewrite Next {QUICK_REWRITE_BATCH}
+            <RefreshCw size={13} aria-hidden="true" />
+            Rewrite next {QUICK_REWRITE_BATCH}
           </button>
           {selectedIds.some((id) => rows.find((m) => m.id === id)?.status === "approved") && (
             <button
@@ -663,14 +745,15 @@ export default function ReviewPage() {
               {selectedIds.filter((id) => rows.find((m) => m.id === id)?.status === "approved").length})
             </button>
           )}
-          <BatchRunner
-            type="send"
-            label={`Send Approved (${counts.approved})`}
-            limit={2}
-            variant="primary"
-            confirmText="Send every approved email now from your connected Gmail account? They go to real prospects."
-            onDone={reload}
-          />
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={counts.approved === 0 || busy !== null}
+            onClick={() => setSendOpen(true)}
+            title="Choose send now or the best local window"
+          >
+            Send ({counts.approved})
+          </button>
         </div>
       </div>
 
@@ -694,6 +777,13 @@ export default function ReviewPage() {
 
         <Card tight>
           <div style={{ padding: "12px 16px 0" }}>
+            <SendWindowStrip
+              messages={messages}
+              leads={leads}
+              campaigns={campaigns}
+              campaignId={campaign || undefined}
+              scheduled={messages.filter((message) => message.status === "scheduled")}
+            />
             <div className="row" style={{ paddingBottom: 14 }}>
               <select
                 className="select"
@@ -717,7 +807,7 @@ export default function ReviewPage() {
                 disabled={!campaign || busy !== null}
                 type="button"
               >
-                Approve all pending in campaign
+                Approve all
               </button>
               {tab === "approved" && counts.approved > 0 && (
                 <button
@@ -728,7 +818,7 @@ export default function ReviewPage() {
                   title="Move every approved email in this view back to Awaiting approval"
                 >
                   <Undo2 size={12} aria-hidden="true" />
-                  {busy === "revert" ? "Moving back…" : `Revert All to Review (${counts.approved})`}
+                  {busy === "revert" ? "Moving back…" : `Revert all (${counts.approved})`}
                 </button>
               )}
               {counts.rejected > 0 && (
@@ -740,9 +830,7 @@ export default function ReviewPage() {
                   title="Delete every rejected and failed email record"
                 >
                   <Trash2 size={12} aria-hidden="true" />
-                  {busy === "delete_rejected"
-                    ? "Deleting…"
-                    : `Delete rejected & failed (${counts.rejected})`}
+                  {busy === "delete_rejected" ? "Deleting…" : `Delete (${counts.rejected})`}
                 </button>
               )}
               <button
@@ -756,7 +844,7 @@ export default function ReviewPage() {
                   closeDrawer();
                 }}
               >
-                Clear / Reset
+                Reset
               </button>
               <span className="tiny row-end">{filtered.length} emails</span>
             </div>
@@ -873,22 +961,35 @@ export default function ReviewPage() {
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost"
+                            title="Rewrite this email"
+                            aria-label={`Rewrite the email for ${message.displayName}`}
                             onClick={() => launchRewrite([message.id])}
                           >
-                            <Sparkles size={12} aria-hidden="true" />
-                            Rewrite
+                            <Pencil size={12} aria-hidden="true" />
                           </button>
                         )}
-                        {message.status === "approved" && (
+                        {(message.status === "approved" || message.status === "scheduled") && (
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost"
-                            title="Move back to Awaiting approval"
-                            aria-label={`Move ${message.displayName} back to review`}
-                            onClick={() => void revertToReview({ scope: "single", ids: [message.id] })}
+                            title={
+                              message.status === "scheduled"
+                                ? "Cancel the scheduled send"
+                                : "Move back to Awaiting approval"
+                            }
+                            aria-label={
+                              message.status === "scheduled"
+                                ? `Cancel the scheduled send for ${message.displayName}`
+                                : `Move ${message.displayName} back to review`
+                            }
+                            disabled={busy !== null}
+                            onClick={() =>
+                              message.status === "scheduled"
+                                ? void cancelSchedule(message.id)
+                                : void revertToReview({ scope: "single", ids: [message.id] })
+                            }
                           >
                             <Undo2 size={12} aria-hidden="true" />
-                            Move back
                           </button>
                         )}
                       </td>
@@ -1025,7 +1126,7 @@ export default function ReviewPage() {
                     }}
                   >
                     <Info size={12} aria-hidden="true" />
-                    View Research &amp; Contact
+                    Research
                   </button>
                 </div>
 
@@ -1051,7 +1152,7 @@ export default function ReviewPage() {
                       type="button"
                       title="Ask AI for subject lines based on this email"
                     >
-                      <Sparkles size={12} aria-hidden="true" />
+                      <Lightbulb size={12} aria-hidden="true" />
                       {subjectBusy ? "Thinking…" : "Suggest"}
                     </button>
                   </div>
@@ -1120,7 +1221,7 @@ export default function ReviewPage() {
                       title="Move this email back to Awaiting approval"
                     >
                       <Undo2 size={12} aria-hidden="true" />
-                      Move Back to Review
+                      Move back
                     </button>
                   )}
                   <button
@@ -1129,7 +1230,7 @@ export default function ReviewPage() {
                     disabled={busy !== null}
                     type="button"
                   >
-                    {busy === "regenerate" ? "Rewriting…" : "Rewrite with AI"}
+                    {busy === "regenerate" ? "Rewriting…" : "Rewrite"}
                   </button>
                   <button
                     className="btn btn-sm btn-primary"
@@ -1213,6 +1314,16 @@ export default function ReviewPage() {
           </aside>
         </div>
       )}
+
+      <SendConfirmModal
+        open={sendOpen}
+        count={counts.approved}
+        timing={sendTiming}
+        busy={busy === "send" || busy === "schedule"}
+        onSendNow={() => void sendAllNow()}
+        onSchedule={() => void scheduleAll()}
+        onClose={() => setSendOpen(false)}
+      />
 
       {researchLead && (
         <LeadResearchModal

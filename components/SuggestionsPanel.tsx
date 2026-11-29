@@ -8,7 +8,6 @@ import {
   Loader2,
   Play,
   RefreshCw,
-  Sparkles,
   TrendingUp,
 } from "lucide-react";
 import { Badge, Banner, Card } from "./ui";
@@ -244,7 +243,7 @@ export function SuggestionsPanel({
                 className="btn btn-sm"
                 onClick={() => openExecute(null)}
               >
-                <Sparkles size={12} />
+                <Play size={12} />
                 Execute overall strategy
               </button>
             </div>

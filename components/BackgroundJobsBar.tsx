@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Loader2, Sparkles } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2 } from "lucide-react";
 import { authedGet } from "@/lib/client";
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
 import { useToast } from "./Feedback";
@@ -130,7 +130,6 @@ export function BackgroundJobsBar({ uid }: { uid: string }) {
       >
         <AlertTriangle size={13} />
         <span className="tiny strong">Research needs retry</span>
-        <Sparkles size={11} />
       </Link>
     );
   }

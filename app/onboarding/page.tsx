@@ -10,7 +10,7 @@ import {
   Check,
   Globe,
   Loader2,
-  Sparkles,
+  ListChecks,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { BrandLoader } from "@/components/BrandLoader";
@@ -384,7 +384,7 @@ export default function OnboardingPage() {
                 justifyContent: "center",
               }}
             >
-              <Sparkles size={16} aria-hidden="true" />
+              <ListChecks size={16} aria-hidden="true" />
             </span>
             <span style={{ fontWeight: 700, letterSpacing: "-0.02em" }}>Quick setup</span>
           </div>
@@ -454,7 +454,7 @@ export default function OnboardingPage() {
                       disabled={autofilling || !autofillUrl.trim()}
                       style={{ minHeight: 44, minWidth: 120 }}
                     >
-                      {autofilling ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Sparkles size={14} aria-hidden="true" />}
+                      {autofilling ? <Loader2 size={14} className="spin" aria-hidden="true" /> : <Globe size={14} aria-hidden="true" />}
                       Auto-fill
                     </button>
                   </div>
@@ -746,7 +746,7 @@ export default function OnboardingPage() {
                     <ArrowLeft size={15} aria-hidden="true" /> Back
                   </button>
                   <button type="submit" className="btn btn-primary" disabled={!step3Valid || building} style={{ minHeight: 46, padding: "0 18px" }}>
-                    {building ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Sparkles size={15} aria-hidden="true" />}
+                    {building ? <Loader2 size={15} className="spin" aria-hidden="true" /> : null}
                     {building ? "Building your brain…" : "Build My Outreach Brain"}
                     {!building ? <ArrowRight size={15} aria-hidden="true" /> : null}
                   </button>

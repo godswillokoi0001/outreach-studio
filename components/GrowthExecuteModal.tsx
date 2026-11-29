@@ -11,7 +11,7 @@ import {
   Loader2,
   RotateCcw,
   ShieldCheck,
-  Sparkles,
+  FileText,
   Trash2,
   UserCheck,
 } from "lucide-react";
@@ -353,7 +353,7 @@ export function GrowthExecuteModal({
                 className={`btn btn-sm ${activeTab === "plan" ? "btn-primary" : "btn-ghost"}`}
                 onClick={() => setActiveTab("plan")}
               >
-                <Sparkles size={13} />
+                <FileText size={13} />
                 Campaign Plan & Compliance
               </button>
             </div>

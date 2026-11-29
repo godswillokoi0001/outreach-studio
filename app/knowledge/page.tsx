@@ -12,7 +12,6 @@ import {
   Paperclip,
   Plus,
   RotateCcw,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -567,7 +566,7 @@ export default function KnowledgePage() {
                                 {regeneratingSecId === sec.id ? (
                                   <Loader2 size={12} className="spin" />
                                 ) : (
-                                  <Sparkles size={12} style={{ color: "var(--teal-deep)" }} />
+                                  <RotateCcw size={12} style={{ color: "var(--teal-deep)" }} />
                                 )}
                                 {regeneratingSecId === sec.id ? "Drafting…" : "Regenerate with AI"}
                               </button>

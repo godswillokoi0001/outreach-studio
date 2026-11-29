@@ -11,7 +11,7 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
-  Sparkles,
+  Pencil,
   X,
 } from "lucide-react";
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
@@ -1010,7 +1010,7 @@ export function EmailRewriteWorkspace({
               disabled={busyAction === "start" || !preflight || preflight.inScopeEmails === 0}
               onClick={() => void startRewrite()}
             >
-              <Sparkles size={13} />
+              <Pencil size={13} />
               {busyAction === "start"
                 ? "Starting background job…"
                 : `Confirm & rewrite ${preflight?.inScopeEmails ?? 0} email(s)`}

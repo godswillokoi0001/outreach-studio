@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Bold, Eye, Italic, Link2, List, Pencil, Sparkles, Undo2 } from "lucide-react";
+import { Bold, Check, Eye, Italic, Link2, List, Pencil, Undo2 } from "lucide-react";
 import { formatEmailHtml } from "@/lib/email-format";
 import { authedPost, errorMessage } from "@/lib/client";
 
@@ -202,7 +202,7 @@ export function EmailBodyEditor({
             disabled={refining || preview || !instruction.trim()}
             onClick={() => void refine(instruction)}
           >
-            <Sparkles size={12} aria-hidden="true" />
+            <Check size={12} aria-hidden="true" />
             {refining ? "Refining…" : "Apply"}
           </button>
           {previous !== null && (

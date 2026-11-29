@@ -371,8 +371,7 @@ export default function CampaignsPage() {
         <div>
           <h1 className="page-title">Campaigns</h1>
           <p className="page-sub">
-            One campaign at a time. Pick one on the left and the panel tells you the single next thing to do; every
-            other control lives in the ⋯ menu.
+            Pick a campaign and we'll show the one thing to do next. Everything else waits in the ⋯ menu.
           </p>
         </div>
         <div className="row-end">
@@ -471,8 +470,8 @@ export default function CampaignsPage() {
         {!loading && enriched.length === 0 && (
           <Card>
             <Empty title="No campaigns yet">
-              Press <strong>Plan a campaign</strong> above and describe what you want to achieve, or{" "}
-              <Link href="/sheets">import prospects</Link> first. A campaign is simply a group of prospects with one
+              Press <strong>Plan a campaign</strong> above and describe what you want to achieve — or{" "}
+              <Link href="/sheets">import prospects</Link> first. A campaign is just a group of prospects with one
               goal.
             </Empty>
           </Card>

@@ -469,8 +469,7 @@ export default function LeadsPage() {
         <div>
           <h1 className="page-title">Leads</h1>
           <p className="page-sub">
-            Every prospect in one place with its research, score and outreach history. Add manual notes or extra
-            research to improve the copy Gemini writes.
+            Every prospect, their research and their history in one place. Open anyone to add a note or dig deeper.
           </p>
         </div>
         <div className="row-end">
@@ -587,7 +586,7 @@ export default function LeadsPage() {
                     }}
                     title="Filter legacy or placeholder leads missing verified contacts"
                   >
-                    Needs Contact Verification ({unverifiedLeads.length})
+                    Unverified ({unverifiedLeads.length})
                   </button>
                   <button
                     type="button"
@@ -621,7 +620,7 @@ export default function LeadsPage() {
                       }
                     }}
                   >
-                    {busy === "clean_unverified" ? "Cleaning…" : "Clean unverified junk"}
+                    {busy === "clean_unverified" ? "Cleaning…" : "Clean up"}
                   </button>
                 </>
               )}
@@ -999,7 +998,7 @@ export default function LeadsPage() {
                   onClick={clearAllFilters}
                   style={{ fontSize: 11.5, color: "var(--danger, #dc2626)" }}
                 >
-                  Clear all filters
+                  Reset filters
                 </button>
               )}
             </div>
@@ -1022,8 +1021,8 @@ export default function LeadsPage() {
             </div>
           ) : paged.length === 0 ? (
             <div style={{ padding: 18 }}>
-              <Empty title="No leads match this view">
-                Import a Google Sheet or click &ldquo;Add lead&rdquo; to get started.
+              <Empty title="Nothing matches this view">
+                Try clearing a filter, or add your first prospect with &ldquo;Add lead&rdquo;.
               </Empty>
             </div>
           ) : (
@@ -1137,7 +1136,7 @@ export default function LeadsPage() {
                     disabled={busy !== null}
                     onClick={() => void moveTo(checked, null)}
                   >
-                    Take out of campaign
+                    Unassign
                   </button>
                   <button className="btn btn-sm btn-ghost" type="button" onClick={() => setChecked([])}>
                     Clear

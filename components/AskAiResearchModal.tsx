@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Bot, ExternalLink, Send, Sparkles } from "lucide-react";
+import { Bot, ExternalLink, Search, Send } from "lucide-react";
 import { Modal } from "./ui";
 import { FormattedChatMessage } from "./FormattedChatMessage";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -137,7 +137,7 @@ export function AskAiResearchModal({
                     style={{ textAlign: "left", justifyContent: "flex-start", height: "auto", padding: "8px 12px", fontSize: 12 }}
                     onClick={() => void sendQuestion(q)}
                   >
-                    <Sparkles size={12} style={{ color: "var(--teal-deep)", flexShrink: 0, marginRight: 6 }} />
+                    <Search size={12} style={{ color: "var(--teal-deep)", flexShrink: 0, marginRight: 6 }} />
                     {q}
                   </button>
                 ))}
