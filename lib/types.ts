@@ -192,6 +192,7 @@ export type MessageStatus =
   | "draft"
   | "pending_approval"
   | "approved"
+  | "scheduled"
   | "sending"
   | "sent"
   | "failed"
@@ -217,6 +218,8 @@ export interface Message {
   sent_at: string | null;
   error: string | null;
   approved_at: string | null;
+  /** UTC instant the scheduler will send this email, when status is "scheduled". */
+  scheduled_for?: string | null;
   created_at: string;
   updated_at: string;
 }

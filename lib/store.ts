@@ -27,6 +27,7 @@ import {
   type LeadField,
 } from "./columns";
 import { randomId } from "./crypto";
+import { bestSendTimeInsight, evaluateSendTiming } from "./send-timing";
 import { buildFollowupBoard } from "./followups";
 import {
   clampReqStr,
@@ -1141,6 +1142,7 @@ function mapMessage(id: string, data: Record<string, unknown>): Message {
     sent_at: data.sent_at ? String(data.sent_at) : null,
     error: data.error ? String(data.error) : null,
     approved_at: data.approved_at ? String(data.approved_at) : null,
+    scheduled_for: data.scheduled_for ? String(data.scheduled_for) : null,
     created_at: tsToIso(data.createdAt),
     updated_at: tsToIso(data.updatedAt),
   };
@@ -1177,6 +1179,7 @@ export async function listMessageIndex(uid: string): Promise<Message[]> {
         "sent_at",
         "error",
         "approved_at",
+        "scheduled_for",
         "created_at",
         "updated_at",
       ],
@@ -1422,6 +1425,8 @@ export async function updateMessageStatus(
     sent_at?: string | null;
     gmail_id?: string | null;
     thread_id?: string | null;
+    /** Set when queueing for the prospect's prime window, null when unscheduling. */
+    scheduled_for?: string | null;
   },
 ): Promise<void> {
   const path = `users/${uid}/messages/${id}`;
@@ -1435,6 +1440,7 @@ export async function updateMessageStatus(
     if (extra?.sent_at !== undefined) payload.sent_at = extra.sent_at;
     if (extra?.gmail_id !== undefined) payload.gmail_id = extra.gmail_id;
     if (extra?.thread_id !== undefined) payload.thread_id = extra.thread_id;
+    if (extra?.scheduled_for !== undefined) payload.scheduled_for = extra.scheduled_for;
     await updateDoc(doc(db, "users", uid, "messages", id), payload);
   } catch (err) {
     handleDataError(err, OperationType.UPDATE, path);
@@ -1530,7 +1536,7 @@ export function revertableApprovedIds(
 ): string[] {
   const idSet = options.ids && options.ids.length > 0 ? new Set(options.ids) : null;
   return rows
-    .filter((m) => m.status === "approved")
+    .filter((m) => m.status === "approved" || m.status === "scheduled")
     .filter((m) => !idSet || idSet.has(m.id))
     .filter((m) => !options.campaignId || m.campaign_id === options.campaignId)
     .map((m) => m.id);
@@ -1556,13 +1562,15 @@ export async function revertApprovedMessages(
 
   let reverted = 0;
   for (const id of targets) {
-    await updateMessageStatus(uid, id, "pending_approval", { approved_at: null });
+    await updateMessageStatus(uid, id, "pending_approval", { approved_at: null, scheduled_for: null });
     reverted += 1;
   }
 
   // A lead only goes back to `email_generated` when no approved email remains.
   const stillApproved = new Set(
-    messages.filter((m) => m.status === "approved" && !targetIds.has(m.id)).map((m) => m.lead_id),
+    messages
+      .filter((m) => (m.status === "approved" || m.status === "scheduled") && !targetIds.has(m.id))
+      .map((m) => m.lead_id),
   );
   for (const leadId of leadIds) {
     if (stillApproved.has(leadId)) continue;
@@ -1574,6 +1582,34 @@ export async function revertApprovedMessages(
     scope: options.ids?.length ? "selection" : options.campaignId ? "campaign" : "all_approved",
   });
   return reverted;
+}
+
+/**
+ * Queue approved (or already queued) emails for the moment each prospect is
+ * most likely to read them. `scheduled_for` is a UTC instant, so a batch that
+ * spans several timezones still lands in every local prime window.
+ */
+export async function scheduleMessages(
+  uid: string,
+  entries: { id: string; scheduledFor: string }[],
+): Promise<number> {
+  if (entries.length === 0) return 0;
+  let queued = 0;
+  for (const entry of entries) {
+    const path = `users/${uid}/messages/${entry.id}`;
+    try {
+      await updateDoc(doc(db, "users", uid, "messages", entry.id), {
+        status: "scheduled",
+        scheduled_for: entry.scheduledFor,
+        error: null,
+        updatedAt: serverTimestamp(),
+      });
+      queued += 1;
+    } catch (err) {
+      handleDataError(err, OperationType.UPDATE, path);
+    }
+  }
+  return queued;
 }
 
 export async function approveAllMessagesInCampaign(uid: string, campaignId: string): Promise<number> {
@@ -2054,11 +2090,38 @@ export async function loadDashboardBundle(uid: string) {
     auditLogs,
   });
 
+  // The dashboard's send-window note: what the clocks say about the emails that
+  // are already approved or queued, computed locally and never guessed.
+  const userTimeZone =
+    typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "UTC";
+  const inFlightLeadIds = new Set(
+    messages.filter((m) => m.status === "approved" || m.status === "scheduled").map((m) => m.lead_id),
+  );
+  const campaignMap = new Map(campaigns.map((campaign) => [campaign.id, campaign]));
+  const windowLeads = leads
+    .filter((lead) => inFlightLeadIds.has(lead.id))
+    .map((lead) => ({
+      ...lead,
+      campaign: lead.campaign_id ? campaignMap.get(lead.campaign_id) ?? null : null,
+    }));
+  const sendWindow = evaluateSendTiming(windowLeads, userTimeZone);
+  // Only speaks up once the account has real results behind it.
+  const bestTime = bestSendTimeInsight({ replies, opens }, userTimeZone);
+  const nextScheduledAt =
+    messages
+      .filter((m) => m.status === "scheduled" && m.scheduled_for)
+      .map((m) => m.scheduled_for as string)
+      .sort()[0] ?? null;
+
   return {
     ...stats,
     settings,
     knowledgeEmpty,
     opens,
+    sendWindow,
+    nextScheduledAt,
+    userTimeZone,
+    bestTime,
   };
 }
 

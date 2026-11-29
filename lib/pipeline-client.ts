@@ -21,6 +21,7 @@ import {
   markMessageSending,
   recordReply,
   recordSendSuccess,
+  scheduleMessages,
   updateLeadFields,
   updateMessageStatus,
   writeAuditLog,
@@ -34,6 +35,7 @@ import {
   resolveUserSendingTier,
 } from "./guardrails";
 import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData } from "./outreach-utils";
+import { nextOptimalSendTime } from "./send-timing";
 import type { ComposedEmail } from "./compose";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
@@ -473,14 +475,31 @@ export async function runSendBatch(
     }
   }
 
+  // An email is sendable when it is approved, or when it was scheduled and its
+  // window has arrived. The scheduler writes one UTC instant per prospect, so a
+  // mixed-timezone batch still lands in each local morning.
+  const nowMs = Date.now();
+  const dueScheduled = (m: Message): boolean =>
+    m.status === "scheduled" &&
+    Boolean(m.scheduled_for) &&
+    new Date(m.scheduled_for as string).getTime() <= nowMs;
+
   const queue = messages.filter((m) => {
-    if (m.status !== "approved") return false;
+    if (m.status !== "approved" && !dueScheduled(m)) return false;
     if (campaignId && m.campaign_id !== campaignId) return false;
     if (m.campaign_id) {
       const camp = campaignMap.get(m.campaign_id);
       if (camp && camp.status !== "approved" && camp.status !== "running") return false;
     }
     return true;
+  });
+  // Scheduled sends first (oldest window first), then the immediate approvals.
+  queue.sort((a, b) => {
+    const aDue = dueScheduled(a) ? 1 : 0;
+    const bDue = dueScheduled(b) ? 1 : 0;
+    if (aDue !== bDue) return bDue - aDue;
+    if (aDue && bDue) return String(a.scheduled_for).localeCompare(String(b.scheduled_for));
+    return 0;
   });
 
   if (queue.length === 0) {
@@ -499,11 +518,14 @@ export async function runSendBatch(
     };
   }
 
+  // A due scheduled send is an explicit decision about the prospect's clock, so
+  // it is never dropped just because the sender's own window has closed.
   const windowCheck = checkSendWindow(settings);
-  if (!windowCheck.allowed) {
+  const sendQueue = windowCheck.allowed ? queue : queue.filter(dueScheduled);
+  if (sendQueue.length === 0) {
     return {
       processed: 0,
-      remaining: queue.length,
+      remaining: 0,
       details: [],
       errors: [],
       info: `${windowCheck.reason} (Local time: ${windowCheck.localTime})`,
@@ -515,7 +537,7 @@ export async function runSendBatch(
   if (remainingDaily <= 0) {
     return {
       processed: 0,
-      remaining: queue.length,
+      remaining: sendQueue.length,
       details: [],
       errors: [],
       info: `Daily send limit reached (${settings.daily_limit}/day).`,
@@ -527,7 +549,7 @@ export async function runSendBatch(
     if (elapsedSec < settings.interval_seconds) {
       return {
         processed: 0,
-        remaining: queue.length,
+        remaining: sendQueue.length,
         details: [],
         errors: [],
         waitSeconds: settings.interval_seconds - elapsedSec,
@@ -552,7 +574,7 @@ export async function runSendBatch(
   if (effectiveRemainingDaily <= 0) {
     return {
       processed: 0,
-      remaining: queue.length,
+      remaining: sendQueue.length,
       details: [],
       errors: [],
       info: `Daily send limit reached (${tierQuotaCheck.effectiveDailyCap}/day for ${sendingTier === "free_gmail_starter" ? "Free Gmail Starter" : "Custom Domain"}).`,
@@ -570,7 +592,7 @@ export async function runSendBatch(
     }
   }
 
-  const batch = queue.slice(0, Math.min(limit, effectiveRemainingDaily));
+  const batch = sendQueue.slice(0, Math.min(limit, effectiveRemainingDaily));
   const details: string[] = [];
   const errors: string[] = [];
   let processed = 0;
@@ -669,9 +691,101 @@ export async function runSendBatch(
 
   return {
     processed,
-    remaining: Math.max(0, queue.length - batch.length),
+    remaining: Math.max(0, sendQueue.length - batch.length),
     details,
     errors,
+  };
+}
+
+/**
+ * Queue every approved email for its prospect's next prime local window.
+ * Returns the earliest queued instant so the UI can say when the first one goes.
+ */
+export async function scheduleApprovedMessages(
+  uid: string,
+  options: { campaignId?: string; limit?: number } = {},
+): Promise<{ scheduled: number; nextAt: string | null; info: string }> {
+  const [leads, campaigns, messages] = await Promise.all([
+    listLeads(uid),
+    listCampaigns(uid),
+    listMessages(uid),
+  ]);
+  const leadMap = new Map(leads.map((lead) => [lead.id, lead]));
+  const campaignMap = new Map(campaigns.map((campaign) => [campaign.id, campaign]));
+
+  const targets = messages
+    .filter((m) => m.status === "approved")
+    .filter((m) => !options.campaignId || m.campaign_id === options.campaignId)
+    .slice(0, options.limit ?? 500);
+
+  if (targets.length === 0) {
+    return { scheduled: 0, nextAt: null, info: "Nothing approved to schedule." };
+  }
+
+  const nowMs = Date.now();
+  const entries = targets.map((message, index) => {
+    const lead = leadMap.get(message.lead_id) ?? null;
+    const campaign = message.campaign_id ? campaignMap.get(message.campaign_id) ?? null : null;
+    const optimal = nextOptimalSendTime(lead, campaign, nowMs);
+    // Stagger by 90s so a big batch still respects the send interval.
+    const scheduledFor = new Date(new Date(optimal).getTime() + index * 90_000).toISOString();
+    return { id: message.id, scheduledFor };
+  });
+
+  const scheduled = await scheduleMessages(uid, entries);
+  const nextAt = entries.map((entry) => entry.scheduledFor).sort()[0] ?? null;
+
+  await writeAuditLog(uid, "messages_scheduled", "campaign", options.campaignId ?? "all", {
+    count: scheduled,
+    next_at: nextAt,
+  });
+
+  return {
+    scheduled,
+    nextAt,
+    info:
+      scheduled === 1
+        ? "1 email queued for its local prime window."
+        : `${scheduled} emails queued for their local prime windows.`,
+  };
+}
+
+/**
+ * Send until the queue is empty, honouring the send interval. Shared by the
+ * review confirmation and any other caller that needs the full drain.
+ */
+export async function drainSendQueue(
+  uid: string,
+  options: { campaignId?: string; limit?: number; maxRounds?: number } = {},
+): Promise<BatchResult> {
+  const limit = options.limit ?? 2;
+  const maxRounds = options.maxRounds ?? 100;
+  const errors: string[] = [];
+  let total = 0;
+  let remaining = 0;
+  let info: string | undefined;
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    const result = await runSendBatch(uid, options.campaignId, limit);
+    total += result.processed;
+    remaining = result.remaining;
+    info = result.info ?? info;
+    errors.push(...result.errors);
+
+    if (result.processed === 0 && result.remaining === 0) break;
+    if (result.waitSeconds) {
+      await sleep(Math.min(result.waitSeconds, 60) * 1000);
+      continue;
+    }
+    if (result.processed === 0) break;
+  }
+
+  return {
+    processed: total,
+    remaining,
+    details: [],
+    errors: errors.slice(0, 5),
+    info: info ?? (total ? `Sent ${total} email${total === 1 ? "" : "s"}.` : "Nothing to send."),
   };
 }
 
