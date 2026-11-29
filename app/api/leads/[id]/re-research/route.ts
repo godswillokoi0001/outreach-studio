@@ -3,7 +3,7 @@ import { handleApiError } from "@/lib/api-helpers";
 import { verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
 import { composeInitialServer } from "@/lib/compose";
-import { runDeepLeadResearch } from "@/lib/research";
+import { runIndependentProspectResearch } from "@/lib/research";
 import type { CampaignConfig, Lead, ReResearchResponse, Settings } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -32,7 +32,12 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     const { id } = await ctx.params;
     const lead: Lead = { ...body.lead, id };
 
-    const deep = await runDeepLeadResearch(lead, { forceRefresh: true });
+    // Force independent live research (Layer A multi-page + Layer B web search)
+    // so a stale/shallow record on an existing lead is never recycled.
+    const deep = await runIndependentProspectResearch(
+      { ...lead, ownerId: lead.ownerId ?? user.ownerId },
+      { ownerId: user.ownerId, forceFresh: true },
+    );
 
     // Persist the refreshed research (proof included) on the owner's lead row.
     if (supabaseServer) {
@@ -43,6 +48,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
             research: deep.research,
             research_at: new Date().toISOString(),
             research_ok: deep.research.research_status === "verified",
+            status: deep.needsManualResearch ? "needs_manual_research" : undefined,
           } as never)
           .eq("id", id)
           .eq("owner_id", user.ownerId);
@@ -54,7 +60,8 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     let subject: string | null = null;
     let bodyText: string | null = null;
 
-    if (body.messageId && body.campaign && body.settings) {
+    // Refuse-trash rule: no verified facts means no draft, never filler.
+    if (!deep.needsManualResearch && body.messageId && body.campaign && body.settings) {
       try {
         const composed = await composeInitialServer(
           { ...lead, research: deep.research },
@@ -94,6 +101,10 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       subject,
       body: bodyText,
       redrafted: Boolean(subject && bodyText),
+      needs_manual_research: deep.needsManualResearch,
+      manual_research_reason: deep.manualResearchReason,
+      appreciation_hooks: deep.appreciationHooks,
+      decision_maker: deep.decisionMaker,
     };
     return NextResponse.json(response);
   } catch (err) {

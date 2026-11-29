@@ -704,7 +704,9 @@ test("Phase 7 (1, 2 & 3): Zero-setup new user routing, LLM prefix caching & tena
 
   // LLM Prompt Caching: static Global Modules appear FIRST and are byte-for-byte identical across tenants
   assert.equal(promptA.staticPrefix, promptB.staticPrefix);
-  assert.ok(promptA.system.startsWith(promptA.staticPrefix));
+  // Priority #0 is the constant top layer; the cacheable static prefix follows it.
+  assert.ok(promptA.system.startsWith("## PRIORITY #0"));
+  assert.ok(promptA.system.includes(promptA.staticPrefix));
   assert.ok(promptA.system.includes(GLOBAL_PROMPT_CACHE_SEPARATOR));
   assert.match(promptA.staticPrefix, /GLOBAL SALES & OUTREACH INTELLIGENCE — MODULE 1/);
   assert.match(promptA.staticPrefix, /GLOBAL SALES & OUTREACH INTELLIGENCE — MODULE 3/);
@@ -3405,7 +3407,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
                   subject: isSecond ? "quick mobile booking note" : "Hi [First Name] note",
                   subjectOptions: ["quick mobile booking note", "bright dental mobile scheduling", "2-min patient UX look"],
                   body: isSecond
-                    ? "Hi Dr. Patel,\n\nI saw Bright Dental's booking page lacks a mobile viewport tag, which usually forces Austin patients to pinch-zoom on phones.\n\nWe recently helped an Austin clinic clean up mobile scheduling using our Speed Audit. Want me to send over a 90-second video showing what we found?\n\nBest,\nAlex · Apex Web\nReply stop to opt out."
+                    ? "Hi Dr. Patel,\n\nBright Dental's site makes one thing clear: your team cares about keeping Austin families informed, and your new-patient page says so plainly.\n\nThat's why the booking page lacking a mobile viewport stood out — on a phone, patients have to pinch-zoom before they can pick a time.\n\nA 90-second teardown would show exactly where your mobile visitors leave.\n\nWant me to send it over?\n\nBest,\nAlex · Apex Web"
                     : "Hi [First Name], wanted to share quick UX feedback for [Company]. Reply stop to opt out.",
                 }),
               },
@@ -3497,7 +3499,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
                 },
                 subject: "quick question for quiet co",
                 subjectOptions: ["quick question for quiet co", "austin outreach idea"],
-                body: "Hi team at Quiet Co,\n\nWe help Austin service businesses streamline how new customer inquiries turn into booked calls via our Speed Audit.\n\nWould it be useful if I shared two simple adjustments tailored to local teams like yours?\n\nBest,\nAlex · Apex Web\nReply stop to opt out.",
+                body: "Hi team at Quiet Co,\n\nQuiet Co's site already tells visitors clearly what you do and why it matters. What it does not do is make the next step obvious: someone ready to book has to hunt for a way to start.\n\nYour enquiries could turn into booked calls with one clear button on the first screen.\n\nWant a quick look at how that could work for your team?\n\nBest,\nAlex · Apex Web",
               }),
             },
           },
@@ -3911,7 +3913,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
 
     // Bright Dental failed attempt 1 ([First Name]), regenerated cleanly, passed attempt 2
     const itemA1 = finishedWs.itemsByMessageId["msg_a1"];
-    assert.equal(itemA1.status, "rewritten");
+    assert.equal(itemA1.status, "rewritten", JSON.stringify(itemA1.check));
     assert.equal(itemA1.check?.attempts, 2);
     assert.ok(itemA1.subjectOptions.length >= 2);
     assert.ok(!itemA1.rewrittenBody.includes("[First Name]"));
@@ -4357,7 +4359,7 @@ test("Phase 5 10x: validateEmailQuality enforces zero AI slop, zero forced opt-o
   assert.ok(badDraft.issues.some((i) => /Words to AVOID/i.test(i)));
 
   const goodBody =
-    "Hi Dr. Patel,\n\nI pulled up Oakwood Dental's site on a phone and noticed the Pricing nav link hits a 404 error, and the page takes 4.8s to load your main header.\n\nI rebuild slow clinic pages so mobile visitors can tap straight through to book without bouncing.\n\nWant to get a free look at a live 2-screen mockup for Oakwood Dental?\n\nGodswill";
+    "Hi Dr. Patel,\n\nOakwood Dental's site makes one thing clear: your team cares about keeping patients informed, and your new-patient page says so plainly.\n\nThat's why the Pricing nav link hitting a 404 stood out — your visitors follow a link that should answer a question and instead hit a dead end.\n\nYour booking path could be two clean taps instead of four.\n\nWant a free look at a live 2-screen mockup for Oakwood Dental?\n\nGodswill";
   const goodDraft = validateEmailQuality({
     subject: "oakwood pricing link",
     body: goodBody,
@@ -4989,7 +4991,7 @@ test("email drafting still runs exactly ONE LLM call when the deterministic gate
               content: JSON.stringify({
                 template_id: "T1",
                 subject: "quick mobile check",
-                body: "Hi there,\n\nI pulled up Harbor Dental on my phone this morning and noticed the booking page takes six taps before a visitor can pick a time. On mobile that is usually where most appointment requests stop.\n\nI fix that exact drop-off for dental practices and can send over a short teardown of your booking flow, no strings attached.\n\nWorth a look?\n\nAlex",
+                body: "Hi there,\n\nHarbor Dental's new-patient page makes one thing clear: your team cares about keeping families informed, and your booking flow is where that breaks down — a visitor needs six taps before they can pick a time, and on a phone most stop at step two.\n\nYour team likely never sees those dropped requests.\n\nIf you want, a short teardown of your booking flow can show exactly where visitors leave.\n\nWorth a look?",
                 angle: "mobile booking friction",
                 rationale: "Verified mobile observation from the site audit.",
                 service: "site audit",
@@ -6422,8 +6424,13 @@ test("global brain seeds the universal playbook into every module and workflow",
   for (const seed of GLOBAL_KNOWLEDGE_SEED) {
     assert.equal(seed.version, 2, `${seed.module_key} should be the playbook version`);
     assert.ok(
-      seed.content.startsWith(OUTREACH_PLAYBOOK_MARKER),
-      `${seed.module_key} must lead with the playbook so prompt budgeting cannot drop it`,
+      seed.content.startsWith("## PRIORITY #0"),
+      `${seed.module_key} must lead with Priority #0 so prompt budgeting cannot drop it`,
+    );
+    assert.ok(
+      seed.content.indexOf(OUTREACH_PLAYBOOK_MARKER) > 0 &&
+        seed.content.indexOf(OUTREACH_PLAYBOOK_MARKER) < seed.content.indexOf("# GLOBAL") + 200,
+      `${seed.module_key} must keep the playbook ahead of long module text`,
     );
     assert.ok(seed.content.includes("God-Level warm-appreciation first line"));
   }
@@ -6524,9 +6531,10 @@ test("quality gate requires warm appreciation first and rejects repeated rewrite
 
   const warm =
     "Hi Sarah,\n\n" +
-    "The food pantry ministry at Grace Church stood out to me — serving East Austin families with dignity is real community care, and it shows.\n\n" +
-    "One thing I noticed: the site has no mobile viewport, so families checking service times on a phone get a zoomed-out page instead of a clean read.\n\n" +
-    "I help churches fix exactly that. Want a quick free look at how the homepage could read on a phone?\n\n" +
+    "The food pantry ministry at Grace Church — serving East Austin families with dignity — is real community care, and it shows on your site.\n\n" +
+    "One thing that stood out: your homepage has no mobile viewport, so families checking service times on a phone get a zoomed-out page instead of a clean read.\n\n" +
+    "Your service times could be readable on the first screen with one small change.\n\n" +
+    "Want a quick free look at how the homepage could read on a phone?\n\n" +
     "Best,";
 
   const accepted = validateEmailQuality({
@@ -6731,4 +6739,327 @@ test("compose and rewrite re-run deep research instead of recycling a stale sing
 
   // Expired content outranks performance trivia when picking the angle.
   assert.equal(strongestVerifiedIssue(issues)?.category, "outdated_content");
+});
+
+// ---------------------------------------------------------------------------
+// PRIORITY #0 — Supreme Outreach Law, gate and independent research
+// ---------------------------------------------------------------------------
+
+const PRIORITY_ZERO_RESEARCH = {
+  business_name_confirmed: true,
+  industry: "Church",
+  summary: "Areumdown Presbyterian serves West Houston families through a food pantry.",
+  website_status: "reachable" as const,
+  website_facts: ["Live fetch reached https://areumdown.example (HTTP 200)"],
+  verified_facts: [],
+  findings: [],
+  inferences: [],
+  opportunities: [],
+  recommended_angle: "Lead with the pantry ministry, then the stale banner.",
+  confidence: 82,
+  insufficient_data: false,
+  notes: "",
+  research_status: "verified" as const,
+  checked_at: "2026-11-28T00:00:00.000Z",
+  appreciation_hooks: [
+    'Their site says: "We serve neighbours through our Saturday food pantry ministry."',
+  ],
+  verified_site_issues: [
+    {
+      category: "outdated_content" as const,
+      issue: "A \"Sunday School (coming soon)\" banner from last spring is still on the homepage",
+      fix: "Replace the banner with real service times",
+      evidence_type: "date_check" as const,
+      proof: "Homepage text still reads Sunday School (coming soon).",
+    },
+  ],
+};
+
+test("Priority #0 law sandwiches every drafting prompt and overrides older templates", async () => {
+  const { buildOrchestratedSystemPrompt } = await import("./ai/orchestrator");
+  const { MANDATORY_PRE_OUTPUT_CHECKLIST, SUPREME_OUTREACH_LAW } = await import(
+    "./global-knowledge/supreme-law"
+  );
+
+  // Zero Sources, zero Additional Notes, zero Sample Emails: the law is still
+  // the first and last thing the model reads.
+  const built = await buildOrchestratedSystemPrompt({
+    workflow: "draft_outreach",
+    knowledgeDigest: "",
+    taskInstructions: "Draft Touch 1.",
+  });
+  assert.ok(built.system.startsWith(SUPREME_OUTREACH_LAW), "law must be at the very top");
+  assert.ok(built.system.trimEnd().endsWith(MANDATORY_PRE_OUTPUT_CHECKLIST), "checklist must be at the very bottom");
+  assert.ok(built.system.includes("WINS 100% OF THE TIME"));
+  assert.ok(built.system.includes("zero Sources, zero Additional Notes and zero Sample Emails"));
+  assert.ok(built.system.includes("PRIORITY #0"));
+
+  const reply = await buildOrchestratedSystemPrompt({ workflow: "handle_reply", taskInstructions: "Rewrite." });
+  assert.ok(reply.system.startsWith(SUPREME_OUTREACH_LAW));
+  assert.ok(reply.system.trimEnd().endsWith(MANDATORY_PRE_OUTPUT_CHECKLIST));
+});
+
+test("Global Brain seed scrubs problem-first and self-intro template lines", async () => {
+  const { GLOBAL_KNOWLEDGE_SEED } = await import("./global-knowledge/seed");
+  const all = GLOBAL_KNOWLEDGE_SEED.map((entry) => entry.content).join("\n\n");
+  assert.ok(all.includes("PRIORITY #0 — SUPREME OUTREACH LAW"));
+  assert.equal(/Checked out \{\{PROSPECT_ASSET\}\} and noticed/i.test(all), false);
+  assert.equal(/I help \{\{USER_ICP_SHORT\}\}/i.test(all), false);
+  assert.equal(/Instead of burying another generic application/i.test(all), false);
+  assert.ok(/VERIFIED_APPRECIATION_OF_THEIR_WORK_IN_1_SENTENCE/.test(all));
+});
+
+test("Priority #0 gate hard-rejects meta openers, issue-first openers and self-intros", async () => {
+  const { validateEmailQuality } = await import("./compose");
+  const base = {
+    subject: "quick note on Areumdown",
+    kind: "initial" as const,
+    leadBusiness: "Areumdown Presbyterian Church",
+    leadContactName: "Dana Whitfield",
+    includeOptOutFooter: false,
+    research: PRIORITY_ZERO_RESEARCH as never,
+  };
+
+  const compliant =
+    "Hi Pastor Dana,\n\n" +
+    "The way Areumdown Presbyterian describes its Saturday food pantry — neighbours served with dignity, week after week — says a lot about how this church treats people.\n\n" +
+    "That's why the homepage still showing a \"Sunday School (coming soon)\" banner stood out. Families checking times on a phone see a placeholder and quietly move on.\n\n" +
+    "The fix is small: your real service times, readable on the first screen.\n\n" +
+    "Want a quick free look at how that could read on your homepage?";
+  const accepted = validateEmailQuality({ ...base, body: compliant });
+  assert.equal(accepted.passed, true, `Compliant 4-beat draft must pass: ${accepted.issues.join("; ")}`);
+
+  const meta =
+    "Hi there,\n\nI came across Areumdown Presbyterian Church and wanted to reach out. Your congregation looks lovely and I would love to help with a few things. Would a quick chat make sense this week?";
+  const metaReport = validateEmailQuality({ ...base, body: meta });
+  assert.equal(metaReport.passed, false);
+  assert.ok(metaReport.issues.some((issue) => /FAIL 1/.test(issue)), metaReport.issues.join("; "));
+
+  const issueFirst =
+    "Hi Pastor Dana,\n\nYour website is missing a mobile viewport and the Sunday School banner is outdated, which is costing you families every week. The pantry ministry you run is genuinely wonderful and your volunteers clearly care.\n\nWant a quick free look at how the homepage could read?";
+  const issueReport = validateEmailQuality({ ...base, body: issueFirst });
+  assert.ok(issueReport.issues.some((issue) => /FAIL 2/.test(issue)), issueReport.issues.join("; "));
+
+  const selfIntro =
+    "Hi Pastor Dana,\n\nThe Saturday food pantry at Areumdown serves neighbours with real dignity, and your volunteers clearly care.\n\nI'm a web designer who helps churches get found online by new families.\n\nWant a quick free look at the homepage?";
+  const introReport = validateEmailQuality({ ...base, body: selfIntro });
+  assert.ok(introReport.issues.some((issue) => /FAIL 3/.test(issue)), introReport.issues.join("; "));
+
+  const selfCentered =
+    "Hi Pastor Dana,\n\nI noticed the pantry banner and I build church sites, and I help pastors fix exactly this. I can send over my work so you can see what I do.\n\nWant a quick free look?";
+  const ratioReport = validateEmailQuality({ ...base, body: selfCentered });
+  assert.ok(ratioReport.issues.some((issue) => /FAIL 4/.test(issue)), ratioReport.issues.join("; "));
+});
+
+test("independent research refreshes in place, falls back to web search and refuses to invent", async () => {
+  const { runIndependentProspectResearch } = await import("./research");
+  const lead = {
+    id: "lead_thin_church",
+    ownerId: "owner_thin",
+    business: "Areumdown Presbyterian Church",
+    contact_name: null,
+    role: null,
+    email: "office@areumdown.example",
+    website: "https://areumdown.example",
+    location: "Houston, TX",
+    status: "qualified",
+  } as unknown as import("./types").Lead;
+
+  const emptyResearch = {
+    business_name_confirmed: true,
+    industry: "Church",
+    summary: "",
+    website_status: "reachable" as const,
+    website_facts: [],
+    verified_facts: [],
+    findings: [],
+    inferences: [],
+    opportunities: [],
+    recommended_angle: "",
+    confidence: 40,
+    insufficient_data: false,
+    notes: "",
+    appreciation_hooks: [],
+    verified_site_issues: [],
+    checked_at: "2026-01-01T00:00:00.000Z",
+    research_status: "limited_public_info" as const,
+  };
+
+  // Layer A thin (JS-heavy site) → Layer B live web search supplies real facts.
+  const refreshed = await runIndependentProspectResearch(lead, {
+    persist: false,
+    forceFresh: true,
+    deep: async () => ({ research: emptyResearch, issues: [] }),
+    pages: [{ url: "https://areumdown.example", html: "<html><body><div id=\"root\"></div></body></html>" }],
+    search: async () => ({
+      results: [
+        {
+          title: "Areumdown Presbyterian Church — Our Pastor",
+          snippet: "Areumdown Presbyterian is led by Pastor Dana Whitfield and serves 200 families in Katy, Texas.",
+          url: "https://news.example/areumdown",
+        },
+      ],
+    }),
+  });
+  assert.equal(refreshed.webSearchUsed, true);
+  assert.ok(refreshed.appreciationHooks.length > 0, "web search must supply a verified hook");
+  assert.equal(refreshed.needsManualResearch, false);
+  assert.equal(refreshed.decisionMaker?.name, "Dana Whitfield");
+  assert.equal(refreshed.research.decision_maker?.name, "Dana Whitfield");
+
+  // Both layers empty → flag for manual research instead of generic filler.
+  const nothing = await runIndependentProspectResearch(lead, {
+    persist: false,
+    deep: async () => ({ research: emptyResearch, issues: [] }),
+    pages: [],
+    search: async () => ({ results: [] }),
+  });
+  assert.equal(nothing.needsManualResearch, true);
+  assert.ok(nothing.manualResearchReason && /No verifiable public facts/i.test(nothing.manualResearchReason));
+
+  // Compose refuses to write filler for that lead.
+  const { composeInitialServer } = await import("./compose");
+  const campaign = {
+    id: "c1",
+    objective: "Book audits",
+    services: ["site audit"],
+    tone: "direct",
+    extra_instructions: "",
+    identity: "personal",
+  } as unknown as import("./types").CampaignConfig;
+  const settings = {
+    sender_name: "Alex Rivera",
+    sender_role: "Founder",
+    sender_company: "",
+    include_opt_out_footer: false,
+    physical_address: "",
+  } as unknown as import("./types").Settings;
+  await assert.rejects(
+    () =>
+      composeInitialServer(
+        { ...lead, website: "" },
+        { ...emptyResearch, needs_manual_research: true, manual_research_reason: "thin" } as never,
+        campaign,
+        settings,
+        "",
+        undefined,
+        { ownerId: "owner_thin" },
+      ),
+    /NEEDS_MANUAL_RESEARCH/,
+  );
+});
+
+test("zero Sources new user gets a full 4-beat hand-raiser draft in one pass", async () => {
+  const { resetGatewayCachesForTests } = await import("./llm/store");
+  const { clearRouterStateForTests } = await import("./llm/router");
+  const { composeInitialServer } = await import("./compose");
+
+  const prevFetch = globalThis.fetch;
+  const payloads: string[] = [];
+  const draftBody =
+    "Hi Pastor Dana,\n\n" +
+    "The way Areumdown Presbyterian describes its Saturday food pantry — neighbours served with dignity, week after week — says a lot about how this church treats people.\n\n" +
+    "That's why the homepage still showing a \"Sunday School (coming soon)\" banner stood out. Families checking times on a phone see a placeholder and quietly move on.\n\n" +
+    "The fix is small: your real service times, readable on the first screen.\n\n" +
+    "Want a quick free look at how that could read on your homepage?";
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.includes("/chat/completions")) {
+      return new Response("<html><head><title>Areumdown Presbyterian</title></head><body></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    }
+    if (init?.body) payloads.push(String(init.body));
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                template_id: "T2",
+                subject: "sunday school banner",
+                body: draftBody,
+                angle: "stale banner costs families",
+                rationale: "Verified appreciation then the stale banner.",
+                service: "site audit",
+                evidence: ["Sunday School (coming soon)"],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+    const owner = "zero-sources-owner";
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings(),
+      adminKeys: [makeSampleAdminKey("adm_zero", "groq", "gsk_ZeroSources")],
+      userSettings: {
+        [owner]: {
+          ownerId: owner,
+          mode: "system_auto",
+          activeKeyId: null,
+          activeProvider: null,
+          activeModel: null,
+          fallbackToSystemAuto: false,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      userKeys: { [owner]: [] },
+    });
+
+    const lead = {
+      id: "lead_zero_sources",
+      ownerId: owner,
+      business: "Areumdown Presbyterian Church",
+      contact_name: "Dana Whitfield",
+      role: "Pastor",
+      email: "office@areumdown.example",
+      website: "",
+      status: "qualified",
+    } as unknown as import("./types").Lead;
+    const campaign = {
+      id: "c1",
+      objective: "Book site audits",
+      services: ["site audit"],
+      tone: "warm",
+      extra_instructions: "",
+      identity: "personal",
+    } as unknown as import("./types").CampaignConfig;
+    const settings = {
+      sender_name: "Alex Rivera",
+      sender_role: "Founder",
+      sender_company: "",
+      include_opt_out_footer: false,
+      physical_address: "",
+    } as unknown as import("./types").Settings;
+
+    const composed = await composeInitialServer(
+      lead,
+      PRIORITY_ZERO_RESEARCH as never,
+      campaign,
+      settings,
+      "", // no Master Knowledge sources/notes/samples at all
+      undefined,
+      { ownerId: owner },
+    );
+
+    assert.equal(composed.check?.passed, true, composed.check?.issues.join("; "));
+    assert.equal(composed.needs_attention, undefined);
+    assert.ok(payloads.some((payload) => payload.includes("PRIORITY #0")));
+    assert.ok(composed.body.includes("food pantry"));
+    assert.ok(composed.body.includes("Sunday School (coming soon)"));
+    assert.ok(/\?/.test(composed.body), "must end with a low-friction question");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
 });

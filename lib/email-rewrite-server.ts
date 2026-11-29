@@ -33,6 +33,7 @@ import {
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
 import { ensureFreshResearchForDraft } from "./research";
+import { validateEmailQuality } from "./compose";
 import { applyCanonicalSignOff, splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
 import { supabaseServer } from "./supabase-server";
@@ -1020,7 +1021,20 @@ Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human em
     const kbGroundedOnly = detAudit.noPlaceholdersOrWrongNames;
     const matchesBrandVoice = detAudit.clearCtaAndLengthFit;
 
-    lastCheckIssues = Array.from(new Set(detAudit.issues));
+    // The same Priority #0 gate as compose/refine: rewrite can never bypass it.
+    const priorityGate = validateEmailQuality({
+      subject: candidateSubject,
+      body: candidateBody,
+      kind: message.kind === "followup" ? "followup" : "initial",
+      leadBusiness: lead.business,
+      leadContactName: lead.contact_name,
+      includeOptOutFooter: snap.settings.include_opt_out_footer === true,
+      research: lead.research,
+      previousSubject: originalSubject,
+      previousBody: originalBody,
+    });
+
+    lastCheckIssues = Array.from(new Set([...detAudit.issues, ...priorityGate.issues]));
 
     criteriaPassed = {
       kbGroundedOnly,
@@ -1032,6 +1046,7 @@ Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human em
 
     passed =
       detAudit.passed &&
+      priorityGate.passed &&
       kbGroundedOnly &&
       matchesBrandVoice &&
       lastCheckIssues.length === 0;
@@ -1389,14 +1404,16 @@ export async function runEmailRewriteJobPipeline(input: {
         input.jobId,
         stepKey,
         "in_progress",
-        `Analysing lead ${idx + 1} of ${input.targetIds.length}: ${lead.business ?? lead.email ?? "Prospect"}`,
+        `Deep researching & rewriting ${idx + 1} of ${input.targetIds.length}: ${lead.business ?? lead.email ?? "Prospect"}`,
       );
 
       try {
         // Mandatory micro-research before rewriting: never rewrite from a thin
         // record. Unreachable sites are marked limited_public_info instead of
         // letting the model invent website flaws.
-        const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead);
+        // Batch Re-Research & Rewrite: forced fresh so the 600 existing leads
+        // are upgraded in place instead of recycling weak stored research.
+        const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead, { forceRefresh: true });
         leadMap.set(lead.id, enrichedLead);
         const rewrittenItem = await rewriteAndSelfCheckOneMessage({
           ownerId: input.ownerId,

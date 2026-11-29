@@ -570,20 +570,20 @@ export default function ReviewPage() {
             className="btn btn-sm"
             disabled={selectedIds.length === 0}
             onClick={() => launchRewrite(selectedIds)}
-            title={`Rewrite up to ${MAX_REWRITE_BATCH} selected emails with AI`}
+            title={`Deep re-research and rewrite up to ${MAX_REWRITE_BATCH} selected emails, one at a time`}
           >
             <Sparkles size={13} aria-hidden="true" />
-            Rewrite Selected ({Math.min(selectedIds.length, MAX_REWRITE_BATCH)})
+            Re-Research & Rewrite Selected ({Math.min(selectedIds.length, MAX_REWRITE_BATCH)})
           </button>
           <button
             type="button"
             className="btn btn-sm"
             disabled={nextBatchIds.length === 0}
             onClick={() => launchRewrite(nextBatchIds)}
-            title={`Rewrite the next ${QUICK_REWRITE_BATCH} emails awaiting approval`}
+            title={`Deep re-research and rewrite the next ${QUICK_REWRITE_BATCH} emails awaiting approval, sequentially`}
           >
             <Sparkles size={13} aria-hidden="true" />
-            Rewrite Next {QUICK_REWRITE_BATCH}
+            Re-Research & Rewrite Next {QUICK_REWRITE_BATCH}
           </button>
           <BatchRunner
             type="send"

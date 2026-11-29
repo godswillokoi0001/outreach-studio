@@ -1,12 +1,13 @@
 import { OUTREACH_PLAYBOOK_CONTENT } from "./playbook";
+import { SUPREME_OUTREACH_LAW } from "./supreme-law";
 import { MODULE_TITLES, type GlobalKnowledgeSeedEntry } from "./types";
 
 /**
- * The universal playbook is prepended so it survives per-module prompt
- * budgeting (each module is capped when several are combined).
+ * Priority #0 and the universal playbook are prepended so they survive
+ * per-module prompt budgeting (each module is capped when several are combined).
  */
 const withPlaybook = (moduleContent: string): string =>
-  `${OUTREACH_PLAYBOOK_CONTENT}\n\n---\n\n${moduleContent}`;
+  `${SUPREME_OUTREACH_LAW}\n\n---\n\n${OUTREACH_PLAYBOOK_CONTENT}\n\n---\n\n${moduleContent}`;
 
 const MODULE_1_CONTENT = `# ==============================================================================
 # GLOBAL SALES & OUTREACH INTELLIGENCE — MODULE 1 OF 4
@@ -271,7 +272,7 @@ The opening 1–2 sentences determine whether the prospect reads the rest of the
 ### First-Line Calibration (Weak vs. Elite)
 - **WEAK:** *"Hi Sarah, I hope you're having a great week! I came across Northstar Logistics and love your inspiring mission."*
 - **ELITE (Case Study Hook):** *"Hi Sarah — saw how Northstar cut cold-chain handoff delays for regional grocers, which is rare in mid-market freight."*
-- **ELITE (Conversion Leak Hook):** *"Hi David — noticed you're running Meta ads for your Invisalign promo, but the booking form breaks on mobile before patients can pick a time."*
+- **ELITE (Appreciation → verified leak):** *"Hi David — your Invisalign page explains the process more clearly than most practices manage. That's why the booking form breaking on mobile stood out: the patients who were ready to book are the ones it stops."*
 - **ELITE (Voice/Interview Hook):** *"Hi Marcus — caught your LinkedIn post on why most outbound agencies burn domains in 30 days. Spot on."*
 
 ---
@@ -458,11 +459,11 @@ The subject line has ONE job: earn the open honestly by looking like a brief not
 >
 > Hi {{PROSPECT_FIRST_NAME}},
 >
-> {{VERIFIED_OBSERVATION_OF_SPECIFIC_GAP_IN_1_TO_2_SENTENCES}}.
+> {{VERIFIED_APPRECIATION_OF_THEIR_WORK_IN_1_SENTENCE}}.
 >
-> When {{THEIR_BUYERS}} run into that, most quietly leave before reaching out.
+> Which is why it stood out that {{VERIFIED_PROBLEM}}. When {{THEIR_BUYERS}} run into that, most quietly leave before reaching out.
 >
-> I help {{USER_ICP_SHORT}} fix this via {{USER_MECHANISM_PLAIN_ENGLISH}}. Mind if I send over a quick, no-cost {{USER_LEAD_MAGNET}} showing how this could look for {{PROSPECT_COMPANY}}?
+> The fix is usually simple: {{USER_MECHANISM_PLAIN_ENGLISH}}. Mind if I send over a quick, no-cost {{USER_LEAD_MAGNET}} showing how this could look for {{PROSPECT_COMPANY}}?
 >
 > Best,  
 > {{USER_NAME}}  
@@ -491,11 +492,11 @@ The subject line has ONE job: earn the open honestly by looking like a brief not
 >
 > Hi {{PROSPECT_FIRST_NAME}},
 >
-> Checked out {{PROSPECT_ASSET}} and noticed {{VERIFIED_PROBLEM}}.
+> {{VERIFIED_APPRECIATION_OF_THEIR_WORK_IN_1_SENTENCE}}.
 >
-> Busy {{THEIR_BUYERS}} rarely fight through friction—they just back out and pick the next option, even when your actual {{THEIR_SERVICE}} is better.
+> That's why it caught my eye that {{VERIFIED_PROBLEM}}. Busy {{THEIR_BUYERS}} rarely fight through friction—they just back out and pick the next option, even when your actual {{THEIR_SERVICE}} is better.
 >
-> I build {{USER_OFFER_PLAIN_ENGLISH}} so {{DREAM_OUTCOME}} without {{EFFORT_OR_SACRIFICE}}. Open to seeing a quick idea for {{PROSPECT_COMPANY}}?
+> {{USER_OFFER_PLAIN_ENGLISH}} gives {{DREAM_OUTCOME}} without {{EFFORT_OR_SACRIFICE}}. Open to seeing a quick idea for {{PROSPECT_COMPANY}}?
 >
 > Best,  
 > {{USER_NAME}}  
@@ -512,7 +513,7 @@ The subject line has ONE job: earn the open honestly by looking like a brief not
 >
 > Right now, {{VERIFIED_MISSING_OR_PLACEHOLDER_STATE}} makes it harder for serious {{THEIR_BUYERS}} to trust you on first glance.
 >
-> I help {{USER_ICP_SHORT}} move to {{USER_OFFER_PLAIN_ENGLISH}} quickly. Want me to put together a simple {{USER_LEAD_MAGNET}} for {{PROSPECT_COMPANY}} to look over?
+> {{USER_OFFER_PLAIN_ENGLISH}} would put that credibility in one place, quickly. Want me to put together a simple {{USER_LEAD_MAGNET}} for {{PROSPECT_COMPANY}} to look over?
 >
 > Best,  
 > {{USER_NAME}}  
@@ -560,7 +561,7 @@ The subject line has ONE job: earn the open honestly by looking like a brief not
 >
 > {{VERIFIED_1_SENTENCE_HOOK_FROM_THEIR_COMPANY_OR_POST}}.
 >
-> I saw you're looking for help with {{SPECIFIC_REQUIREMENT}}. Instead of burying another generic application in a crowded inbox, I wanted to reach out directly.
+> You're looking for help with {{SPECIFIC_REQUIREMENT}}. Rather than add another application to the pile, here is the short version that matters.
 >
 > {{CONCISE_CREDIBILITY_AND_1_CLOSEST_PROOF_EXAMPLE}}. {{USER_DIFFERENTIATOR_IN_1_SENTENCE}}.
 >
@@ -773,7 +774,7 @@ Whenever a prospect replies positively or neutrally curious, structure the respo
 #### 4. "Just send me some info / a brochure / pricing."
 - **Diagnosis:** Usually a polite brush-off, OR a genuinely busy buyer who wants to skim before talking.
 - **Playbook:** Don't dump a 10-page PDF or an unanchored price. Give a crisp 2-bullet summary + 1 proof link + 1 diagnostic question so the reply stays alive.
-- *Skeleton:* \`"Happy to, {{PROSPECT_FIRST_NAME}}. In short, I help {{USER_ICP_SHORT}} achieve {{CORE_OUTCOME}} via {{USER_MECHANISM}}—here's one quick example: {{CLOSEST_PROOF_LINK}}. Since pricing depends heavily on scope, are you mainly looking to fix {{OPTION_A}} or {{OPTION_B}}?"\`
+- *Skeleton:* \`"Happy to, {{PROSPECT_FIRST_NAME}}. In short: {{CORE_OUTCOME}} via {{USER_MECHANISM}}—here's one quick example: {{CLOSEST_PROOF_LINK}}. Since pricing depends heavily on scope, are you mainly looking to fix {{OPTION_A}} or {{OPTION_B}}?"\`
 
 #### 5. "We've been burned by freelancers / agencies before."
 - **Diagnosis:** Low Perceived Likelihood of Achievement due to past failure.

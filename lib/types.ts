@@ -87,6 +87,11 @@ export interface ResearchResult {
   mx_verified?: boolean;
   first_line?: string;
   contact_verification_status?: "Verified" | "Needs Contact Verification";
+  /** Real founder/owner/pastor name verified from the live site or web search. */
+  decision_maker?: { name: string; role: string } | null;
+  /** True when independent research found no verifiable personalization facts. */
+  needs_manual_research?: boolean;
+  manual_research_reason?: string | null;
 }
 
 export interface QualificationResult {
@@ -402,4 +407,9 @@ export interface ReResearchResponse {
   body?: string | null;
   /** True only when the email was actually redrafted from the verified findings. */
   redrafted: boolean;
+  /** Set instead of writing generic filler when nothing verifiable was found. */
+  needs_manual_research?: boolean;
+  manual_research_reason?: string | null;
+  appreciation_hooks?: string[];
+  decision_maker?: { name: string; role: string } | null;
 }

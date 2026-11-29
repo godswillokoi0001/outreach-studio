@@ -81,6 +81,18 @@ export async function POST(req: NextRequest) {
     );
     return NextResponse.json({ composed });
   } catch (err) {
+    // Refuse-trash rule: surface a clear manual-research flag instead of a 500
+    // (or worse, a generic filler draft).
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.startsWith("NEEDS_MANUAL_RESEARCH")) {
+      return NextResponse.json(
+        {
+          error: message.replace(/^NEEDS_MANUAL_RESEARCH:\s*/, "") || "No verifiable personalization facts were found.",
+          needs_manual_research: true,
+        },
+        { status: 422 },
+      );
+    }
     return handleApiError(err);
   }
 }

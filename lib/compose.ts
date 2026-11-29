@@ -19,6 +19,8 @@ export interface ComposedEmail {
   /** Result of the deterministic quality gate run before display. */
   check?: DraftCheck;
   deliverability_warnings?: string[];
+  /** Set when the gate still fails after retries; callers must flag, not save as clean. */
+  needs_attention?: boolean;
 }
 
 export interface DraftCheck {
@@ -26,6 +28,8 @@ export interface DraftCheck {
   issues: string[];
   kb_items_used: string[];
   regenerated: boolean;
+  /** True when the hard gate still failed after corrective retries: never silent. */
+  needs_attention?: boolean;
 }
 
 const BANNED_SLOP_RE =
@@ -45,6 +49,18 @@ const GENERIC_PRAISE_RE =
   /\b(?:love (?:your|the) (?:brand|website|site|work)|amazing (?:website|site|brand|work)|great (?:website|site)|beautiful (?:website|site)|impressive (?:website|site|brand))\b/i;
 const META_OPENER_RE =
   /\b(?:i came across your (?:website|site|page)|i was browsing your (?:site|website)|i saw your listing|i left a comment on your (?:post|profile)|i stumbled (?:up)?on your (?:site|website)|i found your (?:site|website|profile))\b/i;
+
+/** FAIL 1 — generic/meta opener, in any phrasing (Priority #0 hard rule). */
+const STRICT_META_OPENER_RE =
+  /\b(?:came across|wanted to reach out|looking (?:through|at) your (?:site|website)|checked out your (?:site|website)|stumbled upon|saw your listing|hope this (?:email )?finds you|reaching out because)\b/i;
+
+/** FAIL 2 — issue-first sentence 1 when a warm appreciation hook exists. */
+const ISSUE_FIRST_OPENER_RE =
+  /(?:\bnoticed\b[^.!?]{0,80}\b(?:missing|broken|coming soon|outdated|slow|clunky|doesn'?t|issue|problem|gap)\b|\byour (?:site|website|page|homepage|nav|navigation|menu) (?:is|has|looks|still shows)\b|^\s*the (?:site|website|page|homepage) (?:is|has) no\b)/i;
+
+/** FAIL 3 — sender self-introduction / resume line, any industry. */
+const SELF_INTRO_RE =
+  /(?:\bi'?m a [\w\s/-]{2,30}(?:designer|developer|marketer|consultant|specialist|strategist|coach|founder|agency|freelancer)\b|\bmy name is .{0,40}\band i\b|\bi help [\w\s&/-]{2,35} (?:build|create|grow|scale|get|make|improve)\b|\bwe (?:are a|specialize in)\b)/i;
 
 export interface EmailQualityInput {
   subject: string;
@@ -179,6 +195,28 @@ export function extractWordsToAvoid(knowledge: string, exclusionsText?: string):
 }
 
 /**
+ * You-vs-I pronoun balance in the body (greeting and sign-off excluded).
+ * Priority #0 requires You/Your to lead: prospects care about their outcome.
+ */
+export function bodyPronounRatio(body: string): { i: number; you: number } {
+  const kept = (body ?? "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((line, idx) => {
+      if (idx === 0 && /^\s*(?:hi|hello|hey|dear)\b/i.test(line)) return false;
+      if (/^\s*(?:best|thanks|thank you|regards|cheers|sincerely|warmly|talk soon|all the best)[,.]?\s*$/i.test(line)) {
+        return false;
+      }
+      return true;
+    })
+    .join("\n");
+  return {
+    i: (kept.match(/\b(?:i|me|my|we|our|us)\b/gi) ?? []).length,
+    you: (kept.match(/\b(?:you|your|yours|you're|youre)\b/gi) ?? []).length,
+  };
+}
+
+/**
  * Deterministic email quality firewall run before saving any drafted email.
  * Enforces zero banned AI slop, zero forced opt-out footers when disabled,
  * zero user `Words to AVOID`, crisp 50-115 word range on Touch 1, and personal "I" voice.
@@ -241,7 +279,8 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
   // God-Level warm first line: appreciation comes before any fault-finding.
   const opener = openingParagraph(body);
   if (input.kind === "initial" && opener) {
-    if ((input.research?.appreciation_hooks ?? []).length > 0 && FAULT_FIRST_RE.test(opener)) {
+    const hasHooks = (input.research?.appreciation_hooks ?? []).length > 0;
+    if (hasHooks && FAULT_FIRST_RE.test(opener)) {
       issues.push(
         "Open with warm, specific appreciation of their work first — a website flaw or bug report cannot be sentence 1.",
       );
@@ -249,15 +288,49 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     if (META_OPENER_RE.test(opener)) {
       issues.push('Remove the awkward meta-opener ("I came across your website" / "I saw your listing"); start with real appreciation of their work.');
     }
+    if (STRICT_META_OPENER_RE.test(opener)) {
+      issues.push(
+        'PRIORITY #0 FAIL 1: sentence 1 is a generic/meta opener ("I came across…", "wanted to reach out", "checked out your site"). Open with verified appreciation of their work instead.',
+      );
+    }
+    if (hasHooks && ISSUE_FIRST_OPENER_RE.test(opener)) {
+      issues.push(
+        "PRIORITY #0 FAIL 2: sentence 1 opens on a problem/critique. Beat 1 must be verified appreciation before any gap is mentioned.",
+      );
+    }
     if (GENERIC_PRAISE_RE.test(opener)) {
       issues.push('Replace generic praise ("Love your brand" / "Amazing website") with a specific, verified appreciation.');
+    }
+  }
+
+  if (SELF_INTRO_RE.test(body)) {
+    issues.push(
+      "PRIORITY #0 FAIL 3: remove the sender self-introduction/resume line (\"I'm a…\", \"I help … build/grow\", \"we specialize in…\"); lead with their result instead.",
+    );
+  }
+
+  if (input.kind === "initial") {
+    const ratio = bodyPronounRatio(body);
+    if (ratio.i > 0 && ratio.i >= ratio.you) {
+      issues.push(
+        `PRIORITY #0 FAIL 4: the draft is self-centered (I/my/we: ${ratio.i} vs you/your: ${ratio.you}). Use You/Your at least 2:1.`,
+      );
+    }
+    if (words > 130) {
+      issues.push(`PRIORITY #0 FAIL 4: Touch 1 is ${words} words — hard maximum is 130 (target 65-115).`);
+    }
+    // FAIL 5: verified issues exist but the draft never touches one.
+    if ((input.research?.verified_site_issues ?? []).length > 0 && !isGroundedOpening(body, input.research)) {
+      issues.push(
+        "PRIORITY #0 FAIL 5: the draft never references a concrete verified finding from research.",
+      );
     }
   }
 
   // Every rewrite must beat the previous draft instead of reskinning it.
   if (input.kind === "initial" && input.previousBody) {
     const overlap = openingLineOverlap(body, input.previousBody);
-    if (overlap >= 0.6) {
+    if (overlap > 0.5) {
       issues.push(
         `Rewrite repeats ${Math.round(overlap * 100)}% of the previous opening line — select a fresher verified appreciation hook.`,
       );
@@ -297,44 +370,41 @@ async function finalizeDraft(
   kind: "initial" | "followup",
   regenerate: (issues: string[]) => Promise<ComposedEmail>,
 ): Promise<ComposedEmail> {
-  const det = validateEmailQuality({
-    ...qualityInput,
-    subject: draft.subject,
-    body: draft.body,
-    kind,
-  });
+  let current = draft;
+  let issues: string[] = [];
+  let retried = false;
 
-  if (det.passed) {
-    return {
-      ...draft,
-      check: { passed: true, issues: [], kb_items_used: [], regenerated: false },
-    };
-  }
-
-  const combinedIssues = Array.from(new Set(det.issues));
-  try {
-    const revised = await regenerate(combinedIssues);
-    const secondDet = validateEmailQuality({
+  // Attempt 1 + up to 2 fast corrective retries. A passing first draft still
+  // costs exactly one LLM call; only a violation triggers another.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const det = validateEmailQuality({
       ...qualityInput,
-      subject: revised.subject,
-      body: revised.body,
+      subject: current.subject,
+      body: current.body,
       kind,
     });
-    return {
-      ...revised,
-      check: {
-        passed: secondDet.passed,
-        issues: secondDet.issues,
-        kb_items_used: [],
-        regenerated: true,
-      },
-    };
-  } catch {
-    return {
-      ...draft,
-      check: { passed: false, issues: combinedIssues, kb_items_used: [], regenerated: false },
-    };
+    if (det.passed) {
+      return {
+        ...current,
+        check: { passed: true, issues: [], kb_items_used: [], regenerated: retried, needs_attention: false },
+      };
+    }
+    issues = Array.from(new Set(det.issues));
+    if (attempt === 2) break;
+    try {
+      current = await regenerate(issues);
+      retried = true;
+    } catch {
+      break;
+    }
   }
+
+  // Hard save lock: never present a still-failing draft as clean.
+  return {
+    ...current,
+    check: { passed: false, issues, kb_items_used: [], regenerated: retried, needs_attention: true },
+    needs_attention: true,
+  };
 }
 
 const SCHEMA: Schema = {
@@ -364,11 +434,11 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
 - Strictly follow USER_SENDING_TIER deliverability rules:
   * If free_gmail_starter: 0 links ideal (max 1 clean signature link only if verified in USER_PROOF/USER_LEAD_MAGNET), never calendar links, plain text only.
 - NEVER emit unresolved {{...}} placeholders, an empty greeting ("Hi ,"), or banned AI slop. Pass ALL 8 Module 2 Quality Gate points in this single draft.
-- FIRST PASS MUST BE SEND-READY. Follow this exact 4-step flow:
-  1) Greeting with the contact's real first name (or "Hi there," when unknown).
-  2) God-Level warm appreciation: 1–2 sentences of genuine, specific recognition of their work/mission drawn from appreciation_hooks in the research JSON. It must read naturally face to face, and it is ALWAYS the first thing after the greeting.
-  3) Slippery-slope bridge into ONE verified opportunity_findings item, translated into a plain-English "so what?" for their visitors, members, donors or customers. The site flaw NEVER appears before the appreciation.
-  4) Concise offer grounded in the user's Master Knowledge + Sample Emails, closing with one low-friction reply question (e.g. offering a quick free look).
+- FIRST PASS MUST BE SEND-READY. PRIORITY #0 sits at the top and bottom of this prompt: it wins over every older template. Follow this exact 4-beat flow:
+  1) BEAT 1: Greeting with the verified first name/title (or "Hi there," only when no name exists) followed immediately by 1–2 sentences of genuine, specific appreciation of their work drawn from appreciation_hooks. It is ALWAYS the first thing after the greeting.
+  2) BEAT 2: Slippery-slope bridge ("That's why it stood out when...") into ONE verified issue, framed only as the real-world result they lose today — never technical jargon. The flaw NEVER appears before the appreciation.
+  3) BEAT 3: ZERO self-introduction (never "I'm a...", "I help...", "we specialize in..."). Speak only about the practical outcome in their world, with You/Your at least 2:1 over I/My.
+  4) BEAT 4: One short low-friction hand-raiser question grounded in the user's Master Knowledge (e.g. a quick free look). No forced calls.
 - Never open with a bug report, "I wanted to reach out", "I came across your website", "I saw your listing", or generic praise like "Love your brand".
 - Pick the strongest, most visually obvious, currently-true finding from the research JSON (navigation/dropdown gaps, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.
 - Mirror the cadence, paragraph length, sentence rhythm and proof style of the SAMPLE EMAILS supplied below without copying their wording.
@@ -410,7 +480,8 @@ Website status: ${research.website_status}
 Awareness level: ${research.awareness_level || "(infer from facts)"}
 Recommended template ID: ${research.recommended_template_id || "(route via Module 3 Step B)"}
 Hook candidates: ${(research.personalized_hook_candidates ?? []).join(" | ") || "(none)"}
-Appreciation hooks (USE THESE for the warm first line — quote one, never invent): ${(research.appreciation_hooks ?? []).join(" | ") || "(none — write an honest observation-free opening)"}
+Appreciation hooks (USE THESE for Beat 1 — quote one, never invent): ${(research.appreciation_hooks ?? []).join(" | ") || "(none — write an honest observation-free opening)"}
+Verified decision maker (use for the greeting; never invent one): ${research.decision_maker ? `${research.decision_maker.name}${research.decision_maker.role ? ` (${research.decision_maker.role})` : ""}` : "(none found — use Hi there,)"}
 Opportunity findings (mention only AFTER the appreciation, one max): ${(research.opportunity_findings ?? []).map((issue) => `${issue.issue} (proof: ${issue.proof})`).join(" | ") || "(none)"}
   Verified facts: ${research.verified_facts.map((f) => `${f.fact} [${f.source}]`).join(" | ") || "(none)"}
   Website observations: ${research.website_facts.join(" | ") || "(none)"}
@@ -482,6 +553,12 @@ export async function composeInitialServer(
   lead = await ensureFreshResearchForDraft(ownerId, lead);
   // Draft from the enriched record, not the stale argument.
   research = lead.research ?? research;
+  // Priority #0 refuse-trash rule: no verified personalization means no draft.
+  if (research.needs_manual_research) {
+    throw new Error(
+      `NEEDS_MANUAL_RESEARCH: ${research.manual_research_reason ?? "no verifiable personalization facts were found"}`,
+    );
+  }
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "draft_outreach",
     ownerId: options?.ownerId ?? lead.ownerId ?? null,
@@ -530,7 +607,10 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
       }
     },
   });
-  const greeting = { contactName: lead.contact_name, role: lead.role };
+  const greeting = {
+    contactName: lead.contact_name ?? research.decision_maker?.name ?? null,
+    role: lead.role ?? research.decision_maker?.role ?? null,
+  };
   const cleaned = sanitizeComposedDraft(draft, true, sendingTier, greeting, sender);
 
   return finalizeDraft(

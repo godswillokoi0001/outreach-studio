@@ -3,7 +3,7 @@ import { buildOrchestratedSystemPrompt } from "./ai/orchestrator";
 import { getActiveOwnerAiContext } from "./ai/context";
 import { normalizeWebsite } from "./columns";
 import { LLMGateway } from "./llm/gateway";
-import { isStaleResearch } from "./micro-research";
+import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./micro-research";
 import { supabaseServer } from "./supabase-server";
 import { isFetchableUrl } from "./outreach-utils";
 import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
@@ -324,8 +324,19 @@ export async function ensureFreshResearchForDraft(
 
   try {
     const target: Lead = { ...lead, ownerId: lead.ownerId ?? ownerId };
+    // The default path is the same independent engine used by re-research and
+    // refine: deep DOM audit + key subpages + live web-search fallback + a
+    // verified decision-maker name.
     const run =
-      options?.runDeep ?? ((input: Lead) => runDeepLeadResearch(input, { forceRefresh: true }));
+      options?.runDeep ??
+      (async (input: Lead) => {
+        const independent = await runIndependentProspectResearch(input, {
+          ownerId,
+          forceFresh: true,
+          persist: false,
+        });
+        return { research: independent.research };
+      });
     const { research } = await withDeadline(run(target), DEEP_REFRESH_TIMEOUT_MS);
     if (!research) return lead;
 
@@ -785,6 +796,231 @@ export async function runDeepLeadResearch(
   };
 
   return { research, issues, mobileScreenshotUrl, desktopScreenshotUrl };
+}
+
+// ---------------------------------------------------------------------------
+// Independent multi-signal prospect research
+// ---------------------------------------------------------------------------
+
+const KEY_SUBPAGES = [
+  "about",
+  "our-story",
+  "mission",
+  "team",
+  "staff",
+  "leadership",
+  "pastor",
+  "services",
+  "work",
+  "ministries",
+];
+const KEY_PAGE_TIMEOUT_MS = 5_000;
+
+async function fetchKeyPage(url: string): Promise<{ url: string; html: string } | null> {
+  if (!isFetchableUrl(url)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), KEY_PAGE_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+    if (!res.ok) return null;
+    const contentType = res.headers.get("content-type") ?? "";
+    if (contentType && !contentType.includes("html")) return null;
+    return { url, html: (await res.text()).slice(0, 200_000) };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Fetch homepage + high-signal subpages in parallel (5s per page). */
+async function inspectKeyPages(
+  website: string,
+  homepageHtml: string | undefined,
+): Promise<{ url: string; html: string }[]> {
+  const base = normalizeWebsite(website);
+  if (!base) return [];
+  const urls = KEY_SUBPAGES.map((path) => new URL(path, base.endsWith("/") ? base : `${base}/`).toString());
+  const pages = await Promise.all(urls.map((url) => fetchKeyPage(url)));
+  const found = pages.filter((page): page is { url: string; html: string } => Boolean(page));
+  if (homepageHtml) found.unshift({ url: base, html: homepageHtml });
+  return found;
+}
+
+const ROLE_WORDS =
+  "Pastor|Lead Pastor|Senior Pastor|Associate Pastor|Reverend|Rev\\.?|Father|Founder|Co-Founder|Owner|Director|Head of School|Principal|CEO|President";
+
+/** Real founder/owner/pastor name verified from page copy — never invented. */
+export function extractDecisionMaker(
+  pages: { url: string; html: string }[],
+): { name: string; role: string } | null {
+  const roleFirst = new RegExp(`(?:${ROLE_WORDS})\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z'’-]+){0,2})`);
+  const nameFirst = new RegExp(`([A-Z][a-z]+(?:\\s+[A-Z][a-z'’-]+){1,2})\\s*[,|–—-]\\s*(?:${ROLE_WORDS})`);
+  for (const page of pages) {
+    const text = stripHtml(page.html).slice(0, 60_000);
+    for (const match of text.matchAll(new RegExp(roleFirst.source, "g"))) {
+      const name = (match[1] ?? "").trim();
+      const role = (match[0] ?? "").replace(name, "").replace(/[,\s]+$/, "").trim();
+      if (name.split(/\s+/).length >= 2 && /^[A-Z]/.test(name)) return { name, role };
+    }
+    for (const match of text.matchAll(new RegExp(nameFirst.source, "g"))) {
+      const name = (match[1] ?? "").trim();
+      const role = (match[2] ?? "").trim();
+      if (name.split(/\s+/).length >= 2) return { name, role };
+    }
+  }
+  return null;
+}
+
+export interface IndependentResearchOutcome {
+  research: ResearchResult;
+  issues: VerifiedSiteIssue[];
+  appreciationHooks: string[];
+  decisionMaker: { name: string; role: string } | null;
+  needsManualResearch: boolean;
+  manualResearchReason: string | null;
+  webSearchUsed: boolean;
+  pagesInspected: string[];
+}
+
+/**
+ * The single research engine behind Initial Compose, Rewrite, Refine, single
+ * Re-Research & Redraft and batch Re-Research & Rewrite.
+ *
+ * Layer A: deep DOM/nav/layout/date/vision audit + homepage and high-signal
+ * subpages in parallel. Layer B: live web search fallback when the site is thin,
+ * blocked or JS-heavy, so decisions are still grounded in real public facts.
+ * With forceFresh the stored record is bypassed, never recycled.
+ */
+export async function runIndependentProspectResearch(
+  lead: Lead,
+  options?: {
+    ownerId?: string;
+    forceFresh?: boolean;
+    persist?: boolean;
+    now?: number;
+    deep?: (lead: Lead) => Promise<{ research: ResearchResult; issues: VerifiedSiteIssue[] }>;
+    search?: (query: string) => Promise<{ results: { title: string; snippet: string; url: string }[] }>;
+    /** Test injection: skip the live subpage fetch. */
+    pages?: { url: string; html: string }[];
+  },
+): Promise<IndependentResearchOutcome> {
+  const ownerId = options?.ownerId ?? lead.ownerId ?? "anonymous";
+  const deep = options?.deep
+    ? await options.deep(lead)
+    : await runDeepLeadResearch(lead, { forceRefresh: options?.forceFresh !== false });
+
+  const website = normalizeWebsite(lead.website ?? "");
+  const injected = options?.pages;
+  const homepageHtml = website && injected === undefined ? (await fetchSite(website))?.html ?? undefined : undefined;
+  const pages = injected ?? (website ? await inspectKeyPages(website, homepageHtml) : []);
+
+  const hooks = new Set<string>(deep.research.appreciation_hooks ?? []);
+  for (const page of pages) {
+    for (const hook of extractAppreciationHooks(page.html, analyseSiteHtml(page.html))) hooks.add(hook);
+  }
+  let decisionMaker = extractDecisionMaker(pages);
+  let webSearchUsed = false;
+
+  // Layer B: independent live web search when the site is thin or nameless.
+  if (hooks.size < 2 || !decisionMaker) {
+    webSearchUsed = true;
+    try {
+      const query = [lead.business, lead.location, "founder OR owner OR pastor OR about OR mission"].filter(Boolean).join(" ");
+      const searchImpl =
+        options?.search ??
+        ((q: string) =>
+          WebSearchService.search(q, { maxResults: 5, bypassCache: true }).then((res) => ({
+            results: res.results.map((r) => ({ title: r.title ?? "", snippet: r.snippet ?? "", url: r.url ?? "" })),
+          })));
+      const found = await searchImpl(query);
+      const businessTokens = (lead.business ?? "")
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((token) => token.length > 3);
+      for (const result of found.results ?? []) {
+        const haystack = `${result.title} ${result.snippet}`;
+        const mentionsBusiness =
+          businessTokens.length === 0 || businessTokens.some((token) => haystack.toLowerCase().includes(token));
+        if (!mentionsBusiness) continue;
+        const snippet = result.snippet.replace(/\s+/g, " ").trim();
+        if (snippet.length >= 30) {
+          hooks.add(`Publicly reported (${result.title.slice(0, 70)}): "${snippet.slice(0, 150)}"`);
+        }
+        if (!decisionMaker) {
+          const match = new RegExp(`(?:${ROLE_WORDS})\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z'’-]+){0,2})`).exec(snippet);
+          if (match?.[1]) {
+            decisionMaker = { name: match[1], role: match[0].replace(match[1], "").trim() };
+          }
+        }
+      }
+    } catch {
+      /* search is a bonus signal: never block drafting on it */
+    }
+  }
+
+  const issues = filterGroundedSiteIssues(deep.issues);
+  const appreciationHooks = Array.from(hooks).slice(0, 6);
+  const needsManualResearch = appreciationHooks.length === 0 && issues.length === 0;
+  const manualResearchReason = needsManualResearch
+    ? `No verifiable public facts were found for ${lead.business ?? "this prospect"} — the site was unreachable or too thin and public search returned nothing usable. Verify a hook manually before drafting.`
+    : null;
+  const stamp = new Date(options?.now ?? Date.now()).toISOString();
+
+  const research: ResearchResult = {
+    ...deep.research,
+    appreciation_hooks: appreciationHooks,
+    decision_maker: decisionMaker,
+    needs_manual_research: needsManualResearch,
+    manual_research_reason: manualResearchReason,
+    personalized_hook_candidates: Array.from(
+      new Set([
+        ...(deep.research.personalized_hook_candidates ?? []),
+        ...appreciationHooks,
+        ...issues.slice(0, 3).map((issue) => `${issue.category}: ${issue.issue.slice(0, 90)}`),
+      ]),
+    ).slice(0, 6),
+    research_status: needsManualResearch || issues.length === 0 ? "limited_public_info" : "verified",
+    checked_at: stamp,
+    missing_data: needsManualResearch
+      ? Array.from(new Set([...(deep.research.missing_data ?? []), "Verified personalization facts"]))
+      : deep.research.missing_data,
+  };
+
+  if (options?.persist !== false && supabaseServer) {
+    try {
+      await supabaseServer
+        .from("leads")
+        .update({
+          research,
+          research_at: stamp,
+          research_ok: research.research_status === "verified",
+        } as never)
+        .eq("id", lead.id)
+        .eq("owner_id", ownerId);
+    } catch {
+      /* mirror table without research columns: the fresh record still grounds the draft */
+    }
+  }
+
+  return {
+    research,
+    issues,
+    appreciationHooks,
+    decisionMaker,
+    needsManualResearch,
+    manualResearchReason,
+    webSearchUsed,
+    pagesInspected: pages.map((page) => page.url),
+  };
 }
 
 // ---------------------------------------------------------------------------

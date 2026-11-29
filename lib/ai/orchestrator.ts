@@ -1,4 +1,5 @@
 import { getGlobalKnowledgeModules } from "../global-knowledge/service";
+import { MANDATORY_PRE_OUTPUT_CHECKLIST, SUPREME_OUTREACH_LAW } from "../global-knowledge/supreme-law";
 import type { GlobalKnowledgeModuleKey, UserBusinessVariables } from "../global-knowledge/types";
 import { loadUserContextServer, resolveUserBusinessVariables, type LoadedUserContext } from "../global-knowledge/user-context";
 import { findUnresolvedPlaceholders, stripUnresolvedPlaceholders } from "../outreach-utils";
@@ -48,14 +49,25 @@ export const GLOBAL_PROMPT_CACHE_SEPARATOR =
   "\n\n================================================================================\n[END GLOBAL INTELLIGENCE PREFIX — BEGIN ACCOUNT & TASK RUNTIME CONTEXT]\n================================================================================\n\n";
 
 export const PRECEDENCE_HEADER = `INSTRUCTION PRECEDENCE (STRICT):
+0. PRIORITY #0 — The Supreme 4-Beat Results-Only Hand-Raiser Law (top and bottom of this prompt). It overrides every older template or secondary instruction that conflicts with it. 100% of the time.
 1. Global Safety, Compliance & Anti-Hallucination Laws (highest priority — cannot be overridden).
-2. Active User's Business Profile, Offer, Exclusions, Tone & Custom Knowledge Base (overrides global defaults for brand/scope choices).
+2. Active User's Business Profile, Offer, Exclusions, Tone & Custom Knowledge Base (overrides global defaults for brand/scope choices; Sources/Notes/Samples are optional supporting facts only).
 3. Global Sales, Copywriting, Routing & Reply Frameworks (Modules 1-4 above).`;
 
 const MAX_STATIC_PREFIX_CHARS = 9_000;
 
 function compactModuleContent(content: string, maxChars: number): string {
-  const clean = content.trim();
+  // Priority #0 is injected once at the very top of the prompt; drop the copy
+  // stored inside each module so per-module budgeting cannot truncate the
+  // playbook or the module body behind it.
+  const withoutLaw = content.trim().startsWith(SUPREME_OUTREACH_LAW)
+    ? content
+        .trim()
+        .slice(SUPREME_OUTREACH_LAW.length)
+        .replace(/^\s*---\s*/, "")
+        .trim()
+    : content;
+  const clean = withoutLaw.trim();
   if (clean.length <= maxChars) return clean;
   const slice = clean.slice(0, maxChars);
   const lastBreak = slice.lastIndexOf("\n");
@@ -155,12 +167,19 @@ export async function buildOrchestratedSystemPrompt(input: {
     `WORKFLOW TASK INSTRUCTIONS (${input.workflow}):\n${input.taskInstructions.trim()}\n\nOUTPUT VARIABLE SAFETY: Never emit raw {{...}} placeholder tags in output. Use verified values only or omit gracefully.`,
   ].join("\n\n");
 
+  // Prompt sandwich: Priority #0 is the first thing the model reads and the
+  // checklist is the last, so a long module prefix can never dilute it.
+  const lawApplies = input.workflow === "draft_outreach" || input.workflow === "handle_reply";
+  const system = lawApplies
+    ? `${SUPREME_OUTREACH_LAW}\n\n${staticPrefix}${GLOBAL_PROMPT_CACHE_SEPARATOR}${dynamicSuffix}\n\n${MANDATORY_PRE_OUTPUT_CHECKLIST}`
+    : `${staticPrefix}${GLOBAL_PROMPT_CACHE_SEPARATOR}${dynamicSuffix}`;
+
   return {
     workflow: input.workflow,
     moduleKeys,
     staticPrefix,
     dynamicSuffix,
-    system: `${staticPrefix}${GLOBAL_PROMPT_CACHE_SEPARATOR}${dynamicSuffix}`,
+    system,
     variables,
   };
 }

@@ -249,7 +249,10 @@ STRICT RULES:
 2. Output ALL 10 canonical sections using these exact keys and titles:
 ${KB_SECTION_TEMPLATES.map((t) => `- key: "${t.key}", title: "${t.title}"`).join("\n")}
 3. Where information for a section or sub-detail was skipped or left blank, write "Not provided" explicitly and list the missing detail in that section's missingGaps array AND in overallMissingGaps.
-4. Format each section's content cleanly in readable Markdown bullets or concise paragraphs.`;
+4. Format each section's content cleanly in readable Markdown bullets or concise paragraphs.
+5. Capture ONLY the user's concrete business truth: who they are and their single-person/brand voice; their exact offer plus the measurable result they deliver (not a vague job title); the real ICP and the real-world pain solved; proof/credibility ONLY as provided; and their preferred low-friction hand-raiser CTA (free look, quick audit, sample, etc.).
+6. NEVER write cold-email templates, subject lines, scripts, or corporate buzzwords into any section. The Global Brain owns outreach structure; this Knowledge Base only supplies facts about the user's business.
+7. Prefer plain, specific sentences a real person would say. If the answer is vague (e.g. "we help businesses grow"), keep it verbatim in the section but list the concrete detail you need in missingGaps instead of inventing one.`;
 
   const { data } = await LLMGateway.completeJSON<{
     sections: { key: string; title: string; content: string; missingGaps: string[] }[];
