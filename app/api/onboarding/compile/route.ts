@@ -21,6 +21,8 @@ import {
   generateKnowledgeBaseServer,
   scanWebsiteForOnboardingServer,
 } from "@/lib/onboarding-server";
+import { compileQuickOnboarding, type QuickOnboardingInput } from "@/lib/onboarding-quick";
+import { persistQuickOnboarding, scoreQuickSample } from "@/lib/onboarding-quick-server";
 import { verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
 import { saveOnboardingStateServer } from "../state/route";
@@ -183,7 +185,29 @@ export async function POST(req: NextRequest) {
     const user = await verifyRequest(req);
     const body = (await req.json().catch(() => ({}))) as {
       answers?: OnboardingAnswers;
+      quick?: QuickOnboardingInput;
     };
+
+    // Fast tap-first path: deterministic compile (<1s), no background job, no
+    // model dependency, so the reveal can never hang or fail.
+    if (body.quick) {
+      if (!body.quick.displayName?.trim() || !body.quick.identity) {
+        return NextResponse.json(
+          { error: "Pick how you pitch and add your display name first." },
+          { status: 400 },
+        );
+      }
+      const compiled = compileQuickOnboarding(body.quick);
+      const sampleEmail = scoreQuickSample(body.quick, compiled.sampleEmail);
+      const saved = await persistQuickOnboarding(user.ownerId, body.quick, compiled).catch(() => ({
+        persisted: false,
+        warnings: ["Could not save the profile right now."],
+      }));
+      return NextResponse.json(
+        { ok: true, ...compiled, sampleEmail, ...saved },
+        { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+      );
+    }
 
     if (!body.answers) {
       return NextResponse.json({ error: "Onboarding answers are required." }, { status: 400 });

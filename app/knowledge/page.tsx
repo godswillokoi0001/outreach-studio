@@ -688,14 +688,19 @@ export default function KnowledgePage() {
             title="Master knowledge"
             sub="The main input. Used on every research, qualification and email run."
             actions={
-              <button
-                className="btn btn-primary btn-sm"
-                onClick={() => void saveMaster()}
-                disabled={savingMaster || !dirty}
-                type="button"
-              >
-                {savingMaster ? "Saving…" : dirty ? "Save knowledge" : "Saved"}
-              </button>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <Link href="/onboarding?restart=1" className="btn btn-sm">
+                  Re-run Quick Setup
+                </Link>
+                <button
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void saveMaster()}
+                  disabled={savingMaster || !dirty}
+                  type="button"
+                >
+                  {savingMaster ? "Saving…" : dirty ? "Save knowledge" : "Saved"}
+                </button>
+              </div>
             }
           >
             <textarea

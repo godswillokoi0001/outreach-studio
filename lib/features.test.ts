@@ -7063,3 +7063,101 @@ test("zero Sources new user gets a full 4-beat hand-raiser draft in one pass", a
     clearRouterStateForTests();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Fast tap-first onboarding
+// ---------------------------------------------------------------------------
+
+const QUICK_TEST_INPUT = {
+  displayName: "Alex Rivera",
+  website: "",
+  identity: "solo" as const,
+  offerCategories: ["Web Design & Frontend"],
+  otherOffer: "",
+  audiences: ["Churches & Nonprofits"],
+  locations: ["United States"],
+  outcome: "Turn outdated sites into clean, mobile-ready websites",
+  priceRange: "$1,500 – $3,500",
+  preferredHook: "free_look",
+  proof: "",
+};
+
+test("quick onboarding compiles results-only Master Knowledge from taps only", async () => {
+  const { compileQuickOnboarding, quickSampleResearch } = await import("./onboarding-quick");
+  const out = compileQuickOnboarding(QUICK_TEST_INPUT);
+
+  // Concrete, results-only facts derived from taps alone.
+  assert.ok(out.masterKnowledge.includes("Alex Rivera"));
+  assert.ok(out.masterKnowledge.includes("Web Design & Frontend"));
+  assert.ok(out.masterKnowledge.includes("Turn outdated sites into clean, mobile-ready websites"));
+  assert.ok(out.masterKnowledge.includes("Churches & Nonprofits"));
+  assert.ok(out.masterKnowledge.includes("United States"));
+  assert.ok(out.masterKnowledge.includes("$1,500 – $3,500"));
+
+  // No placeholders, no invented proof, and an explicit honesty line instead.
+  assert.equal(/\{\{|\[[A-Z_]+\]/.test(out.masterKnowledge), false);
+  assert.equal(/helped \d+|client results?|guaranteed/i.test(out.masterKnowledge), false);
+  assert.ok(/No proof provided yet — never invent/.test(out.masterKnowledge));
+
+  // Structured profile fields the rest of the app reads.
+  assert.equal(out.profile.voice_mode, "solo");
+  assert.equal(out.profile.sender_name, "Alex Rivera");
+  assert.equal(out.profile.offer_category, "Web Design & Frontend");
+  assert.equal(out.profile.preferred_hook, "free_look");
+  assert.deepEqual(out.profile.icp_targets, ["Churches & Nonprofits"]);
+  assert.deepEqual(out.profile.target_locations, ["United States"]);
+  assert.equal(out.answers.priceRange, "$1,500 – $3,500");
+  assert.equal(out.answers.workMode, "solo");
+  assert.equal(out.sections.length, 10);
+  assert.deepEqual(out.missingGaps, ["Proof (optional)"]);
+
+  // The reveal sample is a real 4-beat hand-raiser that passes the same gate.
+  assert.ok(out.sampleEmail.body.includes("pantry"));
+  assert.ok(out.sampleEmail.body.includes("Which is why it stood out"));
+  assert.equal(out.sampleEmail.beats.length, 4);
+  const check = validateEmailQuality({
+    subject: out.sampleEmail.subject,
+    body: out.sampleEmail.body,
+    kind: "initial",
+    includeOptOutFooter: false,
+    research: quickSampleResearch(QUICK_TEST_INPUT),
+  });
+  assert.equal(check.passed, true, check.issues.join("; "));
+});
+
+test("compiled quick onboarding powers prompts, voice and Growth Advisor with zero optional fields", async () => {
+  const { compileQuickOnboarding } = await import("./onboarding-quick");
+  const out = compileQuickOnboarding(QUICK_TEST_INPUT);
+
+  const { resolveUserBusinessVariables } = await import("./global-knowledge/user-context");
+  const vars = resolveUserBusinessVariables({
+    onboarding: {
+      status: "completed",
+      currentStep: 4,
+      answers: out.answers,
+      updatedAt: new Date().toISOString(),
+    },
+    settings: { sender_name: "Alex Rivera" },
+  });
+  assert.ok(vars.USER_OFFER.includes("Web Design & Frontend"));
+  assert.ok(vars.USER_ICP.includes("Churches & Nonprofits"));
+  assert.ok(vars.USER_MECHANISM.includes("Turn outdated sites"));
+  assert.equal(vars.USER_PROOF, "Not provided — do not fabricate or mention");
+
+  const { hydrateGrowthProfileFromOnboarding, EMPTY_GROWTH_PROFILE } = await import("./growth-advisor");
+  const profile = hydrateGrowthProfileFromOnboarding(EMPTY_GROWTH_PROFILE, out.answers);
+  assert.ok(profile.whatYouSell.includes("Web Design & Frontend"));
+  assert.ok(profile.idealCustomer.includes("Churches & Nonprofits"));
+  assert.equal(profile.priceRange, "$1,500 – $3,500");
+  assert.equal(profile.teamStructure, "solo");
+
+  const { buildOrchestratedSystemPrompt } = await import("./ai/orchestrator");
+  const prompt = await buildOrchestratedSystemPrompt({
+    workflow: "draft_outreach",
+    knowledgeDigest: out.masterKnowledge,
+    taskInstructions: "Draft Touch 1.",
+  });
+  assert.ok(prompt.system.startsWith("## PRIORITY #0"));
+  assert.ok(prompt.system.includes("Alex Rivera"));
+  assert.ok(prompt.system.includes("Turn outdated sites into clean, mobile-ready websites"));
+});
