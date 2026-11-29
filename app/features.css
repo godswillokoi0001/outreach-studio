@@ -811,6 +811,66 @@ a.prospect-contact-value:hover { color: var(--accent); text-decoration: underlin
 }
 .provider-card:focus-visible { outline: 2px solid var(--teal-deep); outline-offset: 2px; }
 .provider-card-sub { margin-top: 5px; }
+/* Vital telemetry on the card face: no drawer needed for the live numbers. */
+.provider-card-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.provider-metric {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-soft, var(--ink));
+}
+.provider-card-warning {
+  margin-top: 6px;
+  color: var(--warn-ink, #92400e);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Two balanced columns on very wide desktops, full width everywhere else. */
+.provider-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  width: 100%;
+}
+@media (min-width: 1536px) {
+  .provider-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* Review Co-Pilot: live email beside grounded chat on wide screens. */
+.review-assist {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+@media (min-width: 1280px) {
+  .review-assist { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+.review-assist-preview {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--surface-2);
+  max-height: 460px;
+  overflow-y: auto;
+}
+.segmented {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  flex-wrap: wrap;
+}
 .provider-card-cta {
   display: inline-block;
   margin-top: 8px;

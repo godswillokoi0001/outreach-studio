@@ -39,6 +39,15 @@ export interface VerifiedSiteIssue {
   proof: string;
 }
 
+export interface ResearchProvenance {
+  field: "decision_maker" | "appreciation_hook" | "verified_issue";
+  value: string;
+  source_url: string;
+  source_type: "official_site" | "subpage" | "web_search" | "dom_audit" | "lighthouse";
+  exact_quote: string;
+  confidence: "verified" | "uncertain";
+}
+
 export interface ResearchResult {
   business_name_confirmed: boolean;
   industry: string;
@@ -80,6 +89,8 @@ export interface ResearchResult {
   /** "limited_public_info" when no public site could be verified live. */
   research_status?: "verified" | "limited_public_info";
   audit_evidence?: AuditEvidenceItem[];
+  /** Structured proof for every extracted fact (URL, quote, confidence). */
+  provenance?: ResearchProvenance[];
   mobile_screenshot_url?: string | null;
   /** Screenshot URLs captured during deep research (mobile and desktop). */
   desktop_screenshot_url?: string | null;

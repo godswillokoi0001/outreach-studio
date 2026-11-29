@@ -7161,3 +7161,149 @@ test("compiled quick onboarding powers prompts, voice and Growth Advisor with ze
   assert.ok(prompt.system.includes("Alex Rivera"));
   assert.ok(prompt.system.includes("Turn outdated sites into clean, mobile-ready websites"));
 });
+
+test("approved emails can be reverted to review without ever touching sent emails", async () => {
+  const { revertableApprovedIds } = await import("./store");
+  const rows = [
+    { id: "a1", status: "approved" as const, campaign_id: "c1" },
+    { id: "a2", status: "approved" as const, campaign_id: "c2" },
+    { id: "s1", status: "sent" as const, campaign_id: "c1" },
+    { id: "p1", status: "pending_approval" as const, campaign_id: "c1" },
+  ];
+
+  assert.deepEqual(revertableApprovedIds(rows, { ids: ["a1"] }), ["a1"]);
+  assert.deepEqual(revertableApprovedIds(rows, { ids: ["a1", "a2", "s1"] }), ["a1", "a2"]);
+  assert.deepEqual(revertableApprovedIds(rows, { campaignId: "c1" }), ["a1"]);
+  assert.deepEqual(revertableApprovedIds(rows, {}), ["a1", "a2"]);
+  // A sent email is never revertible, even when explicitly requested.
+  assert.deepEqual(revertableApprovedIds(rows, { ids: ["s1"] }), []);
+});
+
+test("duplicate closing blocks collapse to one canonical sign-off", async () => {
+  const { stripDuplicateSignOff } = await import("./signoff");
+  const { buildOutgoingEmailText } = await import("./email-template");
+
+  assert.equal(
+    stripDuplicateSignOff("Hi Dana,\n\nWorth a look?\n\nBest,\n\nBest,\nGodswill Okoi", "Godswill Okoi"),
+    "Hi Dana,\n\nWorth a look?\n\nBest,\nGodswill Okoi",
+  );
+  assert.equal(
+    stripDuplicateSignOff("Body line.\n\nBest regards,\n\nBest regards,\nGodswill Okoi", "Godswill Okoi"),
+    "Body line.\n\nBest regards,\nGodswill Okoi",
+  );
+  const text = buildOutgoingEmailText({
+    body: "Hi Dana,\n\nWorth a look?\n\nBest,\n\nBest,\nGodswill Okoi",
+    senderName: "Godswill Okoi",
+  });
+  assert.equal((text.match(/Best,/g) ?? []).length, 1);
+  assert.equal((text.match(/Godswill Okoi/g) ?? []).length, 1);
+});
+
+test("entity match rejects a different church's staff and facts", async () => {
+  const { snippetMatchesEntity, entityTokens } = await import("./research");
+  const lead = { business: "Areumdown Presbyterian Church", website: "https://areumdown.org" };
+
+  assert.deepEqual(entityTokens(lead.business), ["areumdown"]);
+  assert.equal(
+    snippetMatchesEntity(
+      { url: "https://arkmissionchurch.org/about", text: "Bishop David leads Ark Mission Church in Dallas." },
+      lead,
+    ),
+    false,
+  );
+  assert.equal(
+    snippetMatchesEntity(
+      { url: "https://directory.example.com/churches", text: "Ark Mission Church — Bishop David" },
+      lead,
+    ),
+    false,
+  );
+  assert.equal(
+    snippetMatchesEntity(
+      { url: "https://news.example.com/local", text: "Areumdown Presbyterian Church welcomes new families." },
+      lead,
+    ),
+    true,
+  );
+  assert.equal(snippetMatchesEntity({ url: "https://www.areumdown.org/leadership", text: "" }, lead), true);
+});
+
+test("quality gate rejects disguised self-intros and scripted AI boilerplate", () => {
+  const disguised = validateEmailQuality({
+    subject: "quick thought",
+    kind: "initial",
+    body:
+      "Hi Dana,\n\nYour church's food pantry serves hundreds of families every week, and the volunteer page makes joining easy. I design websites for churches that need a clearer path to that work.\n\nWould a short teardown help?",
+  });
+  assert.ok(disguised.issues.some((issue) => /disguised resume/i.test(issue)));
+
+  const scripted = validateEmailQuality({
+    subject: "quick thought",
+    kind: "initial",
+    body:
+      "Hi Dana,\n\nI really appreciated seeing how your church serves the neighborhood. It is clear your church serves a vital role for families nearby.\n\nWould a short teardown help?",
+  });
+  assert.ok(scripted.issues.some((issue) => /scripted AI boilerplate/i.test(issue)));
+});
+
+test("review co-pilot cites stored proof and confesses unverified names", async () => {
+  const { buildReviewChatSnapshot, honestyNotice, renderEvidence, sanitizeProposedDraft, unverifiedClaims } =
+    await import("./review-chat");
+  const research = {
+    business_name_confirmed: true,
+    industry: "church",
+    summary: "Areumdown Presbyterian Church runs a weekly food pantry.",
+    website_status: "reachable" as const,
+    website_facts: [],
+    verified_facts: [],
+    findings: [],
+    inferences: [],
+    opportunities: [],
+    recommended_angle: "community",
+    confidence: 0.8,
+    insufficient_data: false,
+    notes: "",
+    appreciation_hooks: ["Weekly food pantry serves 200 families"],
+    decision_maker: { name: "Godswill Okoi", role: "Pastor" },
+    provenance: [
+      {
+        field: "decision_maker" as const,
+        value: "Godswill Okoi — Pastor",
+        source_url: "https://areumdown.org/leadership",
+        source_type: "official_site" as const,
+        exact_quote: "Pastor Godswill Okoi leads Areumdown Presbyterian Church.",
+        confidence: "verified" as const,
+      },
+    ],
+  };
+  const snapshot = buildReviewChatSnapshot({
+    message: { subject: "food pantry", body: "Hi Bishop David,\n\nYour pantry serves 200 families." },
+    lead: {
+      business: "Areumdown Presbyterian Church",
+      contact_name: "Godswill Okoi",
+      role: "Pastor",
+      email: "pastor@areumdown.org",
+      phone: null,
+      website: "https://areumdown.org",
+      location: "Dallas, TX",
+    },
+    research,
+  });
+
+  assert.deepEqual(unverifiedClaims(snapshot, snapshot.body), ["Bishop David"]);
+  const notice = honestyNotice(snapshot, snapshot.body);
+  assert.ok(notice?.includes("cannot verify"));
+  assert.ok(notice?.includes("Bishop David"));
+  assert.equal(honestyNotice(snapshot, "Hi Godswill,"), null);
+
+  const evidence = renderEvidence(snapshot);
+  assert.ok(evidence.includes("https://areumdown.org/leadership"));
+  assert.ok(evidence.includes("Pastor Godswill Okoi leads Areumdown Presbyterian Church."));
+
+  assert.equal(
+    sanitizeProposedDraft(snapshot, { subject: "hello", body: "Hi Bishop David,\n\nQuick question?" }),
+    null,
+  );
+  const safe = sanitizeProposedDraft(snapshot, { subject: "hello", body: "Hi Godswill,\n\nQuick question?" });
+  assert.equal(safe?.body.includes("Godswill"), true);
+});

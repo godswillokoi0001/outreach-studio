@@ -1515,6 +1515,65 @@ export async function recordSendSuccess(
   });
 }
 
+/**
+ * Approved emails that may safely be moved back to the review queue.
+ *
+ * A sent (or currently sending) email is never revertible: the prospect has
+ * already received it, so hiding it from the Sent tab would be a lie. Only
+ * `approved` rows are selected, no matter which ids the caller supplies.
+ */
+export function revertableApprovedIds(
+  rows: Pick<Message, "id" | "status" | "campaign_id">[],
+  options: { ids?: string[]; campaignId?: string | null },
+): string[] {
+  const idSet = options.ids && options.ids.length > 0 ? new Set(options.ids) : null;
+  return rows
+    .filter((m) => m.status === "approved")
+    .filter((m) => !idSet || idSet.has(m.id))
+    .filter((m) => !options.campaignId || m.campaign_id === options.campaignId)
+    .map((m) => m.id);
+}
+
+/**
+ * Move approved emails back to `Awaiting approval` (single, selection or a
+ * whole campaign / every approved email). Sent rows are never touched, and
+ * `approved_at` is cleared so the audit trail stays truthful.
+ */
+export async function revertApprovedMessages(
+  uid: string,
+  options: { ids?: string[]; campaignId?: string | null },
+): Promise<number> {
+  const messages = await listMessages(uid);
+  const targets = revertableApprovedIds(messages, options);
+  if (targets.length === 0) return 0;
+
+  const targetIds = new Set(targets);
+  const leadIds = Array.from(
+    new Set(messages.filter((m) => targetIds.has(m.id)).map((m) => m.lead_id).filter(Boolean)),
+  );
+
+  let reverted = 0;
+  for (const id of targets) {
+    await updateMessageStatus(uid, id, "pending_approval", { approved_at: null });
+    reverted += 1;
+  }
+
+  // A lead only goes back to `email_generated` when no approved email remains.
+  const stillApproved = new Set(
+    messages.filter((m) => m.status === "approved" && !targetIds.has(m.id)).map((m) => m.lead_id),
+  );
+  for (const leadId of leadIds) {
+    if (stillApproved.has(leadId)) continue;
+    await updateLeadFields(uid, leadId, { status: "email_generated" });
+  }
+
+  await writeAuditLog(uid, "messages_reverted_to_review", "campaign", options.campaignId ?? "all", {
+    count: reverted,
+    scope: options.ids?.length ? "selection" : options.campaignId ? "campaign" : "all_approved",
+  });
+  return reverted;
+}
+
 export async function approveAllMessagesInCampaign(uid: string, campaignId: string): Promise<number> {
   const { evaluateLeadSendEligibility } = await import("./guardrails");
   const [messages, leads, campaigns, suppressions, settings] = await Promise.all([

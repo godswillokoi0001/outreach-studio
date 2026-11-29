@@ -8,7 +8,7 @@
  */
 
 import { escapeEmailHtml, formatEmailHtml, formatEmailText } from "./email-format";
-import { bodyEndsWithSenderName } from "./signoff";
+import { bodyEndsWithSenderName, stripDuplicateSignOff } from "./signoff";
 
 export type EmailTemplateStyle = "plain_personal" | "executive_clean" | "accent_bar";
 
@@ -149,7 +149,7 @@ function renderSignature(input: OutgoingEmailInput, links: SignatureLink[], appU
 export function buildOutgoingEmailHtml(input: OutgoingEmailInput): string {
   const appUrl = (input.appUrl ?? process.env.NEXT_PUBLIC_APP_URL ?? "").replace(/\/$/, "");
   const links = signatureLinksFromText(input.footer ?? "");
-  const bodyHtml = formatEmailHtml(input.body ?? "");
+  const bodyHtml = formatEmailHtml(stripDuplicateSignOff(input.body ?? "", input.senderName));
   const signature = renderSignature(input, links, appUrl);
 
   return `<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /></head>
@@ -162,7 +162,7 @@ ${bodyHtml}${signature}
 
 /** Plain-text twin: markdown links become `Label: url`, never raw brackets. */
 export function buildOutgoingEmailText(input: OutgoingEmailInput): string {
-  const body = (input.body ?? "").replace(/\r\n/g, "\n").trim();
+  const body = stripDuplicateSignOff(input.body ?? "", input.senderName).replace(/\r\n/g, "\n").trim();
   const footer = (input.footer ?? "").replace(/\r\n/g, "\n").trim();
   const combined = footer ? `${body}\n\n${footer}` : body;
   return formatEmailText(combined);

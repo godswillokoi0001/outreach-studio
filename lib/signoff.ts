@@ -106,9 +106,56 @@ export function stripTrailingSignOff(body: string, identity: SenderIdentity): st
     .trim();
 }
 
+/**
+ * Collapse accidental duplicate closing blocks (`Best,\n\nBest,\nGodswill Okoi`)
+ * down to one, and drop a trailing repeated sender name. This runs on the raw
+ * model body before any signature/template wrapping, so the prospect never
+ * sees the same valediction twice.
+ */
+export function stripDuplicateSignOff(body: string, senderName?: string | null): string {
+  const source = (body ?? "").replace(/\r\n/g, "\n");
+  if (!source.trim()) return source;
+  const identity: SenderIdentity = { fullName: squeeze(senderName ?? "") || undefined };
+  const names = identityNames(identity);
+
+  const lines = source.split("\n");
+  const out: string[] = [];
+  let lastClosing = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    const line = rawLine.trim();
+    const closing = VALEDICTION_RE.test(line);
+    if (closing && lastClosing >= 0) {
+      // Two closings with only blanks between them: keep the first one only.
+      const between = out.slice(lastClosing + 1).filter((l) => l.trim());
+      if (between.length === 0) continue;
+    }
+    if (names.length > 0 && names.includes(bare(line))) {
+      // Keep the canonical final name, drop a repeated one above it.
+      const laterNonBlank = lines
+        .slice(i + 1)
+        .some((l) => l.trim() && !VALEDICTION_RE.test(l.trim()));
+      if (laterNonBlank) continue;
+      if (out.slice(-3).some((l) => names.includes(bare(l)))) continue;
+    }
+    if (closing) lastClosing = out.length;
+    out.push(rawLine);
+  }
+
+  return out
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    // One closing word, then the name on the next line — never a blank gap.
+    .replace(
+      /((?:best|best regards|kind regards|warm regards|regards|thanks|thank you|sincerely|cheers|all the best)[ \t,!.]*)\n{2,}/gi,
+      "$1\n",
+    )
+    .trim();
+}
+
 /** Strip the model's own closing and append the configured name exactly once. */
 export function applyCanonicalSignOff(body: string, identity: SenderIdentity, valediction = "Best"): string {
-  const stripped = stripTrailingSignOff(body, identity);
+  const stripped = stripTrailingSignOff(stripDuplicateSignOff(body, identity.fullName), identity);
   const name = squeeze(identity.fullName ?? "") || squeeze(identity.firstName ?? "");
   if (!name) return stripped;
   if (bodyEndsWithSenderName(stripped, identity)) return stripped;

@@ -7,7 +7,66 @@ import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./mi
 import { supabaseServer } from "./supabase-server";
 import { isFetchableUrl } from "./outreach-utils";
 import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
-import type { Lead, ResearchResult, VerifiedSiteIssue, AuditEvidenceItem, Finding } from "./types";
+import type {
+  Lead,
+  ResearchResult,
+  ResearchProvenance,
+  VerifiedSiteIssue,
+  AuditEvidenceItem,
+  Finding,
+} from "./types";
+
+/** Words that describe a category, not a specific organisation. */
+const GENERIC_ORG_WORDS = new Set([
+  "church", "churches", "ministries", "ministry", "presbyterian", "baptist", "catholic",
+  "methodist", "anglican", "pentecostal", "assembly", "fellowship", "mission", "missions",
+  "the", "and", "of", "for", "inc", "llc", "ltd", "company", "co", "group", "services",
+  "service", "agency", "studio", "center", "centre", "academy", "school", "foundation",
+]);
+
+function hostOf(raw: string): string {
+  try {
+    const url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    return url.hostname.replace(/^www\./i, "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** Distinctive tokens of an organisation name ("Areumdown" out of the rest). */
+export function entityTokens(name: string | null | undefined): string[] {
+  return Array.from(
+    new Set(
+      (name ?? "")
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((token) => token.length > 2 && !GENERIC_ORG_WORDS.has(token)),
+    ),
+  );
+}
+
+/**
+ * Entity match guard for every web-search snippet used as a fact.
+ *
+ * A snippet is only about THIS lead when its URL is on the lead's own domain,
+ * or its text contains every distinctive token of the lead's organisation name
+ * (so "Ark Mission Church" cannot pass as "Areumdown Presbyterian Church" just
+ * because both contain "church"). Unknown names fail closed.
+ */
+export function snippetMatchesEntity(
+  snippet: { url?: string | null; text: string },
+  lead: Pick<Lead, "business" | "website">,
+): boolean {
+  const leadHost = hostOf(normalizeWebsite(lead.website ?? "") ?? "");
+  const snippetHost = hostOf(snippet.url ?? "");
+  if (leadHost && snippetHost && (snippetHost === leadHost || snippetHost.endsWith(`.${leadHost}`))) {
+    return true;
+  }
+  const tokens = entityTokens(lead.business);
+  if (tokens.length === 0) return false;
+  const haystack = snippet.text.toLowerCase();
+  return tokens.every((token) => new RegExp(`\\b${token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(haystack));
+}
 
 export interface SiteSnapshot {
   url: string;
@@ -924,10 +983,41 @@ export async function runIndependentProspectResearch(
   const pages = injected ?? (website ? await inspectKeyPages(website, homepageHtml) : []);
 
   const hooks = new Set<string>(deep.research.appreciation_hooks ?? []);
+  const provenance: ResearchProvenance[] = [];
+  for (const hook of deep.research.appreciation_hooks ?? []) {
+    provenance.push({
+      field: "appreciation_hook",
+      value: hook,
+      source_url: website ?? "",
+      source_type: "official_site",
+      exact_quote: hook,
+      confidence: website ? "verified" : "uncertain",
+    });
+  }
   for (const page of pages) {
-    for (const hook of extractAppreciationHooks(page.html, analyseSiteHtml(page.html))) hooks.add(hook);
+    for (const hook of extractAppreciationHooks(page.html, analyseSiteHtml(page.html))) {
+      hooks.add(hook);
+      provenance.push({
+        field: "appreciation_hook",
+        value: hook,
+        source_url: page.url,
+        source_type: page.url === website ? "official_site" : "subpage",
+        exact_quote: hook,
+        confidence: "verified",
+      });
+    }
   }
   let decisionMaker = extractDecisionMaker(pages);
+  if (decisionMaker) {
+    provenance.push({
+      field: "decision_maker",
+      value: `${decisionMaker.name}${decisionMaker.role ? ` — ${decisionMaker.role}` : ""}`,
+              source_url: website ?? "",
+        source_type: "official_site",
+        exact_quote: `${decisionMaker.role ?? ""} ${decisionMaker.name}`.trim(),
+      confidence: "verified",
+    });
+  }
   let webSearchUsed = false;
 
   // Layer B: independent live web search when the site is thin or nameless.
@@ -942,23 +1032,35 @@ export async function runIndependentProspectResearch(
             results: res.results.map((r) => ({ title: r.title ?? "", snippet: r.snippet ?? "", url: r.url ?? "" })),
           })));
       const found = await searchImpl(query);
-      const businessTokens = (lead.business ?? "")
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter((token) => token.length > 3);
       for (const result of found.results ?? []) {
-        const haystack = `${result.title} ${result.snippet}`;
-        const mentionsBusiness =
-          businessTokens.length === 0 || businessTokens.some((token) => haystack.toLowerCase().includes(token));
-        if (!mentionsBusiness) continue;
         const snippet = result.snippet.replace(/\s+/g, " ").trim();
+        // Entity match first: a different "church" or company in the snippet
+        // must never leak its staff or facts into this lead's email.
+        if (!snippetMatchesEntity({ url: result.url, text: `${result.title} ${snippet}` }, lead)) continue;
         if (snippet.length >= 30) {
-          hooks.add(`Publicly reported (${result.title.slice(0, 70)}): "${snippet.slice(0, 150)}"`);
+          const hook = `Publicly reported (${result.title.slice(0, 70)}): "${snippet.slice(0, 150)}"`;
+          hooks.add(hook);
+          provenance.push({
+            field: "appreciation_hook",
+            value: hook,
+            source_url: result.url,
+            source_type: "web_search",
+            exact_quote: snippet.slice(0, 300),
+            confidence: "verified",
+          });
         }
         if (!decisionMaker) {
           const match = new RegExp(`(?:${ROLE_WORDS})\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z'’-]+){0,2})`).exec(snippet);
-          if (match?.[1]) {
+          if (match?.[1] && snippet.toLowerCase().includes(match[1].toLowerCase())) {
             decisionMaker = { name: match[1], role: match[0].replace(match[1], "").trim() };
+            provenance.push({
+              field: "decision_maker",
+              value: `${match[1]} — ${decisionMaker.role}`,
+              source_url: result.url,
+              source_type: "web_search",
+              exact_quote: snippet.slice(0, 300),
+              confidence: "verified",
+            });
           }
         }
       }
@@ -968,6 +1070,16 @@ export async function runIndependentProspectResearch(
   }
 
   const issues = filterGroundedSiteIssues(deep.issues);
+  for (const issue of issues) {
+    provenance.push({
+      field: "verified_issue",
+      value: `${issue.category}: ${issue.issue}`,
+      source_url: website ?? "",
+      source_type: issue.evidence_type === "lighthouse" ? "lighthouse" : "dom_audit",
+      exact_quote: issue.proof,
+      confidence: "verified",
+    });
+  }
   const appreciationHooks = Array.from(hooks).slice(0, 6);
   const needsManualResearch = appreciationHooks.length === 0 && issues.length === 0;
   const manualResearchReason = needsManualResearch
@@ -988,6 +1100,7 @@ export async function runIndependentProspectResearch(
         ...issues.slice(0, 3).map((issue) => `${issue.category}: ${issue.issue.slice(0, 90)}`),
       ]),
     ).slice(0, 6),
+    provenance: provenance.slice(0, 24),
     research_status: needsManualResearch || issues.length === 0 ? "limited_public_info" : "verified",
     checked_at: stamp,
     missing_data: needsManualResearch

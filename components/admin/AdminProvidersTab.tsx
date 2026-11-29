@@ -120,12 +120,16 @@ function ProviderCard({
   badges,
   sub,
   status,
+  metrics,
+  warning,
   onClick,
 }: {
   title: string;
   badges: string[];
   sub: string;
   status: string;
+  metrics?: string[];
+  warning?: string | null;
   onClick: () => void;
 }) {
   const badge = STATUS_BADGE[status] ?? { label: status };
@@ -139,7 +143,21 @@ function ProviderCard({
         <Badge tone={badge.tone}>{badge.label}</Badge>
       </div>
       <div className="tiny muted provider-card-sub">{sub}</div>
-      <span className="provider-card-cta">Inspect Details →</span>
+      {metrics && metrics.length > 0 && (
+        <div className="provider-card-metrics">
+          {metrics.map((metric) => (
+            <span key={metric} className="provider-metric">
+              {metric}
+            </span>
+          ))}
+        </div>
+      )}
+      {warning && (
+        <div className="tiny provider-card-warning" title={warning}>
+          ⚠ {warning}
+        </div>
+      )}
+      <span className="provider-card-cta">Models &amp; Logs →</span>
     </button>
   );
 }
@@ -739,11 +757,21 @@ export function AdminProvidersTab({
               className="stack"
               style={{ gap: 10, display: activeCategory === "all" && collapsed[category] ? "none" : undefined }}
             >
+              <div className="provider-grid">
               {isLlm &&
-                keys.map((k) => {
+                keys.map((k, index) => {
                   const meta = getProviderMeta(k.provider);
                   const status = llmKeyStatus(k);
                   const cooldownLeft = status === "cooldown" ? formatCooldownRemaining(k.cooldownUntil) : null;
+                  const keyLogs = executionLogs.filter((log) => log.actualKeyId === k.id);
+                  const okLogs = keyLogs.filter((log) => log.status === "success");
+                  const successPct = keyLogs.length
+                    ? Math.round((okLogs.length / keyLogs.length) * 100)
+                    : null;
+                  const avgLatency = keyLogs.length
+                    ? Math.round(keyLogs.reduce((sum, log) => sum + (log.latencyMs ?? 0), 0) / keyLogs.length)
+                    : null;
+                  const activeModel = k.models.find((m) => m.enabled)?.id ?? null;
                   return (
                     <ProviderCard
                       key={k.id}
@@ -756,9 +784,18 @@ export function AdminProvidersTab({
                           : "",
                       ]}
                       status={status}
-                      sub={`${k.models.filter((m) => m.enabled).length} / ${k.models.length} models · RPM ${k.rpmUsed ?? 0}/${k.rpmLimit} · RPD ${k.rpdUsed ?? 0}/${k.rpdLimit}${
+                      sub={`${activeModel ? `${activeModel} · ` : ""}#${index + 1} in cascade · RPM ${k.rpmUsed ?? 0}/${k.rpmLimit} · RPD ${k.rpdUsed ?? 0}/${k.rpdLimit}${
                         cooldownLeft ? ` · ${cooldownLeft}` : ""
                       }`}
+                      metrics={[
+                        `${k.models.filter((m) => m.enabled).length}/${k.models.length} models`,
+                        `RPM ${k.rpmUsed ?? 0}/${k.rpmLimit}`,
+                        `RPD ${k.rpdUsed ?? 0}/${k.rpdLimit}`,
+                        `Recent calls ${keyLogs.length}`,
+                        successPct === null ? "Success —" : `Success ${successPct}%`,
+                        avgLatency === null ? "Latency —" : `Latency ${avgLatency}ms`,
+                      ]}
+                      warning={k.lastError ? k.lastError.slice(0, 90) : null}
                       onClick={() => setDrawer({ kind: "llm", providerLabel: k.provider, key: k })}
                     />
                   );
@@ -779,7 +816,7 @@ export function AdminProvidersTab({
               {!isLlm &&
                 rows
                   .filter((s) => s.kind !== "keyless")
-                  .map((s) => {
+                  .map((s, index) => {
                     const smeta = getSearchProviderMeta(s.provider as SearchProviderId);
                     return (
                       <ProviderCard
@@ -794,10 +831,20 @@ export function AdminProvidersTab({
                               }`
                             : s.blurb
                         }
+                        metrics={[
+                          s.quota.limit > 0
+                            ? `Quota ${s.quota.used}/${s.quota.limit} · ${Math.round((s.quota.used / s.quota.limit) * 100)}%`
+                            : "Quota —",
+                          `Reset ${s.quota.resetCycle}`,
+                          `Cascade #${index + 1}`,
+                          s.status === "not_configured" ? "No key" : "Live key",
+                        ]}
+                        warning={s.status === "not_configured" ? s.freeTierNote : null}
                         onClick={() => setDrawer({ kind: "search", state: s })}
                       />
                     );
                   })}
+              </div>
 
               {/* Keyless built-ins */}
               <div>

@@ -23,6 +23,7 @@ Every Touch 1 email is 65-115 words, Grade 3-5 plain conversational English, sho
 - Greet by verified first name/title ("Hi Dana," / "Hi Pastor Dana,"); "Hi there," only when live-site and live web research both found no name/role.
 - Open immediately with a razor-sharp, genuine, specific acknowledgment of what this prospect actually does, serves, or has built, drawn from a verified appreciation hook.
 - BANNED in sentence 1: any problem, bug or critique; "I came across..."; "wanted to reach out"; "I was looking through/at your site"; "I checked out your site"; "I saw your listing"; "Hope this finds you well"; empty flattery ("Love your amazing business/church").
+- Write it like a real person leaving one crisp, specific note: no scripted AI openers ("I really appreciated seeing how...", "It is clear your church/business serves a vital role"). If the sentence could open any cold email in the industry, rewrite it.
 
 **BEAT 2 — Their exact verified issue + the silent cost (1-2 sentences).**
 - Pivot smoothly ("That's why it stood out when...") into the real verified finding from independent research, stated plainly and directly on them.
@@ -31,6 +32,7 @@ Every Touch 1 email is 65-115 words, Grade 3-5 plain conversational English, sho
 **BEAT 3 — Zero self-intro, pure results (1-2 sentences).**
 - BANNED everywhere: "My name is...", "I'm a [designer/developer/marketer/consultant/agency/founder]...", "I help [ICP] build/grow/scale...", "We specialize in...", resume talk.
 - Speak with quiet authority about the exact practical outcome, grounded in the active user's Master Knowledge, using You/Your at least 2:1 over I/My.
+- BANNED disguised resumes too: "I design/build/create/make/develop/run/manage websites/sites/ads/campaigns/software for ..." is still a self-intro. Beat 3 is 100% about the prospect's outcome, never the sender's service list.
 
 **BEAT 4 — Low-friction hand-raiser CTA (1 short sentence).**
 - End with an effortless, curiosity-driven offer from the user's Master Knowledge that makes THEM raise their hand (quick free look / preview / short breakdown). Never demand a 30-minute call in Touch 1 unless the user explicitly configured call CTAs.

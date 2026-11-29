@@ -62,6 +62,15 @@ const ISSUE_FIRST_OPENER_RE =
 const SELF_INTRO_RE =
   /(?:\bi'?m a [\w\s/-]{2,30}(?:designer|developer|marketer|consultant|specialist|strategist|coach|founder|agency|freelancer)\b|\bmy name is .{0,40}\band i\b|\bi help [\w\s&/-]{2,35} (?:build|create|grow|scale|get|make|improve)\b|\bwe (?:are a|specialize in)\b)/i;
 
+/**
+ * FAIL 3, disguised resume sentences: no "I'm a…" is present, but the line
+ * still introduces the sender's services instead of the prospect's outcome.
+ */
+const DISGUISED_SELF_INTRO_RE =
+  /\bI (?:design|build|create|make|develop|run|manage) (?:websites|web sites|sites|landing pages|ads|campaigns|software|funnels|apps) (?:for|that|which)\b/im;
+const SCRIPTED_AI_BOILERPLATE_RE =
+  /(?:I really appreciated seeing how|It is clear (?:that )?your (?:church|business|company|team|organization|organisation) (?:serves|plays) a vital role)/i;
+
 export interface EmailQualityInput {
   subject: string;
   body: string;
@@ -309,6 +318,18 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     );
   }
 
+  if (DISGUISED_SELF_INTRO_RE.test(body)) {
+    issues.push(
+      "PRIORITY #0 FAIL 3: remove the disguised resume line (\"I design/build/create … for …\"); the email is about their outcome, not your services.",
+    );
+  }
+
+  if (SCRIPTED_AI_BOILERPLATE_RE.test(body)) {
+    issues.push(
+      "PRIORITY #0 FAIL 3: remove scripted AI boilerplate (\"I really appreciated seeing how…\", \"It is clear your church serves a vital role\"); say one specific, human thing instead.",
+    );
+  }
+
   if (input.kind === "initial") {
     const ratio = bodyPronounRatio(body);
     if (ratio.i > 0 && ratio.i >= ratio.you) {
@@ -435,9 +456,9 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
   * If free_gmail_starter: 0 links ideal (max 1 clean signature link only if verified in USER_PROOF/USER_LEAD_MAGNET), never calendar links, plain text only.
 - NEVER emit unresolved {{...}} placeholders, an empty greeting ("Hi ,"), or banned AI slop. Pass ALL 8 Module 2 Quality Gate points in this single draft.
 - FIRST PASS MUST BE SEND-READY. PRIORITY #0 sits at the top and bottom of this prompt: it wins over every older template. Follow this exact 4-beat flow:
-  1) BEAT 1: Greeting with the verified first name/title (or "Hi there," only when no name exists) followed immediately by 1–2 sentences of genuine, specific appreciation of their work drawn from appreciation_hooks. It is ALWAYS the first thing after the greeting.
+  1) BEAT 1: Greeting with the verified first name/title (or "Hi there," only when no name exists) followed immediately by 1–2 sentences of genuine, specific appreciation of their work drawn from appreciation_hooks. It is ALWAYS the first thing after the greeting. Keep it crisp and human — never scripted boilerplate like "I really appreciated seeing how..." or "It is clear your church serves a vital role."
   2) BEAT 2: Slippery-slope bridge ("That's why it stood out when...") into ONE verified issue, framed only as the real-world result they lose today — never technical jargon. The flaw NEVER appears before the appreciation.
-  3) BEAT 3: ZERO self-introduction (never "I'm a...", "I help...", "we specialize in..."). Speak only about the practical outcome in their world, with You/Your at least 2:1 over I/My.
+  3) BEAT 3: ZERO self-introduction (never "I'm a...", "I help...", "we specialize in...", and never a disguised resume like "I design websites for churches..."). Beat 3 is 100% about the practical outcome in their world, with You/Your at least 2:1 over I/My.
   4) BEAT 4: One short low-friction hand-raiser question grounded in the user's Master Knowledge (e.g. a quick free look). No forced calls.
 - Never open with a bug report, "I wanted to reach out", "I came across your website", "I saw your listing", or generic praise like "Love your brand".
 - Pick the strongest, most visually obvious, currently-true finding from the research JSON (navigation/dropdown gaps, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.

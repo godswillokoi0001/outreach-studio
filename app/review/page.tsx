@@ -3,7 +3,7 @@
 import { BrandLoader } from "@/components/BrandLoader";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, Info, Loader2, Save, Sparkles, Trash2, X } from "lucide-react";
+import { Check, ChevronLeft, Info, Loader2, Save, Sparkles, Trash2, Undo2, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { BatchRunner } from "@/components/Runner";
 import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
@@ -11,6 +11,7 @@ import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
+import { ReviewChatPanel } from "@/components/ReviewChatPanel";
 import type { RewriteScope } from "@/lib/email-rewrite";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -29,6 +30,7 @@ import {
   listCampaigns,
   listLeads,
   listMessages,
+  revertApprovedMessages,
   updateLeadFields,
   updateMessageContent,
   updateMessageStatus,
@@ -78,6 +80,7 @@ export default function ReviewPage() {
   const [researchMessageId, setResearchMessageId] = useState<string | null>(null);
   const [review, setReview] = useState<MessageRow | null>(null);
   const [drawerMode, setDrawerMode] = useState<"review" | "rewrite" | null>(null);
+  const [drawerPane, setDrawerPane] = useState<"draft" | "assist">("draft");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [subjectIdeas, setSubjectIdeas] = useState<string[]>([]);
@@ -296,6 +299,7 @@ export default function ReviewPage() {
       const draft = readEmailDraft(row.id);
       setReview(row);
       setDrawerMode("review");
+      setDrawerPane("draft");
       setSubject(draft?.subject ?? row.subject ?? "");
       setBody(draft?.body ?? row.body ?? "");
     }, 0);
@@ -314,6 +318,7 @@ export default function ReviewPage() {
     const draft = readEmailDraft(message.id);
     setReview(message);
     setDrawerMode("review");
+    setDrawerPane("draft");
     setOpenEmailId(message.id);
     setSubject(draft?.subject ?? message.subject ?? "");
     setBody(draft?.body ?? message.body ?? "");
@@ -387,6 +392,61 @@ export default function ReviewPage() {
     toast.success("Approved & moved to Ready to Send", "The rewritten email is saved.");
     closeDrawer();
     await reload();
+  };
+
+  /**
+   * Move approved emails back to Awaiting approval. Only `approved` rows are
+   * eligible, so a sent email can never be pulled back into the queue.
+   */
+  const revertToReview = async (options: {
+    ids?: string[];
+    scope: "single" | "selected" | "all";
+  }) => {
+    const approvedIds = new Set(
+      rows.filter((m) => m.status === "approved" && (!campaign || m.campaign_id === campaign)).map((m) => m.id),
+    );
+    const count =
+      options.scope === "all"
+        ? approvedIds.size
+        : (options.ids ?? []).filter((id) => approvedIds.has(id)).length;
+    if (count === 0) {
+      toast.info("Nothing to revert", "Only approved emails can move back to review.");
+      return;
+    }
+    const campaignName = campaigns.find((c) => c.id === campaign)?.name;
+    const ok = await confirmDialog({
+      title:
+        options.scope === "single"
+          ? "Move this email back to review?"
+          : `Move ${count} approved email${count === 1 ? "" : "s"} back to Awaiting approval?`,
+      message: `${
+        campaignName && options.scope === "all" ? `In ${campaignName}. ` : ""
+      }Nothing will be deleted or sent. The emails return to Awaiting approval so you can edit them again.`,
+      confirmLabel: options.scope === "single" ? "Move back to review" : `Move ${count} back`,
+    });
+    if (!ok) return;
+    setBusy("revert");
+    setError(null);
+    setNotice(null);
+    try {
+      const changed = await revertApprovedMessages(
+        user.uid,
+        options.scope === "all"
+          ? { campaignId: campaign || null }
+          : { ids: options.ids },
+      );
+      setSelectedIds((prev) => prev.filter((id) => !(options.ids ?? []).includes(id)));
+      closeDrawer();
+      await reload();
+      toast.success(
+        `${changed} email${changed === 1 ? "" : "s"} moved back to Awaiting approval`,
+        "Nothing was sent or deleted. Edit and approve again when ready.",
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
   };
 
   const saveDraftOnly = async (message: MessageRow) => {
@@ -585,6 +645,24 @@ export default function ReviewPage() {
             <Sparkles size={13} aria-hidden="true" />
             Re-Research & Rewrite Next {QUICK_REWRITE_BATCH}
           </button>
+          {selectedIds.some((id) => rows.find((m) => m.id === id)?.status === "approved") && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy !== null}
+              onClick={() =>
+                void revertToReview({
+                  scope: "selected",
+                  ids: selectedIds.filter((id) => rows.find((m) => m.id === id)?.status === "approved"),
+                })
+              }
+              title="Move the selected approved emails back to Awaiting approval"
+            >
+              <Undo2 size={13} aria-hidden="true" />
+              Move Selected Back to Review (
+              {selectedIds.filter((id) => rows.find((m) => m.id === id)?.status === "approved").length})
+            </button>
+          )}
           <BatchRunner
             type="send"
             label={`Send Approved (${counts.approved})`}
@@ -641,6 +719,18 @@ export default function ReviewPage() {
               >
                 Approve all pending in campaign
               </button>
+              {tab === "approved" && counts.approved > 0 && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => void revertToReview({ scope: "all" })}
+                  disabled={busy !== null}
+                  type="button"
+                  title="Move every approved email in this view back to Awaiting approval"
+                >
+                  <Undo2 size={12} aria-hidden="true" />
+                  {busy === "revert" ? "Moving back…" : `Revert All to Review (${counts.approved})`}
+                </button>
+              )}
               {counts.rejected > 0 && (
                 <button
                   className="btn btn-sm btn-danger"
@@ -789,6 +879,18 @@ export default function ReviewPage() {
                             Rewrite
                           </button>
                         )}
+                        {message.status === "approved" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            title="Move back to Awaiting approval"
+                            aria-label={`Move ${message.displayName} back to review`}
+                            onClick={() => void revertToReview({ scope: "single", ids: [message.id] })}
+                          >
+                            <Undo2 size={12} aria-hidden="true" />
+                            Move back
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -821,7 +923,7 @@ export default function ReviewPage() {
             aria-label="Email review panel"
             className="review-drawer"
             style={{
-              width: "min(760px, 100vw)",
+              width: drawerPane === "assist" ? "min(1120px, 100vw)" : "min(760px, 100vw)",
               height: "100%",
               overflowY: "auto",
               background: "var(--surface)",
@@ -853,6 +955,34 @@ export default function ReviewPage() {
               </button>
             </div>
 
+            {drawerMode === "review" && review && (
+              <div
+                className="segmented"
+                role="tablist"
+                aria-label="Email review view"
+                style={{ marginBottom: 12 }}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerPane === "draft"}
+                  className={drawerPane === "draft" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  onClick={() => setDrawerPane("draft")}
+                >
+                  Draft
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerPane === "assist"}
+                  className={drawerPane === "assist" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  onClick={() => setDrawerPane("assist")}
+                >
+                  Ask AI (Verify &amp; Refine)
+                </button>
+              </div>
+            )}
+
             {drawerMode === "rewrite" ? (
               <>
                 <EmailRewriteWorkspace
@@ -864,6 +994,8 @@ export default function ReviewPage() {
               </>
             ) : review ? (
               <div className="stack" style={{ gap: 12 }}>
+                {drawerPane === "draft" && (
+                  <>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <span className="strong" style={{ fontSize: 16 }}>
                     {review.displayName}
@@ -979,6 +1111,18 @@ export default function ReviewPage() {
                     <Save size={12} aria-hidden="true" />
                     {busy === `save:${review.id}` ? "Saving…" : "Save Changes"}
                   </button>
+                  {review.status === "approved" && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => void revertToReview({ scope: "single", ids: [review.id] })}
+                      disabled={busy !== null}
+                      type="button"
+                      title="Move this email back to Awaiting approval"
+                    >
+                      <Undo2 size={12} aria-hidden="true" />
+                      Move Back to Review
+                    </button>
+                  )}
                   <button
                     className="btn btn-sm"
                     onClick={() => void act("regenerate", review.id)}
@@ -1033,6 +1177,37 @@ export default function ReviewPage() {
                     {review.body || "(no original body stored)"}
                   </div>
                 </details>
+                  </>
+                )}
+
+                {drawerPane === "assist" && (
+                  <div className="review-assist">
+                    <div className="review-assist-preview">
+                      <div className="tiny muted" style={{ marginBottom: 4 }}>
+                        Live saved draft — edits apply only when you choose Apply to Draft.
+                      </div>
+                      <div className="strong" style={{ marginBottom: 6 }}>
+                        {subject || "(no subject)"}
+                      </div>
+                      <div className="tiny" style={{ whiteSpace: "pre-wrap" }}>
+                        {body || "(no body)"}
+                      </div>
+                    </div>
+                    <ReviewChatPanel
+                      key={review.id}
+                      emailId={review.id}
+                      subject={subject}
+                      body={body}
+                      onApplyDraft={(nextSubject, nextBody) => {
+                        setSubject(nextSubject);
+                        setBody(nextBody);
+                        writeEmailDraft(review.id, { subject: nextSubject, body: nextBody });
+                        setDrawerPane("draft");
+                        setNotice("Co-Pilot edit applied to the draft. Review it, then save or approve.");
+                      }}
+                    />
+                  </div>
+                )}
               </div>
             ) : null}
           </aside>
