@@ -669,7 +669,9 @@ async function runPooledAutoFailover<T>(input: {
   const finalErrMsg = summarizeGatewayFailure(hops, {
     keyCount: new Set(hops.map((hop) => hop.keyId)).size,
     soonestCooldownMs: soonestCooldown,
-    providerStates: summarizeProviderStates(adminKeys, hops),
+    // Pass the recorded skip reasons so a provider dropped for a tool-shape
+    // limit is reported as such, not guessed as a time-budget skip.
+    providerStates: summarizeProviderStates(adminKeys, hops, skipReasons),
   });
   const hopSummary = hops
     .map((hop) => `${hop.provider}/${hop.model}:${hop.status} ${hop.reason}`)
@@ -699,7 +701,7 @@ async function runPooledAutoFailover<T>(input: {
     receipt: failReceipt,
     retryable: true,
     retryAfterMs: soonestCooldown,
-    providerSummary: summarizeProviderStates(adminKeys, hops),
+    providerSummary: summarizeProviderStates(adminKeys, hops, skipReasons),
   });
 }
 
