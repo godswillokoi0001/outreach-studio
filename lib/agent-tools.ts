@@ -25,7 +25,9 @@ export {
  *
  * `compactAgentTools()` keeps names, types, enums and `required` (everything a
  * valid call needs) and drops the prose: one short line per tool, no parameter
- * descriptions. Same catalogue, roughly half the tokens.
+ * descriptions. Same catalogue, roughly half the tokens, and at the default
+ * 60-character description cap the whole catalogue stays under the 2,800-token
+ * Operator budget that Cloudflare/Groq free tiers can actually accept.
  */
 function stripDescriptions(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stripDescriptions);
@@ -44,7 +46,7 @@ function firstSentence(value: string): string {
   return end > 0 ? text.slice(0, end + 1) : text;
 }
 
-export function compactAgentTools(maxDescriptionChars = 90): FunctionDeclaration[] {
+export function compactAgentTools(maxDescriptionChars = 60): FunctionDeclaration[] {
   return AGENT_TOOLS.map((tool) => ({
     name: tool.name,
     description: firstSentence(tool.description ?? "").slice(0, maxDescriptionChars),
@@ -402,6 +404,121 @@ export const AGENT_TOOLS: FunctionDeclaration[] = [
         campaign_id: { type: Type.STRING, description: "Optional campaign ID scope." },
         limit: { type: Type.INTEGER, description: "How many follow-ups to draft (1-5, default 2)." },
       },
+    },
+  },
+  {
+    name: "count_emails",
+    description: "Count emails in Awaiting Approval, Approved, Scheduled or Sent, optionally for one campaign.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: {
+          type: Type.STRING,
+          enum: ["awaiting_approval", "approved", "scheduled", "sent", "all"],
+          description: "Optional status to count (defaults to all).",
+        },
+        campaign_id: { type: Type.STRING, description: "Optional campaign ID filter." },
+      },
+    },
+  },
+  {
+    name: "list_emails",
+    description: "List emails with their exact IDs, prospects, campaign, subject, body and status for a bulk job.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: {
+          type: Type.STRING,
+          enum: ["awaiting_approval", "approved", "scheduled", "sent", "all"],
+          description: "Optional status filter.",
+        },
+        campaign_id: { type: Type.STRING, description: "Optional campaign ID filter." },
+        limit: { type: Type.INTEGER, description: "Max emails to return (1-50, default 20)." },
+      },
+    },
+  },
+  {
+    name: "get_workspace_summary",
+    description: "Read lead, campaign, email and reply counts plus follow-ups due in one compact call.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        detail: { type: Type.STRING, description: "Optional note on what to focus on." },
+      },
+    },
+  },
+  {
+    name: "bulk_research_and_rewrite_emails",
+    description:
+      "Research and AI-rewrite up to 50 emails in small chunks. Keeps them in Awaiting Approval unless the user explicitly asked to move them to Approved.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        email_ids: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Exact message IDs. Omit to use the status filter.",
+        },
+        status: {
+          type: Type.STRING,
+          enum: ["awaiting_approval", "approved", "all"],
+          description: "Source status when email_ids is omitted.",
+        },
+        campaign_id: { type: Type.STRING, description: "Optional campaign ID filter." },
+        limit: { type: Type.INTEGER, description: "Max emails in this job (1-50, default 50)." },
+        keep_in_status: {
+          type: Type.STRING,
+          enum: ["awaiting_approval", "approved"],
+          description: "Strictly honour the user's words: keep in Awaiting Approval, or move to Approved.",
+        },
+        instruction: { type: Type.STRING, description: "Optional rewrite instruction from the user." },
+      },
+    },
+  },
+  {
+    name: "bulk_update_email_status",
+    description:
+      "Move explicitly named or filtered emails between Awaiting Approval and Approved. Never sends email — sending always needs its own confirmation.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        email_ids: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Exact message IDs. Omit to use the status filter.",
+        },
+        status: {
+          type: Type.STRING,
+          enum: ["awaiting_approval", "approved", "all"],
+          description: "Source status when email_ids is omitted.",
+        },
+        campaign_id: { type: Type.STRING, description: "Optional campaign ID filter." },
+        target_status: {
+          type: Type.STRING,
+          enum: ["awaiting_approval", "approved"],
+          description: "Where the user explicitly asked to move them.",
+        },
+        limit: { type: Type.INTEGER, description: "Max emails in this job (1-50, default 50)." },
+      },
+      required: ["target_status"],
+    },
+  },
+  {
+    name: "bulk_add_leads_to_campaign",
+    description: "Add up to 50 explicitly named or filtered leads to one campaign in small verified chunks.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        lead_ids: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Exact lead IDs. Omit to use the status filter.",
+        },
+        status: { type: Type.STRING, description: "Optional lead status filter (for example researched)." },
+        campaign_id: { type: Type.STRING, description: "Target campaign ID." },
+        limit: { type: Type.INTEGER, description: "Max leads in this job (1-50, default 50)." },
+      },
+      required: ["campaign_id"],
     },
   },
   {

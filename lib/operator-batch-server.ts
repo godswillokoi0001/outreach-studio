@@ -1,0 +1,178 @@
+import { supabaseServer } from "./supabase-server";
+import type { OperatorBatchStepOutcome } from "./operator-batch";
+
+/**
+ * Server-side mutations for the Operator's chunked bulk jobs.
+ *
+ * Every write is scoped to the authenticated owner AND verified by a read-back
+ * before it is counted as processed. The operator never approves or sends on
+ * the strength of an unverified update call.
+ */
+
+const TERMINAL_MESSAGE_STATUSES = new Set(["sent", "sending", "scheduled"]);
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += size) chunks.push(items.slice(index, index + size));
+  return chunks;
+}
+
+/**
+ * Move explicitly named emails between Awaiting Approval and Approved.
+ * This never sends: sending stays behind the Gmail send tool's confirmation.
+ */
+export async function setOperatorMessageStatuses(input: {
+  ownerId: string;
+  messageIds: string[];
+  status: "pending_approval" | "approved";
+}): Promise<OperatorBatchStepOutcome> {
+  if (!supabaseServer) throw new Error("The workspace database is not configured.");
+  const ids = Array.from(new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
+  const processed: string[] = [];
+  const failed: { id: string; error: string }[] = [];
+  if (ids.length === 0) return { processed, failed };
+
+  const { data, error } = await supabaseServer
+    .from("messages")
+    .select("id, status, lead_id")
+    .eq("owner_id", input.ownerId)
+    .in("id", ids);
+  if (error) throw new Error(`Could not read the selected emails: ${error.message}`);
+
+  const rows = new Map<string, { id: string; status: string; lead_id: string | null }>();
+  for (const row of (data ?? []) as Record<string, unknown>[]) {
+    rows.set(String(row.id), {
+      id: String(row.id),
+      status: String(row.status ?? ""),
+      lead_id: row.lead_id ? String(row.lead_id) : null,
+    });
+  }
+
+  // Approval requires a real contact address; suppressed contacts are blocked
+  // again by the send path's guardrails, so this step cannot bypass them.
+  const leadIds = Array.from(new Set(Array.from(rows.values()).map((row) => row.lead_id).filter((id): id is string => Boolean(id))));
+  const leadEmailById = new Map<string, string>();
+  for (const part of chunkArray(leadIds, 100)) {
+    const { data: leadRows } = await supabaseServer
+      .from("leads")
+      .select("id, email")
+      .eq("owner_id", input.ownerId)
+      .in("id", part);
+    for (const lead of (leadRows ?? []) as Record<string, unknown>[]) {
+      leadEmailById.set(String(lead.id), String(lead.email ?? "").trim());
+    }
+  }
+
+  for (const id of ids) {
+    const row = rows.get(id);
+    if (!row) {
+      failed.push({ id, error: "Email not found in this workspace." });
+      continue;
+    }
+    if (TERMINAL_MESSAGE_STATUSES.has(row.status)) {
+      failed.push({ id, error: `Email is already ${row.status}; it was left untouched.` });
+      continue;
+    }
+    if (input.status === "approved") {
+      const email = row.lead_id ? leadEmailById.get(row.lead_id) ?? "" : "";
+      if (!EMAIL_SHAPE.test(email)) {
+        failed.push({ id, error: "Contact has no usable email address." });
+        continue;
+      }
+    }
+
+    const patch =
+      input.status === "approved"
+        ? { status: "approved", approved_at: nowIso() }
+        : { status: "pending_approval", approved_at: null };
+    const { data: updated, error: updateError } = await supabaseServer
+      .from("messages")
+      .update({ ...patch, updated_at: nowIso() } as never)
+      .eq("id", id)
+      .eq("owner_id", input.ownerId)
+      .select("id, status");
+    const saved = Array.isArray(updated) ? (updated[0] as { id?: unknown; status?: unknown } | undefined) : undefined;
+    if (updateError || !saved?.id) {
+      failed.push({ id, error: updateError?.message || "The update did not reach the database." });
+      continue;
+    }
+    if (String(saved.status) !== input.status) {
+      failed.push({ id, error: `Email stayed ${String(saved.status)} instead of ${input.status}.` });
+      continue;
+    }
+    processed.push(id);
+  }
+
+  return { processed, failed };
+}
+
+/** Add explicitly named leads to one exact campaign id, verified by read-back. */
+export async function addOperatorLeadsToCampaign(input: {
+  ownerId: string;
+  leadIds: string[];
+  campaignId: string;
+}): Promise<OperatorBatchStepOutcome> {
+  if (!supabaseServer) throw new Error("The workspace database is not configured.");
+  const ids = Array.from(new Set(input.leadIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
+  const processed: string[] = [];
+  const failed: { id: string; error: string }[] = [];
+  if (ids.length === 0) return { processed, failed };
+
+  const campaignId = input.campaignId.trim();
+  const { data: campaign, error: campaignError } = await supabaseServer
+    .from("campaigns")
+    .select("id")
+    .eq("owner_id", input.ownerId)
+    .eq("id", campaignId)
+    .maybeSingle();
+  if (campaignError) throw new Error(`Could not read the campaign: ${campaignError.message}`);
+  if (!campaign) {
+    throw new Error("That campaign no longer exists. Reload Campaigns and try again.");
+  }
+
+  const { data: leadRows, error: leadError } = await supabaseServer
+    .from("leads")
+    .select("id, campaign_id")
+    .eq("owner_id", input.ownerId)
+    .in("id", ids);
+  if (leadError) throw new Error(`Could not read the selected leads: ${leadError.message}`);
+  const existing = new Map<string, string | null>();
+  for (const lead of (leadRows ?? []) as Record<string, unknown>[]) {
+    existing.set(String(lead.id), lead.campaign_id ? String(lead.campaign_id) : null);
+  }
+
+  for (const id of ids) {
+    if (!existing.has(id)) {
+      failed.push({ id, error: "Lead not found in this workspace." });
+      continue;
+    }
+    if (existing.get(id) === campaignId) {
+      // Already linked: still a success, never a duplicate write.
+      processed.push(id);
+      continue;
+    }
+    const { data: updated, error: updateError } = await supabaseServer
+      .from("leads")
+      .update({ campaign_id: campaignId, updated_at: nowIso() } as never)
+      .eq("id", id)
+      .eq("owner_id", input.ownerId)
+      .select("id, campaign_id");
+    const saved = Array.isArray(updated) ? (updated[0] as { id?: unknown; campaign_id?: unknown } | undefined) : undefined;
+    if (updateError || !saved?.id) {
+      failed.push({ id, error: updateError?.message || "The update did not reach the database." });
+      continue;
+    }
+    if (String(saved.campaign_id ?? "") !== campaignId) {
+      failed.push({ id, error: "Lead stayed in its old campaign." });
+      continue;
+    }
+    processed.push(id);
+  }
+
+  return { processed, failed };
+}

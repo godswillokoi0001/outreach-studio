@@ -84,6 +84,51 @@ function tsToIso(value: unknown, fallback = new Date().toISOString()): string {
   return fallback;
 }
 
+/**
+ * Campaign references are stored verbatim. They used to be run through
+ * `sanitizeId`, which prefixes the value ("camp_camp_…"), so the prospect was
+ * written to a campaign id that does not exist and never appeared in Campaigns.
+ */
+export function campaignRef(raw: string | null | undefined): string | null {
+  const value = (raw ?? "").trim();
+  if (!value) return null;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) {
+    throw new Error("That campaign reference is not valid. Reload Campaigns and try again.");
+  }
+  return value;
+}
+
+/** A bulk approval without explicit message ids is a 400, never a mass update. */
+export class BulkApproveError extends Error {
+  readonly status = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = "BulkApproveError";
+  }
+}
+
+/**
+ * Exact ids a bulk approve may touch: only the requested ids, only rows that
+ * still await approval, and only rows inside the requested campaign.
+ * Missing or empty `ids` throws instead of falling through to "every row".
+ */
+export function resolveBulkApproveIds(
+  rows: Pick<Message, "id" | "status" | "campaign_id">[],
+  ids: string[] | null | undefined,
+  campaignId?: string | null,
+): string[] {
+  const requested = (ids ?? []).map((id) => String(id).trim()).filter(Boolean);
+  if (requested.length === 0) {
+    throw new BulkApproveError("Select at least one email to approve.");
+  }
+  const wanted = new Set(requested);
+  return rows
+    .filter((m) => m.status === "pending_approval")
+    .filter((m) => wanted.has(m.id))
+    .filter((m) => !campaignId || m.campaign_id === campaignId)
+    .map((m) => m.id);
+}
+
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   const n = Math.round(Number(value));
   if (!Number.isFinite(n)) return fallback;
@@ -108,8 +153,11 @@ function normalizeCampaignConfig(raw: Partial<CampaignConfig> | undefined, setti
       Array.isArray(src.followup_days) && src.followup_days.length
         ? src.followup_days.map((d) => clampInt(d, 1, 60, 4)).slice(0, 10)
         : def.followup_days,
-    auto_approve_initial: Boolean(src.auto_approve_initial),
-    auto_approve_followups: Boolean(src.auto_approve_followups),
+    // HARD LAW: nothing may move an email to Approved without an explicit
+    // user action. Older campaigns can still carry these flags, so they are
+    // forced off on every read and write and can never auto-approve again.
+    auto_approve_initial: false,
+    auto_approve_followups: false,
     require_approval: src.require_approval === undefined ? def.require_approval : Boolean(src.require_approval),
     identity: src.identity === "personal" ? "personal" : "company",
     extra_instructions: clampReqStr(src.extra_instructions, 2000, ""),
@@ -739,18 +787,26 @@ export async function createLead(
   },
 ): Promise<{ id: string; duplicate: boolean }> {
   const email = normalizeEmail(input.email ?? "");
+  const campaignId = campaignRef(input.campaignId);
   // Duplicate detection must see rows added since the last cached read.
   const existingLeads = await listLeads(uid, { force: true });
   if (email) {
     const dup = existingLeads.find((l) => l.email_norm === email);
-    if (dup) return { id: dup.id, duplicate: true };
+    if (dup) {
+      // "Add to campaign" on an existing prospect must still link it, or the
+      // button reports success while the campaign stays empty.
+      if (campaignId && dup.campaign_id !== campaignId) {
+        await addLeadsToCampaign(uid, campaignId, [dup.id]);
+      }
+      return { id: dup.id, duplicate: true };
+    }
   }
   const id = randomId("lead");
   const path = `users/${uid}/leads/${id}`;
   try {
     await setDoc(doc(db, "users", uid, "leads", id), {
       ownerId: uid,
-      campaign_id: input.campaignId ? sanitizeId(input.campaignId, "camp") : null,
+      campaign_id: campaignId,
       business: clampStr(input.business, 240),
       contact_name: clampStr(input.contact_name, 160),
       role: clampStr(input.role, 160),
@@ -765,7 +821,7 @@ export async function createLead(
       source: clampStr(input.source ?? "manual", 64),
       source_ref: null,
       sheet_row: null,
-      status: input.campaignId ? "queued_research" : "new",
+      status: campaignId ? "queued_research" : "new",
       score: null,
       priority: null,
       score_reason: null,
@@ -777,6 +833,14 @@ export async function createLead(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    // Verify the row really landed in the campaign before reporting success.
+    if (campaignId) {
+      const saved = await getDoc(doc(db, "users", uid, "leads", id));
+      const stored = saved.exists() ? (saved.data() as { campaign_id?: string | null }).campaign_id ?? null : null;
+      if (stored !== campaignId) {
+        throw new Error("The prospect was saved but could not be linked to that campaign. Try again.");
+      }
+    }
     await writeLeadEvent(uid, id, "lead_created", { source: input.source ?? "manual" });
     return { id, duplicate: false };
   } catch (err) {
@@ -944,9 +1008,15 @@ export async function addLeadsToCampaign(
   leadIds: string[],
 ): Promise<number> {
   if (leadIds.length === 0) return 0;
+  const target = campaignRef(campaignId);
+  if (!target) throw new Error("Choose a campaign before adding prospects.");
+  const campaigns = await listCampaigns(uid);
+  if (!campaigns.some((c) => c.id === target)) {
+    throw new Error("That campaign no longer exists. Reload Campaigns and try again.");
+  }
   const leads = await listLeads(uid);
   const wanted = new Set(leadIds.map((id) => String(id)));
-  const moving = leads.filter((lead) => wanted.has(lead.id) && lead.campaign_id !== campaignId);
+  const moving = leads.filter((lead) => wanted.has(lead.id) && lead.campaign_id !== target);
 
   for (const lead of moving) {
     const path = `users/${uid}/leads/${lead.id}`;
@@ -956,7 +1026,7 @@ export async function addLeadsToCampaign(
     const queued = lead.status === "new";
     try {
       await updateDoc(doc(db, "users", uid, "leads", lead.id), {
-        campaign_id: campaignId,
+        campaign_id: target,
         ...(queued ? { status: "queued_research" as LeadStatus } : {}),
         updatedAt: serverTimestamp(),
       });
@@ -964,7 +1034,15 @@ export async function addLeadsToCampaign(
       handleDataError(err, OperationType.UPDATE, path);
     }
   }
-  return moving.length;
+
+  // Never return success for a write that did not link anything: the Campaigns
+  // screen reads `leads.campaign_id`, so this is the only truth that matters.
+  const verified = await listLeads(uid, { force: true });
+  const linked = verified.filter((lead) => wanted.has(lead.id) && lead.campaign_id === target).length;
+  if (linked === 0) {
+    throw new Error("Those prospects could not be linked to the campaign. Nothing was added.");
+  }
+  return linked;
 }
 
 export async function moveLeadsToCampaign(
@@ -975,7 +1053,13 @@ export async function moveLeadsToCampaign(
   if (leadIds.length === 0) return 0;
   const leads = await listLeads(uid);
   const wanted = new Set(leadIds.map((id) => String(id)));
-  const target = campaignId ? sanitizeId(campaignId, "camp") : null;
+  const target = campaignRef(campaignId);
+  if (target) {
+    const campaigns = await listCampaigns(uid);
+    if (!campaigns.some((c) => c.id === target)) {
+      throw new Error("That campaign no longer exists. Reload Campaigns and try again.");
+    }
+  }
   const moving = leads.filter((lead) => wanted.has(lead.id) && lead.campaign_id !== target);
 
   for (const lead of moving) {
@@ -1005,7 +1089,13 @@ export async function moveLeadsToCampaign(
       handleDataError(err, OperationType.UPDATE, path);
     }
   }
-  return moving.length;
+
+  const verified = await listLeads(uid, { force: true });
+  const linked = verified.filter((lead) => wanted.has(lead.id) && lead.campaign_id === target).length;
+  if (target && linked === 0) {
+    throw new Error("Those prospects could not be linked to the campaign. Nothing was added.");
+  }
+  return linked;
 }
 
 export async function updateLeadFields(
@@ -1635,7 +1725,16 @@ export async function scheduleMessages(
   return queued;
 }
 
-export async function approveAllMessagesInCampaign(uid: string, campaignId: string): Promise<number> {
+/**
+ * Approve an explicit list of emails. `ids` is REQUIRED: a missing or empty
+ * list raises a 400-style error instead of falling through to every row owned
+ * by the account. Each write is a single row; nothing here guesses.
+ */
+export async function approveMessagesInCampaign(
+  uid: string,
+  campaignId: string | null,
+  ids: string[],
+): Promise<number> {
   const { evaluateLeadSendEligibility } = await import("./guardrails");
   const [messages, leads, campaigns, suppressions, settings] = await Promise.all([
     listMessages(uid),
@@ -1644,32 +1743,45 @@ export async function approveAllMessagesInCampaign(uid: string, campaignId: stri
     listSuppressions(uid),
     getSettings(uid),
   ]);
-  const leadMap = new Map(leads.map((l) => [l.id, l]));
-  const campaign = campaigns.find((c) => c.id === campaignId) ?? null;
-  const supSet = new Set(suppressions.map((s) => s.email.toLowerCase()));
+  const target = campaignRef(campaignId);
+  const targets = resolveBulkApproveIds(messages, ids, target);
+  if (targets.length === 0) {
+    throw new BulkApproveError("None of the selected emails are awaiting approval in this campaign.");
+  }
 
-  const pending = messages.filter((m) => m.campaign_id === campaignId && m.status === "pending_approval");
+  const byId = new Map(messages.map((m) => [m.id, m] as const));
+  const leadMap = new Map(leads.map((l) => [l.id, l]));
+  const campaign = target ? campaigns.find((c) => c.id === target) ?? null : null;
+  const supSet = new Set(suppressions.map((s) => s.email.toLowerCase()));
   const nowIso = new Date().toISOString();
   let approvedCount = 0;
 
-  for (const m of pending) {
+  for (const id of targets) {
+    const m = byId.get(id);
+    if (!m) continue;
     const lead = leadMap.get(m.lead_id);
     if (!lead) continue;
     const gate = evaluateLeadSendEligibility({
       lead,
-      campaign,
+      campaign: campaign ?? campaigns.find((c) => c.id === m.campaign_id) ?? null,
       minScore: campaign?.config.min_score ?? settings.min_score,
       senderEmail: settings.sender_email,
       suppressedEmails: supSet,
     });
     if (!gate.eligible) continue;
 
-    await updateMessageStatus(uid, m.id, "approved", { approved_at: nowIso });
+    await updateMessageStatus(uid, id, "approved", { approved_at: nowIso });
     await updateLeadFields(uid, m.lead_id, { status: "approved" });
     approvedCount += 1;
   }
-  if (approvedCount > 0) {
-    await writeAuditLog(uid, "messages_approved_bulk", "campaign", campaignId, { count: approvedCount });
+
+  await writeAuditLog(uid, "messages_approved_bulk", "campaign", target ?? "selected", {
+    count: approvedCount,
+    requested: targets.length,
+    scope: "explicit_ids",
+  });
+  if (approvedCount === 0) {
+    throw new BulkApproveError("None of those emails passed the send guardrails, so nothing was approved.");
   }
   return approvedCount;
 }

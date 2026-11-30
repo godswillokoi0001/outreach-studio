@@ -198,6 +198,9 @@ export const MUTATING_TOOLS = new Set<string>([
   "run_qualify_batch",
   "run_compose_batch",
   "run_followups_batch",
+  "bulk_research_and_rewrite_emails",
+  "bulk_update_email_status",
+  "bulk_add_leads_to_campaign",
   "edit_or_regenerate_message",
   "approve_message",
   "approve_all_messages",
@@ -217,6 +220,9 @@ export function isConfirmationRequired(toolName: string, args?: Record<string, u
     toolName === "approve_all_messages" ||
     toolName === "suppress_email"
   ) {
+    return true;
+  }
+  if (toolName === "bulk_update_email_status" && args?.target_status === "approved") {
     return true;
   }
   if (toolName === "manage_campaign") {
@@ -341,6 +347,18 @@ export function describeToolCall(toolName: string, args?: Record<string, unknown
       return `Prepare due follow-ups (up to ${Number(a.limit) || 2})`;
     case "list_messages":
       return `List emails${a.status ? ` (${String(a.status)})` : ""}`;
+    case "count_emails":
+      return `Count emails${a.status ? ` (${String(a.status)})` : ""}`;
+    case "list_emails":
+      return `List emails${a.status ? ` (${String(a.status)})` : ""}`;
+    case "get_workspace_summary":
+      return "Read the live workspace summary";
+    case "bulk_research_and_rewrite_emails":
+      return `Research & rewrite up to ${Number(a.limit) || 50} emails`;
+    case "bulk_update_email_status":
+      return `Move emails to ${a.target_status === "approved" ? "Approved" : "Awaiting Approval"}`;
+    case "bulk_add_leads_to_campaign":
+      return `Add up to ${Number(a.limit) || 50} leads to campaign ${String(a.campaign_id ?? "")}`;
     case "edit_or_regenerate_message":
       return `${String(a.action ?? "Update")} email ${String(a.message_id ?? "")}`;
     case "approve_message":

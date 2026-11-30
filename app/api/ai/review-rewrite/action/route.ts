@@ -18,7 +18,8 @@ export async function POST(req: NextRequest) {
         | "edit"
         | "reject"
         | "regenerate"
-        | "restore_version";
+        | "restore_version"
+        | "dismiss";
       messageId?: string;
       subject?: string;
       body?: string;
@@ -35,6 +36,7 @@ export async function POST(req: NextRequest) {
       "reject",
       "regenerate",
       "restore_version",
+      "dismiss",
     ]);
     if (!body.action || !allowed.has(body.action)) {
       return NextResponse.json({ error: "Invalid rewrite action." }, { status: 400 });

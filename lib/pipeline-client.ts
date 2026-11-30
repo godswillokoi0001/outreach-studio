@@ -307,8 +307,9 @@ export async function runComposeBatch(
             knowledge,
             model: settings.model,
           });
-          const autoApprove = Boolean(campaign.config.auto_approve_initial && !campaign.config.require_approval);
-          const msgStatus: Message["status"] = autoApprove ? "approved" : "pending_approval";
+          // HARD LAW: composing/research never approves an email. Every new
+          // draft waits in Awaiting approval until the user acts on it.
+          const msgStatus: Message["status"] = "pending_approval";
           await createMessage(uid, {
             lead_id: lead.id,
             campaign_id: campaign.id,
@@ -321,9 +322,7 @@ export async function runComposeBatch(
             service: composed.service,
             status: msgStatus,
           });
-          await updateLeadFields(uid, lead.id, {
-            status: autoApprove ? "approved" : "email_generated",
-          });
+          await updateLeadFields(uid, lead.id, { status: "email_generated" });
           await writeLeadEvent(uid, lead.id, "email_composed", { step: 1, status: msgStatus });
           processed += 1;
           details.push(`Drafted email for ${lead.business ?? lead.email ?? "Prospect"}`);
@@ -395,8 +394,8 @@ export async function runFollowupsBatch(
         step: candidate.step,
         model: settings.model,
       });
-      const autoApprove = Boolean(candidate.config.auto_approve_followups && !candidate.config.require_approval);
-      const msgStatus: Message["status"] = autoApprove ? "approved" : "pending_approval";
+      // Follow-ups wait in Awaiting approval exactly like initial emails.
+      const msgStatus: Message["status"] = "pending_approval";
       await createMessage(uid, {
         lead_id: candidate.lead.id,
         campaign_id: candidate.campaign.id,
@@ -409,9 +408,7 @@ export async function runFollowupsBatch(
         service: composed.service,
         status: msgStatus,
       });
-      await updateLeadFields(uid, candidate.lead.id, {
-        status: autoApprove ? "approved" : "email_generated",
-      });
+      await updateLeadFields(uid, candidate.lead.id, { status: "email_generated" });
       await writeLeadEvent(uid, candidate.lead.id, "followup_composed", { step: candidate.step });
       processed += 1;
       details.push(`Follow-up #${candidate.step} prepared for ${candidate.lead.business ?? candidate.lead.email}`);

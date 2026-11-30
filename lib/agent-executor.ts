@@ -6,7 +6,7 @@ import type { ComposedEmail } from "./compose";
 import {
   addKnowledgeSource,
   addSuppression,
-  approveAllMessagesInCampaign,
+  approveMessagesInCampaign,
   assignLeadsToCampaign,
   createCampaign,
   createLead,
@@ -57,6 +57,12 @@ import {
 } from "./ai/providers";
 import { setActiveAiConfig } from "./ai-client";
 import type { LeadStatus, Settings } from "./types";
+import {
+  buildOperatorBatchPlan,
+  normalizeOperatorKeepStatus,
+  operatorBatchProgressLine,
+  operatorEmailStatus,
+} from "./operator-batch";
 
 export interface AgentExecutionEnv {
   uid: string;
@@ -992,6 +998,254 @@ export async function executeAgentTool(
         };
       }
 
+      case "count_emails": {
+        const messages = await listMessages(uid);
+        const campaignId = asStr(args.campaign_id);
+        const statusFilter = asStr(args.status, "all").toLowerCase();
+        const scoped = messages.filter((m) => !campaignId || m.campaign_id === campaignId);
+        const counts = { awaiting_approval: 0, approved: 0, scheduled: 0, sent: 0, other: 0 };
+        for (const message of scoped) counts[operatorEmailStatus(message.status)] += 1;
+        const total =
+          statusFilter && statusFilter !== "all"
+            ? scoped.filter((m) => operatorEmailStatus(m.status) === statusFilter).length
+            : scoped.length;
+        return {
+          ok: true,
+          summary: `${counts.awaiting_approval} awaiting approval · ${counts.approved} approved · ${counts.scheduled} scheduled · ${counts.sent} sent`,
+          data: { total_matching: total, counts, campaign_id: campaignId || null },
+        };
+      }
+
+      case "list_emails": {
+        const [messages, leads] = await Promise.all([listMessages(uid), listLeads(uid)]);
+        const leadMap = new Map(leads.map((lead) => [lead.id, lead]));
+        const campaignId = asStr(args.campaign_id);
+        const statusFilter = asStr(args.status, "all").toLowerCase();
+        const limit = asInt(args.limit, 1, 50, 20);
+        const filtered = messages.filter((message) => {
+          if (campaignId && message.campaign_id !== campaignId) return false;
+          if (statusFilter && statusFilter !== "all" && operatorEmailStatus(message.status) !== statusFilter) return false;
+          return true;
+        });
+        return {
+          ok: true,
+          summary: `Found ${filtered.length} email${filtered.length === 1 ? "" : "s"}`,
+          data: {
+            total_matching: filtered.length,
+            messages: filtered.slice(0, limit).map((message) => {
+              const lead = leadMap.get(message.lead_id);
+              return {
+                id: message.id,
+                lead_id: message.lead_id,
+                campaign_id: message.campaign_id,
+                business: lead?.business ?? null,
+                email: lead?.email ?? null,
+                kind: message.kind,
+                step: message.step,
+                status: operatorEmailStatus(message.status),
+                stored_status: message.status,
+                subject: message.subject,
+                body: clampText(message.body, 400),
+              };
+            }),
+          },
+        };
+      }
+
+      case "get_workspace_summary": {
+        const [summary, messages, leads, campaigns] = await Promise.all([
+          buildQuickWorkspaceSummary(uid),
+          listMessages(uid),
+          listLeads(uid),
+          listCampaigns(uid),
+        ]);
+        return {
+          ok: true,
+          summary,
+          data: {
+            summary,
+            emails: {
+              awaiting_approval: messages.filter((m) => operatorEmailStatus(m.status) === "awaiting_approval").length,
+              approved: messages.filter((m) => operatorEmailStatus(m.status) === "approved").length,
+              scheduled: messages.filter((m) => operatorEmailStatus(m.status) === "scheduled").length,
+              sent: messages.filter((m) => operatorEmailStatus(m.status) === "sent").length,
+            },
+            leads: leads.length,
+            campaigns: campaigns.map((campaign) => ({ id: campaign.id, name: campaign.name, status: campaign.status })),
+          },
+        };
+      }
+
+      case "bulk_research_and_rewrite_emails": {
+        const messages = await listMessages(uid);
+        const campaignId = asStr(args.campaign_id) || undefined;
+        const limit = asInt(args.limit, 1, 50, 50);
+        const keep = normalizeOperatorKeepStatus(args.keep_in_status) ?? "awaiting_approval";
+        const requested = asStr(args.status, "awaiting_approval").toLowerCase();
+        // Nothing already sent, sending, scheduled or cancelled is ever rewritten.
+        const rewritable = messages.filter(
+          (message) => !["sent", "sending", "scheduled", "cancelled"].includes(message.status),
+        );
+        const explicit = Array.isArray(args.email_ids)
+          ? (args.email_ids as unknown[]).map((value) => asStr(value)).filter(Boolean)
+          : [];
+        const resolvable = new Map(rewritable.map((message) => [message.id, message]));
+        const ids = (
+          explicit.length > 0
+            ? explicit.filter((id) => resolvable.has(id))
+            : rewritable
+                .filter(
+                  (message) =>
+                    (requested === "all" || operatorEmailStatus(message.status) === requested) &&
+                    (!campaignId || message.campaign_id === campaignId),
+                )
+                .map((message) => message.id)
+        ).slice(0, limit);
+
+        let plan;
+        try {
+          plan = buildOperatorBatchPlan({
+            jobType: "research_and_rewrite",
+            itemIds: ids,
+            keepInStatus: keep,
+            campaignId,
+            instruction: asStr(args.instruction),
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            summary: err instanceof Error ? err.message : "No emails matched that request.",
+            data: { error: "No eligible emails" },
+          };
+        }
+
+        return {
+          ok: true,
+          summary: `Queued ${plan.itemIds.length} email${plan.itemIds.length === 1 ? "" : "s"} for research & rewrite — ${
+            plan.keepInStatus === "approved" ? "moving to Approved" : "keeping in Awaiting Approval"
+          }`,
+          data: {
+            operatorBatch: plan,
+            progress_line: operatorBatchProgressLine(plan, {
+              done: 0,
+              failed: 0,
+              total: plan.itemIds.length,
+              state: "working",
+            }),
+          },
+        };
+      }
+
+      case "bulk_update_email_status": {
+        const target = normalizeOperatorKeepStatus(args.target_status);
+        if (!target) {
+          return {
+            ok: false,
+            summary: "Say explicitly whether these should move to Approved or back to Awaiting Approval.",
+            data: { error: "target_status must be approved or awaiting_approval" },
+          };
+        }
+        const messages = await listMessages(uid);
+        const campaignId = asStr(args.campaign_id) || undefined;
+        const limit = asInt(args.limit, 1, 50, 50);
+        const explicit = Array.isArray(args.email_ids)
+          ? (args.email_ids as unknown[]).map((value) => asStr(value)).filter(Boolean)
+          : [];
+        const owned = new Map(
+          messages
+            .filter((message) => !["sent", "sending", "scheduled"].includes(message.status))
+            .map((message) => [message.id, message]),
+        );
+        const sourceStatus = target === "approved" ? "awaiting_approval" : "approved";
+        const requested = asStr(args.status, sourceStatus).toLowerCase();
+        const ids = (
+          explicit.length > 0
+            ? explicit.filter((id) => owned.has(id))
+            : messages
+                .filter(
+                  (message) =>
+                    owned.has(message.id) &&
+                    (requested === "all" || operatorEmailStatus(message.status) === requested) &&
+                    (!campaignId || message.campaign_id === campaignId),
+                )
+                .map((message) => message.id)
+        ).slice(0, limit);
+
+        let plan;
+        try {
+          plan = buildOperatorBatchPlan({
+            jobType: "update_status",
+            itemIds: ids,
+            keepInStatus: target,
+            campaignId,
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            summary: err instanceof Error ? err.message : "No emails matched that request.",
+            data: { error: "No eligible emails" },
+          };
+        }
+
+        return {
+          ok: true,
+          summary: `Moving ${plan.itemIds.length} email${plan.itemIds.length === 1 ? "" : "s"} to ${
+            target === "approved" ? "Approved" : "Awaiting Approval"
+          } (no email is sent)`,
+          data: { operatorBatch: plan },
+        };
+      }
+
+      case "bulk_add_leads_to_campaign": {
+        const campaignId = asStr(args.campaign_id);
+        if (!campaignId) {
+          return { ok: false, summary: "campaign_id is required.", data: { error: "campaign_id is required" } };
+        }
+        const campaigns = await listCampaigns(uid);
+        if (!campaigns.some((campaign) => campaign.id === campaignId)) {
+          return {
+            ok: false,
+            summary: `Campaign ${campaignId} not found.`,
+            data: { error: "Campaign not found" },
+          };
+        }
+        const leads = await listLeads(uid);
+        const limit = asInt(args.limit, 1, 50, 50);
+        const statusFilter = asStr(args.status).toLowerCase();
+        const explicit = Array.isArray(args.lead_ids)
+          ? (args.lead_ids as unknown[]).map((value) => asStr(value)).filter(Boolean)
+          : [];
+        const owned = new Map(leads.map((lead) => [lead.id, lead]));
+        const ids = (
+          explicit.length > 0
+            ? explicit.filter((id) => owned.has(id))
+            : leads
+                .filter((lead) => !statusFilter || lead.status.toLowerCase() === statusFilter)
+                .map((lead) => lead.id)
+        ).slice(0, limit);
+
+        let plan;
+        try {
+          plan = buildOperatorBatchPlan({
+            jobType: "add_leads_to_campaign",
+            itemIds: ids,
+            campaignId,
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            summary: err instanceof Error ? err.message : "No leads matched that request.",
+            data: { error: "No eligible leads" },
+          };
+        }
+
+        return {
+          ok: true,
+          summary: `Adding ${plan.itemIds.length} lead${plan.itemIds.length === 1 ? "" : "s"} to the campaign`,
+          data: { operatorBatch: plan },
+        };
+      }
+
       case "edit_or_regenerate_message": {
         const messageId = asStr(args.message_id);
         const action = asStr(args.action) as "edit" | "regenerate" | "reject";
@@ -1089,7 +1343,20 @@ export async function executeAgentTool(
         if (!campaignId) {
           return { ok: false, summary: "campaign_id is required.", data: { error: "campaign_id is required" } };
         }
-        const count = await approveAllMessagesInCampaign(uid, campaignId);
+        // Explicit ids, resolved from the campaign the user named. An empty
+        // list is a refusal, never an unscoped "approve everything" write.
+        const pendingRows = await listMessages(uid);
+        const ids = pendingRows
+          .filter((m) => m.campaign_id === campaignId && m.status === "pending_approval")
+          .map((m) => m.id);
+        if (ids.length === 0) {
+          return {
+            ok: false,
+            summary: "No emails are awaiting approval in that campaign.",
+            data: { error: "No pending emails in campaign", campaign_id: campaignId },
+          };
+        }
+        const count = await approveMessagesInCampaign(uid, campaignId, ids);
         notifyIfMutated(count > 0);
         return {
           ok: true,

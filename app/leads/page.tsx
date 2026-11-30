@@ -4,7 +4,7 @@ import { BrandLoader } from "@/components/BrandLoader";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { clearPageState, usePersistedPageState } from "@/lib/usePersistedPageState";
-import { Bot, Eye, Globe, Link2, Phone, Plus, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { Bot, Eye, Globe, Link2, Loader2, Phone, Plus, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Field, Modal, Pager } from "@/components/ui";
 import { confirmDialog, useToast } from "@/components/Feedback";
@@ -417,9 +417,17 @@ export default function LeadsPage() {
       if (moved === 0) {
         setNotice("Nothing to move: those prospects are already there.");
       } else if (campaignId) {
+        const campaignName = campaignNames[campaignId] ?? "the campaign";
         setNotice(
-          `Moved ${moved} prospect${moved === 1 ? "" : "s"} to ${campaignNames[campaignId] ?? "the campaign"}. Untouched ones joined its research queue; contacted ones keep their stage.`,
+          `Moved ${moved} prospect${moved === 1 ? "" : "s"} to ${campaignName}. Untouched ones joined its research queue; contacted ones keep their stage.`,
         );
+        toast.toast({
+          tone: "ok",
+          title: `Added ${moved} prospect${moved === 1 ? "" : "s"} to ${campaignName}`,
+          message: "The campaign lead count is updated.",
+          href: `/campaigns?campaign=${encodeURIComponent(campaignId)}`,
+          hrefLabel: "Open Campaign →",
+        });
       } else {
         setNotice(`Took ${moved} prospect${moved === 1 ? "" : "s"} out of their campaign.`);
       }
@@ -1128,7 +1136,14 @@ export default function LeadsPage() {
                     disabled={!bulkCampaign || busy !== null}
                     onClick={() => void moveTo(checked, bulkCampaign)}
                   >
-                    {busy === "move" ? "Moving…" : "Move"}
+                    {busy === "move" ? (
+                      <>
+                        <Loader2 size={12} className="spin" aria-hidden="true" />
+                        Adding to campaign…
+                      </>
+                    ) : (
+                      `Add to campaign (${checked.length})`
+                    )}
                   </button>
                   <button
                     className="btn btn-sm"

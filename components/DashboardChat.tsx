@@ -43,7 +43,19 @@ import {
   X,
 } from "lucide-react";
 import { motion } from "framer-motion";
-import { buildQuickWorkspaceSummary, executeAgentTool } from "@/lib/agent-executor";
+import {
+  buildQuickWorkspaceSummary,
+  executeAgentTool,
+  type AgentExecutionEnv,
+  type ToolExecutionResult,
+} from "@/lib/agent-executor";
+import {
+  operatorBatchCompletionSummary,
+  operatorBatchProgressLine,
+  readOperatorBatchPlan,
+  runOperatorBatchChunks,
+  type OperatorBatchStepOutcome,
+} from "@/lib/operator-batch";
 import {
   describeToolCall,
   getConfirmationPrompt,
@@ -96,6 +108,9 @@ interface ActionStep {
   /** Set once the change was checked against the page/state. */
   verified?: boolean;
   attempts?: number;
+  /** True while this step is a chunked bulk job with a live progress line. */
+  batch?: boolean;
+  paused?: boolean;
 }
 
 interface Conversation {
@@ -576,6 +591,8 @@ export function DashboardChat({
   const knowledgeRef = useRef<string>("");
   const pathnameRef = useRef(pathname);
   const cancelledRef = useRef(false);
+  // Bulk jobs pause between chunks; Stop still wins through cancelledRef.
+  const batchPauseRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
@@ -1052,6 +1069,77 @@ export function DashboardChat({
     hasWorkspaceToken: () => Boolean(getWorkspaceAccessToken()),
   });
 
+  /**
+   * Bulk tools only queue a plan (exact ids + strict keep-status). The actual
+   * work runs here, three items per request, so a 50-item job cannot time out
+   * a single serverless call. Progress, Pause and Stop stay inside the chat.
+   */
+  const driveBatchPlan = async (
+    assistantMsgId: string,
+    stepId: string,
+    toolName: string,
+    result: ToolExecutionResult,
+    env: AgentExecutionEnv,
+  ): Promise<ToolExecutionResult> => {
+    const plan = readOperatorBatchPlan(result.data);
+    if (!plan) return result;
+
+    batchPauseRef.current = false;
+    const initial = operatorBatchProgressLine(plan, {
+      done: 0,
+      failed: 0,
+      total: plan.itemIds.length,
+      state: "working",
+    });
+    patchStep(assistantMsgId, stepId, {
+      batch: true,
+      paused: false,
+      label: describeToolCall(toolName, undefined),
+      summary: initial,
+    });
+    setStatusLabel(initial);
+
+    const run = await runOperatorBatchChunks({
+      plan,
+      transport: (chunk) =>
+        authedPost<OperatorBatchStepOutcome>("/api/operator/batch-step", {
+          jobType: plan.jobType,
+          itemIds: chunk,
+          keepInStatus: plan.keepInStatus,
+          targetStatus: plan.keepInStatus,
+          campaignId: plan.campaignId,
+          instruction: plan.instruction,
+          chunkSize: plan.chunkSize,
+        }),
+      shouldStop: () => cancelledRef.current,
+      shouldPause: () => batchPauseRef.current,
+      onProgress: (progress) => {
+        const line = operatorBatchProgressLine(plan, progress);
+        setStatusLabel(line);
+        patchStep(assistantMsgId, stepId, {
+          summary: line,
+          paused: progress.state === "paused",
+        });
+      },
+    });
+
+    if (run.processed.length > 0) env.onDataMutated();
+    batchPauseRef.current = false;
+
+    return {
+      ok: run.failed.length < plan.itemIds.length,
+      summary: operatorBatchCompletionSummary(plan, run),
+      data: {
+        ...result.data,
+        batch_result: {
+          processed: run.processed.length,
+          failed: run.failed,
+          stopped: run.stopped,
+        },
+      },
+    };
+  };
+
   const runAgentLoop = async (
     assistantMsgId: string,
     contents: AgentContent[],
@@ -1225,6 +1313,7 @@ export function DashboardChat({
             failedToolSignatures.add(signature);
           }
         }
+        res = await driveBatchPlan(assistantMsgId, stepId, toolName, res, env);
         const check = await verifyAction(toolName, res, routeArg);
         patchStep(assistantMsgId, stepId, {
           status: res.ok ? "done" : "error",
@@ -1698,7 +1787,8 @@ export function DashboardChat({
         label,
         status: "running",
       });
-      const res = await executeAgentTool(toolName, fc.args, env);
+      const executed = await executeAgentTool(toolName, fc.args, env);
+      const res = await driveBatchPlan(pending.assistantMsgId, stepId, toolName, executed, env);
       patchStep(pending.assistantMsgId, stepId, {
         status: res.ok ? "done" : "error",
         summary: res.summary,
@@ -2349,6 +2439,20 @@ export function DashboardChat({
                             {step.status === "cancelled" && <X size={13} className="chat-step-icon muted" />}
                             {step.status === "awaiting" && <ShieldAlert size={13} className="chat-step-icon warn" />}
                             <span className="chat-step-label">{step.label}</span>
+                            {step.batch && step.status === "running" && (
+                              <button
+                                type="button"
+                                className="chat-step-route"
+                                onClick={() => {
+                                  const next = !batchPauseRef.current;
+                                  batchPauseRef.current = next;
+                                  patchStep(msg.id, step.id, { paused: next });
+                                  setStatusLabel(next ? "Paused — click Resume to continue" : "Resuming…");
+                                }}
+                              >
+                                {step.paused ? "Resume" : "Pause"}
+                              </button>
+                            )}
                             {step.navigatedTo && (
                               <button
                                 type="button"
@@ -2360,6 +2464,11 @@ export function DashboardChat({
                             )}
                           </div>
                           {step.summary && <div className="chat-step-summary">{step.summary}</div>}
+                          {step.batch && step.status === "running" && (
+                            <div className="progress-track" style={{ marginTop: 7 }}>
+                              <span />
+                            </div>
+                          )}
                           {step.needsWorkspace && !workspaceToken && (
                             <div style={{ marginTop: 6 }}>
                               <button

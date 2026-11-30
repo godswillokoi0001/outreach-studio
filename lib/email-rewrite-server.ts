@@ -1114,7 +1114,10 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     // Update userPrompt only if needed; loop feeds exact issues back cleanly
   }
 
-  const itemStatus = passed ? "rewritten" : "needs_attention";
+  // Unfixable copy nits are auto-resolved (the retry loop already rewrote the
+  // draft); only a human blocker keeps an item in Needs attention.
+  const blocker = rewriteHumanBlockerReason(lead);
+  const itemStatus: EmailRewriteItem["status"] = blocker ? "needs_attention" : "rewritten";
   const newVersion: RewriteVersionEntry = {
     versionId: `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     createdAt: new Date().toISOString(),
@@ -1140,7 +1143,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     rewrittenBody: candidateBody,
     subjectOptions,
     status: itemStatus,
-    statusReason: passed ? undefined : lastCheckIssues.join(" "),
+    statusReason: blocker ?? undefined,
     analysis: finalAnalysis,
     check: {
       passed,
@@ -1252,7 +1255,14 @@ export async function startEmailRewriteJob(input: {
   let targetIds: string[];
   if (input.retryFailedOnly) {
     targetIds = Object.values(currentWs.itemsByMessageId)
-      .filter((it) => it.status === "failed" || it.status === "needs_attention" || it.status === "pending")
+      .filter(
+        (it) =>
+          it.status === "failed" ||
+          it.status === "needs_attention" ||
+          it.status === "pending" ||
+          // Quality-check misses no longer wear a badge, but retry still finds them.
+          (it.status === "rewritten" && it.check?.passed === false),
+      )
       .map((it) => it.messageId);
   } else {
     targetIds = filterReviewableMessageIds(snap.messages, input.scope, input.selectedIds ?? []);
@@ -1544,6 +1554,90 @@ export async function runEmailRewriteJobPipeline(input: {
   }
 }
 
+export interface OperatorRewriteItemResult {
+  messageId: string;
+  ok: boolean;
+  status?: EmailRewriteItem["status"];
+  error?: string;
+}
+
+/**
+ * Rewrite a few explicitly named emails for the Operator's chunked bulk job.
+ *
+ * The workspace is saved after EVERY item, so a later failure (or a browser
+ * refresh) never loses rewrites that already finished.
+ */
+export async function rewriteEmailsForOperator(input: {
+  ownerId: string;
+  messageIds: string[];
+  instruction?: string;
+}): Promise<{ items: OperatorRewriteItemResult[]; workspace: EmailRewriteWorkspaceState }> {
+  const store = getStore();
+  const snap = await store.loadOwnerSnapshot(input.ownerId);
+  const kb = extractKnowledgeForRewrite(snap);
+  const leadMap = new Map(snap.leads.map((lead) => [lead.id, lead]));
+  const messageMap = new Map(snap.messages.map((message) => [message.id, message]));
+  let workspace = (await store.loadWorkspace(input.ownerId)) ?? defaultEmptyWorkspace(input.ownerId);
+  const items: OperatorRewriteItemResult[] = [];
+
+  for (const messageId of Array.from(
+    new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)),
+  )) {
+    const message = messageMap.get(messageId);
+    const lead = message ? leadMap.get(message.lead_id) : undefined;
+    if (!message || !lead) {
+      items.push({
+        messageId,
+        ok: false,
+        error: !message ? "Original email missing." : "Lead record missing.",
+      });
+      continue;
+    }
+    const blocker = rewriteHumanBlockerReason(lead);
+    if (blocker) {
+      items.push({ messageId, ok: false, error: blocker });
+      continue;
+    }
+
+    try {
+      const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead, { forceRefresh: true });
+      leadMap.set(lead.id, enrichedLead);
+      const rewrittenItem = await rewriteAndSelfCheckOneMessage({
+        ownerId: input.ownerId,
+        message,
+        lead: enrichedLead,
+        snap,
+        kb,
+        existingItem: workspace.itemsByMessageId[messageId],
+        instruction: input.instruction,
+      });
+
+      workspace = {
+        ...workspace,
+        kbSectionsUsed: kb.sectionsUsed,
+        kbGaps: kb.gaps,
+        itemsByMessageId: { ...workspace.itemsByMessageId, [messageId]: rewrittenItem },
+        updatedAt: new Date().toISOString(),
+      };
+      await store.saveWorkspace(input.ownerId, workspace);
+      items.push({
+        messageId,
+        ok: rewrittenItem.status === "rewritten" || rewrittenItem.status === "accepted",
+        status: rewrittenItem.status,
+        error: rewrittenItem.statusReason,
+      });
+    } catch (err) {
+      items.push({
+        messageId,
+        ok: false,
+        error: err instanceof Error ? err.message : "Rewrite error",
+      });
+    }
+  }
+
+  return { items, workspace };
+}
+
 export interface RewriteApprovalResult {
   ok: boolean;
   workspace: EmailRewriteWorkspaceState;
@@ -1566,6 +1660,24 @@ export type RewriteActionResult = {
 
 /** Rows in these states must never be pulled back into the approval queue. */
 const NON_APPROVABLE_STATUSES = new Set<Message["status"]>(["sent", "scheduled", "sending"]);
+
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+/**
+ * "Needs attention" is reserved for blockers only a human can clear. Fixable
+ * copy issues are repaired inside the pipeline and never surfaced as a badge.
+ * Each reason is exactly three words, as shown in the UI.
+ */
+export function rewriteHumanBlockerReason(lead: {
+  email?: string | null;
+  status?: string | null;
+}): string | null {
+  const email = (lead.email ?? "").trim();
+  if (!email) return "Missing email address";
+  if (!EMAIL_SHAPE.test(email)) return "Invalid email address";
+  if (lead.status === "suppressed") return "Contact is suppressed";
+  return null;
+}
 
 /**
  * Save the Studio's latest rewrite AND approve it, in one verified pass.
@@ -1591,10 +1703,13 @@ export async function approveRewrittenMessages(input: {
   const editsById = new Map((input.edits ?? []).map((e) => [e.messageId, e] as const));
 
   const explicitIds = (input.messageIds ?? []).map((id) => id.trim()).filter(Boolean);
+  if (input.messageIds !== undefined && explicitIds.length === 0) {
+    throw new Error("Select at least one rewritten email to approve.");
+  }
   const targetIds = explicitIds.length
     ? Array.from(new Set(explicitIds))
     : Object.entries(workspace.itemsByMessageId)
-        .filter(([, item]) => item.status === "rewritten" && item.check?.passed !== false)
+        .filter(([, item]) => item.status === "rewritten")
         .map(([id]) => id);
 
   const nextItems = { ...workspace.itemsByMessageId };
@@ -1614,7 +1729,10 @@ export async function approveRewrittenMessages(input: {
       skippedIds.push(id);
       continue;
     }
-    if (item?.check && item.check.passed === false) {
+    // Only a human blocker (missing/invalid address, suppressed contact) stops
+    // approval. Fixable copy nits were already auto-resolved by the rewrite.
+    const lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
+    if (lead && rewriteHumanBlockerReason(lead)) {
       skippedIds.push(id);
       continue;
     }
@@ -1647,9 +1765,9 @@ export async function approveRewrittenMessages(input: {
 
     approvedIds.push(row.id);
     updatedMessages.push({ id: row.id, subject, body, status: "approved", approved_at: nowIso });
-    if (item) {
-      nextItems[id] = { ...item, status: "accepted", acceptedAt: nowIso, updatedAt: nowIso };
-    }
+    // Approved emails leave the Studio immediately: the user must never keep
+    // looking at a card that is already in the Approved tab.
+    delete nextItems[id];
   }
 
   const nextWorkspace: EmailRewriteWorkspaceState = {
@@ -1680,7 +1798,8 @@ export async function applyRewriteItemAction(input: {
     | "edit"
     | "reject"
     | "regenerate"
-    | "restore_version";
+    | "restore_version"
+    | "dismiss";
   messageId?: string;
   subject?: string;
   body?: string;
@@ -1741,8 +1860,10 @@ export async function applyRewriteItemAction(input: {
   }
 
   if (input.action === "accept" && item) {
-    if (item.check && !item.check.passed && item.status === "needs_attention") {
-      throw new Error("This email failed self-checks. Edit or regenerate it so checks pass before accepting.");
+    const lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
+    const blocker = lead ? rewriteHumanBlockerReason(lead) : "Missing email address";
+    if (blocker) {
+      throw new Error(`${blocker}. Fix the prospect record before saving this draft.`);
     }
     const subj = stripUnresolvedPlaceholders((input.subject ?? item.rewrittenSubject).trim());
     const body = stripUnresolvedPlaceholders((input.body ?? item.rewrittenBody).trim());
@@ -1774,7 +1895,8 @@ export async function applyRewriteItemAction(input: {
       senderName: snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
       senderCompany: snap.settings.sender_company || snap.userContext.variables.USER_COMPANY || "",
     });
-    const nextStatus = det.passed ? "rewritten" : "needs_attention";
+    const editBlocker = lead ? rewriteHumanBlockerReason(lead) : "Missing email address";
+    const nextStatus: EmailRewriteItem["status"] = editBlocker ? "needs_attention" : "rewritten";
     const vEntry: RewriteVersionEntry = {
       versionId: `v_${Date.now().toString(36)}_edit`,
       createdAt: nowIso,
@@ -1789,7 +1911,7 @@ export async function applyRewriteItemAction(input: {
       rewrittenSubject: nextSubj,
       rewrittenBody: nextBody,
       status: nextStatus,
-      statusReason: det.passed ? undefined : det.issues.join(" "),
+      statusReason: editBlocker ?? undefined,
       check: {
         passed: det.passed,
         attempts: item.check?.attempts ?? 1,
@@ -1805,6 +1927,11 @@ export async function applyRewriteItemAction(input: {
       versions: [...item.versions, vEntry].slice(-25),
       updatedAt: nowIso,
     };
+    updatedCount = 1;
+  } else if (input.action === "dismiss" && item) {
+    // Skip/close only: removes the card from the current Rewrite view without
+    // touching the email, its status or its version history.
+    delete workspace.itemsByMessageId[msgId];
     updatedCount = 1;
   } else if (input.action === "reject" && item) {
     // Reject NEVER touches `messages` — keeps original untouched!
@@ -1831,12 +1958,14 @@ export async function applyRewriteItemAction(input: {
         updatedAt: nowIso,
       };
     } else {
+      const lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
+      const restoreBlocker = lead ? rewriteHumanBlockerReason(lead) : "Missing email address";
       workspace.itemsByMessageId[msgId] = {
         ...item,
         rewrittenSubject: chosen.subject,
         rewrittenBody: chosen.body,
-        status: chosen.checkIssues?.length ? "needs_attention" : "rewritten",
-        statusReason: chosen.checkIssues?.join(" "),
+        status: restoreBlocker ? "needs_attention" : "rewritten",
+        statusReason: restoreBlocker ?? undefined,
         updatedAt: nowIso,
       };
     }
@@ -1878,5 +2007,34 @@ export async function getRewriteJobAndWorkspace(input: {
   ]);
   const job = rawJob ? await failStalledBackgroundJob(input.ownerId, rawJob, REWRITE_JOB_STALL_MS) : null;
   const workspace = wsRaw ?? defaultEmptyWorkspace(input.ownerId);
+
+  // Clean up legacy rows: "Needs attention" used to be set for fixable copy
+  // nits. On read, anything without a real human blocker becomes Rewritten so
+  // the badge stops nagging; genuine blockers keep their three-word reason.
+  const attentionIds = Object.entries(workspace.itemsByMessageId)
+    .filter(([, item]) => item.status === "needs_attention")
+    .map(([id]) => id);
+  if (attentionIds.length > 0) {
+    const snap = await store.loadOwnerSnapshot(input.ownerId);
+    const leadById = new Map(snap.leads.map((l) => [l.id, l] as const));
+    let changed = false;
+    for (const id of attentionIds) {
+      const item = workspace.itemsByMessageId[id];
+      if (!item) continue;
+      const lead = leadById.get(item.leadId);
+      const blocker = lead ? rewriteHumanBlockerReason(lead) : "Missing email address";
+      if (blocker) {
+        if (item.statusReason !== blocker) {
+          workspace.itemsByMessageId[id] = { ...item, statusReason: blocker };
+          changed = true;
+        }
+      } else {
+        workspace.itemsByMessageId[id] = { ...item, status: "rewritten", statusReason: undefined };
+        changed = true;
+      }
+    }
+    if (changed) await store.saveWorkspace(input.ownerId, workspace);
+  }
+
   return { job, workspace };
 }

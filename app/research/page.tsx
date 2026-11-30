@@ -21,6 +21,7 @@ import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
 import { Badge, Banner, Card, Empty } from "@/components/ui";
 import { NarratorControl } from "@/components/NarratorControl";
+import { useToast } from "@/components/Feedback";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import { DEFAULT_CRITERIA, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
@@ -446,6 +447,7 @@ function ProspectCard({
 
 export default function ResearchPage() {
   const { user } = useAuth();
+  const toast = useToast();
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [campaignId, setCampaignId] = usePersistedPageState<string>("research:campaign", "");
@@ -561,10 +563,15 @@ export default function ResearchPage() {
     }
   };
 
-  const saveSelected = async () => {
+  const saveSelected = async (opts?: { requireCampaign?: boolean }) => {
     const selected = candidates.filter((c) => c.selected);
     if (!selected.length) {
       setError("Select at least one candidate to save.");
+      return;
+    }
+    const targetCampaign = campaignId || null;
+    if (opts?.requireCampaign && !targetCampaign) {
+      setError("Choose a campaign first, then add these prospects to it.");
       return;
     }
     setBusy("save");
@@ -596,14 +603,24 @@ export default function ResearchPage() {
           industry: c.industry || criteria.industry,
           notes: detail,
           source: "gemini_search",
-          campaignId: campaignId || null,
+          campaignId: targetCampaign,
         });
         if (res.duplicate) duplicates += 1;
         else created += 1;
       }
+      const campaignName = campaigns.find((c) => c.id === targetCampaign)?.name;
       setNotice(
-        `Saved ${created} new prospects${duplicates ? `, ${duplicates} already existed` : ""}${campaignId ? " and queued for the selected campaign" : ""}.`,
+        `Saved ${created} new prospects${duplicates ? `, ${duplicates} already existed and were linked` : ""}${targetCampaign ? ` to ${campaignName ?? "the selected campaign"}` : ""}.`,
       );
+      if (targetCampaign) {
+        toast.toast({
+          tone: "ok",
+          title: `Added ${selected.length} prospect${selected.length === 1 ? "" : "s"} to ${campaignName ?? "campaign"}`,
+          message: "The campaign lead count is updated.",
+          href: `/campaigns?campaign=${encodeURIComponent(targetCampaign)}`,
+          hrefLabel: "Open Campaign →",
+        });
+      }
       setCandidates((prev) => prev.filter((c) => !c.selected));
       await reload();
     } catch (err) {
@@ -755,6 +772,34 @@ export default function ResearchPage() {
               {lastBrief.map((item) => (
                 <Badge key={item}>{item}</Badge>
               ))}
+            </div>
+          )}
+
+          {candidates.length > 0 && (
+            <div className="row" style={{ marginTop: 12, gap: 8, flexWrap: "wrap" }}>
+              <select
+                className="select"
+                style={{ maxWidth: 280 }}
+                value={campaignId}
+                onChange={(e) => setCampaignId(e.target.value)}
+                aria-label="Campaign for these results"
+              >
+                <option value="">Add to campaign…</option>
+                {campaigns.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="btn btn-sm btn-primary"
+                type="button"
+                disabled={busy !== null || selectedCount === 0 || !campaignId}
+                onClick={() => void saveSelected({ requireCampaign: true })}
+              >
+                {busy === "save" ? "Adding to campaign…" : `Add selected to campaign (${selectedCount})`}
+              </button>
+              {!campaignId && <span className="tiny muted">Pick a campaign to link these prospects.</span>}
             </div>
           )}
 

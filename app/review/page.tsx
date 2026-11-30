@@ -43,7 +43,8 @@ import {
   QUICK_REWRITE_BATCH,
 } from "@/lib/review-queue";
 import {
-  approveAllMessagesInCampaign,
+  approveMessagesInCampaign,
+  BulkApproveError,
   deleteMessage,
   deleteMessages,
   getSettings,
@@ -783,8 +784,21 @@ export default function ReviewPage() {
           setError("Select a campaign to approve in bulk.");
           return;
         }
-        const changed = await approveAllMessagesInCampaign(user.uid, campaign);
-        setNotice(`${changed} emails approved. They will send during your sending window.`);
+        // Explicit ids only: the button approves exactly what is visible in
+        // Awaiting approval, never "every row this account owns".
+        const pendingIds = inCampaign
+          .filter((m) => m.status === "pending_approval" && hasSendableEmail(m.lead_email))
+          .map((m) => m.id);
+        if (pendingIds.length === 0) {
+          setNotice("No emails are awaiting approval in this view.");
+          return;
+        }
+        const changed = await approveMessagesInCampaign(user.uid, campaign, pendingIds);
+        setNotice(`${changed} email${changed === 1 ? "" : "s"} approved. They will send during your sending window.`);
+        toast.success(
+          `Approved ${changed} email${changed === 1 ? "" : "s"}`,
+          "They moved to the Approved tab. Nothing was sent yet.",
+        );
       } else if (id) {
         const currentMsg = messages.find((m) => m.id === id);
         if (!currentMsg) throw new Error("Message not found.");
@@ -831,7 +845,11 @@ export default function ReviewPage() {
       }
       await reload();
     } catch (err) {
-      setError(errorMessage(err));
+      setError(
+        err instanceof BulkApproveError
+          ? err.message
+          : errorMessage(err),
+      );
     } finally {
       setBusy(null);
     }
@@ -959,6 +977,12 @@ export default function ReviewPage() {
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
+        {(loading || busy !== null) && (
+          <div className="progress-track" role="progressbar" aria-label="Working" aria-valuetext={loading ? "Loading emails" : "Working"}>
+            <span />
+          </div>
+        )}
+
         <MobileSafeTabs
           ariaLabel="Email review filters"
           value={tab}
@@ -1004,8 +1028,16 @@ export default function ReviewPage() {
                 onClick={() => void act("approve_all")}
                 disabled={!campaign || busy !== null}
                 type="button"
+                title="Approve the emails currently visible under Awaiting approval in this campaign"
               >
-                Approve all
+                {busy === "approve_all" ? (
+                  <>
+                    <Loader2 size={12} className="spin" aria-hidden="true" />
+                    Approving…
+                  </>
+                ) : (
+                  "Approve all visible"
+                )}
               </button>
               {tab === "approved" && counts.approved > 0 && (
                 <button
@@ -1016,7 +1048,9 @@ export default function ReviewPage() {
                   title="Move every approved email in this view back to Awaiting approval"
                 >
                   <Undo2 size={12} aria-hidden="true" />
-                  {busy === "revert" ? "Moving back…" : `Revert all (${counts.approved})`}
+                  {busy === "revert"
+                    ? "Moving back…"
+                    : `Move Back to Awaiting Approval (${counts.approved})`}
                 </button>
               )}
               {counts.rejected > 0 && (

@@ -18,6 +18,7 @@ import {
   recordCandidateLatency,
   recordCandidateSuccess,
   recordKeyUsageHit,
+  recoverExpiredCooldowns,
   getSoonestCooldownRemainingMs,
   describeProviderAvailability,
 } from "./router";
@@ -298,6 +299,9 @@ async function runPooledAutoFailover<T>(input: {
   // Strict paused-key exclusion at the very first query step: a disabled key
   // must never rank, never be retried, and never contribute to a cooldown wait
   // or a provider-state summary (that is what produced the "116s" stall).
+  // Half-open recovery before every request: an expired cooldown must never
+  // keep a healthy provider out of the rotation until an admin resets it.
+  recoverExpiredCooldowns(storedAdminKeys);
   const adminKeys = storedAdminKeys.filter((key) => key.enabled);
 
   // Input-only estimate: context checks and the free-tier ITPM pre-flight both

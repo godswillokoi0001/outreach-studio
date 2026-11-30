@@ -19,6 +19,9 @@ export interface ToastInput {
   tone?: FeedbackTone;
   title: string;
   message?: string;
+  /** Optional direct action, e.g. "Open Campaign →". */
+  href?: string;
+  hrefLabel?: string;
 }
 
 interface Toast extends ToastInput {
@@ -74,7 +77,8 @@ export function useToast() {
   return useMemo(
     () => ({
       toast: push,
-      success: (title: string, message?: string) => push({ tone: "ok", title, message }),
+      success: (title: string, message?: string, action?: { href: string; label?: string }) =>
+        push({ tone: "ok", title, message, href: action?.href, hrefLabel: action?.label }),
       error: (title: string, message?: string) => push({ tone: "bad", title, message }),
       info: (title: string, message?: string) => push({ tone: "info", title, message }),
     }),
@@ -187,6 +191,14 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                   <div className="toast-body">
                     <strong>{item.title}</strong>
                     {item.message ? <span>{item.message}</span> : null}
+                    {item.href ? (
+                      <a
+                        href={item.href}
+                        style={{ fontWeight: 600, textDecoration: "underline", color: "inherit" }}
+                      >
+                        {item.hrefLabel ?? "Open →"}
+                      </a>
+                    ) : null}
                   </div>
                   <button type="button" aria-label="Dismiss" onClick={() => dismiss(item.id)}>
                     <X size={13} />

@@ -54,27 +54,60 @@ export function formatEmailText(body: string): string {
     .trim();
 }
 
-const LINK_STYLE = "color:#1a5b3a;text-decoration:underline;";
+const LINK_STYLE = "color:#2563eb;text-decoration:underline;";
+
+/** A rich-text/template link already authored as HTML. */
+const HTML_ANCHOR = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+
+function visibleLinkLabel(raw: string): string {
+  return raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Some editors/templates store `[Label](url) (url)` or `<a …>Label</a> url`.
+ * The recipient must see the label once, never the long raw URL beside it.
+ */
+function stripDuplicateLinkTargets(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)\s*\(?\s*\2\s*\)?/g, "[$1]($2)")
+    .replace(
+      /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>\s*\(?\s*\1\s*\)?/gi,
+      (_match, href: string, label: string) => `<a href="${href}">${label}</a>`,
+    );
+}
+
+function anchorHtml(href: string, label: string): string {
+  return `<a href="${escapeEmailHtml(href)}" target="_blank" rel="noopener noreferrer" style="${LINK_STYLE}">${label}</a>`;
+}
 
 function inlineHtml(text: string): string {
-  let out = escapeEmailHtml(text);
+  let out = stripDuplicateLinkTargets(text);
   const anchors: string[] = [];
   const stash = (html: string) => {
     anchors.push(html);
     return `\u0000${anchors.length - 1}\u0000`;
   };
 
+  // Rich-text anchors are stashed before escaping, so their label is never
+  // printed again next to the URL by the bare-URL pass below.
+  out = out.replace(HTML_ANCHOR, (_match, rawHref: string, rawLabel: string) => {
+    const href = safeEmailHref(rawHref);
+    const label = visibleLinkLabel(rawLabel);
+    if (!href) return label;
+    return stash(anchorHtml(href, escapeEmailHtml(label)));
+  });
+
+  out = escapeEmailHtml(out);
+
   // Markdown links first, so a bare-URL pass cannot rewrite their target.
   out = out.replace(LINK, (_match, label: string, url: string) => {
     const href = safeEmailHref(url);
     if (!href) return label;
-    return stash(`<a href="${href}" style="${LINK_STYLE}">${label}</a>`);
+    return stash(anchorHtml(href, label));
   });
 
   // Bare URLs in a footer become real links too.
-  out = out.replace(/\bhttps?:\/\/[^\s<>"']+/g, (url) =>
-    stash(`<a href="${url}" style="${LINK_STYLE}">${url}</a>`),
-  );
+  out = out.replace(/\bhttps?:\/\/[^\s<>"']+/g, (url) => stash(anchorHtml(url, url)));
 
   out = out
     .replace(BOLD, "<strong>$1</strong>")

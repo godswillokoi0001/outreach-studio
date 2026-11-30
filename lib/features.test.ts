@@ -29,7 +29,19 @@ import {
 import { generateTotpAt, generateTotpSecret, verifyTotpCode, encryptSecret, decryptSecret } from "./key-vault";
 import { extractErrorCode, extractErrorMessage, handleApiError } from "./api-helpers";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
+import { estimateTokens } from "./llm/budget";
 import { executeAgentTool, clearVerifiedDiscoveryForTests } from "./agent-executor";
+import {
+  buildOperatorBatchPlan,
+  chunkOperatorBatch,
+  normalizeOperatorKeepStatus,
+  operatorBatchCompletionSummary,
+  operatorBatchProgressLine,
+  OPERATOR_BATCH_CHUNK_SIZE,
+  OPERATOR_BATCH_MAX_ITEMS,
+  operatorMessageStatus,
+  runOperatorBatchChunks,
+} from "./operator-batch";
 import { decodeCfEmail, extractJsonLdContacts, findDeepContactsForProspect } from "./search/contactFinder";
 import { validateContactableLead, validateOperatorAddLead } from "./search/contactGate";
 import { buildDeterministicDiscoveryCandidates } from "./intelligence";
@@ -3952,12 +3964,14 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
     assert.equal(itemA2.analysis?.verifiedHooks.length, 0);
 
     // Bad Claim Biz hallucinated ROI -> deterministic gate catches it -> one
-    // corrective retry -> flagged "needs_attention" (NEVER marked ready!)
+    // corrective retry. Fixable copy misses are auto-resolved and never wear a
+    // "Needs attention" badge: only a human blocker can do that.
     const itemA3 = finishedWs.itemsByMessageId["msg_a3"];
-    assert.equal(itemA3.status, "needs_attention");
+    assert.equal(itemA3.status, "rewritten");
     assert.equal(itemA3.check?.attempts, 2);
     assert.equal(itemA3.check?.passed, false);
-    assert.ok((itemA3.statusReason ?? "").includes("500% guaranteed ROI"));
+    assert.equal(itemA3.statusReason, undefined);
+    assert.ok((itemA3.check?.issues ?? []).some((issue) => issue.includes("500% guaranteed ROI")));
 
     // Cross-lead patterns explicitly labeled as recommendations (no engagement events recorded)
     assert.equal(finishedWs.crossLeadSummary?.basedOnEngagementData, false);
@@ -3978,11 +3992,12 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
       /not found/i,
     );
 
-    // 5. Accept All Passed accepts msg_a1 & msg_a2 ONLY (leaves needs_attention msg_a3 unaccepted)
+    // 5. Accept All Passed accepts the self-check-passing msg_a1 & msg_a2 ONLY;
+    // msg_a3 stays a normal rewrite (no badge) until the user acts on it.
     const acceptAllRes = await applyRewriteItemAction({ ownerId: ownerA, action: "accept_all_passed" });
     assert.equal(acceptAllRes.updatedCount, 2);
     assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a1"].status, "accepted");
-    assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a3"].status, "needs_attention");
+    assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a3"].status, "rewritten");
     assert.equal(messagesDb.get("msg_a1")?.subject, "quick mobile booking note");
 
     // Version history preserves original & allows restoring it
@@ -8509,8 +8524,10 @@ test("Studio Approve All persists the rewrite and status=approved in one verifie
     assert.equal(none.ok, false);
     assert.equal(none.approvedCount, 0);
 
-    // The Studio workspace reflects the approval, so the item leaves the queue.
-    assert.equal(wsDb.get(owner)?.itemsByMessageId.msg_a.status, "accepted");
+    // The Studio workspace drops the approved card, so the user never keeps
+    // looking at an email that already moved to the Approved tab.
+    assert.equal(wsDb.get(owner)?.itemsByMessageId.msg_a, undefined);
+    assert.equal(wsDb.get(owner)?.itemsByMessageId.msg_b, undefined);
 
     // Single "Save & Approve" carries unsaved Studio edits into the same write.
     rows.set("msg_live", makeMessage("msg_live", "pending_approval"));
@@ -8650,6 +8667,476 @@ test("AI Operator with tools and chat history routes through a ready provider", 
     assert.equal(hitProviders.includes("google"), false, "the paused Google key must never be called");
     assert.equal(hitProviders.includes("cerebras"), false, "the cooling Cerebras key must never be called");
     assert.ok(hitProviders.length > 0, "a ready provider must actually be attempted");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});
+
+test("bulk approve refuses empty or missing ids instead of approving every row", async () => {
+  const { resolveBulkApproveIds, BulkApproveError } = await import("./store");
+  const rows = [
+    { id: "m1", status: "pending_approval" as const, campaign_id: "camp_a" },
+    { id: "m2", status: "approved" as const, campaign_id: "camp_a" },
+    { id: "m3", status: "pending_approval" as const, campaign_id: "camp_b" },
+  ];
+
+  // Empty / missing ids can never fall through to "every row this owner has".
+  assert.throws(
+    () => resolveBulkApproveIds(rows, []),
+    (err: unknown) => err instanceof BulkApproveError && err.status === 400,
+  );
+  assert.throws(() => resolveBulkApproveIds(rows, undefined), BulkApproveError);
+  assert.deepEqual(resolveBulkApproveIds(rows, ["m1", "m2", "m3"]), ["m1", "m3"]);
+  assert.deepEqual(resolveBulkApproveIds(rows, ["m1", "m3"], "camp_a"), ["m1"]);
+});
+
+test("Rewrite Studio Approve & Save persists approved copy and drops the card from the view", async () => {
+  const { __configureEmailRewriteStoreForTests, approveRewrittenMessages } = await import(
+    "./email-rewrite-server"
+  );
+  const { buildEmptyUserBusinessProfile } = await import("./global-knowledge/user-context");
+  const { DEFAULT_SETTINGS } = await import("./types");
+  type Message = import("./types").Message;
+  type Lead = import("./types").Lead;
+  type Workspace = import("./email-rewrite").EmailRewriteWorkspaceState;
+
+  const now = new Date().toISOString();
+  const message = {
+    id: "msg_studio",
+    ownerId: "owner_studio",
+    lead_id: "lead_studio",
+    campaign_id: null,
+    step: 1,
+    kind: "initial",
+    subject: "Old subject",
+    body: "Old body",
+    angle: null,
+    rationale: null,
+    service: null,
+    status: "pending_approval",
+    gmail_id: null,
+    thread_id: null,
+    rfc_message_id: null,
+    sent_at: null,
+    error: null,
+    approved_at: null,
+    created_at: now,
+    updated_at: now,
+  } as Message;
+  const lead = {
+    id: "lead_studio",
+    ownerId: "owner_studio",
+    campaign_id: null,
+    business: "Studio Dental",
+    contact_name: "Dana",
+    role: "Owner",
+    email: "dana@studiodental.com",
+    email_norm: "dana@studiodental.com",
+    website: "https://studiodental.com",
+    phone: null,
+    location: "Austin, TX",
+    industry: "Dental",
+    notes: null,
+    extra: null,
+    source: "manual",
+    source_ref: null,
+    sheet_row: null,
+    status: "qualified",
+    score: 80,
+    priority: "high",
+    score_reason: null,
+    research: null,
+    research_at: null,
+    research_ok: false,
+    manual_research: null,
+    last_contacted_at: null,
+    created_at: now,
+    updated_at: now,
+  } as Lead;
+
+  const profile = buildEmptyUserBusinessProfile("owner_studio");
+  const workspace: Workspace = {
+    ownerId: "owner_studio",
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    updatedAt: now,
+    itemsByMessageId: {
+      msg_studio: {
+        messageId: "msg_studio",
+        leadId: "lead_studio",
+        campaignId: null,
+        business: "Studio Dental",
+        leadEmail: "dana@studiodental.com",
+        kind: "initial",
+        step: 1,
+        originalSubject: "Old subject",
+        originalBody: "Old body",
+        rewrittenSubject: "Quick booking note",
+        rewrittenBody: "Hi Dana,\n\nNoticed your booking flow takes four taps. Worth a 90-second look?",
+        subjectOptions: ["Quick booking note"],
+        status: "rewritten",
+        analysis: null,
+        check: {
+          passed: true,
+          attempts: 1,
+          issues: [],
+          criteria: {
+            kbGroundedOnly: true,
+            noPlaceholdersOrWrongNames: true,
+            matchesBrandVoice: true,
+            clearCtaAndLengthFit: true,
+            compliancePresent: true,
+          },
+        },
+        versions: [],
+        kbGapsNoted: [],
+        updatedAt: now,
+      },
+    },
+  };
+
+  const captured: { workspace: Workspace | null; message: Message | null } = {
+    workspace: null,
+    message: null,
+  };
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () => ({
+      messages: [message],
+      leads: [lead],
+      campaigns: [],
+      replies: [],
+      opens: [],
+      userContext: {
+        ownerId: "owner_studio",
+        profile,
+        variables: { USER_NAME: "Alex", USER_COMPANY: "Apex Web" },
+        masterKnowledge: "",
+        notes: [],
+        sources: [],
+        knowledgeDigest: "",
+        settings: DEFAULT_SETTINGS,
+      },
+      onboarding: null,
+      structuredKb: null,
+      settings: DEFAULT_SETTINGS,
+    } as unknown as import("./email-rewrite-server").RewriteOwnerSnapshot),
+    loadWorkspace: async () => workspace,
+    saveWorkspace: async (_ownerId, next) => {
+      captured.workspace = next;
+    },
+    updateMessageFields: async (ownerId, messageId, patch) => {
+      if (ownerId !== "owner_studio" || messageId !== "msg_studio") return null;
+      captured.message = { ...message, ...patch } as Message;
+      return { id: messageId, status: captured.message.status };
+    },
+  });
+
+  try {
+    const res = await approveRewrittenMessages({
+      ownerId: "owner_studio",
+      messageIds: ["msg_studio"],
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.approvedCount, 1);
+    assert.equal(captured.message?.status, "approved");
+    assert.ok(captured.message?.approved_at);
+    assert.equal(captured.message?.subject, "Quick booking note");
+    assert.ok(captured.message?.body?.includes("90-second look"));
+
+    // The card leaves the Rewrite Studio list immediately.
+    assert.equal(captured.workspace?.itemsByMessageId["msg_studio"], undefined);
+    const stillPending = Object.values(captured.workspace?.itemsByMessageId ?? {}).filter(
+      (item) => item.status !== "accepted",
+    );
+    assert.equal(stillPending.length, 0);
+
+    // An empty explicit id list is refused, not treated as "approve all".
+    await assert.rejects(
+      () => approveRewrittenMessages({ ownerId: "owner_studio", messageIds: [] }),
+      /at least one/i,
+    );
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("HTML email renders [LinkedIn](url) as one anchor with no raw URL beside the label", async () => {
+  const { formatEmailHtml } = await import("./email-format");
+  const { buildOutgoingEmailHtml } = await import("./email-template");
+
+  const body =
+    "Hi Dana,\n\nConnect with me on [LinkedIn](https://linkedin.com/in/example) or see [Portfolio](https://example.com/work).";
+  const html = formatEmailHtml(body);
+
+  assert.match(
+    html,
+    /<a href="https:\/\/linkedin\.com\/in\/example"[^>]*>LinkedIn<\/a>/,
+  );
+  // The URL exists once, inside href — never printed as visible text.
+  assert.equal((html.match(/https:\/\/linkedin\.com\/in\/example/g) ?? []).length, 1);
+  assert.doesNotMatch(html, />[^<]*https:\/\/linkedin\.com\/in\/example[^<]*</);
+
+  // Rich-text anchors are normalised to a clean single anchor too.
+  const rich = formatEmailHtml('<p>See <a href="https://example.com/work">Portfolio</a> (https://example.com/work)</p>');
+  assert.equal((rich.match(/https:\/\/example\.com\/work/g) ?? []).length, 1);
+  assert.match(rich, /<a href="https:\/\/example\.com\/work"[^>]*>Portfolio<\/a>/);
+
+  const outbound = buildOutgoingEmailHtml({ body, senderName: "Ada" });
+  assert.match(outbound, /<a href="https:\/\/linkedin\.com\/in\/example"[^>]*>LinkedIn<\/a>/);
+  assert.equal((outbound.match(/https:\/\/linkedin\.com\/in\/example/g) ?? []).length, 1);
+});
+
+test("Add to Campaign stores the exact campaign id so the lead appears under the campaign query", async () => {
+  const { campaignRef } = await import("./store");
+
+  const campaign = { id: "camp_0123abcd" };
+  assert.equal(campaignRef(campaign.id), campaign.id);
+  // The old sanitizeId path wrote "camp_camp_…", which no campaign query matched.
+  assert.notEqual(campaignRef(campaign.id), `camp_${campaign.id}`);
+
+  const rows = [
+    { id: "lead_1", campaign_id: null as string | null },
+    { id: "lead_2", campaign_id: "camp_other" as string | null },
+  ];
+  const linkedRows = rows.map((row) =>
+    row.id === "lead_1" ? { ...row, campaign_id: campaignRef(campaign.id) } : row,
+  );
+  assert.deepEqual(
+    linkedRows.filter((row) => row.campaign_id === campaign.id).map((row) => row.id),
+    ["lead_1"],
+  );
+  assert.throws(() => campaignRef("not a campaign id!"), /not valid/i);
+});
+
+test("operator bulk plan chunks 50 emails by three and keeps Awaiting Approval strictly", () => {
+  const ids = Array.from({ length: 50 }, (_, index) => `msg_${index + 1}`);
+  const plan = buildOperatorBatchPlan({
+    jobType: "research_and_rewrite",
+    itemIds: ids,
+    keepInStatus: "keep them in Awaiting Approval",
+  });
+
+  assert.equal(plan.itemIds.length, 50);
+  assert.equal(plan.chunkSize, OPERATOR_BATCH_CHUNK_SIZE);
+  assert.equal(plan.keepInStatus, "awaiting_approval");
+  assert.equal(operatorMessageStatus(plan.keepInStatus), "pending_approval");
+
+  const chunks = chunkOperatorBatch(plan.itemIds, plan.chunkSize);
+  assert.equal(chunks.length, 17);
+  assert.ok(chunks.every((chunk) => chunk.length <= 3));
+  assert.deepEqual(chunks.at(-1), ["msg_49", "msg_50"]);
+
+  // Only the user's explicit words may move rows to Approved.
+  assert.equal(normalizeOperatorKeepStatus("move those 50 to Approved"), "approved");
+  assert.equal(
+    buildOperatorBatchPlan({ jobType: "research_and_rewrite", itemIds: ids.slice(0, 2) }).keepInStatus,
+    "awaiting_approval",
+  );
+  assert.equal(
+    buildOperatorBatchPlan({ jobType: "research_and_rewrite", itemIds: ids.slice(0, 2), keepInStatus: "approved" })
+      .keepInStatus,
+    "approved",
+  );
+
+  // A status change without an explicit target is a refusal, never a no-op.
+  assert.throws(
+    () => buildOperatorBatchPlan({ jobType: "update_status", itemIds: ["m1"] }),
+    /target status/i,
+  );
+  assert.equal(
+    buildOperatorBatchPlan({ jobType: "update_status", itemIds: ["m1"], keepInStatus: "approved" })
+      .keepInStatus,
+    "approved",
+  );
+
+  // Duplicates collapse and the job is capped at 50, never 51+.
+  const capped = buildOperatorBatchPlan({
+    jobType: "research_and_rewrite",
+    itemIds: [...ids, ...ids, "msg_extra"],
+  });
+  assert.equal(capped.itemIds.length, OPERATOR_BATCH_MAX_ITEMS);
+});
+
+test("operator bulk loop continues past one bad item without aborting the 50-item run", async () => {
+  const ids = Array.from({ length: 50 }, (_, index) => `msg_${index + 1}`);
+  const plan = buildOperatorBatchPlan({
+    jobType: "research_and_rewrite",
+    itemIds: ids,
+    keepInStatus: "awaiting_approval",
+  });
+  const calls: string[][] = [];
+
+  const result = await runOperatorBatchChunks({
+    plan,
+    wait: async () => {},
+    transport: async (chunk) => {
+      calls.push(chunk);
+      return {
+        processed: chunk.filter((id) => id !== "msg_19"),
+        failed: chunk.includes("msg_19") ? [{ id: "msg_19", error: "Website unreachable" }] : [],
+      };
+    },
+  });
+
+  assert.equal(calls.length, 17, "every chunk must be attempted");
+  assert.equal(result.processed.length, 49);
+  assert.deepEqual(result.failed.map((item) => item.id), ["msg_19"]);
+  assert.equal(plan.keepInStatus, "awaiting_approval");
+  assert.equal(
+    operatorBatchProgressLine(plan, { done: 14, failed: 0, total: 50, state: "working" }),
+    "Working: 14 / 50 researched & rewritten · 0 failed · Keeping in Awaiting Approval",
+  );
+  assert.match(operatorBatchCompletionSummary(plan, result), /Want me to move them to Approved\?/);
+
+  const approvedPlan = buildOperatorBatchPlan({
+    jobType: "research_and_rewrite",
+    itemIds: ids.slice(0, 3),
+    keepInStatus: "approved",
+  });
+  assert.equal(approvedPlan.keepInStatus, "approved");
+  assert.match(
+    operatorBatchCompletionSummary(approvedPlan, { processed: ids.slice(0, 3), failed: [], stopped: false }),
+    /moved to Approved/,
+  );
+});
+
+test("operator bulk loop retries a failed chunk once and keeps later chunks alive", async () => {
+  const plan = buildOperatorBatchPlan({
+    jobType: "update_status",
+    itemIds: ["m1", "m2", "m3", "m4"],
+    keepInStatus: "approved",
+  });
+  let calls = 0;
+  let firstChunk = true;
+
+  const result = await runOperatorBatchChunks({
+    plan,
+    wait: async () => {},
+    transport: async (chunk) => {
+      calls += 1;
+      if (firstChunk) {
+        firstChunk = false;
+        throw new Error("network blip");
+      }
+      if (chunk.includes("m2")) {
+        return { processed: chunk.filter((id) => id !== "m2"), failed: [{ id: "m2", error: "Lead missing" }] };
+      }
+      return { processed: chunk, failed: [] };
+    },
+  });
+
+  assert.equal(calls, 3, "the failed chunk is retried exactly once");
+  assert.deepEqual(result.processed, ["m1", "m3", "m4"]);
+  assert.deepEqual(result.failed.map((item) => item.id), ["m2"]);
+});
+
+test("operator tool catalogue fits the 2,800-token free-tier operator budget", () => {
+  const compact = compactAgentTools();
+  const tokens = estimateTokens(JSON.stringify(compact));
+  assert.ok(tokens <= 2_800, `operator tool catalogue is ${tokens} tokens`);
+});
+
+test("operator bulk chunk rotates across healthy providers after a timeout and a 429", async () => {
+  const prevFetch = globalThis.fetch;
+  const hits: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("api.groq.com")) {
+      hits.push("groq");
+      return new Response(JSON.stringify({ error: { message: "upstream gateway timeout" } }), {
+        status: 504,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("cerebras")) {
+      hits.push("cerebras");
+      return new Response(JSON.stringify({ error: { message: "Rate limit exceeded" } }), {
+        status: 429,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    hits.push("nvidia");
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: "chunk item complete" } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+
+    const model = (id: string) => ({
+      id,
+      displayName: id,
+      enabled: true,
+      seats: ["fast", "balanced", "smart"] as ("fast" | "balanced" | "smart")[],
+      capabilities: { json: true, tools: true, vision: false, reasoning: false },
+    });
+    const groqKey = makeSampleAdminKey("adm_groq_chunk", "groq", "gsk_Chunk", {
+      models: [model("llama-3.3-70b-versatile")],
+    });
+    const cerebrasKey = makeSampleAdminKey("adm_cb_chunk", "cerebras", "csk_Chunk", {
+      models: [model("llama-3.3-70b")],
+    });
+    const nvidiaKey = makeSampleAdminKey("adm_nv_chunk", "nvidia", "nvapi_Chunk", {
+      models: [model("meta/llama-3.3-70b-instruct")],
+    });
+
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings({
+        masterMode: "auto",
+        strategy: "fastest",
+        fallbackChain: [
+          { provider: "groq", model: "llama-3.3-70b-versatile" },
+          { provider: "cerebras", model: "llama-3.3-70b" },
+          { provider: "nvidia", model: "meta/llama-3.3-70b-instruct" },
+        ],
+      }),
+      adminKeys: [groqKey, cerebrasKey, nvidiaKey],
+      userSettings: {
+        "chunk-owner": {
+          ownerId: "chunk-owner",
+          mode: "system_auto",
+          fallbackToSystemAuto: false,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      userKeys: { "chunk-owner": [] },
+    });
+
+    const receipts = [];
+    for (let chunk = 0; chunk < 3; chunk++) {
+      const turn = await LLMGateway.agentTurn({
+        ownerId: "chunk-owner",
+        taskType: "balanced",
+        feature: "operator_batch_step",
+        maxTokens: 512,
+        messages: [{ role: "user", content: `bulk chunk ${chunk + 1}` }],
+        tools: compactAgentTools(),
+      });
+      receipts.push(turn.receipt);
+    }
+
+    // Timeout on Groq, 429 on Cerebras, then the healthy NVIDIA key answers —
+    // and every later chunk skips the benched pairs instead of stalling.
+    assert.deepEqual(
+      receipts.map((receipt) => receipt.actualProvider),
+      ["nvidia", "nvidia", "nvidia"],
+    );
+    assert.deepEqual(hits.slice(0, 3).sort(), ["cerebras", "groq", "nvidia"]);
+    assert.ok(receipts[0].fallbackHops >= 1, "the first chunk must record its failover hops");
+    assert.equal(hits.includes("google"), false, "a paused or absent provider must never be called");
   } finally {
     globalThis.fetch = prevFetch;
     resetGatewayCachesForTests();

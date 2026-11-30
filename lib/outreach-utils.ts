@@ -265,14 +265,10 @@ export function buildRawEmail(input: RawEmailInput): string {
   ];
   if (input.inReplyTo) headers.push(`In-Reply-To: ${input.inReplyTo}`);
 
-  if (input.plainTextOnly) {
-    headers.push(`Content-Type: text/plain; charset="UTF-8"`);
-    headers.push(`Content-Transfer-Encoding: base64`);
-    const plainText = input.plainBody ?? formatEmailText(body);
-    const plain = wrapBase64(btoa(bytesToBinary(new TextEncoder().encode(plainText))));
-    return `${headers.join("\r\n")}\r\n\r\n${plain}`;
-  }
-
+  // Every outbound message carries BOTH parts. A text/plain-only message used
+  // to be sent for cold Gmail outreach, which meant some clients rendered the
+  // plain fallback ("LinkedIn: https://…") instead of the clean HTML anchor.
+  // `plainTextOnly` is kept for compatibility but no longer drops text/html.
   const pixel = input.openPixelUrl
     ? `<img src="${escapeEmailHtml(input.openPixelUrl)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;" />`
     : "";

@@ -87,6 +87,15 @@ export default function CampaignsPage() {
   const [selectedId, setSelectedId] = usePersistedPageState<string>("campaigns:selected", "");
   const fullInstructionRef = useRef("");
 
+  // "Open Campaign →" links (toasts, prospect research) select that campaign.
+  useEffect(() => {
+    if (typeof window === "undefined" || campaigns.length === 0) return;
+    const requested = new URLSearchParams(window.location.search).get("campaign");
+    if (requested && requested !== selectedId && campaigns.some((c) => c.id === requested)) {
+      setSelectedId(requested);
+    }
+  }, [campaigns, selectedId, setSelectedId]);
+
   const reload = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -782,7 +791,9 @@ function CampaignDetail({
                   })
                 }
               >
-                Add {picked.length || ""} to campaign
+                {busy === `${c.id}:add`
+                  ? "Adding to campaign…"
+                  : `Add ${picked.length || ""} to campaign`}
               </button>
               {picked.length > 0 && (
                 <button type="button" className="btn btn-sm btn-ghost" onClick={() => setPicked([])}>

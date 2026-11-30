@@ -226,7 +226,8 @@ export function EmailRewriteWorkspace({
       | "edit"
       | "reject"
       | "regenerate"
-      | "restore_version",
+      | "restore_version"
+      | "dismiss",
     payload?: {
       messageId?: string;
       subject?: string;
@@ -426,6 +427,31 @@ export function EmailRewriteWorkspace({
             </div>
           }
         >
+          {/* Instant progress for any per-item / bulk action */}
+          {busyAction !== null && (
+            <div style={{ marginBottom: 12 }}>
+              <div className="row" style={{ gap: 8, marginBottom: 6 }}>
+                <Loader2 size={14} className="spin" aria-hidden="true" />
+                <span className="tiny strong">
+                  {busyAction.startsWith("approve")
+                    ? "Approving and moving to the Approved tab…"
+                    : busyAction.startsWith("accept")
+                      ? "Saving rewrite…"
+                      : busyAction.startsWith("regenerate") || busyAction === "regen_bulk"
+                        ? "Regenerating copy…"
+                        : busyAction === "start"
+                          ? "Starting rewrite job…"
+                          : busyAction === "retry"
+                            ? "Retrying unfinished emails…"
+                            : "Working…"}
+                </span>
+              </div>
+              <div className="progress-track" role="progressbar" aria-label="Rewrite action in progress">
+                <span />
+              </div>
+            </div>
+          )}
+
           {/* Live Job Progress Bar */}
           {activeRunning && job && (
             <div
@@ -632,6 +658,20 @@ export function EmailRewriteWorkspace({
                           </span>
                         </label>
                         <Badge tone={rewriteStatusTone(it.status)}>{rewriteStatusLabel(it.status)}</Badge>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          aria-label={`Dismiss ${it.business} from this rewrite view`}
+                          title="Dismiss from this view — the email is not approved or changed"
+                          disabled={busyAction !== null}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void runItemAction("dismiss", { messageId: it.messageId });
+                          }}
+                          style={{ padding: "0 6px", height: 22, fontSize: 12 }}
+                        >
+                          ×
+                        </button>
                       </div>
                       <div className="tiny muted" style={{ marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {it.rewrittenSubject || it.originalSubject || "(no subject)"}
@@ -706,15 +746,22 @@ export function EmailRewriteWorkspace({
                         disabled={
                           busyAction !== null ||
                           activeItem.status === "pending" ||
-                          (activeItem.status === "needs_attention" && !activeItem.check?.passed)
+                          activeItem.status === "needs_attention"
                         }
                         onClick={() => void acceptRewrite({ approve: true })}
                         title="Saves the rewrite and moves it to Approved, ready to send"
                       >
-                        <Check size={12} />
-                        {busyAction === `approve:${activeItem.messageId}`
-                          ? "Approving…"
-                          : "Save & Approve (Ready to Send)"}
+                        {busyAction === `approve:${activeItem.messageId}` ? (
+                          <>
+                            <Loader2 size={12} className="spin" />
+                            Approving…
+                          </>
+                        ) : (
+                          <>
+                            <Check size={12} />
+                            Save &amp; Approve (Ready to Send)
+                          </>
+                        )}
                       </button>
                       <button
                         type="button"
@@ -722,12 +769,12 @@ export function EmailRewriteWorkspace({
                         disabled={
                           busyAction !== null ||
                           activeItem.status === "pending" ||
-                          (activeItem.status === "needs_attention" && !activeItem.check?.passed)
+                          activeItem.status === "needs_attention"
                         }
                         onClick={() => void acceptRewrite({ approve: false })}
                         title="Saves the rewrite and keeps it in Awaiting approval"
                       >
-                        Save Draft Only
+                        {busyAction === `accept:${activeItem.messageId}` ? "Saving…" : "Save Draft Only"}
                       </button>
                       <button
                         type="button"
