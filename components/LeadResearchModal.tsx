@@ -47,9 +47,11 @@ function LinkRow({ label, href, text }: { label: string; href: string | null; te
 
 /** Only issues with real proof are ever shown — no guesses, no placeholders. */
 function groundedIssues(research: ResearchResult | null): VerifiedSiteIssue[] {
-  return (research?.verified_site_issues ?? []).filter(
-    (issue) => issue && issue.issue?.trim() && issue.fix?.trim() && issue.proof?.trim(),
-  );
+  return (research?.verified_site_issues ?? [])
+    .filter((issue) => issue && issue.issue?.trim() && issue.fix?.trim() && issue.proof?.trim())
+    .sort((a, b) =>
+      a.severity === b.severity ? 0 : a.severity === "major" ? -1 : 1,
+    );
 }
 
 const STEPS = [
@@ -255,6 +257,17 @@ export function LeadResearchModal({
                   }}
                 >
                   <div className="tiny" style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+                    <span
+                      className="badge"
+                      style={{
+                        fontWeight: 700,
+                        ...(issue.severity === "major"
+                          ? { background: "#fde2e1", color: "#8a1c17" }
+                          : { background: "#eef1f5", color: "#4a5568" }),
+                      }}
+                    >
+                      {issue.severity === "major" ? "MAJOR" : "MINOR"}
+                    </span>
                     <span className="badge">{issue.category.replace(/_/g, " ")}</span>
                     <span className="badge">{issue.evidence_type.replace(/_/g, " ")}</span>
                   </div>

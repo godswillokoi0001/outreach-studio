@@ -6,6 +6,11 @@ import type { AuditEvidenceItem } from "@/lib/types";
 import { checkMobilePageSpeed, type PageSpeedMetrics } from "./pagespeed";
 import { getCachedSearchEnrichment, setCachedSearchEnrichment } from "./quotaAndCache";
 import { decodeHtmlEntities } from "./siteInspector";
+import {
+  checkBrokenImagesParallel,
+  inspectVisualAndStructuralMess,
+  sortBySeverity,
+} from "./visualAudit";
 
 const AUDIT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
@@ -254,13 +259,14 @@ const VISION_AUDIT_SCHEMA: Schema = {
         type: Type.OBJECT,
         properties: {
           issue: { type: Type.STRING },
+          severity: { type: Type.STRING, enum: ["major", "minor"] },
           evidence_type: {
             type: Type.STRING,
             enum: ["lighthouse", "broken_link", "dom_visible", "vision_screenshot"],
           },
           proof: { type: Type.STRING },
         },
-        required: ["issue", "evidence_type", "proof"],
+        required: ["issue", "severity", "evidence_type", "proof"],
       },
     },
   },
@@ -279,6 +285,8 @@ function buildDeterministicAuditEvidence(input: {
   httpStatus: number;
   freeSubdomainPlatform: string | null;
   brokenLinks: BrokenNavLink[];
+  brokenImages: AuditEvidenceItem[];
+  visualIssues: AuditEvidenceItem[];
   dom: VisibleDomAnalysis;
   lighthouse: PageSpeedMetrics | null;
 }): { auditEvidence: AuditEvidenceItem[]; siteLooksSolid: boolean; overallVerdict: string } {
@@ -286,6 +294,7 @@ function buildDeterministicAuditEvidence(input: {
 
   if (input.failureKind === "dead_site") {
     items.push({
+      severity: "major",
       issue: `Website returned HTTP ${input.httpStatus || "error"} and could not be loaded cleanly.`,
       evidence_type: "broken_link",
       proof: `Live HTTP check returned status ${input.httpStatus || "unreachable"}`,
@@ -295,6 +304,7 @@ function buildDeterministicAuditEvidence(input: {
   if (input.brokenLinks.length > 0) {
     const first = input.brokenLinks[0];
     items.push({
+      severity: "major",
       issue: `Header/navigation link "${first.label}" leads to HTTP ${first.status}.`,
       evidence_type: "broken_link",
       proof: `${first.url} -> HTTP ${first.status}`,
@@ -303,56 +313,77 @@ function buildDeterministicAuditEvidence(input: {
 
   if (input.dom.visiblePlaceholders.length > 0) {
     items.push({
+      severity: "major",
       issue: `Visible page copy still contains unfinished placeholder text ("${input.dom.visiblePlaceholders[0]}").`,
       evidence_type: "dom_visible",
       proof: `Visible DOM matched "${input.dom.visiblePlaceholders[0]}"`,
     });
   }
 
+  // Real failed Lighthouse UX audits (mobile viewport, contrast, tap targets,
+  // CLS, LCP, unsized images) are visitor-visible defects, not performance trivia.
+  for (const audit of input.lighthouse?.failedAudits ?? []) {
+    if (audit.severity !== "major") continue;
+    items.push({
+      severity: "major",
+      issue: `${audit.title}${audit.displayValue ? ` (${audit.displayValue})` : ""} fails Lighthouse's own usability check.`,
+      evidence_type: "lighthouse",
+      proof: audit.proof,
+    });
+  }
+
+  items.push(...input.brokenImages, ...input.visualIssues);
+
   if (input.lighthouse && input.lighthouse.mobileScore < 65) {
     const lcpPart =
       input.lighthouse.lcpSeconds !== null ? `, LCP ${input.lighthouse.lcpSeconds}s` : "";
-    const topAudit = input.lighthouse.failedAudits[0];
     items.push({
-      issue: `Mobile PageSpeed scores ${input.lighthouse.mobileScore}/100${lcpPart}${
-        topAudit ? ` (${topAudit.title}${topAudit.displayValue ? `: ${topAudit.displayValue}` : ""})` : ""
-      }.`,
+      severity: input.lighthouse.mobileScore < 50 ? "major" : "minor",
+      issue: `Mobile PageSpeed scores ${input.lighthouse.mobileScore}/100${lcpPart}.`,
       evidence_type: "lighthouse",
       proof: `Lighthouse Mobile Performance ${input.lighthouse.mobileScore}/100${lcpPart}`,
     });
   } else if (!input.dom.hasViewportMeta && input.failureKind === "ok") {
     items.push({
+      severity: "major",
       issue: "Page HTML is missing a mobile <meta name=\"viewport\"> tag.",
       evidence_type: "dom_visible",
       proof: "HTML head lacks <meta name=\"viewport\">",
     });
   } else if (!input.isHttps && input.failureKind === "ok") {
     items.push({
+      severity: "major",
       issue: "Website loads over unencrypted HTTP instead of HTTPS.",
       evidence_type: "dom_visible",
       proof: "Final URL protocol is http://",
     });
-  } else if (input.freeSubdomainPlatform && items.length < 2) {
+  } else if (input.freeSubdomainPlatform) {
     items.push({
+      severity: "minor",
       issue: `Site runs on a free ${input.freeSubdomainPlatform} URL instead of a standalone custom domain.`,
       evidence_type: "dom_visible",
       proof: input.freeSubdomainPlatform,
     });
-  } else if (!input.dom.hasClickablePhone && input.dom.ctaCountAboveFold === 0 && items.length < 2) {
+  } else if (!input.dom.hasClickablePhone && input.dom.ctaCountAboveFold === 0) {
     items.push({
+      severity: "minor",
       issue: "Above-the-fold view has no clickable tap-to-call link or primary action button.",
       evidence_type: "dom_visible",
       proof: `ctaCountAboveFold=0, hasClickablePhone=false`,
     });
   }
 
-  const trimmed = items.slice(0, 2);
+  const trimmed = sortBySeverity(items)
+    .filter((item) => item.issue.trim() && item.proof.trim())
+    .slice(0, 8);
+  const majorCount = trimmed.filter((item) => item.severity === "major").length;
   const mobileHealthy = !input.lighthouse || input.lighthouse.mobileScore >= 80;
   const siteLooksSolid =
     input.failureKind === "ok" &&
     input.isHttps &&
     input.brokenLinks.length === 0 &&
     input.dom.visiblePlaceholders.length === 0 &&
+    majorCount === 0 &&
     mobileHealthy &&
     trimmed.length === 0;
 
@@ -454,9 +485,33 @@ export async function runForensicWebsiteAudit(
         copyrightYear: null,
       };
 
-  const [brokenLinks, lighthouse] = await Promise.all([
+  const visualIssues: AuditEvidenceItem[] = html
+    ? inspectVisualAndStructuralMess(html)
+        .map((issue) => ({
+          issue: issue.issue,
+          severity: issue.severity ?? "minor",
+          evidence_type:
+            issue.evidence_type === "date_check" ? "dom_visible" : (issue.evidence_type as AuditEvidenceItem["evidence_type"]),
+          proof: issue.proof,
+        }))
+        .filter((issue) => issue.proof.trim())
+    : [];
+
+  const [brokenLinks, brokenImages, lighthouse] = await Promise.all([
     html && options?.checkLinks !== false && reachable
       ? checkBrokenLinksParallel(finalUrl, html, 10)
+      : Promise.resolve([]),
+    html && options?.checkLinks !== false && reachable
+      ? checkBrokenImagesParallel(finalUrl, html, 5)
+          .then((items) =>
+            items.map((issue) => ({
+              issue: issue.issue,
+              severity: issue.severity ?? "major",
+              evidence_type: "broken_link" as const,
+              proof: issue.proof,
+            })),
+          )
+          .catch(() => [])
       : Promise.resolve([]),
     lighthousePromise,
   ]);
@@ -467,6 +522,8 @@ export async function runForensicWebsiteAudit(
     httpStatus,
     freeSubdomainPlatform,
     brokenLinks,
+    brokenImages,
+    visualIssues,
     dom,
     lighthouse,
   });
@@ -516,9 +573,10 @@ export async function runForensicWebsiteAudit(
           schema: VISION_AUDIT_SCHEMA,
           systemPrompt: `You are inspecting a real 390px mobile screenshot of a prospect website alongside deterministic Lighthouse + DOM facts.
 RULES:
-1. Return AT MOST 2 strongest undeniable issues, EVERY item grounded either in what is visibly wrong on the screenshot or in the deterministic facts JSON.
-2. NEVER invent invisible faults, never use vague marketing filler ("conversion optimization", "improved mobile responsiveness", "modernize design"), and never claim placeholder text exists unless visiblePlaceholders in the JSON is non-empty.
-3. If mobilePerformanceScore >= 80, isHttps is true, brokenLinks is empty, and the mobile screenshot looks clean and legible above the fold, set siteLooksSolid=true, issues=[], and overallVerdict="Site looks solid / low friction — low redesign priority".`,
+1. List ONLY glaring, undeniable visual/UI flaws directly visible in this screenshot (cluttered layout, tiny unreadable text, awkward spacing/alignment, outdated clip-art/styling, broken hero, messy menu). Do NOT invent anything not clearly visible.
+2. Return AT MOST 3 issues. Every item needs severity "major" or "minor" and a concrete proof describing exactly what is visible (or the deterministic fact it came from).
+3. NEVER use vague marketing filler ("conversion optimization", "improved mobile responsiveness", "modernize design"), and never claim placeholder text exists unless visiblePlaceholders in the JSON is non-empty.
+4. If mobilePerformanceScore >= 80, isHttps is true, brokenLinks is empty, and the screenshot looks clean and legible above the fold, set siteLooksSolid=true, issues=[], and overallVerdict="Site looks solid / low friction — low redesign priority".`,
           messages: [
             {
               role: "user",
@@ -541,7 +599,8 @@ RULES:
                       ["lighthouse", "broken_link", "dom_visible", "vision_screenshot"].includes(x.evidence_type),
                   ),
               )
-              .slice(0, 2)
+              .map((x) => ({ ...x, severity: x.severity === "major" ? "major" : "minor" }) as AuditEvidenceItem)
+              .slice(0, 3)
           : [];
 
         if (visionRes.data?.siteLooksSolid && deterministic.auditEvidence.length === 0) {
@@ -551,17 +610,18 @@ RULES:
             visionRes.data.overallVerdict?.trim() ||
             "Site looks solid / low friction — low redesign priority";
         } else if (visionIssues.length > 0) {
-          // Prefer deterministic broken-link / Lighthouse proof first if Vision omitted it, combined max 2
+          // Deterministic proof outranks a screenshot opinion, and MAJOR findings
+          // must never be pushed out by minor CTA polish.
           const merged: AuditEvidenceItem[] = [];
-          for (const item of [...deterministic.auditEvidence, ...visionIssues]) {
+          for (const item of sortBySeverity([...deterministic.auditEvidence, ...visionIssues])) {
             if (!merged.some((m) => m.issue.toLowerCase() === item.issue.toLowerCase())) {
               merged.push(item);
             }
-            if (merged.length >= 2) break;
+            if (merged.length >= 8) break;
           }
           auditEvidence = merged;
-          siteLooksSolid = false;
-          overallVerdict = visionRes.data.overallVerdict?.trim() || merged[0].issue;
+                siteLooksSolid = false;
+                overallVerdict = visionRes.data.overallVerdict?.trim() || merged[0].issue;
         }
       } catch {
         // Vision fallback cleanly preserves deterministic auditEvidence without blocking

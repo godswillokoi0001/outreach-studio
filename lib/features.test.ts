@@ -41,10 +41,13 @@ import {
   isCandidateCoolingDown,
   isChatCapableModelId,
   MAX_AUTO_ATTEMPTS,
+  getSoonestCooldownRemainingMs,
   rankPoolCandidates,
   recordCandidateFailure,
   recordKeyUsageHit,
 } from "./llm/router";
+import { assembleRewritePrompt, estimatePromptTokens } from "./rewrite-budget";
+import { inspectVisualAndStructuralMess } from "./search/visualAudit";
 import {
   classifyChatIntent,
   isPipelineSummaryTurn,
@@ -7490,4 +7493,200 @@ test("vercel.json has no sub-daily cron that Vercel Hobby would reject", () => {
     assert.match(minute, /^\d+$/, `minute must be a fixed value, got ${cron.schedule}`);
     assert.match(hour, /^\d+$/, `hour must be a fixed value, got ${cron.schedule}`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Bulletproof free-provider rewrite + proof-backed visual audit
+// ---------------------------------------------------------------------------
+
+test("paused Google key never contributes a cooldown and rewrite runs on the next provider", async () => {
+  clearRouterStateForTests();
+  const pausedGoogle = makeSampleAdminKey("adm_google_paused", "google", "AIzaPaused", { enabled: false });
+  recordCandidateFailure(
+    pausedGoogle,
+    "gemini-2.5-flash",
+    new GatewayProviderError("429 quota exceeded", { status: 429, retryable: true }),
+  );
+  assert.equal(
+    getSoonestCooldownRemainingMs([pausedGoogle]),
+    null,
+    "a paused key must not dictate the visible reset countdown",
+  );
+
+  const budgetPrompt = assembleRewritePrompt({
+    rules: "Global rules. ".repeat(900),
+    knowledge: "Knowledge base. ".repeat(900),
+    leadFacts: "Verified lead facts. ".repeat(900),
+    previousSubject: "A very long previous subject".repeat(40),
+    previousBody: "Previous draft. ".repeat(900),
+    instruction: "Make it warmer.".repeat(80),
+  });
+  assert.ok(
+    budgetPrompt.estimatedTokens <= 3_200,
+    `rewrite prompt must fit free tiers, got ${budgetPrompt.estimatedTokens} tokens`,
+  );
+  assert.ok(estimatePromptTokens(budgetPrompt.system + budgetPrompt.user) <= 3_200);
+
+  const prevFetch = globalThis.fetch;
+  const hits: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("googleapis.com")) {
+      hits.push("google");
+      return new Response(JSON.stringify({ error: { message: "quota exceeded" } }), {
+        status: 429,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    hits.push("groq");
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                analysis: { chosenPattern: { framework: "Consultative" } },
+                subject: "a quick note on your mobile menu",
+                subjectOptions: ["a quick note on your mobile menu"],
+                body: "Hi Dana, your team's community work stood out. One quick note: your mobile menu collapses to a single link, which makes key pages hard to reach. Happy to send the exact fix if useful?",
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" }),
+      adminKeys: [
+        pausedGoogle,
+        makeSampleAdminKey("adm_groq_live", "groq", "gsk_LiveRewriteKey", {
+          models: [
+            {
+              id: "openai/gpt-oss-120b",
+              displayName: "GPT OSS 120B",
+              enabled: true,
+              seats: ["fast", "balanced", "smart"],
+              capabilities: { json: true, tools: true, vision: false, reasoning: false },
+              contextWindow: 131_072,
+              maxInputTokens: 8_000,
+            },
+          ],
+        }),
+      ],
+    });
+
+    const res = await LLMGateway.completeJSON<{ subject: string; body: string }>({
+      ownerId: "owner_paused_google",
+      taskType: "balanced",
+      feature: "email_rewrite",
+      systemPrompt: budgetPrompt.system,
+      messages: [{ role: "user", content: budgetPrompt.user }],
+    });
+    assert.equal(res.receipt.actualProvider, "groq");
+    assert.ok(res.data.body.length > 20);
+    assert.ok(hits.includes("groq"));
+    assert.ok(
+      !/resets in ~\d+s/i.test(JSON.stringify(res.receipt)),
+      "a paused Google key must never surface a resets countdown",
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});
+
+test("visual audit catches major messes first, with proof, and rejects unproven findings", () => {
+  const messyHtml = `<!doctype html><html><head><title>Old Church</title></head><body>
+    <center><font size="2">Welcome</font></center>
+    <table><tr><td><table><tr><td>Nested table layout</td></tr></table></td></tr></table>
+    <nav><a href="/">Home</a></nav>
+    <h1>One</h1><h1>Two</h1><h1>Three</h1><h1>Four</h1>
+    <p>${"word ".repeat(80)}</p><p>${"word ".repeat(80)}</p><p>${"word ".repeat(80)}</p>
+    <p>${"word ".repeat(80)}</p><p>${"word ".repeat(80)}</p>
+    <div>Join our Fall Festival 2024 — Saturday, October 12</div>
+  </body></html>`;
+
+  const issues = inspectVisualAndStructuralMess(messyHtml, {
+    today: new Date("2026-11-30T00:00:00Z"),
+  });
+  assert.ok(issues.length >= 4);
+  assert.ok(issues.every((issue) => issue.proof.trim().length > 0));
+  assert.equal(issues[0].severity, "major");
+  assert.ok(issues.some((i) => /table/i.test(i.issue) && i.severity === "major"));
+  assert.ok(issues.some((i) => /single link/i.test(i.issue) && i.severity === "major"));
+  assert.ok(issues.some((i) => /2024/i.test(i.proof) && i.severity === "major"));
+  assert.ok(issues.some((i) => i.severity === "minor"));
+
+  const minorFirst = [
+    {
+      category: "layout_visual" as const,
+      issue: "CTA button could be larger",
+      fix: "Enlarge it",
+      evidence_type: "dom_verified" as const,
+      proof: "Button is 30px tall",
+      severity: "minor" as const,
+    },
+    ...issues,
+  ];
+  const ranked = filterGroundedSiteIssues(minorFirst);
+  assert.equal(ranked[0].severity, "major");
+  assert.equal(ranked.at(-1)?.severity, "minor");
+  assert.ok(
+    ranked.findIndex((i) => i.severity === "minor") > ranked.findIndex((i) => i.severity === "major"),
+    "major findings rank ahead of minor CTA notes",
+  );
+
+  const unproven = filterGroundedSiteIssues([
+    {
+      category: "navigation",
+      issue: "Navigation is broken",
+      fix: "Fix it",
+      evidence_type: "dom_verified",
+      proof: "",
+      severity: "major",
+    },
+  ]);
+  assert.equal(unproven.length, 0, "an issue without proof is never shown or prompted");
+});
+
+test("vision critique falls back to NVIDIA/Cloudflare when Google is paused", () => {
+  clearRouterStateForTests();
+  const settings = makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" });
+  const visionModel = (id: string) => ({
+    id,
+    displayName: id,
+    enabled: true,
+    seats: ["fast" as const, "balanced" as const, "smart" as const],
+    capabilities: { json: true, tools: false, vision: true, reasoning: false },
+    contextWindow: 131_072,
+    maxInputTokens: 8_000,
+  });
+  const keys = [
+    makeSampleAdminKey("adm_g_off", "google", "AIzaOff", { enabled: false }),
+    makeSampleAdminKey("adm_nv_vision", "nvidia", "nvapi_Vision", {
+      models: [visionModel("meta/llama-3.2-90b-vision-instruct")],
+    }),
+    makeSampleAdminKey("adm_cf_vision", "cloudflare", "cf_vision", {
+      models: [visionModel("@cf/meta/llama-3.2-11b-vision-instruct")],
+    }),
+  ];
+  const ranked = rankPoolCandidates({
+    keys,
+    settings,
+    taskType: "fast",
+    requiresVision: true,
+    estimatedTokens: 2_500,
+    feature: "forensic_vision_audit",
+  });
+  const providers = new Set(ranked.map((c) => c.key.provider));
+  assert.ok(providers.has("nvidia"), "NVIDIA vision must be a fallback");
+  assert.ok(providers.has("cloudflare"), "Cloudflare vision must be a fallback");
+  assert.ok(!providers.has("google"), "the paused Google key must be excluded");
 });

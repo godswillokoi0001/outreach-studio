@@ -590,6 +590,8 @@ export async function composeInitialServer(
       `NEEDS_MANUAL_RESEARCH: ${research.manual_research_reason ?? "no verifiable personalization facts were found"}`,
     );
   }
+  // First-hop budget: Groq gpt-oss accepts ~6.5k input tokens, so the compose
+  // payload must not carry every Global Brain module plus the whole KB.
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "draft_outreach",
     ownerId: options?.ownerId ?? lead.ownerId ?? null,
@@ -597,6 +599,8 @@ export async function composeInitialServer(
     campaign,
     knowledgeDigest: knowledge,
     taskInstructions: COMPOSE_INITIAL_TASK,
+    maxStaticPrefixChars: 1_200,
+    maxKnowledgeChars: 900,
   });
 
   const sendingTier = orchestrated.variables.USER_SENDING_TIER;
@@ -612,7 +616,7 @@ Email: ${lead.email ?? "(unknown)"}
 Location: ${lead.location ?? "(unknown)"}
 Industry: ${lead.industry ?? "(unknown)"}
 
-${researchBlock(research)}${sampleEmailsBlock(knowledge)}
+${researchBlock(research).slice(0, 4_000)}${sampleEmailsBlock(knowledge).slice(0, 800)}
 
 CAMPAIGN
 Objective: ${campaign.objective}

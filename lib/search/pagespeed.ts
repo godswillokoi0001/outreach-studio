@@ -14,6 +14,9 @@ export interface PageSpeedFailedAudit {
   title: string;
   displayValue?: string;
   score: number | null;
+  /** Visitor-facing breakage (mobile viewport, contrast, CLS, LCP…). */
+  severity: "major" | "minor";
+  proof: string;
 }
 
 export interface PageSpeedMetrics {
@@ -30,7 +33,27 @@ export interface PageSpeedMetrics {
   checkedAt: string;
 }
 
+const MAJOR_VISUAL_AUDITS = new Set([
+  "viewport",
+  "content-width",
+  "font-size",
+  "color-contrast",
+  "tap-targets",
+  "cumulative-layout-shift",
+  "image-aspect-ratio",
+  "unsized-images",
+  "largest-contentful-paint",
+]);
+
 const KEY_AUDITS = [
+  "viewport",
+  "content-width",
+  "font-size",
+  "color-contrast",
+  "tap-targets",
+  "cumulative-layout-shift",
+  "image-aspect-ratio",
+  "unsized-images",
   "largest-contentful-paint",
   "first-contentful-paint",
   "total-blocking-time",
@@ -38,11 +61,8 @@ const KEY_AUDITS = [
   "uses-optimized-images",
   "modern-image-formats",
   "unused-javascript",
-  "viewport",
-  "color-contrast",
   "link-name",
   "meta-description",
-  "tap-targets",
 ] as const;
 
 function normalizeDataUrl(raw: unknown): string | null {
@@ -234,15 +254,31 @@ export async function checkMobilePageSpeed(
     const failedAudits: PageSpeedFailedAudit[] = [];
     for (const auditId of KEY_AUDITS) {
       const a = audits[auditId];
-      if (!a || typeof a.score !== "number" || a.score >= 0.85) continue;
+      if (!a) continue;
+      const belowFloor = typeof a.score === "number" && a.score < 0.9;
+      const slowLcp =
+        auditId === "largest-contentful-paint" &&
+        typeof a.numericValue === "number" &&
+        a.numericValue > 4_000;
+      const jumpyLayout =
+        auditId === "cumulative-layout-shift" &&
+        typeof a.numericValue === "number" &&
+        a.numericValue > 0.15;
+      if (!belowFloor && !slowLcp && !jumpyLayout) continue;
+      const display = a.displayValue?.trim();
+      const numericProof =
+        typeof a.numericValue === "number" ? ` (${a.numericValue})` : "";
       failedAudits.push({
         id: auditId,
         title: (a.title ?? auditId).trim(),
-        ...(a.displayValue ? { displayValue: a.displayValue.trim() } : {}),
-        score: Number(a.score.toFixed(2)),
+        ...(display ? { displayValue: display } : {}),
+        score: typeof a.score === "number" ? Number(a.score.toFixed(2)) : null,
+        severity: MAJOR_VISUAL_AUDITS.has(auditId) ? "major" : "minor",
+        proof: `Lighthouse ${strategy} audit "${auditId}" score ${typeof a.score === "number" ? a.score.toFixed(2) : "n/a"}${display ? ` (${display})` : numericProof}`,
       });
-      if (failedAudits.length >= 4) break;
+      if (failedAudits.length >= 8) break;
     }
+    failedAudits.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === "major" ? -1 : 1));
 
     let screenshotDataUrl =
       normalizeDataUrl(audits["final-screenshot"]?.details?.data) ??

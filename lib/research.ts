@@ -7,6 +7,7 @@ import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./mi
 import { supabaseServer } from "./supabase-server";
 import { isFetchableUrl } from "./outreach-utils";
 import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
+import { checkBrokenImagesParallel, inspectVisualAndStructuralMess } from "./search/visualAudit";
 import type {
   Lead,
   ResearchResult,
@@ -266,9 +267,30 @@ export function filterGroundedSiteIssues(issues: VerifiedSiteIssue[] | null | un
     const key = `${category}:${text.toLowerCase().slice(0, 60)}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    grounded.push({ category, issue: text, fix, evidence_type: issue.evidence_type, proof });
+    grounded.push({
+      category,
+      issue: text,
+      fix,
+      evidence_type: issue.evidence_type,
+      proof,
+      // Findings without an explicit severity default by materiality: broken
+      // navigation, stale events and layout breakage are visitor-facing majors.
+      severity:
+        issue.severity ??
+        (["navigation", "outdated_content", "layout_visual", "performance_mobile", "broken_link"].includes(category)
+          ? "major"
+          : "minor"),
+    });
   }
-  return grounded;
+  return sortIssuesMajorFirst(grounded);
+}
+
+/** Major issues always lead both the modal and the compose/rewrite prompt. */
+export function sortIssuesMajorFirst(issues: VerifiedSiteIssue[]): VerifiedSiteIssue[] {
+  return [...issues].sort((a, b) => {
+    const rank = (s?: "major" | "minor") => (s === "minor" ? 1 : 0);
+    return rank(a.severity) - rank(b.severity);
+  });
 }
 
 /**
@@ -426,11 +448,11 @@ export async function ensureFreshResearchForDraft(
 export function buildVerifiedIssuesPromptBlock(issues: VerifiedSiteIssue[] | null | undefined): string {
   const grounded = filterGroundedSiteIssues(issues);
   if (grounded.length === 0) return "";
-  return grounded
+  return sortIssuesMajorFirst(grounded)
     .slice(0, 6)
     .map((issue, index) =>
       [
-        `${index + 1}. [${issue.category}] ${issue.issue}`,
+        `${index + 1}. [${(issue.severity ?? "major").toUpperCase()} · ${issue.category}] ${issue.issue}`,
         `   Fix: ${issue.fix}`,
         `   Proof: ${issue.proof}`,
       ].join("\n"),
@@ -564,6 +586,7 @@ export function inspectLayoutAndVisuals(
   const heroHasCta = /(book|schedule|call now|get started|request a quote|contact us|free look|sign up)/i.test(hero);
   if (!heroHasCta) {
     issues.push({
+      severity: "minor",
       category: "layout_visual",
       issue: "No clear call-to-action above the fold, so visitors cannot see what to do first",
       fix: 'Add one prominent hero button ("Book a visit" / "Get a free look") with contrasting styling',
@@ -576,6 +599,7 @@ export function inspectLayoutAndVisuals(
   const photoFiles = (html.match(/\.(?:jpe?g|png|webp|avif)\b/gi) ?? []).length;
   if (inlineSvg >= 3 && photoFiles <= 1) {
     issues.push({
+      severity: "major",
       category: "layout_visual",
       issue: `Page leans on ${inlineSvg} inline SVG clip-art graphics with almost no real imagery`,
       fix: "Replace the clip-art with optimised photos or a cohesive illustration set",
@@ -685,6 +709,7 @@ function forensicIssuesToVerified(
       fix: FIX_BY_EVIDENCE[category],
       evidence_type: evidenceType,
       proof: item.proof,
+      severity: item.severity ?? "major",
     };
   });
 }
@@ -742,6 +767,12 @@ export async function runDeepLeadResearch(
     ? inspectLayoutAndVisuals(html, snapshot?.url ?? "")
     : { visualIssues: [], layoutInfo: { bodyFontSize: "unknown", containerMaxWidth: null, hasHeroCTA: false, hasViewport: false } };
   const dateAudit = detectOutdatedSiteContent(html, currentDate);
+  // Deterministic messy-UI inspection runs even when PageSpeed/Vision are
+  // unavailable: no LLM quota is involved.
+  const visualAudit = html ? inspectVisualAndStructuralMess(html, { today: currentDate }) : [];
+  const brokenImages = html
+    ? await checkBrokenImagesParallel(snapshot?.finalUrl ?? website ?? "", html, 5).catch(() => [])
+    : [];
 
   const mobileScreenshotUrl = forensic?.mobileScreenshotUrl ?? null;
   const desktopScreenshotUrl = desktopMetrics?.screenshotDataUrl ?? null;
@@ -751,6 +782,8 @@ export async function runDeepLeadResearch(
     ...navAudit.navIssues,
     ...layoutAudit.visualIssues,
     ...dateAudit.outdatedIssues,
+    ...visualAudit,
+    ...brokenImages,
   ]);
 
   const websiteFacts: string[] = [];
@@ -776,10 +809,10 @@ export async function runDeepLeadResearch(
   }
   if (dateAudit.copyrightYear) websiteFacts.push(`Footer copyright year: ${dateAudit.copyrightYear}`);
 
-  const findings: Finding[] = issues.map((issue) => ({
+  const findings: Finding[] = sortIssuesMajorFirst(issues).map((issue) => ({
     area: issue.category,
     observation: issue.issue,
-    severity: issue.category === "performance_mobile" || issue.category === "broken_link" ? "high" : "medium",
+    severity: issue.severity === "major" ? "high" : "low",
     evidence: issue.proof,
   }));
 
@@ -794,6 +827,7 @@ export async function runDeepLeadResearch(
             : "dom_visible",
     issue: issue.issue,
     proof: issue.proof,
+    severity: issue.severity ?? "major",
   }));
 
   const researchStatus = issues.length > 0 ? "verified" : "limited_public_info";
@@ -1212,6 +1246,7 @@ const RESEARCH_SCHEMA: Schema = {
             type: Type.STRING,
             enum: ["navigation", "layout_visual", "outdated_content", "performance_mobile", "missing_pathway", "broken_link"],
           },
+          severity: { type: Type.STRING, enum: ["major", "minor"] },
           issue: { type: Type.STRING },
           fix: { type: Type.STRING },
           evidence_type: {

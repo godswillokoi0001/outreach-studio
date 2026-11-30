@@ -154,14 +154,73 @@ export function clearAllInMemoryModelCooldowns(): void {
  * answers with one friendly "resets in ~Xs" message instead of firing a burst
  * of zero-millisecond failures while every key is briefly rate limited.
  */
-export function getSoonestCooldownRemainingMs(now = Date.now()): number | null {
+export function getSoonestCooldownRemainingMs(
+  keys?: Pick<AdminAiKeyRecord, "id" | "enabled">[],
+  now = Date.now(),
+): number | null {
+  // A paused/disabled key must never dictate the wait shown to the user. When a
+  // key pool is supplied, only enabled keys contribute to the countdown.
+  const enabledIds = keys ? new Set(keys.filter((k) => k.enabled).map((k) => k.id)) : null;
   let soonest: number | null = null;
-  for (const entry of keyModelCooldowns.values()) {
+  for (const [signature, entry] of keyModelCooldowns.entries()) {
+    if (enabledIds) {
+      const keyId = signature.slice(0, signature.indexOf(":"));
+      if (!enabledIds.has(keyId)) continue;
+    }
     const left = entry.untilMs - now;
     if (left <= 0) continue;
     if (soonest === null || left < soonest) soonest = left;
   }
   return soonest;
+}
+
+/**
+ * Concise, founder-readable state per provider: paused keys are reported as
+ * paused, never as a cooldown countdown (the old "resets in ~116s" lie).
+ */
+export function describeProviderAvailability(
+  keys: Pick<AdminAiKeyRecord, "id" | "provider" | "enabled" | "healthStatus" | "cooldownUntil">[],
+  now = Date.now(),
+): { provider: string; state: string }[] {
+  const byProvider = new Map<string, typeof keys>();
+  for (const key of keys) {
+    const list = byProvider.get(key.provider) ?? [];
+    list.push(key);
+    byProvider.set(key.provider, list);
+  }
+  const rows: { provider: string; state: string }[] = [];
+  for (const [provider, group] of byProvider.entries()) {
+    if (group.every((k) => !k.enabled)) {
+      rows.push({ provider, state: "paused" });
+      continue;
+    }
+    const enabled = group.filter((k) => k.enabled);
+    if (enabled.every((k) => k.healthStatus === "invalid")) {
+      rows.push({ provider, state: "auth error" });
+      continue;
+    }
+    const cooldowns = enabled
+      .map((k) => {
+        const until = k.healthStatus === "cooldown" && k.cooldownUntil ? Date.parse(k.cooldownUntil) : NaN;
+        if (Number.isFinite(until) && until > now) return until - now;
+        const prefix = `${k.id}:`;
+        let soonest: number | null = null;
+        for (const [sig, entry] of keyModelCooldowns.entries()) {
+          if (!sig.startsWith(prefix) || entry.untilMs <= now) continue;
+          const left = entry.untilMs - now;
+          if (soonest === null || left < soonest) soonest = left;
+        }
+        return soonest;
+      })
+      .filter((ms): ms is number => ms !== null);
+    if (cooldowns.length >= enabled.length) {
+      const seconds = Math.max(1, Math.ceil(Math.min(...cooldowns) / 1000));
+      rows.push({ provider, state: `${seconds}s` });
+      continue;
+    }
+    rows.push({ provider, state: "ready" });
+  }
+  return rows;
 }
 
 export function isCandidateCoolingDown(key: AdminAiKeyRecord, modelId: string, now = Date.now()): boolean {
@@ -363,11 +422,18 @@ const CURATED_AUTO_TIERS: Record<string, { tier1: RegExp[]; tier2: RegExp[] }> =
       /^mistralai\/mistral-small[^/]*$/i,
       /^deepseek-ai\/deepseek-(?:v3\.2|chat|r1)$/i,
       /^z-ai\/glm4?\.?7$/i,
+      // Vision fallbacks: usable when Google Gemini Flash is paused.
+      /^meta\/llama-3\.2-(?:90b|11b)-vision-instruct$/i,
+      /^microsoft\/phi-3\.5-vision-instruct$/i,
     ],
   },
   cloudflare: {
     tier1: [],
-    tier2: [/^@cf\/meta\/llama-3\.3-70b-instruct-fp8-fast$/i, /^@cf\/zai-org\/glm-4\.7-flash$/i],
+    tier2: [
+      /^@cf\/meta\/llama-3\.3-70b-instruct-fp8-fast$/i,
+      /^@cf\/zai-org\/glm-4\.7-flash$/i,
+      /^@cf\/meta\/llama-3\.2-(?:11b|90b)-vision-instruct$/i,
+    ],
   },
   zai: {
     tier1: [/^glm-4(?:\.5)?-flash$/i],
@@ -381,6 +447,7 @@ const CURATED_AUTO_TIERS: Record<string, { tier1: RegExp[]; tier2: RegExp[] }> =
       /^qwen\/qwen-?2\.5-72b-instruct(?::free)?$/i,
       /^google\/gemma-3-27b-it(?::free)?$/i,
       /^google\/gemini-2\.5-flash(?:-|$)/i,
+      /^meta-llama\/llama-3\.2-(?:11b|90b)-vision-instruct(?::free)?$/i,
     ],
   },
   anthropic: {

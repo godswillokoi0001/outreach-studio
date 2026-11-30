@@ -28,6 +28,8 @@ export interface AuditEvidenceItem {
   issue: string;
   evidence_type: "lighthouse" | "broken_link" | "dom_visible" | "vision_screenshot";
   proof: string;
+  /** Major findings are visitor-facing breakage; minor ones are polish notes. */
+  severity?: "major" | "minor";
 }
 
 /** A single verified website issue with category, description, fix, and concrete proof. */
@@ -37,6 +39,8 @@ export interface VerifiedSiteIssue {
   fix: string;
   evidence_type: "vision_screenshot" | "dom_verified" | "lighthouse" | "http_status" | "date_check";
   proof: string;
+  /** Major = a visitor sees a broken/cluttered experience; minor = nitpick. */
+  severity?: "major" | "minor";
 }
 
 export interface ResearchProvenance {

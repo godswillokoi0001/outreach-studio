@@ -1548,6 +1548,7 @@ function LeadDetail({
                           <ul style={{ fontSize: 12.2, paddingLeft: 16, margin: 0 }}>
                             {research.audit_evidence.map((ev, idx) => (
                               <li key={idx} style={{ marginBottom: 5 }}>
+                                <Badge tone="info">{ev.severity === "major" ? "MAJOR" : "MINOR"}</Badge>{" "}
                                 <Badge tone="info">{ev.evidence_type}</Badge>{" "}
                                 <span className="strong">{ev.issue}</span>
                                 <div className="tiny muted">Proof: {ev.proof}</div>

@@ -19,6 +19,7 @@ import {
   recordCandidateSuccess,
   recordKeyUsageHit,
   getSoonestCooldownRemainingMs,
+  describeProviderAvailability,
 } from "./router";
 import {
   estimateRequestInputTokens,
@@ -102,10 +103,41 @@ const PROVIDER_LABELS: Record<string, string> = {
  * actual cause (all keys rate limited / structured JSON rejected / timeouts)
  * does, and it never leaks raw provider payloads.
  */
+export function summarizeProviderStates(
+  keys: Parameters<typeof describeProviderAvailability>[0],
+  hops: GatewayHop[] = [],
+): string {
+  const rows = describeProviderAvailability(keys);
+  return rows
+    .map((row) => {
+      const label = PROVIDER_LABELS[row.provider] ?? row.provider;
+      if (row.state === "paused" || row.state === "auth error" || row.state === "ready") {
+        return `${label}: ${row.state}`;
+      }
+      const hop = hops.find((h) => h.provider === row.provider);
+      if (hop) {
+        if (hop.status === 429) return `${label}: 429`;
+        if (hop.status === 413) return `${label}: 413`;
+        if (hop.status === 504 || hop.status === 408) return `${label}: timeout`;
+        if (hop.status === 401 || hop.status === 403) return `${label}: auth`;
+        if (hop.status > 0) return `${label}: ${hop.status}`;
+      }
+      return `${label}: cooling down`;
+    })
+    .join(" · ");
+}
+
 export function summarizeGatewayFailure(
   hops: GatewayHop[],
-  opts: { keyCount?: number; soonestCooldownMs?: number | null } = {},
+  opts: {
+    keyCount?: number;
+    soonestCooldownMs?: number | null;
+    providerStates?: string;
+  } = {},
 ): string {
+  if (opts.providerStates) {
+    return `${opts.providerStates} — click Retry.`;
+  }
   if (hops.length === 0) return "The AI service could not complete this request. Please try again in a moment.";
   const providers = Array.from(new Set(hops.map((h) => PROVIDER_LABELS[h.provider] ?? h.provider)));
   const across = providers.join(" & ");
@@ -248,7 +280,7 @@ async function runPooledAutoFailover<T>(input: {
   // Every healthy key is in a short burst cooldown: wait it out silently once
   // instead of failing the user's message.
   if (ranked.length === 0 && adminKeys.length > 0) {
-    const soonestMs = getSoonestCooldownRemainingMs();
+    const soonestMs = getSoonestCooldownRemainingMs(adminKeys);
     if (soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_COOLDOWN_MAX_MS) {
       await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
       ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: wantsTools });
@@ -260,18 +292,24 @@ async function runPooledAutoFailover<T>(input: {
   }
 
   if (ranked.length === 0) {
-    // A short RPM/TPM cooldown is not an outage: answer once with the exact
-    // wait instead of letting the caller retry into a burst of failures.
-    const soonestMs = adminKeys.length > 0 ? getSoonestCooldownRemainingMs() : null;
-    const shortWait = soonestMs !== null && soonestMs <= MAX_TRANSIENT_COOLDOWN_MS;
+    // Never claim one paused key's cooldown is the pool's state: report the
+    // exact provider mix that made this request impossible.
+    const providerStates = adminKeys.length > 0 ? summarizeProviderStates(adminKeys) : "";
+    const enabledKeys = adminKeys.filter((k) => k.enabled);
+    const soonestMs = enabledKeys.length > 0 ? getSoonestCooldownRemainingMs(adminKeys) : null;
+    const shortWait =
+      enabledKeys.length > 0 &&
+      soonestMs !== null &&
+      soonestMs <= MAX_TRANSIENT_COOLDOWN_MS &&
+      describeProviderAvailability(adminKeys).every(
+        (row) => row.state === "paused" || row.state === "auth error" || /^\d+s$/.test(row.state),
+      );
     const errMsg =
       adminKeys.length === 0
         ? "No platform AI provider keys are configured yet. Ask an administrator to add free-tier or paid keys in Admin → AI Engine, or add your own key in Settings."
         : shortWait
-          ? `Free AI rate limit resets in ~${Math.max(1, Math.ceil((soonestMs ?? 0) / 1000))}s — retrying shortly.`
-          : input.req.tools && input.req.tools.length > 0
-            ? "No tool-capable AI model with sufficient context capacity is currently available. Enable Google Gemini Flash, Groq Llama 3.3 70B, NVIDIA NIM, or reset cooldowns in Admin."
-            : "All pooled AI provider keys are currently cooling down or at capacity limits. Try again shortly or use your own API key in Settings.";
+          ? `All enabled AI providers are briefly rate limited (${providerStates}) — retrying shortly.`
+          : `No enabled AI provider could take this request (${providerStates}). Enable another provider, unpause a key, or try a smaller request.`;
 
     const failReceipt: GatewayReceipt = {
       ownerId: input.req.ownerId,
@@ -474,7 +512,7 @@ async function runPooledAutoFailover<T>(input: {
         hop.status === 408 ||
         /rate limit|quota|too many requests|timed out|timeout|json|parse|empty/i.test(hop.reason),
     );
-    const soonestMs = transientOnly ? getSoonestCooldownRemainingMs() : null;
+    const soonestMs = transientOnly ? getSoonestCooldownRemainingMs(adminKeys) : null;
     if (transientOnly && soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_WAIT_MS) {
       await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
       return runPooledAutoFailover({
@@ -486,10 +524,11 @@ async function runPooledAutoFailover<T>(input: {
     }
   }
 
-  const soonestCooldown = hops.length > 0 ? getSoonestCooldownRemainingMs() : null;
+  const soonestCooldown = hops.length > 0 ? getSoonestCooldownRemainingMs(adminKeys) : null;
   const finalErrMsg = summarizeGatewayFailure(hops, {
     keyCount: new Set(hops.map((hop) => hop.keyId)).size,
     soonestCooldownMs: soonestCooldown,
+    providerStates: summarizeProviderStates(adminKeys, hops),
   });
   const hopSummary = hops
     .map((hop) => `${hop.provider}/${hop.model}:${hop.status} ${hop.reason}`)

@@ -19,7 +19,6 @@ import { getRegionalComplianceGuidance } from "./compliance/regionalRules";
 import {
   filterReviewableMessageIds,
   runDeterministicRewriteAudit,
-  type CrossLeadPatternInsight,
   type CrossLeadPatternSummary,
   type EmailRewriteItem,
   type EmailRewriteWorkspaceState,
@@ -32,6 +31,7 @@ import {
 } from "./email-rewrite";
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
+import { assembleRewritePrompt } from "./rewrite-budget";
 import { ensureFreshResearchForDraft } from "./research";
 import { validateEmailQuality } from "./compose";
 import { applyCanonicalSignOff, splitSenderName } from "./signoff";
@@ -698,18 +698,23 @@ function buildLeadDossier(input: {
         : "No prior sends, opens, clicks, or replies recorded for this lead",
   };
 
+  const supportedIssues = [...(r?.verified_site_issues ?? [])].sort((a, b) =>
+    a.severity === b.severity ? 0 : a.severity === "major" ? -1 : 1,
+  );
   const verifiedFactsList = [
     ...(r?.verified_facts?.map((f) => `${f.fact} [source: ${f.source}]`) ?? []),
     ...(r?.website_facts?.map((w) => `${w} [source: ${lead.website || "website inspection"}]`) ?? []),
-    ...(r?.verified_site_issues?.map((i) => `${i.issue} (proof: ${i.proof}) [source: ${lead.website || "site check"}]`) ?? []),
+    ...supportedIssues.map(
+      (i) => `[${(i.severity ?? "major").toUpperCase()}] ${i.issue} (proof: ${i.proof}) [source: ${lead.website || "site check"}]`,
+    ),
     ...(r?.findings?.map((f) => `${f.area}: ${f.observation} (${f.evidence}) [source: ${lead.website || "research"}]`) ?? []),
     ...(r?.personalized_hook_candidates?.map((h) => `${h} [source: ${lead.website || lead.source_ref || "research"}]`) ?? []),
   ].slice(0, 10);
 
   const appreciationHooks = (r?.appreciation_hooks ?? []).slice(0, 6);
-  const opportunityFindings = (r?.opportunity_findings ?? r?.verified_site_issues ?? [])
+  const opportunityFindings = [...supportedIssues]
     .slice(0, 6)
-    .map((issue) => `${issue.issue} (proof: ${issue.proof})`);
+    .map((issue) => `[${(issue.severity ?? "major").toUpperCase()}] ${issue.issue} (fix: ${issue.fix}; proof: ${issue.proof})`);
 
   const hasVerifiedEvidence =
     verifiedFactsList.length > 0 || Boolean(r?.summary?.trim()) || Boolean(lead.manual_research?.trim());
@@ -748,6 +753,13 @@ const RESEARCH_REFRESH_TTL_MS = 10 * 60_000;
 async function refreshLeadResearchForRewrite(ownerId: string, lead: Lead): Promise<Lead> {
   const cached = researchRefreshCache.get(lead.id);
   if (cached && Date.now() - cached.at < RESEARCH_REFRESH_TTL_MS) return cached.lead;
+  // Deterministic research already exists: rewriting must never spend LLM
+  // calls re-researching the same prospect. That extra research pass is what
+  // burned free quota and made a paused Google key stall every rewrite.
+  if ((lead.research?.verified_site_issues?.length ?? 0) > 0) {
+    researchRefreshCache.set(lead.id, { at: Date.now(), lead });
+    return lead;
+  }
   try {
     const refreshed = await ensureFreshResearchForDraft(ownerId, lead, { forceRefresh: true });
     researchRefreshCache.set(lead.id, { at: Date.now(), lead: refreshed });
@@ -811,19 +823,17 @@ async function rewriteAndSelfCheckOneMessage(input: {
 
   await input.onProgressStep?.(`Analysing ${lead.business ?? lead.email ?? "lead"}`);
 
-  const taskInstructions = `Rewrite this outreach email strictly grounded in the ACTIVE USER KNOWLEDGE BASE and LEAD VERIFIED RECORD.
-
-HARD GROUNDING & ANTI-HALLUCINATION RULES:
-1. NEVER invent offers, prices, results, testimonials, case studies, company events, hooks, or first names missing from the KB or lead's verified record.
-2. If verified hooks/facts say NONE FOUND, return verifiedHooks: [] and write naturally from verified role/industry/business reality without fabricating hooks.
-3. Learn from Sample Emails in KB (tone, cadence, sentence structure) WITHOUT copying them word for word. Mirror their proof style and paragraph rhythm exactly.
-3b. Follow this exact 4-step flow: (1) first-name greeting; (2) God-Level warm appreciation — 1-2 sentences of genuine, specific recognition of their work drawn from an Appreciation Hook, read naturally face to face; (3) slippery-slope bridge into ONE Opportunity Finding, translated into a plain-English "so what?" for their visitors/customers; (4) concise offer grounded in the Master Knowledge + Sample Emails, closing with one low-friction reply question. A site flaw or bug report must NEVER be sentence 1, and never open with "I came across your website", "I saw your listing", "Love your brand" or "Amazing website".
-3d. Do not reuse the previous draft's opening line or subject. Pick a different, deeper appreciation hook and a sharper angle so this rewrite is measurably warmer and more persuasive than the draft below.
-3e. Lead with the strongest, most visually obvious, currently-true finding (missing/broken navigation, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.
-3c. Write ONE sign-off only. Never repeat the sender's name in the body — the account signature adds it once, and both first and full name must never appear together.
-4. No placeholders ([Name], [Company], {{...}}), no banned clichés ("hope this email finds you well", "came across your website", "game-changer", "synergy", "delve").
-5. End cold outreach emails naturally with sender identity (${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""})${snap.settings.include_opt_out_footer === true ? ` and one brief plain opt-out line (${compliance.frameworkName})` : " — do NOT add generic unsubscribe or opt-out footers unless the account enables them"}.
-6. Produce 2-3 subjectOptions AND plain-language reasoning for every chosen pattern field.`;
+  // Condensed rewrite contract: the full Global Brain modules are far larger
+  // than a free-tier input budget. This keeps the rules crisp and ≤1,800 chars.
+  const taskInstructions = `Rewrite this outreach email from the knowledge base and verified lead facts only.
+1. NEVER invent offers, prices, results, testimonials, events, hooks or first names. If hooks say NONE, return verifiedHooks: [] and write from verified reality.
+2. Learn tone and cadence from the sample email, never copy it word for word.
+3. Flow: (1) first-name greeting; (2) 1-2 sentences of genuine, specific appreciation from an Appreciation Hook; (3) bridge into ONE Opportunity Finding and its plain-English visitor cost; (4) concise grounded offer and one low-friction reply question.
+4. A site flaw must NEVER be sentence 1. Never open with "I came across your website", "I saw your listing", "Love your brand" or "Amazing website". Do not reuse the previous draft's opening or subject.
+5. If MAJOR findings exist, lead with the strongest MAJOR one after the appreciation; only use a MINOR note when there is no major flaw.
+6. Write ONE sign-off; never repeat the sender's name in the body. No placeholders ([Name], {{...}}) and no clichés ("hope this email finds you well", "game-changer", "synergy", "delve").
+7. End with ${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""}${snap.settings.include_opt_out_footer === true ? ` and one brief ${compliance.frameworkName} opt-out line` : " and no generic unsubscribe footer"}.
+8. Return 2-3 subjectOptions and short reasoning for every chosenPattern field.`;
 
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "draft_outreach",
@@ -832,22 +842,17 @@ HARD GROUNDING & ANTI-HALLUCINATION RULES:
     settings: snap.settings,
     knowledgeDigest: kb.groundedKbDossier,
     taskInstructions,
+    maxStaticPrefixChars: 1_600,
+    maxKnowledgeChars: 500,
   });
 
-  const userPrompt = `${kb.groundedKbDossier}
+  const knowledgeBlock = kb.groundedKbDossier;
+  const leadFactsBlock = `${dossier}
 
-${dossier}
-
-CURRENT EMAIL BEING REWRITTEN (Type: ${message.kind}, Step: ${message.step})
-Original Subject: ${originalSubject || "(empty)"}
-Original Body:
-${originalBody || "(empty)"}
-
-Compliance Framework for ${compliance.region}: ${compliance.frameworkName} (${compliance.requirements.slice(0, 2).join("; ")})
-${input.instruction?.trim() ? `\nSPECIAL USER REWRITE INSTRUCTION (must follow cleanly): ${input.instruction.trim()}` : ""}
-
-Step 1: Populate the lead-by-lead analysis & chosen pattern with clear reasons tied to KB & lead research.
-Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human email body.`;
+CURRENT EMAIL (Type: ${message.kind}, Step: ${message.step})
+Compliance: ${compliance.region} — ${compliance.frameworkName} (${compliance.requirements.slice(0, 2).join("; ")})
+Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the facts; 2) write subject, 2-3 subjectOptions and body.`;
+  const rulesBlock = `${orchestrated.staticPrefix}\n\n${taskInstructions}`;
 
   let finalAnalysis: LeadRewriteAnalysis | null = null;
   let candidateSubject = "";
@@ -872,12 +877,21 @@ Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human em
         : `Regenerating for ${lead.business ?? lead.email ?? "lead"} (attempt ${attempt}/${MAX_SELF_CHECK_ATTEMPTS})`,
     );
 
-    const feedbackAddendum =
+    const feedback =
       attempt > 1 && lastCheckIssues.length > 0
-        ? `\n\nPREVIOUS ATTEMPT FAILED SELF-CHECK FOR THESE EXACT REASONS:\n${lastCheckIssues
+        ? `Previous attempt failed these checks; fix every one without adding claims:\n${lastCheckIssues
+            .slice(0, 6)
             .map((iss) => `- ${iss}`)
-            .join("\n")}\nFix EVERY single issue cleanly without adding ungrounded claims or placeholders.`
+            .join("\n")}`
         : "";
+    const compact = assembleRewritePrompt({
+      rules: rulesBlock,
+      knowledge: knowledgeBlock,
+      leadFacts: leadFactsBlock,
+      previousSubject: originalSubject,
+      previousBody: originalBody,
+      instruction: [input.instruction?.trim(), feedback].filter(Boolean).join("\n"),
+    });
 
     const { data: generated } = await LLMGateway.completeJSON<{
       analysis?: {
@@ -901,8 +915,8 @@ Step 2: Write a tailored subject (plus 2-3 subjectOptions) and complete human em
       ownerId,
       taskType: "balanced",
       feature: "email_rewrite",
-      systemPrompt: orchestrated.system,
-      messages: [{ role: "user", content: `${userPrompt}${feedbackAddendum}` }],
+      systemPrompt: compact.system,
+      messages: [{ role: "user", content: compact.user }],
       schema: ANALYSIS_AND_WRITE_SCHEMA,
       maxTokens: 2000,
       },
@@ -1128,42 +1142,10 @@ export async function synthesizeCrossLeadPatterns(input: {
     )
     .join("\n");
 
-  try {
-    const { data } = await LLMGateway.completeJSON<{
-      patterns?: { pattern?: string; segment?: string; explanation?: string }[];
-    }>({
-      ownerId: input.ownerId,
-      taskType: "fast",
-      feature: "email_rewrite_patterns",
-      systemPrompt:
-        "Summarize cross-lead messaging patterns conservatively from the supplied list. Never claim guaranteed reply lifts or invent metrics. If engagement count is zero, explicitly frame every insight as a recommendation based on profiles and KB.",
-      messages: [
-        {
-          role: "user",
-          content: `ENGAGEMENT DATA AVAILABLE: ${basedOnEngagementData ? "YES" : "NO (inform only as recommendations)"}\n\nLEADS:\n${compactDigest}\n\nReturn JSON { patterns: [{ pattern, segment, explanation }] } (max 4 concise items).`,
-        },
-      ],
-      maxTokens: 700,
-    });
+  // Deterministic summary only: a Rewrite click must never spend another LLM
+  // call after the per-email rewrite (free-tier quota and 116s stalls).
+  void compactDigest;
 
-    const patterns: CrossLeadPatternInsight[] = (Array.isArray(data.patterns) ? data.patterns : [])
-      .map((p) => ({
-        pattern: String(p.pattern ?? "").trim(),
-        segment: String(p.segment ?? "All leads").trim(),
-        explanation: String(p.explanation ?? "").trim(),
-        isRecommendation: !basedOnEngagementData,
-      }))
-      .filter((p) => p.pattern && p.explanation)
-      .slice(0, 4);
-
-    if (patterns.length > 0) {
-      return { basedOnEngagementData, label, patterns };
-    }
-  } catch {
-    /* fallback deterministically below */
-  }
-
-  // Deterministic fallback summarizing dominant framework across leads
   const fwCounts = new Map<string, number>();
   for (const it of validItems) {
     const fw = it.analysis!.chosenPattern.framework || "Consultative";
