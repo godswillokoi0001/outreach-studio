@@ -20,6 +20,7 @@ import {
   filterReviewableMessageIds,
   runDeterministicRewriteAudit,
   type CrossLeadPatternSummary,
+  type ApprovedRewriteMessage,
   type EmailRewriteItem,
   type EmailRewriteWorkspaceState,
   type KnowledgeGapItem,
@@ -58,6 +59,12 @@ export interface RewriteOwnerSnapshot {
   settings: Settings;
 }
 
+/** The verified row returned after a write, so callers never fake a success. */
+export interface UpdatedMessageRow {
+  id: string;
+  status: Message["status"];
+}
+
 export interface EmailRewriteStoreAdapter {
   loadOwnerSnapshot: (ownerId: string) => Promise<RewriteOwnerSnapshot>;
   loadWorkspace: (ownerId: string) => Promise<EmailRewriteWorkspaceState | null>;
@@ -65,8 +72,15 @@ export interface EmailRewriteStoreAdapter {
   updateMessageFields: (
     ownerId: string,
     messageId: string,
-    patch: { subject: string; body: string; angle?: string | null; rationale?: string | null },
-  ) => Promise<void>;
+    patch: {
+      subject: string;
+      body: string;
+      angle?: string | null;
+      rationale?: string | null;
+      status?: Message["status"];
+      approved_at?: string | null;
+    },
+  ) => Promise<UpdatedMessageRow | null>;
 }
 
 let testStoreOverride: EmailRewriteStoreAdapter | null = null;
@@ -278,23 +292,38 @@ async function saveWorkspaceToSupabase(ownerId: string, state: EmailRewriteWorks
 async function updateMessageInSupabase(
   ownerId: string,
   messageId: string,
-  patch: { subject: string; body: string; angle?: string | null; rationale?: string | null },
-): Promise<void> {
-  if (!supabaseServer) return;
-  const { error } = await supabaseServer
+  patch: {
+    subject: string;
+    body: string;
+    angle?: string | null;
+    rationale?: string | null;
+    status?: Message["status"];
+    approved_at?: string | null;
+  },
+): Promise<UpdatedMessageRow | null> {
+  if (!supabaseServer) return null;
+  // `.select()` is what makes this honest: a blank write (wrong owner, wrong id,
+  // or a row already sent) returns no rows and must not be reported as success.
+  const { data, error } = await supabaseServer
     .from("messages")
     .update({
       subject: patch.subject.slice(0, 200),
       body: patch.body.slice(0, 12_000),
       ...(patch.angle !== undefined ? { angle: patch.angle } : {}),
       ...(patch.rationale !== undefined ? { rationale: patch.rationale } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.approved_at !== undefined ? { approved_at: patch.approved_at } : {}),
       updated_at: new Date().toISOString(),
     } as never)
     .eq("id", messageId)
-    .eq("owner_id", ownerId);
+    .eq("owner_id", ownerId)
+    .select("id, status");
   if (error) {
     throw new Error(`Could not update message ${messageId}: ${error.message}`);
   }
+  const row = Array.isArray(data) ? (data[0] as { id?: unknown; status?: unknown } | undefined) : undefined;
+  if (!row?.id) return null;
+  return { id: String(row.id), status: (row.status as Message["status"]) ?? "draft" };
 }
 
 function getStore(): EmailRewriteStoreAdapter {
@@ -1515,11 +1544,139 @@ export async function runEmailRewriteJobPipeline(input: {
   }
 }
 
+export interface RewriteApprovalResult {
+  ok: boolean;
+  workspace: EmailRewriteWorkspaceState;
+  updatedCount: number;
+  approvedIds: string[];
+  approvedCount: number;
+  skippedIds: string[];
+  updatedMessages: ApprovedRewriteMessage[];
+}
+
+export type RewriteActionResult = {
+  workspace: EmailRewriteWorkspaceState;
+  updatedCount: number;
+  ok?: boolean;
+  approvedIds?: string[];
+  approvedCount?: number;
+  skippedIds?: string[];
+  updatedMessages?: ApprovedRewriteMessage[];
+};
+
+/** Rows in these states must never be pulled back into the approval queue. */
+const NON_APPROVABLE_STATUSES = new Set<Message["status"]>(["sent", "scheduled", "sending"]);
+
+/**
+ * Save the Studio's latest rewrite AND approve it, in one verified pass.
+ *
+ * This is the only path Studio's Approve / Approve All use. Accepting a rewrite
+ * used to write subject/body and stop there, so the row stayed `pending_approval`
+ * and the review page's Approved tab (which filters `status === "approved"`)
+ * never showed it. Each write now returns its row via `.select("id, status")`;
+ * a row that comes back without `approved` is reported as skipped, never counted.
+ */
+export async function approveRewrittenMessages(input: {
+  ownerId: string;
+  messageIds?: string[];
+  edits?: Array<{ messageId: string; subject?: string; body?: string }>;
+}): Promise<RewriteApprovalResult> {
+  const store = getStore();
+  const [snap, wsRaw] = await Promise.all([
+    store.loadOwnerSnapshot(input.ownerId),
+    store.loadWorkspace(input.ownerId),
+  ]);
+  const workspace = wsRaw ?? defaultEmptyWorkspace(input.ownerId);
+  const nowIso = new Date().toISOString();
+  const editsById = new Map((input.edits ?? []).map((e) => [e.messageId, e] as const));
+
+  const explicitIds = (input.messageIds ?? []).map((id) => id.trim()).filter(Boolean);
+  const targetIds = explicitIds.length
+    ? Array.from(new Set(explicitIds))
+    : Object.entries(workspace.itemsByMessageId)
+        .filter(([, item]) => item.status === "rewritten" && item.check?.passed !== false)
+        .map(([id]) => id);
+
+  const nextItems = { ...workspace.itemsByMessageId };
+  const approvedIds: string[] = [];
+  const skippedIds: string[] = [];
+  const updatedMessages: ApprovedRewriteMessage[] = [];
+
+  for (const id of targetIds) {
+    const ownedMsg = snap.messages.find((m) => m.id === id);
+    const item = nextItems[id];
+    const edit = editsById.get(id);
+    if (!ownedMsg || (!item && !edit)) {
+      skippedIds.push(id);
+      continue;
+    }
+    if (NON_APPROVABLE_STATUSES.has(ownedMsg.status) || ownedMsg.sent_at) {
+      skippedIds.push(id);
+      continue;
+    }
+    if (item?.check && item.check.passed === false) {
+      skippedIds.push(id);
+      continue;
+    }
+
+    const subject = stripUnresolvedPlaceholders(
+      (edit?.subject ?? item?.rewrittenSubject ?? ownedMsg.subject ?? "").trim(),
+    );
+    const body = stripUnresolvedPlaceholders(
+      (edit?.body ?? item?.rewrittenBody ?? ownedMsg.body ?? "").trim(),
+    );
+    if (!subject || !body) {
+      skippedIds.push(id);
+      continue;
+    }
+
+    const row = await store.updateMessageFields(input.ownerId, id, {
+      subject,
+      body,
+      angle: item?.analysis?.chosenPattern.framework ?? ownedMsg.angle,
+      rationale: item?.analysis?.chosenPattern.overallReason ?? ownedMsg.rationale,
+      status: "approved",
+      approved_at: nowIso,
+    });
+
+    if (!row || row.status !== "approved") {
+      // The database kept something else (already sent, or a different owner).
+      skippedIds.push(id);
+      continue;
+    }
+
+    approvedIds.push(row.id);
+    updatedMessages.push({ id: row.id, subject, body, status: "approved", approved_at: nowIso });
+    if (item) {
+      nextItems[id] = { ...item, status: "accepted", acceptedAt: nowIso, updatedAt: nowIso };
+    }
+  }
+
+  const nextWorkspace: EmailRewriteWorkspaceState = {
+    ...workspace,
+    itemsByMessageId: nextItems,
+    updatedAt: nowIso,
+  };
+  await store.saveWorkspace(input.ownerId, nextWorkspace);
+
+  return {
+    ok: approvedIds.length > 0,
+    workspace: nextWorkspace,
+    updatedCount: approvedIds.length,
+    approvedIds,
+    approvedCount: approvedIds.length,
+    skippedIds,
+    updatedMessages,
+  };
+}
+
 export async function applyRewriteItemAction(input: {
   ownerId: string;
   action:
     | "accept"
     | "accept_all_passed"
+    | "approve"
+    | "approve_all"
     | "edit"
     | "reject"
     | "regenerate"
@@ -1529,7 +1686,20 @@ export async function applyRewriteItemAction(input: {
   body?: string;
   instruction?: string;
   versionId?: string;
-}): Promise<{ workspace: EmailRewriteWorkspaceState; updatedCount: number }> {
+}): Promise<RewriteActionResult> {
+  if (input.action === "approve" || input.action === "approve_all") {
+    const messageId = (input.messageId ?? "").trim();
+    if (input.action === "approve" && !messageId) throw new Error("messageId is required.");
+    return approveRewrittenMessages({
+      ownerId: input.ownerId,
+      messageIds: input.action === "approve" ? [messageId] : undefined,
+      edits:
+        input.action === "approve"
+          ? [{ messageId, subject: input.subject, body: input.body }]
+          : undefined,
+    });
+  }
+
   const store = getStore();
   const [snap, wsRaw] = await Promise.all([
     store.loadOwnerSnapshot(input.ownerId),

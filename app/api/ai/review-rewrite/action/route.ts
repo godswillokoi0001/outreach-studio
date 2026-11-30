@@ -10,7 +10,15 @@ export async function POST(req: NextRequest) {
   try {
     const user = await verifyRequest(req);
     const body = (await req.json().catch(() => ({}))) as {
-      action?: "accept" | "accept_all_passed" | "edit" | "reject" | "regenerate" | "restore_version";
+      action?:
+        | "accept"
+        | "accept_all_passed"
+        | "approve"
+        | "approve_all"
+        | "edit"
+        | "reject"
+        | "regenerate"
+        | "restore_version";
       messageId?: string;
       subject?: string;
       body?: string;
@@ -21,6 +29,8 @@ export async function POST(req: NextRequest) {
     const allowed = new Set([
       "accept",
       "accept_all_passed",
+      "approve",
+      "approve_all",
       "edit",
       "reject",
       "regenerate",

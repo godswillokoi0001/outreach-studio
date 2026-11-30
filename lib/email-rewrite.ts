@@ -146,6 +146,18 @@ export interface CrossLeadPatternSummary {
   patterns: CrossLeadPatternInsight[];
 }
 
+/**
+ * A message the server verified as saved AND approved. The review page merges
+ * these rows straight into its own state before it re-fetches.
+ */
+export interface ApprovedRewriteMessage {
+  id: string;
+  subject: string;
+  body: string;
+  status: string;
+  approved_at: string | null;
+}
+
 export interface EmailRewriteWorkspaceState {
   ownerId: string;
   activeJobId: string | null;

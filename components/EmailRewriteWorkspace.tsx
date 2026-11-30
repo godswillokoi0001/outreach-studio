@@ -21,6 +21,7 @@ import {
   diffEmailText,
   rewriteStatusLabel,
   rewriteStatusTone,
+  type ApprovedRewriteMessage,
   type EmailRewriteItem,
   type EmailRewriteWorkspaceState,
   type RewritePreflightSummary,
@@ -33,8 +34,11 @@ interface EmailRewriteWorkspaceProps {
   selectedIds: string[];
   preflightTrigger?: { scope: RewriteScope; selectedIds?: string[]; nonce: number } | null;
   onAcceptedChanges: () => Promise<void> | void;
-  /** Saves the accepted rewrite and moves the email to "Approved, ready to send". */
-  onApproveMessage?: (messageId: string) => Promise<void> | void;
+  /**
+   * Called with the rows the server verified as saved AND approved, so the
+   * parent can merge them into its own state and re-fetch immediately.
+   */
+  onApprovedMessages?: (messages: ApprovedRewriteMessage[]) => Promise<void> | void;
 }
 
 type StatusFilter = "all" | "rewritten" | "accepted" | "needs_attention" | "failed";
@@ -43,7 +47,7 @@ export function EmailRewriteWorkspace({
   selectedIds,
   preflightTrigger,
   onAcceptedChanges,
-  onApproveMessage,
+  onApprovedMessages,
 }: EmailRewriteWorkspaceProps) {
   const toast = useToast();
 
@@ -214,7 +218,15 @@ export function EmailRewriteWorkspace({
   };
 
   const runItemAction = async (
-    action: "accept" | "accept_all_passed" | "edit" | "reject" | "regenerate" | "restore_version",
+    action:
+      | "accept"
+      | "accept_all_passed"
+      | "approve"
+      | "approve_all"
+      | "edit"
+      | "reject"
+      | "regenerate"
+      | "restore_version",
     payload?: {
       messageId?: string;
       subject?: string;
@@ -230,7 +242,15 @@ export function EmailRewriteWorkspace({
     if (isAiAction) healingAbortRef.current = controller;
     try {
       const postAction = () =>
-        authedPost<{ workspace: EmailRewriteWorkspaceState; updatedCount: number }>(
+        authedPost<{
+          workspace: EmailRewriteWorkspaceState;
+          updatedCount: number;
+          ok?: boolean;
+          approvedIds?: string[];
+          approvedCount?: number;
+          skippedIds?: string[];
+          updatedMessages?: ApprovedRewriteMessage[];
+        }>(
           "/api/ai/review-rewrite/action",
           { action, ...payload },
           isAiAction ? { retryTransient: false } : undefined,
@@ -244,6 +264,30 @@ export function EmailRewriteWorkspace({
             request: postAction,
           })
         : await postAction();
+      const isApproval = action === "approve" || action === "approve_all";
+      if (isApproval) {
+        // Never report approval the database did not confirm.
+        if (!res.ok || (res.approvedCount ?? 0) === 0) {
+          throw new Error(
+            (res.skippedIds?.length ?? 0) > 0
+              ? "Those emails are already sent or scheduled, so they were left untouched. Nothing was approved."
+              : "No rewritten email could be approved. Refresh and try again.",
+          );
+        }
+        setWorkspace(res.workspace);
+        // Parent merges these rows and re-fetches before the toast is shown.
+        await onApprovedMessages?.(res.updatedMessages ?? []);
+        const count = res.approvedCount ?? 0;
+        if (action === "approve_all") {
+          toast.success(
+            `Approved ${count} rewritten email${count === 1 ? "" : "s"} — moved to Approved tab`,
+            "It is saved and ready to send.",
+          );
+        } else {
+          toast.success("Approved & moved to Approved tab", "The rewritten email is saved.");
+        }
+        return true;
+      }
       setWorkspace(res.workspace);
       if (action === "accept" || action === "accept_all_passed" || action === "restore_version") {
         await onAcceptedChanges();
@@ -310,7 +354,9 @@ export function EmailRewriteWorkspace({
    */
   const acceptRewrite = async (opts: { approve: boolean }) => {
     if (!activeItem) return;
-    const ok = await runItemAction("accept", {
+    // "Save & Approve" is one server call: it saves the visible Studio text and
+    // sets status='approved' + approved_at, verified, then syncs the parent.
+    const ok = await runItemAction(opts.approve ? "approve" : "accept", {
       messageId: activeItem.messageId,
       subject: editing ? editSubject : activeItem.rewrittenSubject,
       body: editing ? editBody : activeItem.rewrittenBody,
@@ -319,12 +365,6 @@ export function EmailRewriteWorkspace({
     setEditing(false);
     if (!opts.approve) {
       toast.success("Saved as draft", "It stays under Awaiting approval.");
-      return;
-    }
-    if (onApproveMessage) {
-      await onApproveMessage(activeItem.messageId);
-    } else {
-      toast.success("Rewrite saved");
     }
   };
 
@@ -363,12 +403,13 @@ export function EmailRewriteWorkspace({
                   type="button"
                   className="btn btn-sm btn-primary"
                   disabled={busyAction !== null || Boolean(activeRunning)}
-                  onClick={() => void runItemAction("accept_all_passed")}
+                  onClick={() => void runItemAction("approve_all")}
+                  title="Saves every passing rewrite and approves it, so it moves to the Approved tab"
                 >
                   <Check size={13} />
-                  {busyAction === "accept_all_passed:bulk"
-                    ? "Accepting…"
-                    : `Accept all passed (${counts.rewritten})`}
+                  {busyAction === "approve_all:bulk"
+                    ? "Approving…"
+                    : `Approve all rewritten (${counts.rewritten})`}
                 </button>
               )}
               {(counts.failed > 0 || counts.needs_attention > 0 || counts.pending > 0) && !activeRunning && (
@@ -671,8 +712,8 @@ export function EmailRewriteWorkspace({
                         title="Saves the rewrite and moves it to Approved, ready to send"
                       >
                         <Check size={12} />
-                        {busyAction === `accept:${activeItem.messageId}`
-                          ? "Saving…"
+                        {busyAction === `approve:${activeItem.messageId}`
+                          ? "Approving…"
                           : "Save & Approve (Ready to Send)"}
                       </button>
                       <button

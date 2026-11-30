@@ -3877,9 +3877,14 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
     updateMessageFields: async (ownerId, messageId, patch) => {
       const existing = messagesDb.get(messageId);
       assert.equal(existing?.ownerId, ownerId);
-      if (existing) {
-        messagesDb.set(messageId, { ...existing, ...patch });
+      if (!existing) return null;
+      // Mirrors the SQL filter: a sent/scheduled row is never re-approved.
+      if (existing.status === "sent" || existing.status === "scheduled" || existing.sent_at) {
+        return null;
       }
+      const next = { ...existing, ...patch } as Message;
+      messagesDb.set(messageId, next);
+      return { id: messageId, status: next.status };
     },
   });
 
@@ -8381,6 +8386,147 @@ test("expired cooldowns self-heal and failover hops to a distinct provider", asy
     globalThis.fetch = prevFetch;
     resetGatewayCachesForTests();
     clearRouterStateForTests();
+  }
+});
+
+test("Studio Approve All persists the rewrite and status=approved in one verified pass", async () => {
+  const { __configureEmailRewriteStoreForTests, applyRewriteItemAction, approveRewrittenMessages } = await import(
+    "./email-rewrite-server"
+  );
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type EmailRewriteItem = import("./email-rewrite").EmailRewriteItem;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+  type Message = import("./types").Message;
+
+  const owner = "owner_approve_all";
+  const now = new Date().toISOString();
+  const rows = new Map<string, Message>();
+  const makeMessage = (id: string, status: Message["status"]): Message => ({
+    id,
+    ownerId: owner,
+    lead_id: `lead_${id}`,
+    campaign_id: "camp_1",
+    step: 1,
+    kind: "initial",
+    subject: `old subject ${id}`,
+    body: `Old body ${id}.`,
+    angle: null,
+    rationale: null,
+    service: null,
+    status,
+    gmail_id: null,
+    thread_id: null,
+    rfc_message_id: null,
+    sent_at: status === "sent" ? now : null,
+    error: null,
+    approved_at: null,
+    created_at: now,
+    updated_at: now,
+  });
+  for (const id of ["msg_a", "msg_b", "msg_c", "msg_sent"]) {
+    rows.set(id, makeMessage(id, id === "msg_sent" ? "sent" : id === "msg_c" ? "sent" : "pending_approval"));
+  }
+  const rewrittenItem = (id: string, passed = true): EmailRewriteItem =>
+    ({
+      messageId: id,
+      leadId: `lead_${id}`,
+      business: `Business ${id}`,
+      status: "rewritten",
+      rewrittenSubject: `Rewritten subject ${id}`,
+      rewrittenBody: `Rewritten body ${id}.`,
+      check: { passed, attempts: 1, issues: [] },
+      analysis: null,
+      versions: [],
+      createdAt: now,
+      updatedAt: now,
+    }) as unknown as EmailRewriteItem;
+
+  const wsDb = new Map<string, EmailRewriteWorkspaceState>([
+    [
+      owner,
+      {
+        ownerId: owner,
+        itemsByMessageId: {
+          msg_a: rewrittenItem("msg_a"),
+          msg_b: rewrittenItem("msg_b"),
+          msg_c: rewrittenItem("msg_c"),
+          msg_sent: rewrittenItem("msg_sent"),
+        },
+        updatedAt: now,
+      } as unknown as EmailRewriteWorkspaceState,
+    ],
+  ]);
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(rows.values()),
+        leads: [],
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {},
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async (ownerId) => wsDb.get(ownerId) ?? null,
+    saveWorkspace: async (ownerId, state) => {
+      wsDb.set(ownerId, state);
+    },
+    updateMessageFields: async (_ownerId, messageId, patch) => {
+      const existing = rows.get(messageId);
+      if (!existing) return null;
+      // Same filter the SQL write applies: never resurrect a sent email.
+      if (existing.status === "sent" || existing.status === "scheduled" || existing.sent_at) return null;
+      const next = { ...existing, ...patch } as Message;
+      rows.set(messageId, next);
+      return { id: messageId, status: next.status };
+    },
+  });
+
+  try {
+    const res = await approveRewrittenMessages({ ownerId: owner });
+    assert.equal(res.ok, true);
+    assert.equal(res.approvedCount, 2);
+    assert.deepEqual(res.approvedIds.slice().sort(), ["msg_a", "msg_b"]);
+    assert.deepEqual(res.skippedIds.slice().sort(), ["msg_c", "msg_sent"], "sent rows are skipped");
+
+    // The rewritten content AND the status were persisted together.
+    assert.equal(rows.get("msg_a")?.subject, "Rewritten subject msg_a");
+    assert.equal(rows.get("msg_b")?.body, "Rewritten body msg_b.");
+    assert.equal(rows.get("msg_a")?.status, "approved");
+    assert.ok(rows.get("msg_a")?.approved_at, "approved_at must be set");
+
+    // Exactly what the /review Approved tab filters on.
+    const approvedTab = Array.from(rows.values()).filter((m) => m.status === "approved");
+    assert.deepEqual(approvedTab.map((m) => m.id).sort(), ["msg_a", "msg_b"]);
+
+    // A sent email is untouched, and nothing pretends to be approved.
+    assert.equal(rows.get("msg_sent")?.status, "sent");
+    assert.equal(rows.get("msg_sent")?.subject, "old subject msg_sent");
+    const none = await approveRewrittenMessages({ ownerId: owner, messageIds: ["msg_sent"] });
+    assert.equal(none.ok, false);
+    assert.equal(none.approvedCount, 0);
+
+    // The Studio workspace reflects the approval, so the item leaves the queue.
+    assert.equal(wsDb.get(owner)?.itemsByMessageId.msg_a.status, "accepted");
+
+    // Single "Save & Approve" carries unsaved Studio edits into the same write.
+    rows.set("msg_live", makeMessage("msg_live", "pending_approval"));
+    wsDb.get(owner)!.itemsByMessageId.msg_live = rewrittenItem("msg_live");
+    const single = await applyRewriteItemAction({
+      ownerId: owner,
+      action: "approve",
+      messageId: "msg_live",
+      subject: "Edited in the Studio",
+      body: "Live edited body that was never saved.",
+    });
+    assert.equal(single.ok, true);
+    assert.equal(rows.get("msg_live")?.subject, "Edited in the Studio");
+    assert.equal(rows.get("msg_live")?.status, "approved");
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
   }
 });
 

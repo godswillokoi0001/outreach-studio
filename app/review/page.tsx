@@ -32,7 +32,7 @@ import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
 import { ReviewChatPanel } from "@/components/ReviewChatPanel";
-import type { RewriteScope } from "@/lib/email-rewrite";
+import type { ApprovedRewriteMessage, RewriteScope } from "@/lib/email-rewrite";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import type { ComposedEmail } from "@/lib/compose";
@@ -460,16 +460,39 @@ export default function ReviewPage() {
     }
   };
 
-  /** Approve a message whose content the rewrite workspace already saved. */
-  const approveMessageById = async (messageId: string) => {
-    const target = messages.find((m) => m.id === messageId);
-    if (!target) throw new Error("Message not found.");
-    await updateMessageStatus(user.uid, messageId, "approved", {
-      approved_at: new Date().toISOString(),
-    });
-    await updateLeadFields(user.uid, target.lead_id, { status: "approved" });
-    toast.success("Approved & moved to Ready to Send", "The rewritten email is saved.");
-    closeDrawer();
+  /**
+   * The Studio already saved AND approved these rows on the server. Merge them
+   * into the page immediately (so the Approved tab and its badge update in the
+   * same frame) and then re-fetch so the tabs are confirmed by the database.
+   */
+  const syncApprovedRewrites = async (updated: ApprovedRewriteMessage[]) => {
+    if (updated.length > 0) {
+      const approvedById = new Map(updated.map((m) => [m.id, m] as const));
+      setMessages((prev) =>
+        prev.map((m) => {
+          const next = approvedById.get(m.id);
+          if (!next) return m;
+          return {
+            ...m,
+            subject: next.subject,
+            body: next.body,
+            status: "approved" as const,
+            approved_at: next.approved_at,
+          };
+        }),
+      );
+      setSelectedIds((prev) => prev.filter((id) => !approvedById.has(id)));
+
+      const leadIds = new Set(
+        messages.filter((m) => approvedById.has(m.id)).map((m) => m.lead_id),
+      );
+      await Promise.all(
+        Array.from(leadIds).map((leadId) =>
+          updateLeadFields(user.uid, leadId, { status: "approved" }).catch(() => undefined),
+        ),
+      );
+    }
+    if (updated.length === 1) closeDrawer();
     await reload();
   };
 
@@ -1299,7 +1322,7 @@ export default function ReviewPage() {
                   selectedIds={selectedIds}
                   preflightTrigger={rewriteTrigger}
                   onAcceptedChanges={reload}
-                  onApproveMessage={approveMessageById}
+                  onApprovedMessages={syncApprovedRewrites}
                 />
               </>
             ) : review ? (
