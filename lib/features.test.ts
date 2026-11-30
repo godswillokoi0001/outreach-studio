@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { clearAllAccountClientData, syncActiveOwnerSessionMarker } from "./client-cleanup";
 import { NextRequest } from "next/server";
+import { Type } from "@google/genai";
 import { sanitizeAgentContents } from "./agent-meta";
 import {
   computeJobProgressAndEta,
@@ -68,7 +69,7 @@ import {
   normalizeModelId,
 } from "./llm/types";
 import { dispatchProviderCall } from "./llm/providers";
-import { sanitizeGatewayErrorMessage, summarizeGatewayFailure } from "./llm/gateway";
+import { sanitizeGatewayErrorMessage, summarizeGatewayFailure, summarizeProviderStates } from "./llm/gateway";
 import { applyCanonicalSignOff, bodyEndsWithSenderName, stripTrailingSignOff } from "./signoff";
 import { GROWTH_PROMPT_TOKEN_BUDGET, compactGrowthPrompt } from "./growth-advisor-server";
 import { inspectInternalPages, internalPageLinks } from "./micro-research";
@@ -97,6 +98,12 @@ import { readFileSync } from "node:fs";
 import { composeInitialServer, validateEmailQuality } from "./compose";
 import { isUsableContactName, normalizeEmailGreeting } from "./outreach-utils";
 import { hasSendableEmail, MAX_REWRITE_BATCH, prospectDisplayName } from "./review-queue";
+import {
+  buildReviewChatPrompt,
+  buildReviewChatSnapshot,
+  REVIEW_CHAT_INPUT_TOKEN_LIMIT,
+  REVIEW_CHAT_HISTORY_TURNS,
+} from "./review-chat";
 import type { Campaign, CampaignConfig, Lead, Message, Reply, ResearchResult, Settings } from "./types";
 import { GatewayProviderError } from "./llm/providers";
 import {
@@ -7937,4 +7944,235 @@ test("micro-research never builds hooks from SEO titles or policy pages", async 
   } finally {
     globalThis.fetch = prevFetch;
   }
+});
+
+test("ready NVIDIA, Cloudflare and Groq are never dropped by caps or the curated allowlist", () => {
+  clearRouterStateForTests();
+  const model = (id: string, seats: ("smart" | "balanced" | "fast")[]) => ({
+    id,
+    displayName: id,
+    enabled: true,
+    seats,
+    capabilities: { json: true, tools: true, vision: false, reasoning: false },
+  });
+
+  // NVIDIA's saved model is outside the curated allowlist; Groq gpt-oss and
+  // Cloudflare carry tight free-tier input caps. This is the exact shape of the
+  // production state that answered "No enabled AI provider could take this
+  // request (NVIDIA: ready · Cloudflare: ready · Groq: ready ...)".
+  const nvidia = makeSampleAdminKey("adm_nv", "nvidia", "nvapi_Test", {
+    models: [model("meta/llama-4-maverick-17b-128e-instruct", ["balanced"])],
+  });
+  const cloudflare = makeSampleAdminKey("adm_cf", "cloudflare", "cf_Test", {
+    models: [model("@cf/meta/llama-3.3-70b-instruct-fp8-fast", ["balanced", "smart"])],
+  });
+  const groq = makeSampleAdminKey("adm_groq_capped", "groq", "gsk_Test", {
+    models: [model("openai/gpt-oss-120b", ["fast"])],
+  });
+  const baseInput = {
+    keys: [nvidia, cloudflare, groq],
+    settings: makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" }),
+    taskType: "fast" as const,
+    feature: "review_chat",
+    estimatedTokens: 9_200,
+  };
+
+  const strict = rankPoolCandidates(baseInput);
+  assert.equal(strict.length, 0, "strict pass reproduces the empty candidate pool");
+
+  const skips = new Map<string, string>();
+  rankPoolCandidates({
+    ...baseInput,
+    onSkip: (info) => {
+      if (!skips.has(info.provider)) skips.set(info.provider, info.reason);
+    },
+  });
+  assert.match(skips.get("nvidia") ?? "", /curated chat allowlist/);
+  assert.match(skips.get("cloudflare") ?? "", /input cap/);
+  assert.match(skips.get("groq") ?? "", /input cap/);
+
+  // Pass 2 (allowlist widening) recovers NVIDIA without relaxing caps.
+  const seatWidened = rankPoolCandidates({ ...baseInput, widen: true });
+  assert.deepEqual(new Set(seatWidened.map((c) => c.key.provider)), new Set(["nvidia"]));
+
+  // Pass 3 (capability downgrade) recovers every ready provider.
+  const widened = rankPoolCandidates({ ...baseInput, widen: true, ignoreInputCap: true });
+  assert.deepEqual(
+    new Set(widened.map((c) => c.key.provider)),
+    new Set(["nvidia", "cloudflare", "groq"]),
+  );
+
+  // Honest diagnostics: a ready provider is reported with its real skip reason.
+  const message = summarizeProviderStates(
+    [nvidia, cloudflare, groq],
+    [],
+    new Map([
+      ["nvidia", "meta/llama-4-maverick-17b-128e-instruct — model outside the curated chat allowlist"],
+      ["cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast — prompt 9.2k > 6.0k input cap"],
+    ]),
+  );
+  assert.match(message, /NVIDIA: skipped \(.*model outside the curated chat allowlist\)/);
+  assert.match(message, /Cloudflare: skipped \(.*input cap\)/);
+  assert.equal(/NVIDIA: ready/.test(message), false, "a dropped ready provider must never just say ready");
+});
+
+test("review copilot succeeds on NVIDIA/Cloudflare/Groq with Google paused and Cerebras cooling down", async () => {
+  const prevFetch = globalThis.fetch;
+  const hitProviders: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("nvidia")) hitProviders.push("nvidia");
+    else if (url.includes("cloudflare")) hitProviders.push("cloudflare");
+    else hitProviders.push("groq");
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ answer: "ok" }) } }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+
+    const model = (id: string, seats: ("smart" | "balanced" | "fast")[]) => ({
+      id,
+      displayName: id,
+      enabled: true,
+      seats,
+      capabilities: { json: true, tools: true, vision: false, reasoning: false },
+    });
+    const pausedGoogle = makeSampleAdminKey("adm_g_paused", "google", "AIzaPaused", {
+      enabled: false,
+      models: [model("gemini-2.5-flash", ["fast", "balanced"])],
+    });
+    const coolingCerebras = makeSampleAdminKey("adm_cb_cooling", "cerebras", "csk_Cooling", {
+      healthStatus: "cooldown",
+      cooldownUntil: new Date(Date.now() + 60 * 60_000).toISOString(),
+      models: [model("gpt-oss-120b", ["fast", "balanced", "smart"])],
+    });
+    const nvidia = makeSampleAdminKey("adm_nv_ready", "nvidia", "nvapi_Ready", {
+      models: [model("meta/llama-4-maverick-17b-128e-instruct", ["balanced"])],
+    });
+    const cloudflare = makeSampleAdminKey("adm_cf_ready", "cloudflare", "cf_Ready", {
+      models: [model("@cf/meta/llama-3.3-70b-instruct-fp8-fast", ["balanced", "smart"])],
+    });
+    const groq = makeSampleAdminKey("adm_groq_ready", "groq", "gsk_Ready", {
+      models: [model("openai/gpt-oss-120b", ["fast"])],
+    });
+
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" }),
+      adminKeys: [pausedGoogle, coolingCerebras, nvidia, cloudflare, groq],
+      userSettings: {
+        "copilot-owner": {
+          ownerId: "copilot-owner",
+          mode: "system_auto",
+          fallbackToSystemAuto: false,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      userKeys: { "copilot-owner": [] },
+    });
+
+    // A real review-chat payload: the Global Brain system prompt plus evidence
+    // is far above Groq gpt-oss (6.5k) and Cloudflare (6k) input caps.
+    const bigSystem = `GLOBAL BRAIN RULES:\n${"rule line\n".repeat(2_400)}`;
+    const result = await LLMGateway.completeJSON<{ answer: string }>(
+      {
+        ownerId: "copilot-owner",
+        taskType: "fast",
+        feature: "review_chat",
+        systemPrompt: bigSystem,
+        messages: [{ role: "user", content: "Why does this email work?" }],
+        schema: {
+          type: Type.OBJECT,
+          properties: { answer: { type: Type.STRING } },
+          required: ["answer"],
+        },
+        maxTokens: 900,
+      },
+      {
+        validate: (data) => {
+          if (!data || typeof data.answer !== "string") throw new Error("empty answer");
+        },
+      },
+    );
+
+    assert.equal(result.data.answer, "ok");
+    assert.ok(
+      ["nvidia", "cloudflare", "groq"].includes(result.receipt.actualProvider),
+      `unexpected provider ${result.receipt.actualProvider}`,
+    );
+    assert.equal(hitProviders.includes("google"), false, "the paused Google key must never be called");
+    assert.equal(hitProviders.includes("cerebras"), false, "the cooling Cerebras key must never be called");
+    assert.ok(hitProviders.length > 0, "a ready provider must actually be attempted");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});
+
+test("review copilot prompt stays inside the 3,000-token diet", () => {
+  const research = {
+    summary: "Summary sentence. ".repeat(200),
+    appreciation_hooks: Array.from({ length: 20 }, (_, i) => `hook ${i} ${"h".repeat(200)}`),
+    verified_site_issues: Array.from({ length: 20 }, (_, i) => ({
+      category: "navigation",
+      issue: `issue ${i} ${"i".repeat(200)}`,
+      fix: "fix",
+      proof: "proof",
+      severity: "major",
+      evidence_type: "dom_visible",
+    })),
+    audit_evidence: Array.from({ length: 20 }, (_, i) => ({
+      evidence_type: "dom_visible",
+      issue: `audit ${i}`,
+      proof: "p".repeat(200),
+    })),
+    provenance: Array.from({ length: 40 }, (_, i) => ({
+      field: "appreciation_hook",
+      source_type: "live_site_quote",
+      confidence: "high",
+      value: `value ${i}`,
+      source_url: `https://example.com/${i}`,
+      exact_quote: "q".repeat(500),
+    })),
+  } as never;
+
+  const snapshot = buildReviewChatSnapshot({
+    message: { subject: "s".repeat(300), body: "b ".repeat(4_000) },
+    lead: {
+      business: "Hartwell & Coe",
+      contact_name: "Sarah Bell",
+      role: "Partner",
+      email: "sarah@hartwellcoe.com",
+      phone: null,
+      website: "https://hartwellcoe.com",
+      location: "Houston, TX",
+    },
+    research,
+  });
+
+  const history = Array.from({ length: 10 }, (_, i) => ({
+    role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+    content: `turn ${i} ${"x".repeat(500)}`,
+  }));
+
+  const prompt = buildReviewChatPrompt({
+    system: `RULES\n${"y".repeat(30_000)}`,
+    snapshot,
+    question: "Why does this email work?",
+    history,
+  });
+
+  assert.ok(
+    prompt.estimatedTokens <= REVIEW_CHAT_INPUT_TOKEN_LIMIT,
+    `prompt was ${prompt.estimatedTokens} tokens`,
+  );
+  assert.equal(prompt.messages.length, REVIEW_CHAT_HISTORY_TURNS + 1);
+  assert.equal(prompt.messages.at(-1)?.role, "user");
+  assert.ok(prompt.systemPrompt.includes("CURRENT BODY"), "the current email must survive the diet");
+  assert.equal(/q{200}/.test(prompt.systemPrompt), false, "unbounded provenance quotes must be trimmed");
 });

@@ -106,12 +106,19 @@ const PROVIDER_LABELS: Record<string, string> = {
 export function summarizeProviderStates(
   keys: Parameters<typeof describeProviderAvailability>[0],
   hops: GatewayHop[] = [],
+  /** Why a "ready" provider was still filtered out of the candidate pool. */
+  skips?: Map<string, string>,
 ): string {
   const rows = describeProviderAvailability(keys);
   return rows
     .map((row) => {
       const label = PROVIDER_LABELS[row.provider] ?? row.provider;
-      if (row.state === "paused" || row.state === "auth error" || row.state === "ready") {
+      if (row.state === "ready") {
+        // Never say "ready" with no explanation when it was dropped anyway.
+        const skip = skips?.get(row.provider);
+        return skip ? `${label}: skipped (${skip})` : `${label}: ready`;
+      }
+      if (row.state === "paused" || row.state === "auth error") {
         return `${label}: ${row.state}`;
       }
       const hop = hops.find((h) => h.provider === row.provider);
@@ -267,14 +274,40 @@ async function runPooledAutoFailover<T>(input: {
     estimatedTokens,
     feature: input.req.feature,
   };
-  let ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: wantsTools });
+  // Honest diagnostics: every provider/model dropped before an attempt records
+  // why, so a "ready" provider can never be silently filtered out.
+  const skipReasons = new Map<string, string>();
+  const recordSkip = (info: { provider: string; modelId: string; reason: string }) => {
+    if (skipReasons.has(info.provider)) return;
+    skipReasons.set(info.provider, info.modelId ? `${info.modelId} — ${info.reason}` : info.reason);
+  };
+  const rankWith = (extra: { requiresTools?: boolean; widen?: boolean; ignoreInputCap?: boolean }) =>
+    rankPoolCandidates({ ...baseRankInput, onSkip: recordSkip, ...extra });
+
+  // Pass 1 — strict: ideal seat + native capabilities + curated allowlist.
+  let ranked = rankWith({ requiresTools: wantsTools });
   // Strict tool seats must not dead-end: relax the tool requirement to the
   // highest-capacity healthy general model instead of returning
   // "No tool-capable AI model …" while healthy Google keys sit idle.
   let toolsRelaxed = false;
   if (ranked.length === 0 && wantsTools) {
-    ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: false });
+    ranked = rankWith({ requiresTools: false });
     toolsRelaxed = ranked.length > 0;
+  }
+  // Pass 2 — seat/allowlist widening: a ready key's saved chat model is admitted
+  // even when it is not in the curated allowlist.
+  if (ranked.length === 0) {
+    ranked = rankWith({ requiresTools: false, widen: true });
+    // Widened candidates were ranked without the tool flag: never send tools.
+    if (ranked.length > 0) toolsRelaxed = true;
+  }
+  // Pass 3 — capability downgrade: free-tier ITPM caps and tool payloads no
+  // longer disqualify a ready provider; JSON is enforced by prompt + repair.
+  let inputCapRelaxed = false;
+  if (ranked.length === 0) {
+    ranked = rankWith({ requiresTools: false, widen: true, ignoreInputCap: true });
+    inputCapRelaxed = ranked.length > 0;
+    if (ranked.length > 0) toolsRelaxed = true;
   }
 
   // Every healthy key is in a short burst cooldown: wait it out silently once
@@ -283,10 +316,18 @@ async function runPooledAutoFailover<T>(input: {
     const soonestMs = getSoonestCooldownRemainingMs(adminKeys);
     if (soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_COOLDOWN_MAX_MS) {
       await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
-      ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: wantsTools });
+      ranked = rankWith({ requiresTools: wantsTools });
       if (ranked.length === 0 && wantsTools) {
-        ranked = rankPoolCandidates({ ...baseRankInput, requiresTools: false });
+        ranked = rankWith({ requiresTools: false });
         toolsRelaxed = ranked.length > 0;
+      }
+      if (ranked.length === 0) {
+        ranked = rankWith({ requiresTools: false, widen: true });
+        if (ranked.length > 0) toolsRelaxed = true;
+      }
+      if (ranked.length === 0) {
+        ranked = rankWith({ requiresTools: false, widen: true, ignoreInputCap: true });
+        inputCapRelaxed = ranked.length > 0;
       }
     }
   }
@@ -294,7 +335,8 @@ async function runPooledAutoFailover<T>(input: {
   if (ranked.length === 0) {
     // Never claim one paused key's cooldown is the pool's state: report the
     // exact provider mix that made this request impossible.
-    const providerStates = adminKeys.length > 0 ? summarizeProviderStates(adminKeys) : "";
+    const providerStates =
+      adminKeys.length > 0 ? summarizeProviderStates(adminKeys, [], skipReasons) : "";
     const enabledKeys = adminKeys.filter((k) => k.enabled);
     const soonestMs = enabledKeys.length > 0 ? getSoonestCooldownRemainingMs(adminKeys) : null;
     const shortWait =
@@ -365,7 +407,9 @@ async function runPooledAutoFailover<T>(input: {
     // ITPM/context pre-flight: skip before the call, so no quota is spent and
     // no key or model goes on cooldown for a payload it cannot accept.
     const inputCap = resolveInputTokenCap(candidate.key.provider, candidate.model.id, candidate.model.maxInputTokens);
-    if (inputCap && estimatedTokens > inputCap) continue;
+    // Only enforced when this pool came from the strict passes: a widened pool
+    // exists precisely because those caps filtered every ready provider out.
+    if (!inputCapRelaxed && inputCap && estimatedTokens > inputCap) continue;
     triedKeys.add(trySig);
     attempts += 1;
 

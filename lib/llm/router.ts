@@ -526,6 +526,23 @@ const SMART_PROVIDERS = new Set(["google", "nvidia", "anthropic", "openai", "ope
 const FAST_RESPONSIVE_MODEL_RE =
   /(flash\b|gpt-oss-(?:20b|120b)|qwen3?|llama-3\.3-70b|llama-3\.1-8b|llama3\.1-8b|gpt-4o|claude-haiku|claude-sonnet|glm-4(?:\.5)?-flash|deepseek-chat|deepseek-v3|qwen-?2\.5-72b)/i;
 
+/** "5.2k" / "800" for human-readable skip reasons. */
+function kTokens(n: number): string {
+  return n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
+}
+
+/**
+ * Candidate ranking with three ordered strictness levels:
+ *  - Pass 1 (default): curated allowlist, capability and free-tier cap checks.
+ *  - `widen`: seat/allowlist widening. A ready key is never dropped because its
+ *    saved model sits outside the curated allowlist or targets another seat.
+ *  - `ignoreInputCap`: capability downgrade. Soft per-model ITPM caps no longer
+ *    disqualify a ready provider (the context window is still enforced), so the
+ *    request is attempted with prompt-enforced JSON instead of aborting.
+ *
+ * `onSkip` is the honesty channel: every dropped provider/model reports why, so
+ * the failure message can never say "ready" without a reason.
+ */
 export function rankPoolCandidates(input: {
   keys: AdminAiKeyRecord[];
   settings: AdminAiSettings;
@@ -536,6 +553,12 @@ export function rankPoolCandidates(input: {
   estimatedTokens?: number;
   feature?: string;
   now?: number;
+  /** Include chat-capable models outside the curated allowlist. */
+  widen?: boolean;
+  /** Ignore soft free-tier input caps (context window still applies). */
+  ignoreInputCap?: boolean;
+  /** Records the first reason each provider/model was dropped. */
+  onSkip?: (info: { provider: string; keyId: string; modelId: string; reason: string }) => void;
 }): RankedPoolCandidate[] {
   const now = input.now ?? Date.now();
   const candidates: RankedPoolCandidate[] = [];
@@ -556,27 +579,57 @@ export function rankPoolCandidates(input: {
     input.feature === "research_chat" ||
     input.feature === "qualify";
 
+  const skip = (key: AdminAiKeyRecord, modelId: string, reason: string) => {
+    input.onSkip?.({ provider: key.provider, keyId: key.id, modelId, reason });
+  };
+
   for (const key of input.keys) {
-    if (!key.enabled || key.healthStatus === "invalid") continue;
-    // Hard-exclude Cloudflare from tool-calling, operator_chat, Growth Advisor, research, and qualify
-    if ((input.requiresTools || isGrowthOrOperator) && TOOL_UNSAFE_PROVIDERS.has(key.provider)) {
+    if (!key.enabled || key.healthStatus === "invalid") {
+      skip(key, "", key.enabled ? "key failed auth" : "key paused");
+      continue;
+    }
+    // Hard-exclude Cloudflare from tool-calling, operator_chat, Growth Advisor, research, and qualify.
+    // Widening lifts this: the request then runs as plain text / prompt-enforced JSON.
+    if (
+      !input.widen &&
+      (input.requiresTools || isGrowthOrOperator) &&
+      TOOL_UNSAFE_PROVIDERS.has(key.provider)
+    ) {
+      skip(key, "", "provider rejects tool-calling payloads");
       continue;
     }
     const headroom = evaluateKeyHeadroom(key);
-    if (!headroom.allowed) continue;
+    if (!headroom.allowed) {
+      skip(key, "", `key at rate limit (${Math.round(headroom.utilization * 100)}% used)`);
+      continue;
+    }
 
     for (const rawModel of key.models) {
-      if (!rawModel.enabled) continue;
+      if (!rawModel.enabled) {
+        skip(key, rawModel.id, "model disabled");
+        continue;
+      }
       // Retired ids are upgraded to their live replacement before ranking, so
       // a key saved before the 2.5 -> 3.x migration keeps serving.
       const model = normalizeCandidateModel(key.provider, rawModel);
-      if (/nemotron-3-ultra-550b|550b/i.test(model.id)) continue;
+      if (/nemotron-3-ultra-550b|550b/i.test(model.id)) {
+        skip(key, model.id, "550B preview model excluded");
+        continue;
+      }
       // Specialised/audio/safety models are never valid chat candidates in any seat.
-      if (!isChatCapableModelId(model.id)) continue;
+      if (!isChatCapableModelId(model.id)) {
+        skip(key, model.id, "not a chat model");
+        continue;
+      }
       // Strict curated allowlist: auto routing never touches an unvetted
       // catalog entry (specialist, scientific, 1T/400B+ preview, calibration).
+      // Widening keeps it as a tier-2 fallback instead of dropping the provider.
       const curatedTier = autoModelTier(key.provider, model.id);
-      if (curatedTier === null) continue;
+      if (curatedTier === null && !input.widen) {
+        skip(key, model.id, "model outside the curated chat allowlist");
+        continue;
+      }
+      const tier: 1 | 2 = curatedTier ?? 2;
       const slowMega = isSlowMegaModel(model.id);
       if (
         slowMega &&
@@ -587,30 +640,44 @@ export function rankPoolCandidates(input: {
           input.feature === "research" ||
           input.feature === "operator_chat")
       ) {
+        skip(key, model.id, "slow preview model excluded from interactive seats");
         continue;
       }
-      if (input.requiresTools && !model.capabilities.tools) continue;
-      if (input.requiresTools && !isChatCapableModelId(model.id)) continue;
+      if (input.requiresTools && !model.capabilities.tools) {
+        skip(key, model.id, "no native tool support");
+        continue;
+      }
       // Hard-exclude tiny <= 8B models from tool-calling, operator_chat, research, and Growth Advisor smart/balanced seats
       if (
+        !input.widen &&
         (input.requiresTools || (isStructuredWorkflow && input.taskType !== "fast")) &&
         isTinyModelId(model.id)
       ) {
+        skip(key, model.id, "tiny model excluded for this seat");
         continue;
       }
-      if (input.requiresVision && !model.capabilities.vision) continue;
-      if (isCandidateCoolingDown(key, model.id, now)) continue;
+      if (input.requiresVision && !model.capabilities.vision) {
+        skip(key, model.id, "no vision support");
+        continue;
+      }
+      if (isCandidateCoolingDown(key, model.id, now)) {
+        skip(key, model.id, "cooling down");
+        continue;
+      }
 
       // Pre-flight context window safety check (never send oversized requests to Cloudflare/small-context models)
       if (input.estimatedTokens && input.estimatedTokens > 0) {
         const ctxWindow = model.contextWindow ?? getModelContextWindow(key.provider, model.id);
         if (input.estimatedTokens > ctxWindow * 0.85) {
+          skip(key, model.id, `prompt ${kTokens(input.estimatedTokens)} > ${kTokens(Math.floor(ctxWindow * 0.85))} context`);
           continue;
         }
         // Free-tier Input-Tokens-Per-Minute caps (Groq Qwen/GPT-OSS, CF): skip
         // the model before the call instead of eating a 413 and a cooldown.
+        // `ignoreInputCap` trades that caution for "never drop a ready key".
         const inputCap = resolveInputTokenCap(key.provider, model.id, model.maxInputTokens);
-        if (inputCap && input.estimatedTokens > inputCap) {
+        if (!input.ignoreInputCap && inputCap && input.estimatedTokens > inputCap) {
+          skip(key, model.id, `prompt ${kTokens(input.estimatedTokens)} > ${kTokens(inputCap)} input cap`);
           continue;
         }
       }
@@ -622,7 +689,7 @@ export function rankPoolCandidates(input: {
 
       // 2. Tiered curated ranking: fast Tier-1 models always outrank generic
       // Tier-2 fallbacks, and Cloudflare stays a last-resort text fallback.
-      score += curatedTier === 1 ? 420 : 90;
+      score += tier === 1 ? 420 : 90;
       if (key.provider === "cloudflare") score -= 260;
 
       // 2b. Strongly demote slow 400B-550B+ preview models & thinking queues on interactive/compose paths

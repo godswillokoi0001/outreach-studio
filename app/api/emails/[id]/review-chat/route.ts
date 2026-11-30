@@ -6,11 +6,12 @@ import { LLMGateway } from "@/lib/llm/gateway";
 import { verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
+  buildReviewChatPrompt,
   buildReviewChatSnapshot,
   honestyNotice,
-  renderEvidence,
   reviewLeadFromRow,
   sanitizeProposedDraft,
+  sanitizeReviewChatHistory,
   unverifiedClaims,
 } from "@/lib/review-chat";
 import type { ResearchResult } from "@/lib/types";
@@ -32,7 +33,8 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
     const { id } = await context.params;
     if (!id) return NextResponse.json({ error: "Missing email id." }, { status: 400 });
 
-    const payload = (await req.json().catch(() => ({}))) as { message?: unknown };
+    const payload = (await req.json().catch(() => ({}))) as { message?: unknown; history?: unknown };
+    const history = sanitizeReviewChatHistory(payload.history);
     const question = typeof payload.message === "string" ? payload.message.trim().slice(0, 2000) : "";
     if (!question) return NextResponse.json({ error: "Ask a question about this email first." }, { status: 400 });
 
@@ -82,10 +84,21 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       "Keep the plain answer under 120 words.",
     ].join("\n");
 
+    // Strict <= 3,000-token diet: the Co-Pilot answers about ONE email, so the
+    // Global Brain prefix and tenant knowledge are capped instead of dumping a
+    // 6-8k-token prompt that no free-tier provider would accept.
     const orchestrated = await buildOrchestratedSystemPrompt({
       workflow: "draft_outreach",
       ownerId: user.ownerId,
       taskInstructions,
+      maxStaticPrefixChars: 1_400,
+      maxKnowledgeChars: 1_800,
+    });
+    const prompt = buildReviewChatPrompt({
+      system: orchestrated.system,
+      snapshot,
+      question,
+      history,
     });
 
     const { data } = await LLMGateway.completeJSON<{
@@ -95,8 +108,8 @@ export async function POST(req: NextRequest, context: { params: Promise<{ id: st
       ownerId: user.ownerId,
       taskType: "fast",
       feature: "review_chat",
-      systemPrompt: `${orchestrated.system}\n\nEVIDENCE FOR THIS EMAIL ONLY:\n${renderEvidence(snapshot)}`,
-      messages: [{ role: "user", content: question }],
+      systemPrompt: prompt.systemPrompt,
+      messages: prompt.messages,
       schema: {
         type: Type.OBJECT,
         properties: {
