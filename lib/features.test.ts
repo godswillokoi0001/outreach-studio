@@ -48,7 +48,9 @@ import {
   rankPoolCandidates,
   recordCandidateFailure,
   recordKeyUsageHit,
+  recoverExpiredCooldowns,
 } from "./llm/router";
+import { AutoHealingError, runAutoHealingRewrite } from "./resilient-rewrite";
 import { assembleRewritePrompt, estimatePromptTokens } from "./rewrite-budget";
 import {
   assertStopContactApplied,
@@ -8194,6 +8196,227 @@ test("operator tool catalogue is compacted without losing callable metadata", ()
   const navigate = compact.find((tool) => tool.name === "navigate_to_page");
   const route = navigate?.parameters?.properties?.route as { enum?: string[] } | undefined;
   assert.ok(Array.isArray(route?.enum) && route.enum.length > 0, "route enum must survive compaction");
+});
+
+test("rewrite prompts rebuild from scratch instead of handing over the old draft", () => {
+  const previousBody =
+    "Hi Dana,\n\nYour mobile menu collapses to one link, so key pages are hard to reach.\n\n" +
+    "Families who want the service times end up on a dead end instead.\n\n" +
+    "Happy to send the exact fix if useful?\n\nBest,\nAlex";
+
+  const prompt = assembleRewritePrompt({
+    rules: `GLOBAL RULES\n${"r".repeat(400)}`,
+    knowledge: `KB\n${"k".repeat(600)}`,
+    leadFacts: "Verified: mobile menu collapses to one link.",
+    previousSubject: "your mobile menu",
+    previousBody,
+    instruction: "make it sharper",
+  });
+
+  assert.equal(prompt.user.includes("CURRENT DRAFT"), false, "a fresh rebuild must not receive the draft");
+  assert.equal(
+    prompt.user.includes("Families who want the service times"),
+    false,
+    "the old body must not be sent as a draft to edit",
+  );
+  assert.ok(prompt.user.includes("ANTI-REPETITION BLOCKLIST"));
+  assert.ok(prompt.user.includes("banned subject: your mobile menu"));
+
+  const openerLine = prompt.user.split("\n").find((line) => line.includes("banned opening words")) ?? "";
+  assert.ok(openerLine.length > 0, "the old opener must be blocked");
+  const openerWords = openerLine
+    .replace(/.*banned opening words: "/, "")
+    .replace(/"$/, "")
+    .split(/\s+/)
+    .filter(Boolean);
+  assert.ok(openerWords.length <= 12, `blocklist was ${openerWords.length} words`);
+
+  // Recency: the God-Level law is the last thing the model reads.
+  const tailIndex = prompt.user.indexOf("NON-NEGOTIABLE FINAL RULES");
+  assert.ok(tailIndex > prompt.user.indexOf("LEAD VERIFIED FACTS"));
+  assert.ok(prompt.user.trimEnd().endsWith("never been emailed."), "the law must close the prompt");
+  assert.ok(
+    prompt.user.indexOf("SPECIAL USER REWRITE INSTRUCTION") < tailIndex,
+    "the instruction comes before the final law",
+  );
+
+  // Surgical micro-edits keep the draft, because the user asked for exactly that.
+  const surgical = assembleRewritePrompt({
+    rules: "rules",
+    knowledge: "knowledge",
+    leadFacts: "facts",
+    previousSubject: "your mobile menu",
+    previousBody,
+    instruction: "fix typo",
+    mode: "surgical",
+  });
+  assert.ok(surgical.user.includes("CURRENT DRAFT"));
+  assert.ok(surgical.user.includes("Families who want the service times"));
+});
+
+test("quality gate rejects an anchored paraphrase and accepts a fresh rebuild", () => {
+  const previous =
+    "Hi Sarah,\n\nYour team explains data-protection rules in plain English for law firms, which is rare.\n\n" +
+    "Where it slips is the contact page: on a phone the form runs off the screen, so the people who just decided to call you have to fight the page.\n\n" +
+    "That could be one clean form that fits the first screen.\n\n" +
+    "Mind if I send a quick mockup over?\n\nBest,\nAlex";
+
+  // One swapped sentence is still the same email: an anchored refinement.
+  const paraphrase = previous.replace("Mind if I send a quick mockup over?", "Want me to send a quick mockup over?");
+  const anchored = validateEmailQuality({
+    subject: "your contact form on a phone",
+    body: paraphrase,
+    kind: "initial",
+    leadContactName: "Sarah",
+    previousBody: previous,
+    mode: "full_rebuild",
+    includeOptOutFooter: false,
+  });
+  assert.equal(anchored.passed, false);
+  assert.ok(
+    anchored.issues.some((issue) => /anchored_refinement/.test(issue)),
+    anchored.issues.join("; "),
+  );
+
+  // Issue-first sentence 1 with warm hooks available is still rejected.
+  const research = {
+    research_status: "verified",
+    appreciation_hooks: ["They explain data-protection rules in plain English for law firms."],
+    verified_site_issues: [],
+    opportunity_findings: [],
+    website_facts: [],
+    verified_facts: [],
+    findings: [],
+    audit_evidence: [],
+    summary: "",
+  } as never;
+  const issueFirst = validateEmailQuality({
+    subject: "a quick note",
+    body:
+      "Hi Sarah,\n\nI noticed your contact form is broken on mobile and fails to submit.\n\n" +
+      "That costs you enquiries every week.\n\nWould a quick free look at the form help?\n\nBest,\nAlex",
+    kind: "initial",
+    leadContactName: "Sarah",
+    research,
+    includeOptOutFooter: false,
+  });
+  assert.equal(issueFirst.passed, false);
+  assert.ok(issueFirst.issues.some((issue) => /problem\/critique|fault/i.test(issue)), issueFirst.issues.join("; "));
+
+  // A genuinely fresh, research-backed 4-beat rebuild passes.
+  const fresh =
+    "Hi Sarah,\n\nHartwell & Coe turns the densest part of client work — data-protection rules nobody wants to read — into plain English law firms can act on.\n\n" +
+    "Where a family is ready to call, your mobile contact page makes them pinch and scroll before they can send a message.\n\n" +
+    "One readable form on the first screen would fix that in an afternoon.\n\n" +
+    "Would it help if I sent a two-screen concept you can look over?\n\nBest,\nAlex";
+  const rebuilt = validateEmailQuality({
+    subject: "a thought on your contact page",
+    body: fresh,
+    kind: "initial",
+    leadContactName: "Sarah",
+    research,
+    previousSubject: "your contact form on a phone",
+    previousBody: previous,
+    mode: "full_rebuild",
+    includeOptOutFooter: false,
+  });
+  assert.equal(rebuilt.passed, true, rebuilt.issues.join("; "));
+});
+
+test("expired cooldowns self-heal and failover hops to a distinct provider", async () => {
+  clearRouterStateForTests();
+  const groqKey = makeSampleAdminKey("adm_groq_heal", "groq", "gsk_Heal");
+  const groqModel = normalizeModelId("groq", groqKey.models[0].id);
+  recordCandidateFailure(
+    groqKey,
+    groqModel,
+    new GatewayProviderError("429 Rate limit exceeded", { status: 429, retryable: true }),
+  );
+  assert.equal(isCandidateCoolingDown(groqKey, groqModel), true, "a burst 429 benches the pair");
+
+  // Half-open recovery: once the cooldown window has elapsed it re-enters the pool.
+  const recovered = recoverExpiredCooldowns([groqKey], Date.now() + 5 * 60_000);
+  assert.ok(recovered >= 1);
+  assert.equal(isCandidateCoolingDown(groqKey, groqModel), false, "an expired cooldown must clear itself");
+
+  // Failover: a 503 on Groq hops to the next distinct healthy provider.
+  const prevFetch = globalThis.fetch;
+  const hits: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("groq")) {
+      hits.push("groq");
+      return new Response(JSON.stringify({ error: { message: "upstream unavailable" } }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    hits.push("cerebras");
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: JSON.stringify({ subject: "fresh subject", body: "Fresh body" }) } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" }),
+      adminKeys: [
+        makeSampleAdminKey("adm_groq_fail", "groq", "gsk_Fail"),
+        makeSampleAdminKey("adm_cerebras_ok", "cerebras", "csk_Ok"),
+      ],
+    });
+    const res = await LLMGateway.completeJSON<{ subject: string }>({
+      ownerId: "owner_heal",
+      taskType: "balanced",
+      feature: "email_rewrite",
+      systemPrompt: "rules",
+      messages: [{ role: "user", content: "Write it" }],
+    });
+    assert.equal(res.receipt.actualProvider, "cerebras");
+    assert.deepEqual(hits, ["groq", "cerebras"], "one attempt per distinct provider");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});
+
+test("auto-healing client retries a transient rewrite twice before surfacing an error", async () => {
+  const sleeps: number[] = [];
+  let calls = 0;
+  const value = await runAutoHealingRewrite({
+    request: async () => {
+      calls += 1;
+      if (calls < 3) throw new AutoHealingError("503 temporarily unavailable", { status: 503, attempts: calls });
+      return "rewritten";
+    },
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+  assert.equal(value, "rewritten");
+  assert.equal(calls, 3, "first try + two automatic refreshes");
+  assert.equal(sleeps.length, 2);
+  assert.ok(sleeps[0] >= 2_000 && sleeps[0] < 2_600, `first backoff was ${sleeps[0]}ms`);
+  assert.ok(sleeps[1] >= 4_000 && sleeps[1] < 4_600, `second backoff was ${sleeps[1]}ms`);
+
+  calls = 0;
+  await assert.rejects(
+    () =>
+      runAutoHealingRewrite({
+        request: async () => {
+          calls += 1;
+          throw new AutoHealingError("All providers cooling down", { status: 429, attempts: calls, providerSummary: "Groq: cooling down" });
+        },
+        sleep: async () => {},
+      }),
+    (err: unknown) =>
+      err instanceof AutoHealingError && err.attempts === 3 && err.providerSummary === "Groq: cooling down",
+  );
+  assert.equal(calls, 3, "never retries past the third attempt");
 });
 
 test("AI Operator with tools and chat history routes through a ready provider", async () => {

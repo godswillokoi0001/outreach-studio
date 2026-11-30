@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
 import { authedGet, authedPost, errorMessage } from "@/lib/client";
+import { runAutoHealingRewrite, type AutoHealingStatus } from "@/lib/resilient-rewrite";
 import {
   diffEmailText,
   rewriteStatusLabel,
@@ -68,6 +69,15 @@ export function EmailRewriteWorkspace({
   const [startInstruction, setStartInstruction] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Self-healing status. While a transient hiccup is being retried the editor
+  // keeps the visible draft and shows this calm line instead of an error.
+  const [healing, setHealing] = useState<AutoHealingStatus | null>(null);
+  const healingAbortRef = useRef<AbortController | null>(null);
+
+  const cancelHealing = useCallback(() => {
+    healingAbortRef.current?.abort();
+    setHealing(null);
+  }, []);
 
   const loadState = useCallback(async () => {
     try {
@@ -165,16 +175,27 @@ export function EmailRewriteWorkspace({
   const startRewrite = async (opts?: { retryFailedOnly?: boolean }) => {
     setBusyAction(opts?.retryFailedOnly ? "retry" : "start");
     setError(null);
+    const controller = new AbortController();
+    healingAbortRef.current = controller;
     try {
-      const res = await authedPost<{
-        job: BackgroundJobRecord;
-        workspace: EmailRewriteWorkspaceState;
-        reused: boolean;
-      }>("/api/ai/review-rewrite", {
-        scope: preflightScope,
-        selectedIds: preflightSelectedIds,
-        retryFailedOnly: Boolean(opts?.retryFailedOnly),
-        instruction: startInstruction.trim() || undefined,
+      const res = await runAutoHealingRewrite({
+        signal: controller.signal,
+        onStatus: setHealing,
+        request: () =>
+          authedPost<{
+            job: BackgroundJobRecord;
+            workspace: EmailRewriteWorkspaceState;
+            reused: boolean;
+          }>(
+            "/api/ai/review-rewrite",
+            {
+              scope: preflightScope,
+              selectedIds: preflightSelectedIds,
+              retryFailedOnly: Boolean(opts?.retryFailedOnly),
+              instruction: startInstruction.trim() || undefined,
+            },
+            { retryTransient: false },
+          ),
       });
       setJob(res.job);
       setWorkspace(res.workspace);
@@ -184,8 +205,10 @@ export function EmailRewriteWorkspace({
         "You can stay or leave this page — progress is saved automatically.",
       );
     } catch (err) {
-      setError(errorMessage(err));
+      if (!controller.signal.aborted) setError(errorMessage(err));
     } finally {
+      healingAbortRef.current = null;
+      setHealing(null);
       setBusyAction(null);
     }
   };
@@ -202,11 +225,25 @@ export function EmailRewriteWorkspace({
   ): Promise<boolean> => {
     setBusyAction(`${action}:${payload?.messageId ?? "bulk"}`);
     setError(null);
+    const controller = new AbortController();
+    const isAiAction = action === "regenerate";
+    if (isAiAction) healingAbortRef.current = controller;
     try {
-      const res = await authedPost<{ workspace: EmailRewriteWorkspaceState; updatedCount: number }>(
-        "/api/ai/review-rewrite/action",
-        { action, ...payload },
-      );
+      const postAction = () =>
+        authedPost<{ workspace: EmailRewriteWorkspaceState; updatedCount: number }>(
+          "/api/ai/review-rewrite/action",
+          { action, ...payload },
+          isAiAction ? { retryTransient: false } : undefined,
+        );
+      // Regenerate spends a model call: recover automatically from a transient
+      // hiccup instead of dropping the user back to an error banner.
+      const res = isAiAction
+        ? await runAutoHealingRewrite({
+            signal: controller.signal,
+            onStatus: setHealing,
+            request: postAction,
+          })
+        : await postAction();
       setWorkspace(res.workspace);
       if (action === "accept" || action === "accept_all_passed" || action === "restore_version") {
         await onAcceptedChanges();
@@ -228,9 +265,11 @@ export function EmailRewriteWorkspace({
       }
       return true;
     } catch (err) {
-      setError(errorMessage(err));
+      if (!controller.signal.aborted) setError(errorMessage(err));
       return false;
     } finally {
+      if (isAiAction) healingAbortRef.current = null;
+      setHealing(null);
       setBusyAction(null);
     }
   };
@@ -291,6 +330,22 @@ export function EmailRewriteWorkspace({
 
   return (
     <>
+      {healing && (
+        <div style={{ marginBottom: 12 }}>
+          <Banner tone="warn">
+            <div className="row" style={{ gap: 10, justifyContent: "space-between", width: "100%" }}>
+              <span className="row" style={{ gap: 8 }}>
+                <Loader2 size={14} className="spin" />
+                {healing.message}
+              </span>
+              <button type="button" className="btn btn-sm" onClick={cancelHealing}>
+                Cancel
+              </button>
+            </div>
+          </Banner>
+        </div>
+      )}
+
       {error && (
         <div style={{ marginBottom: 12 }}>
           <Banner tone="bad">{error}</Banner>

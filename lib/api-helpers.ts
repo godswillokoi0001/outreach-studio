@@ -120,6 +120,11 @@ export function handleApiError(err: unknown, route?: string, ownerId?: string): 
         code: err.code,
         ...(err.receipt ? { receipt: err.receipt } : {}),
         ...(err.canFallbackToSystemAuto ? { canFallbackToSystemAuto: true } : {}),
+        // Structured transient signal, so the client can self-refresh instead
+        // of showing a dead-end error on a provider hiccup.
+        ...(err.retryable ? { retryable: true } : {}),
+        ...(typeof err.retryAfterMs === "number" ? { retryAfterMs: err.retryAfterMs } : {}),
+        ...(err.providerSummary ? { providerSummary: err.providerSummary } : {}),
       },
       { status: err.status },
     );

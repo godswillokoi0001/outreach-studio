@@ -98,7 +98,9 @@ export async function authedPost<T>(
   // Server-side LLMGateway already performs multi-key failover. Keep client retries
   // fast (at most 2 attempts, 2-4s backoff) so email drafting never hangs for minutes.
   const isAiRoute = path.startsWith("/api/ai/");
-  const maxAttempts = options?.retryTransient || isAiRoute ? 2 : 1;
+  // `retryTransient: false` hands retry ownership to the caller (the rewrite
+  // auto-healing helper), so attempts are not multiplied 2x3.
+  const maxAttempts = options?.retryTransient === false ? 1 : options?.retryTransient || isAiRoute ? 2 : 1;
   const backoffMs = (attempt: number) =>
     Math.min(4_000, 2_000 * (attempt + 1)) + Math.round(Math.random() * 300);
   const serialized = body === undefined ? undefined : JSON.stringify(body);
@@ -132,6 +134,8 @@ export async function authedPost<T>(
         code?: string;
         canUseOwnKey?: boolean;
         canFallbackToPlatform?: boolean;
+        retryable?: boolean;
+        providerSummary?: string;
       };
       const isPolicyStop =
         typeof errorObj.code === "string" &&
@@ -164,11 +168,15 @@ export async function authedPost<T>(
         code?: string;
         canUseOwnKey?: boolean;
         canFallbackToPlatform?: boolean;
+        retryable?: boolean;
+        providerSummary?: string;
       };
       error.status = res.status;
       error.code = errorObj.code;
       error.canUseOwnKey = errorObj.canUseOwnKey;
       error.canFallbackToPlatform = errorObj.canFallbackToPlatform;
+      error.retryable = errorObj.retryable;
+      error.providerSummary = errorObj.providerSummary;
       if (!path.startsWith("/api/ai/")) {
         toast({ tone: "bad", title: "Something went wrong", message });
       }

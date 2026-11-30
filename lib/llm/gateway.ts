@@ -51,6 +51,36 @@ import {
 const AUTO_WALL_BUDGET_MS = 42_000;
 const MAX_TRANSIENT_COOLDOWN_MS = 120_000;
 /** A burst cooldown this short is worth waiting out silently. */
+/**
+ * Interleave candidates provider-by-provider (A,B,C,A,B,C) so a burst on one
+ * provider cannot consume every attempt while healthy peers sit untried.
+ */
+function diversifyProviders<T extends { key: { provider: string } }>(candidates: T[]): T[] {
+  const byProvider = new Map<string, T[]>();
+  for (const candidate of candidates) {
+    const list = byProvider.get(candidate.key.provider) ?? [];
+    list.push(candidate);
+    byProvider.set(candidate.key.provider, list);
+  }
+  const ordered: T[] = [];
+  let added = true;
+  while (added) {
+    added = false;
+    for (const list of byProvider.values()) {
+      const next = list.shift();
+      if (next) {
+        ordered.push(next);
+        added = true;
+      }
+    }
+  }
+  return ordered;
+}
+
+/** Hard ceiling per provider attempt: a stalled socket aborts, then we hop. */
+const MAX_HOP_TIMEOUT_MS = 10_000;
+/** Distinct providers attempted per request before the pool is exhausted. */
+const MAX_DISTINCT_PROVIDERS = 4;
 const SHORT_BURST_WAIT_MS = 15_000;
 /** Any cooldown at or below this is a burst, not an outage. */
 const SHORT_BURST_COOLDOWN_MAX_MS = 25_000;
@@ -178,6 +208,12 @@ export class LLMGatewayError extends Error {
   code: string;
   receipt?: GatewayReceipt;
   canFallbackToSystemAuto?: boolean;
+  /** True when the client may safely refresh automatically instead of failing. */
+  retryable?: boolean;
+  /** Soonest automatic recovery window, so the client can back off honestly. */
+  retryAfterMs?: number | null;
+  /** Per-provider state line ("Groq: cooling down · NVIDIA: ready ..."). */
+  providerSummary?: string;
 
   constructor(
     message: string,
@@ -186,6 +222,9 @@ export class LLMGatewayError extends Error {
       code?: string;
       receipt?: GatewayReceipt;
       canFallbackToSystemAuto?: boolean;
+      retryable?: boolean;
+      retryAfterMs?: number | null;
+      providerSummary?: string;
     } = {},
   ) {
     super(message);
@@ -194,6 +233,9 @@ export class LLMGatewayError extends Error {
     this.code = opts.code ?? "LLM_GATEWAY_ERROR";
     this.receipt = opts.receipt;
     this.canFallbackToSystemAuto = opts.canFallbackToSystemAuto;
+    this.retryable = opts.retryable;
+    this.retryAfterMs = opts.retryAfterMs ?? null;
+    this.providerSummary = opts.providerSummary;
   }
 }
 
@@ -374,6 +416,10 @@ async function runPooledAutoFailover<T>(input: {
       status: adminKeys.length === 0 ? 503 : 429,
       code: adminKeys.length === 0 ? "NO_PLATFORM_KEYS" : shortWait ? "RATE_LIMIT_RESETS_SHORTLY" : "ALL_KEYS_EXHAUSTED",
       receipt: failReceipt,
+      // A transient pool never dead-ends: the client can auto-refresh.
+      retryable: adminKeys.length > 0,
+      retryAfterMs: soonestMs,
+      providerSummary: providerStates,
     });
   }
 
@@ -391,6 +437,12 @@ async function runPooledAutoFailover<T>(input: {
   const hops: GatewayHop[] = [];
 
   const maxAttempts = Math.min(MAX_AUTO_ATTEMPTS, budget.maxAttempts);
+  // Round-robin the ranked list so attempt #2 is a DIFFERENT provider whenever
+  // another healthy one exists, without wasting loop iterations (that is what
+  // previously let one provider eat the whole failover budget).
+  ranked = diversifyProviders(ranked);
+  // At most four DISTINCT providers are attempted, each hop capped at 10s.
+  const failedProviders = new Set<string>();
   for (let i = 0; i < ranked.length && attempts < maxAttempts; i++) {
     const elapsed = Date.now() - input.startedAt;
     const budgetLeft = budget.wallMs - elapsed;
@@ -401,6 +453,11 @@ async function runPooledAutoFailover<T>(input: {
     const candidate = ranked[i];
     if (hasMultipleKeys && (keyFailures.get(candidate.key.id) ?? 0) >= MAX_FAILURES_PER_KEY) {
       continue;
+    }
+    // Never fan out past four distinct providers: beyond that the pool is
+    // exhausted in practice and the client should refresh instead.
+    if (!failedProviders.has(candidate.key.provider) && failedProviders.size >= MAX_DISTINCT_PROVIDERS) {
+      break;
     }
     const trySig = `${candidate.key.id}:${candidate.model.id}`;
     if (triedKeys.has(trySig)) continue;
@@ -431,7 +488,8 @@ async function runPooledAutoFailover<T>(input: {
         input.req.feature === "growth_advisor" ||
         input.req.taskType === "smart");
     const targetAttemptTimeout = heavyScoringJson ? Math.max(budget.attemptMs, 14_000) : budget.attemptMs;
-    const attemptTimeout = Math.min(remainingMs, targetAttemptTimeout);
+    // Crisp per-hop ceiling: a stalled socket must never hang the whole request.
+    const attemptTimeout = Math.min(remainingMs, targetAttemptTimeout, MAX_HOP_TIMEOUT_MS);
     const attemptStarted = Date.now();
 
     // Non-Google providers cannot run Google Search grounding natively; also skip keys where free-tier rejected grounding
@@ -563,6 +621,15 @@ async function runPooledAutoFailover<T>(input: {
       ) {
         break;
       }
+
+      failedProviders.add(candidate.key.provider);
+      // Brief jittered pause (600-1,500ms) before hopping to a distinct
+      // provider, so a burst on one endpoint is not hammered in a tight loop.
+      const budgetLeft = budget.wallMs - (Date.now() - input.startedAt);
+      if (gErr.retryable && attempts < maxAttempts && budgetLeft > 4_000) {
+        const jitterMs = 600 + Math.floor(Math.random() * 900);
+        await new Promise((resolve) => setTimeout(resolve, Math.min(jitterMs, budgetLeft - 3_000)));
+      }
     }
   }
 
@@ -622,6 +689,9 @@ async function runPooledAutoFailover<T>(input: {
     status: lastErr instanceof GatewayProviderError ? lastErr.status : 502,
     code: "POOL_FAILOVER_EXHAUSTED",
     receipt: failReceipt,
+    retryable: true,
+    retryAfterMs: soonestCooldown,
+    providerSummary: summarizeProviderStates(adminKeys, hops),
   });
 }
 

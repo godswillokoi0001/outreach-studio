@@ -117,6 +117,9 @@ export async function POST(req: NextRequest) {
       previousSubject: "(same thread)",
       previousBody: text,
       instruction,
+      // "Ask AI (Verify & Refine)" is an explicit edit of the message on screen,
+      // not the Rewrite button: it keeps the draft and applies the instruction.
+      mode: "surgical",
     });
     const basePrompt = compact.user;
     let refined = await callRefine(basePrompt);
@@ -135,6 +138,7 @@ export async function POST(req: NextRequest) {
       includeOptOutFooter: false,
       research,
       previousBody: text,
+      mode: "surgical" as const,
     };
     let check = validateEmailQuality({ ...gateInput, subject: "refine", body: refined });
     if (!check.passed) {

@@ -111,6 +111,11 @@ export interface EmailQualityInput {
   /** The draft being rewritten, so a rewrite cannot reuse its opener or subject. */
   previousSubject?: string | null;
   previousBody?: string | null;
+  /**
+   * "full_rebuild" (default when a previous draft exists) rejects a paraphrase
+   * of the old email. "surgical" is an explicit micro-edit and skips that check.
+   */
+  mode?: "full_rebuild" | "surgical";
 }
 
 const GROUNDING_STOPWORDS = new Set([
@@ -172,6 +177,35 @@ export function openingLineOverlap(nextBody: string, previousBody: string): numb
   for (const word of next) if (previous.has(word)) shared += 1;
   return shared / next.size;
 }
+
+/**
+ * Share of the new draft's phrasing that already existed in the previous draft,
+ * measured on word 3-grams (2-grams for short bodies). A "rewrite" that keeps
+ * more than a third of the old skeleton is a paraphrase, not a fresh email.
+ */
+export function bodyPhraseOverlap(nextBody: string, previousBody: string): number {
+  const shingles = (text: string, size: number) => {
+    const words = (text ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s']/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+    const set = new Set<string>();
+    for (let i = 0; i + size <= words.length; i += 1) set.add(words.slice(i, i + size).join(" "));
+    return set;
+  };
+  const previousWords = (previousBody ?? "").split(/\s+/).filter(Boolean).length;
+  const size = previousWords >= 40 ? 3 : 2;
+  const next = shingles(nextBody, size);
+  const previous = shingles(previousBody, size);
+  if (next.size === 0 || previous.size === 0) return 0;
+  let shared = 0;
+  for (const shingle of next) if (previous.has(shingle)) shared += 1;
+  return shared / next.size;
+}
+
+/** Above this share of reused phrasing, the draft is an anchored paraphrase. */
+export const MAX_REWRITE_OVERLAP = 0.35;
 
 /**
  * True when the first paragraph references at least one verified research fact.
@@ -402,6 +436,15 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
   }
   if (input.previousSubject && subj && input.previousSubject.trim().toLowerCase() === subj.toLowerCase()) {
     issues.push("Rewrite reused the previous subject line — write a fresh subject.");
+  }
+  // Fresh rebuilds must not paraphrase: >35% shared phrasing is a copycat.
+  if (input.previousBody && input.mode !== "surgical") {
+    const overlap = bodyPhraseOverlap(body, input.previousBody);
+    if (overlap > MAX_REWRITE_OVERLAP) {
+      issues.push(
+        `anchored_refinement: ${Math.round(overlap * 100)}% of this draft repeats the previous email — rebuild it from the verified research instead of paraphrasing.`,
+      );
+    }
   }
 
   const contactFirst = (input.leadContactName ?? "").trim().split(/\s+/)[0] ?? "";

@@ -225,6 +225,31 @@ export function describeProviderAvailability(
   return rows;
 }
 
+/**
+ * Half-open recovery: an expired cooldown must never keep a provider out of the
+ * rotation until an admin manually resets it. Called before every ranking pass.
+ */
+export function recoverExpiredCooldowns(keys: AdminAiKeyRecord[], now = Date.now()): number {
+  let recovered = 0;
+  for (const [signature, entry] of keyModelCooldowns.entries()) {
+    if (entry.untilMs <= now) {
+      keyModelCooldowns.delete(signature);
+      recovered += 1;
+    }
+  }
+  for (const key of keys) {
+    if (key.healthStatus !== "cooldown" || !key.cooldownUntil) continue;
+    const until = Date.parse(key.cooldownUntil);
+    if (Number.isFinite(until) && until <= now) {
+      key.healthStatus = "healthy";
+      key.cooldownUntil = null;
+      key.cooldownStep = 0;
+      recovered += 1;
+    }
+  }
+  return recovered;
+}
+
 export function isCandidateCoolingDown(key: AdminAiKeyRecord, modelId: string, now = Date.now()): boolean {
   if (!key.enabled) return true;
   if (key.healthStatus === "invalid") return true;
@@ -561,6 +586,8 @@ export function rankPoolCandidates(input: {
   onSkip?: (info: { provider: string; keyId: string; modelId: string; reason: string }) => void;
 }): RankedPoolCandidate[] {
   const now = input.now ?? Date.now();
+  // Self-healing rotation: expired cooldowns are cleared before selection.
+  recoverExpiredCooldowns(input.keys, now);
   const candidates: RankedPoolCandidate[] = [];
   const isStructuredWorkflow =
     Boolean(input.requiresTools) ||

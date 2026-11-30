@@ -31,7 +31,7 @@ import {
 } from "./email-rewrite";
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
-import { assembleRewritePrompt } from "./rewrite-budget";
+import { assembleRewritePrompt, isSurgicalRewriteInstruction } from "./rewrite-budget";
 import { ensureFreshResearchForDraft } from "./research";
 import { validateEmailQuality } from "./compose";
 import { applyCanonicalSignOff, splitSenderName } from "./signoff";
@@ -790,6 +790,10 @@ async function rewriteAndSelfCheckOneMessage(input: {
 
   const originalSubject = existingItem?.originalSubject ?? (message.subject ?? "");
   const originalBody = existingItem?.originalBody ?? (message.body ?? "");
+  // Default to a de-anchored full rebuild. Only an explicit micro-edit ("fix
+  // typo", "only change the CTA") may keep the old body in the prompt; handing
+  // the whole draft over is exactly what made rewrites paraphrase it.
+  const promptMode = isSurgicalRewriteInstruction(input.instruction) ? "surgical" : "full_rebuild";
   const baseVersions: RewriteVersionEntry[] = existingItem?.versions?.length
     ? existingItem.versions
     : [
@@ -825,12 +829,18 @@ async function rewriteAndSelfCheckOneMessage(input: {
 
   // Condensed rewrite contract: the full Global Brain modules are far larger
   // than a free-tier input budget. This keeps the rules crisp and ≤1,800 chars.
-  const taskInstructions = `Rewrite this outreach email from the knowledge base and verified lead facts only.
+  const taskInstructions = `${
+    promptMode === "surgical" ? "Correct this outreach email" : "Write a brand-new outreach email from scratch"
+  } using the knowledge base and verified lead facts only.
 1. NEVER invent offers, prices, results, testimonials, events, hooks or first names. If hooks say NONE, return verifiedHooks: [] and write from verified reality.
 2. Learn tone and cadence from the sample email, never copy it word for word.
 3. Flow: (1) first-name greeting; (2) 1-2 sentences of genuine, specific appreciation from an Appreciation Hook (Coffee-Shop Test: sayable out loud to that person, not scripted); (3) bridge into ONE Opportunity Finding and its plain-English visitor cost, in a fresh sentence written for this industry - never a fixed transition formula; (4) concise grounded offer and one low-friction written reply question.
 4. A site flaw must NEVER be sentence 1. Never open with "I came across your website", "I saw your listing", "Love your brand" or "Amazing website". Never open with or quote a scraped page title ("Your page on ...", "Your article on ...", "Your website shows ..."), a raw <title> string containing "|" or "-", or a privacy/cookie/GDPR/terms page: say what they actually do for real people in your own plain words.
-4b. The PREVIOUS DRAFT above is the email you are beating: do not reuse its opening angle, its bridge wording, its CTA phrasing or its subject. Every rewrite must read noticeably fresher and sharper. No marketing/UX jargon ("above-the-fold", "high-value visitors", "conversion", "CTA") and none of the stock crutches "stood out", "showcases deep expertise", "turning interest into enquiries", "worth a brief chat" - the ask is written only ("Mind if I send a quick mockup over?"), never a call or meeting.
+4b. ${
+    promptMode === "surgical"
+      ? "Change only what the instruction names and keep the rest of the draft intact."
+      : "No draft is supplied on purpose: pick a different verified detail and a fresh angle. Never paraphrase an earlier email, and never reuse the blocked subject or opening words."
+  } No marketing/UX jargon ("above-the-fold", "high-value visitors", "conversion", "CTA") and none of the stock crutches "stood out", "showcases deep expertise", "turning interest into enquiries", "worth a brief chat" - the ask is written only ("Mind if I send a quick mockup over?"), never a call or meeting.
 5. If MAJOR findings exist, lead with the strongest MAJOR one after the appreciation; only use a MINOR note when there is no major flaw.
 6. Write ONE sign-off; never repeat the sender's name in the body. No placeholders ([Name], {{...}}) and no clichés ("hope this email finds you well", "game-changer", "synergy", "delve").
 7. End with ${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""}${snap.settings.include_opt_out_footer === true ? ` and one brief ${compliance.frameworkName} opt-out line` : " and no generic unsubscribe footer"}.
@@ -892,6 +902,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       previousSubject: originalSubject,
       previousBody: originalBody,
       instruction: [input.instruction?.trim(), feedback].filter(Boolean).join("\n"),
+      mode: promptMode,
     });
 
     const { data: generated } = await LLMGateway.completeJSON<{
@@ -1050,6 +1061,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       research: lead.research,
       previousSubject: originalSubject,
       previousBody: originalBody,
+      mode: promptMode,
     });
 
     lastCheckIssues = Array.from(new Set([...detAudit.issues, ...priorityGate.issues]));
