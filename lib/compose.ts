@@ -35,6 +35,30 @@ export interface DraftCheck {
 const BANNED_SLOP_RE =
   /\b(?:hope this (?:email|message) finds you well|thrilled to reach out|i came across your website|i was browsing your site|conversion optimization|improved mobile responsiveness|digital landscape|take your business to the next level|game[- ]changer|synergy|delve(?: into)?|unlock your potential|revolutionize your|elevate|leverage|seamless|bespoke|utilize)\b/gi;
 
+/**
+ * Models emit curly quotes and non-breaking/en/em hyphens, and both let banned
+ * phrasing slip past an ASCII regex ("above‑the‑fold", "That’s why it stood
+ * out"). Every banned-phrase check runs on this normalized copy.
+ */
+export function normalizeForQualityCheck(text: string): string {
+  return (text ?? "")
+    .replace(/[\u2018\u2019\u201A\u201B\u2032\u00B4]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u00A0\u2007\u202F\u2009\u200A]/g, " ")
+    .replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, "-")
+    .replace(/\r\n/g, "\n");
+}
+
+/**
+ * HARD BLOCKLIST — the stock outreach crutches that make every email sound
+ * machine-written. One hit fails the gate and forces a regeneration.
+ */
+const BANNED_CRUTCH_RE =
+  /\b(?:stood out|stands out|above-the-fold|high-value visitors?|showcases? deep expertise|deep expertise|turning interest into enquiries|turning interest into inquiries|worth a brief chat|came across your website|i hope this finds you well|elevate your|game-?changer|delve into|unlock your)\b/gi;
+
+/** A raw scraped page/article title is never an opener. */
+const RAW_TITLE_OPENER_RE = /^\s*your (?:page|article|post|blog post|web ?page) on\b/im;
+
 const FORCED_OPTOUT_FOOTER_RE =
   /(?:if you['’]?d rather not hear from me again|reply ["']?stop["']? to opt out|to opt out,? reply|unsubscribe from future emails|click here to unsubscribe)/i;
 
@@ -238,6 +262,23 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
   const subj = input.subject.trim();
   const body = input.body.trim();
   const words = body.split(/\s+/).filter(Boolean).length;
+
+  // Banned-phrase checks run on normalized text so curly apostrophes and
+  // non-breaking hyphens cannot bypass them.
+  const normalizedText = normalizeForQualityCheck(`${subj}\n${body}`);
+  const crutchMatches = normalizedText.match(BANNED_CRUTCH_RE);
+  if (crutchMatches && crutchMatches.length > 0) {
+    const found = Array.from(new Set(crutchMatches.map((match) => match.toLowerCase()))).slice(0, 8);
+    issues.push(
+      `Remove banned stock phrasing: "${found.join('", "')}" — write it in your own plain words.`,
+    );
+  }
+  const normalizedOpener = normalizeForQualityCheck(openingParagraph(body));
+  if (RAW_TITLE_OPENER_RE.test(normalizedOpener)) {
+    issues.push(
+      'Never open by describing a scraped page title ("Your page on …", "Your article on …") — say what their work is and who it helps, in your own words.',
+    );
+  }
 
   if (!subj) issues.push("Missing email subject.");
 
@@ -465,11 +506,15 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
   * If free_gmail_starter: 0 links ideal (max 1 clean signature link only if verified in USER_PROOF/USER_LEAD_MAGNET), never calendar links, plain text only.
 - NEVER emit unresolved {{...}} placeholders, an empty greeting ("Hi ,"), or banned AI slop. Pass ALL 8 Module 2 Quality Gate points in this single draft.
 - FIRST PASS MUST BE SEND-READY. PRIORITY #0 sits at the top and bottom of this prompt: it wins over every older template. Follow this exact 4-beat flow:
-  1) BEAT 1: Greeting with the verified first name/title (or "Hi there," only when no name exists) followed immediately by 1–2 sentences of genuine, specific appreciation of their work drawn from appreciation_hooks. It is ALWAYS the first thing after the greeting. Keep it crisp and human — never scripted boilerplate like "I really appreciated seeing how..." or "It is clear your church serves a vital role."
-  2) BEAT 2: Slippery-slope bridge ("That's why it stood out when...") into ONE verified issue, framed only as the real-world result they lose today — never technical jargon. The flaw NEVER appears before the appreciation.
+  1) BEAT 1: Greeting with the verified first name/title (or "Hi there," only when no name exists) followed immediately by 1–2 sentences of genuine, specific appreciation of their work drawn from appreciation_hooks. It is ALWAYS the first thing after the greeting. It must pass the COFFEE-SHOP TEST: a sentence you could say out loud, face to face, to that founder/partner/pastor without sounding scripted, flattering or creepy. Never scripted boilerplate like "I really appreciated seeing how..." or "It is clear your church serves a vital role."
+  2) BEAT 2: Bridge into ONE verified issue in a fresh sentence written for THIS prospect and THIS industry — never a fixed transition formula. Read their real work and write the bridge that fits them (contrast their strong real-world work with what a first-time phone visitor actually hits; name the friction point straight; or say it peer to peer). Frame it only as the real-world result they lose today, never technical jargon. The flaw NEVER appears before the appreciation.
   3) BEAT 3: ZERO self-introduction (never "I'm a...", "I help...", "we specialize in...", and never a disguised resume like "I design websites for churches..."). Beat 3 is 100% about the practical outcome in their world, with You/Your at least 2:1 over I/My.
   4) BEAT 4: One short low-friction hand-raiser question grounded in the user's Master Knowledge (e.g. a quick free look). No forced calls.
 - Never open with a bug report, "I wanted to reach out", "I came across your website", "I saw your listing", or generic praise like "Love your brand".
+- NEVER open with, or quote, a scraped page title: no "Your page on ...", "Your article on ...", "Your website shows ...", no raw <title> text containing "|", "-" or "—", and no legal/policy page (privacy, cookies, GDPR, terms, compliance). Say what the organisation actually does for real people, in your own plain words.
+- ZERO marketing/UX jargon. Banned: "above-the-fold", "high-value visitors", "showcases deep expertise", "turning interest into enquiries", "conversion", "CTA", "hero section", "user journey". Say "the top of your homepage", "people ready to book", "the button that starts an enquiry".
+- Banned stock bridges: "That's why it stood out ...", "Which is why it stood out ...", "One thing that stood out ...", "What stood out ...". Every email uses its own bridge wording.
+- The Touch 1 CTA is a written reply only ("Mind if I send a quick mockup over?", "Open to seeing a fast homepage concept?"). Never ask for "a brief chat", "a quick call", a meeting or "15 minutes" in Touch 1.
 - Pick the strongest, most visually obvious, currently-true finding from the research JSON (navigation/dropdown gaps, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.
 - Mirror the cadence, paragraph length, sentence rhythm and proof style of the SAMPLE EMAILS supplied below without copying their wording.
 - Never write the sender's name at the end: the account signature adds it once. At most one short closing line such as "Best,".`;
@@ -507,6 +552,7 @@ function researchBlock(research: ResearchResult): string {
 Research status: ${research.research_status === "limited_public_info" ? "LIMITED PUBLIC INFO - no live site observations; never invent website flaws or claim you looked at their site." : research.research_status === "verified" ? "verified live website observations" : "(not checked live)"}
 Summary: ${research.summary}
 Website status: ${research.website_status}
+Never quote a page title, URL slug or legal/policy page name (privacy, cookies, GDPR, terms) in the email; describe what they do in their world instead.
 Awareness level: ${research.awareness_level || "(infer from facts)"}
 Recommended template ID: ${research.recommended_template_id || "(route via Module 3 Step B)"}
 Hook candidates: ${(research.personalized_hook_candidates ?? []).join(" | ") || "(none)"}

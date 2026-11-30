@@ -367,7 +367,7 @@ function buildDeterministicAuditEvidence(input: {
   } else if (!input.dom.hasClickablePhone && input.dom.ctaCountAboveFold === 0) {
     items.push({
       severity: "minor",
-      issue: "Above-the-fold view has no clickable tap-to-call link or primary action button.",
+      issue: "The top of the phone view has no tap-to-call link or clear action button.",
       evidence_type: "dom_visible",
       proof: `ctaCountAboveFold=0, hasClickablePhone=false`,
     });
@@ -576,7 +576,7 @@ RULES:
 1. List ONLY glaring, undeniable visual/UI flaws directly visible in this screenshot (cluttered layout, tiny unreadable text, awkward spacing/alignment, outdated clip-art/styling, broken hero, messy menu). Do NOT invent anything not clearly visible.
 2. Return AT MOST 3 issues. Every item needs severity "major" or "minor" and a concrete proof describing exactly what is visible (or the deterministic fact it came from).
 3. NEVER use vague marketing filler ("conversion optimization", "improved mobile responsiveness", "modernize design"), and never claim placeholder text exists unless visiblePlaceholders in the JSON is non-empty.
-4. If mobilePerformanceScore >= 80, isHttps is true, brokenLinks is empty, and the screenshot looks clean and legible above the fold, set siteLooksSolid=true, issues=[], and overallVerdict="Site looks solid / low friction — low redesign priority".`,
+4. If mobilePerformanceScore >= 80, isHttps is true, brokenLinks is empty, and the top of the screenshot looks clean and legible, set siteLooksSolid=true, issues=[], and overallVerdict="Site looks solid / low friction — low redesign priority".`,
           messages: [
             {
               role: "user",

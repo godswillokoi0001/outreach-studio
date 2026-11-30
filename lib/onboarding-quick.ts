@@ -306,7 +306,7 @@ function buildSampleEmail(input: QuickOnboardingInput): QuickSampleEmail {
   const body =
     `Hi ${sample.greeting},\n\n` +
     `${sample.appreciation}\n\n` +
-    `Which is why it stood out that ${sample.issue}. ${sample.cost}\n\n` +
+    `Small thing though: ${sample.issue}. ${sample.cost}\n\n` +
     `${benefit.replace(/\.$/, "")}.\n\n` +
     `${cta}`;
 

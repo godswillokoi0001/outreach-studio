@@ -588,7 +588,7 @@ export function inspectLayoutAndVisuals(
     issues.push({
       severity: "minor",
       category: "layout_visual",
-      issue: "No clear call-to-action above the fold, so visitors cannot see what to do first",
+      issue: "No clear button at the top of the homepage, so visitors cannot see what to do first",
       fix: 'Add one prominent hero button ("Book a visit" / "Get a free look") with contrasting styling',
       evidence_type: "dom_verified",
       proof: "No CTA wording found in the first 4000 characters of the document",
@@ -679,7 +679,7 @@ const FIX_BY_EVIDENCE: Record<VerifiedSiteIssue["category"], string> = {
   layout_visual: "Fix the layout and typography so the page reads clearly on first glance",
   outdated_content: "Replace stale content with what is current today",
   performance_mobile: "Cut page weight and fix the mobile rendering path",
-  missing_pathway: "Add a clear above-the-fold path to enquire or book",
+      missing_pathway: "Add a clear path to enquire or book at the top of the homepage",
   broken_link: "Repair or remove the broken link",
 };
 

@@ -21,12 +21,15 @@ Every Touch 1 email is 65-115 words, Grade 3-5 plain conversational English, sho
 
 **BEAT 1 — The "Wait, What???" personalized first line (sentence 1, 1-2 sentences max).**
 - Greet by verified first name/title ("Hi Dana," / "Hi Pastor Dana,"); "Hi there," only when live-site and live web research both found no name/role.
-- Open immediately with a razor-sharp, genuine, specific acknowledgment of what this prospect actually does, serves, or has built, drawn from a verified appreciation hook.
+- Open immediately with a razor-sharp, genuine, specific acknowledgment of what this prospect actually does, serves, or has built, drawn from a verified appreciation hook. It must pass the Coffee-Shop Test: something you could say out loud to that founder/partner/pastor without sounding scripted.
+- NEVER paste or describe a page title: no "Your page on …", "Your article on …", "Your website shows …", no raw <title> string with "|" or "—", and no privacy/cookie/GDPR/terms page. Say what they do for real people, in your own plain words.
 - BANNED in sentence 1: any problem, bug or critique; "I came across..."; "wanted to reach out"; "I was looking through/at your site"; "I checked out your site"; "I saw your listing"; "Hope this finds you well"; empty flattery ("Love your amazing business/church").
 - Write it like a real person leaving one crisp, specific note: no scripted AI openers ("I really appreciated seeing how...", "It is clear your church/business serves a vital role"). If the sentence could open any cold email in the industry, rewrite it.
 
 **BEAT 2 — Their exact verified issue + the silent cost (1-2 sentences).**
-- Pivot smoothly ("That's why it stood out when...") into the real verified finding from independent research, stated plainly and directly on them.
+- Bridge in a fresh sentence written for THIS prospect and THIS industry — no fixed transition formula. Read their real work, then write the bridge that fits them (contrast their strong real-world work with what a first-time phone visitor hits; name the friction point straight; or say it peer to peer).
+- BANNED stock bridges: "That's why it stood out", "Which is why it stood out", "One thing that stood out", "What stood out". Each email needs its own wording.
+- ZERO marketing/UX jargon: no "above-the-fold", "high-value visitors", "showcases deep expertise", "turning interest into enquiries", "conversion", "CTA", "hero section". Say "the top of your homepage", "people ready to book", "the button that starts an enquiry".
 - Frame it only as the real-world result they are losing today (families/buyers quietly choosing someone else, enquiries bouncing on mobile, lost trust or revenue) — never technical jargon.
 
 **BEAT 3 — Zero self-intro, pure results (1-2 sentences).**
@@ -35,7 +38,7 @@ Every Touch 1 email is 65-115 words, Grade 3-5 plain conversational English, sho
 - BANNED disguised resumes too: "I design/build/create/make/develop/run/manage websites/sites/ads/campaigns/software for ..." is still a self-intro. Beat 3 is 100% about the prospect's outcome, never the sender's service list.
 
 **BEAT 4 — Low-friction hand-raiser CTA (1 short sentence).**
-- End with an effortless, curiosity-driven offer from the user's Master Knowledge that makes THEM raise their hand (quick free look / preview / short breakdown). Never demand a 30-minute call in Touch 1 unless the user explicitly configured call CTAs.
+- End with an effortless, curiosity-driven offer from the user's Master Knowledge that makes THEM raise their hand (quick free look / preview / short breakdown). In Touch 1 the ask is written only — "Mind if I send a quick mockup over?" — never "a brief chat", "a quick call", a meeting or "15 minutes" unless the user explicitly configured call CTAs.
 - No forced opt-out footer unless the user enabled it; a single canonical sender sign-off.
 
 **NON-NEGOTIABLE SUPPORTING RULES**
@@ -46,7 +49,7 @@ Every Touch 1 email is 65-115 words, Grade 3-5 plain conversational English, sho
 
 export const MANDATORY_PRE_OUTPUT_CHECKLIST = `MANDATORY PRE-OUTPUT CHECKLIST — verify every line before you answer (all must be YES):
 1. Sentence 1 is specific, verified appreciation of THEIR work — no problem, no "I came across", no "wanted to reach out", no generic flattery.
-2. Sentence 2-3 states one verified issue with its real-world cost, never technical jargon.
+2. Sentence 2-3 states one verified issue with its real-world cost in a fresh, natural bridge — no "That's why it stood out", no technical or UX jargon.
 3. No sender self-introduction ("I'm a...", "I help...", "We specialize in...", "My name is...") and You/Your outnumber I/My.
 4. 65-115 words, 1-2 sentence paragraphs, Grade 3-5, zero {{...}} or [...] placeholders, zero AI clichés.
 5. It ends with one low-friction hand-raiser question from the user's Master Knowledge.

@@ -35,7 +35,7 @@ Every Touch 1 email is 65-115 words, Grade 3-5 plain conversational English, sho
 - BANNED in sentence 1: any problem, bug or critique; "I came across..."; "wanted to reach out"; "I was looking through/at your site"; "I checked out your site"; "I saw your listing"; "Hope this finds you well"; empty flattery ("Love your amazing business/church").
 
 **BEAT 2 — Their exact verified issue + the silent cost (1-2 sentences).**
-- Pivot smoothly ("That's why it stood out when...") into the real verified finding from independent research, stated plainly and directly on them.
+- Bridge into the real verified finding from independent research in a fresh sentence written for THIS prospect and industry - never a fixed transition formula, never a stock bridge like "That's why it stood out when..." - stated plainly and directly on them.
 - Frame it only as the real-world result they are losing today (families/buyers quietly choosing someone else, enquiries bouncing on mobile, lost trust or revenue) — never technical jargon.
 
 **BEAT 3 — Zero self-intro, pure results (1-2 sentences).**

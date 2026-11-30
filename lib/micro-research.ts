@@ -176,51 +176,125 @@ export function analyseSiteHtml(html: string): ParsedSite {
   };
 }
 
+/** Legal/policy boilerplate is never an appreciation hook. */
+const POLICY_PAGE_RE =
+  /\b(?:privacy (?:policy|notice|statement)|cookie (?:policy|notice|statement)|cookies|gdpr|terms (?:of|and) (?:use|service)|terms & conditions|legal notice|disclaimer|accessibility statement|data protection (?:policy|notice|statement)|imprint|sitemap)\b/i;
+
 /**
- * Pull verifiable appreciation material straight from the page: the headline,
- * the meta description, real section headings and mission/program sentences.
- * Everything returned is quoted from fetched HTML — nothing is invented.
+ * A raw `<title>`/SEO string ("X | Y", "X — Law Firms") is a keyword string,
+ * not something a human says out loud. It must never reach an opener.
+ */
+export function isRawSeoTitle(value: string): boolean {
+  const text = (value ?? "").replace(/\s+/g, " ").trim();
+  if (text.length < 3 || text.length > 100) return true;
+  if (/[|¦•·]/.test(text)) return true;
+  if (/\s[-–—]\s/.test(text)) return true;
+  return false;
+}
+
+/** True for privacy/cookie/GDPR/terms pages and their titles. */
+export function isPolicyPageText(value: string): boolean {
+  return POLICY_PAGE_RE.test(value ?? "");
+}
+
+/** A title or heading that is unusable as a human observation. */
+export function isJunkTitle(value: string): boolean {
+  return isRawSeoTitle(value) || isPolicyPageText(value);
+}
+
+/**
+ * Turn scraped copy into a plain third-person observation, with no quotation
+ * marks: the model must never paste site copy or a page title into an email.
+ */
+export function toPlainObservation(value: string): string {
+  let text = decodeEntities(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(?:welcome to|at)\s+[^.!?]{2,70}[.!?:,]\s*/i, "")
+    .replace(/\bwe(?:'re| are)\b/gi, "they are")
+    .replace(/\bwe\b/gi, "they")
+    .replace(/\bour\b/gi, "their")
+    .replace(/\bus\b/gi, "them")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (text && !/[.!?]$/.test(text)) text = `${text}.`;
+  return text;
+}
+
+const OBSERVATION_STOP_RE =
+  /\b(?:broken|error|404|sorry|closed|coming soon|under construction|out of stock|maintenance|click here|read more|learn more|book now|sign up|add to cart)\b/i;
+
+function isUsableObservation(text: string): boolean {
+  if (text.length < 24 || text.length > 190) return false;
+  if (isPolicyPageText(text) || OBSERVATION_STOP_RE.test(text)) return false;
+  return text.split(/\s+/).filter(Boolean).length >= 5;
+}
+
+/** A short heading is turned into a sentence instead of pasted as a fragment. */
+function headingObservation(value: string): string {
+  const text = decodeEntities(value ?? "").replace(/\s+/g, " ").trim();
+  if (!text || isJunkTitle(text)) return "";
+  const words = text.split(/\s+/).filter(Boolean).length;
+  if (words >= 5) return text;
+  if (words >= 2 && !/^(?:home|menu|about us|contact us|our services)$/i.test(text)) {
+    return `Their work centres on ${text.toLowerCase()}`;
+  }
+  return "";
+}
+
+/**
+ * Pull verifiable appreciation material straight from the page: the meta
+ * description, real sentence-like headings and mission/program sentences.
+ *
+ * Hooks are deliberately NOT built from raw `<title>` tags, SEO strings
+ * ("… | Law Firms"), privacy/cookie/GDPR/terms pages, or quoted site copy:
+ * that is what produced openers like "Your page on processing special
+ * category personal data of clients—law firms really showcases deep
+ * expertise." Everything returned is readable plain English about what the
+ * organisation actually does and who it serves.
  */
 export function extractAppreciationHooks(html: string, parsed: ParsedSite): string[] {
   const hooks: string[] = [];
   const seen = new Set<string>();
   const push = (value: string) => {
-    const clean = value.replace(/\s+/g, " ").trim();
-    if (clean.length < 12 || clean.length > 190) return;
-    const key = clean.toLowerCase();
+    const text = toPlainObservation(value);
+    if (!isUsableObservation(text)) return;
+    const key = text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     if (seen.has(key)) return;
     seen.add(key);
-    hooks.push(clean);
+    hooks.push(text);
   };
 
-  if (parsed.heading && parsed.heading.length >= 8) {
-    push(`Their homepage leads with "${parsed.heading}".`);
-  }
-  if (parsed.description && parsed.description.length >= 20) {
-    push(`They describe their work as: "${parsed.description.slice(0, 150)}".`);
+  // 1) The meta description is written for humans; the <title> is written for
+  //    search engines. Only the former is safe to build appreciation from.
+  if (parsed.description && !isPolicyPageText(parsed.description)) {
+    push(parsed.description);
   }
 
-  for (const match of (html ?? "").matchAll(/<h[23][^>]*>([\s\S]{0,160}?)<\/h[23]>/gi)) {
+  // 2) The H1, only when it is a real observation rather than an SEO/policy
+  //    page name.
+  if (parsed.heading) push(headingObservation(parsed.heading));
+
+  // 3) Section headings that describe what they actually do.
+  for (const match of (html ?? "").matchAll(/<h[23][^>]*>([\s\S]{0,200}?)<\/h[23]>/gi)) {
     const text = decodeEntities((match[1] ?? "").replace(/<[^>]+>/g, " "))
       .replace(/\s+/g, " ")
       .trim();
-    if (text.length >= 4 && text.length <= 90 && !/^(?:menu|home|contact|login|search)$/i.test(text)) {
-      push(`Their site highlights "${text}".`);
-    }
+    if (text.length < 4 || /^(?:menu|home|contact|login|search)$/i.test(text)) continue;
+    push(headingObservation(text));
     if (hooks.length >= 5) break;
   }
 
+  // 4) Mission/program sentences from the visible copy.
   const APPRECIATION_RE =
     /\b(?:mission|vision|values?|serve|serving|community|families|children|students|youth|worship|ministr(?:y|ies)|programs?|outreach|volunteers?|donors?|clients?|patients?|craft|handmade|speciali[sz](?:e|ed|ing)|award|celebrat(?:e|ing)|since\s+(?:19|20)\d{2}|years? of)\b/i;
-  const NEGATIVE_RE = /\b(?:broken|error|404|sorry|closed|coming soon|under construction|out of stock|maintenance)\b/i;
   const sentences = visibleText(html ?? "")
     .split(/(?<=[.!?])\s+|\.\s+/)
     .map((line) => line.trim())
     .filter(Boolean);
   for (const sentence of sentences) {
-    if (sentence.length < 24 || sentence.length > 190) continue;
-    if (!APPRECIATION_RE.test(sentence) || NEGATIVE_RE.test(sentence)) continue;
-    push(`On their site: "${sentence}"`);
+    if (!APPRECIATION_RE.test(sentence)) continue;
+    push(sentence);
     if (hooks.length >= 6) break;
   }
 
@@ -417,7 +491,9 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
   }
 
   websiteFacts.push(`Live site reachable at ${finalUrl} (HTTP ${httpStatus}).`);
-  if (parsed.title) websiteFacts.push(`Page title: ${parsed.title}.`);
+  // SEO/legal titles are dropped entirely so they can never be pasted into a
+  // draft as "Your page on …".
+  if (parsed.title && !isJunkTitle(parsed.title)) websiteFacts.push(`Page title: ${parsed.title}.`);
   if (parsed.heading) websiteFacts.push(`Main heading: ${parsed.heading}.`);
   if (parsed.description) websiteFacts.push(`Meta description: ${parsed.description}.`);
   websiteFacts.push(https ? "Served over HTTPS." : "Served over plain HTTP (no TLS).");
@@ -487,10 +563,10 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
   const appreciationHooks = extractAppreciationHooks(html, parsed);
 
   const hookCandidates: string[] = [];
-  if (parsed.heading && parsed.heading.length >= 8) {
+  if (parsed.heading && !isJunkTitle(parsed.heading) && parsed.heading.length >= 8) {
     hookCandidates.push(`Their site leads with "${parsed.heading.slice(0, 90)}".`);
   }
-  if (parsed.description && parsed.description.length >= 20) {
+  if (parsed.description && !isPolicyPageText(parsed.description) && parsed.description.length >= 20) {
     hookCandidates.push(`They describe themselves as: ${parsed.description.slice(0, 120)}.`);
   }
   if (auditEvidence[0]) {
@@ -512,9 +588,12 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
     appreciationHooks,
     summary:
       [
-        parsed.title ? `${parsed.title}.` : "",
-        parsed.description,
-        parsed.heading ? `Leads with "${parsed.heading}".` : "",
+        parsed.description && !isPolicyPageText(parsed.description)
+          ? toPlainObservation(parsed.description)
+          : "",
+        parsed.heading && !isJunkTitle(parsed.heading)
+          ? `Homepage headline: ${toPlainObservation(parsed.heading)}`
+          : "",
       ]
         .filter(Boolean)
         .join(" ")

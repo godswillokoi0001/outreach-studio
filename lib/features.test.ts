@@ -78,6 +78,7 @@ import { getPlatformAuthPolicy, isLoginMethodAllowed } from "./platform/store-se
 import { looksLikeInternalJson, sanitizeOperatorReply, shouldSkipToolCall, toolCallSignature } from "./operator-guard";
 import {
   analyseSiteHtml,
+  extractAppreciationHooks,
   isThinResearch,
   mergeMicroResearch,
   microResearchSite,
@@ -3419,7 +3420,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
                   subject: isSecond ? "quick mobile booking note" : "Hi [First Name] note",
                   subjectOptions: ["quick mobile booking note", "bright dental mobile scheduling", "2-min patient UX look"],
                   body: isSecond
-                    ? "Hi Dr. Patel,\n\nBright Dental's site makes one thing clear: your team cares about keeping Austin families informed, and your new-patient page says so plainly.\n\nThat's why the booking page lacking a mobile viewport stood out — on a phone, patients have to pinch-zoom before they can pick a time.\n\nA 90-second teardown would show exactly where your mobile visitors leave.\n\nWant me to send it over?\n\nBest,\nAlex · Apex Web"
+                    ? "Hi Dr. Patel,\n\nBright Dental's site makes one thing clear: your team cares about keeping Austin families informed, and your new-patient page says so plainly.\n\nThe booking page is where that slips: it has no mobile viewport, so on a phone patients pinch-zoom before they can pick a time.\n\nA 90-second teardown would show exactly where your mobile visitors leave.\n\nWant me to send it over?\n\nBest,\nAlex · Apex Web"
                     : "Hi [First Name], wanted to share quick UX feedback for [Company]. Reply stop to opt out.",
                 }),
               },
@@ -4371,7 +4372,7 @@ test("Phase 5 10x: validateEmailQuality enforces zero AI slop, zero forced opt-o
   assert.ok(badDraft.issues.some((i) => /Words to AVOID/i.test(i)));
 
   const goodBody =
-    "Hi Dr. Patel,\n\nOakwood Dental's site makes one thing clear: your team cares about keeping patients informed, and your new-patient page says so plainly.\n\nThat's why the Pricing nav link hitting a 404 stood out — your visitors follow a link that should answer a question and instead hit a dead end.\n\nYour booking path could be two clean taps instead of four.\n\nWant a free look at a live 2-screen mockup for Oakwood Dental?\n\nGodswill";
+    "Hi Dr. Patel,\n\nOakwood Dental's site makes one thing clear: your team cares about keeping patients informed, and your new-patient page says so plainly.\n\nThe Pricing nav link is the one place that lets them down: it hits a 404, so visitors follow a link expecting an answer and hit a dead end.\n\nYour booking path could be two clean taps instead of four.\n\nWant a free look at a live 2-screen mockup for Oakwood Dental?\n\nGodswill";
   const goodDraft = validateEmailQuality({
     subject: "oakwood pricing link",
     body: goodBody,
@@ -6547,7 +6548,7 @@ test("quality gate requires warm appreciation first and rejects repeated rewrite
   const warm =
     "Hi Sarah,\n\n" +
     "The food pantry ministry at Grace Church — serving East Austin families with dignity — is real community care, and it shows on your site.\n\n" +
-    "One thing that stood out: your homepage has no mobile viewport, so families checking service times on a phone get a zoomed-out page instead of a clean read.\n\n" +
+    "Where it slips: your homepage has no mobile viewport, so families checking service times on a phone get a zoomed-out page instead of a clean read.\n\n" +
     "Your service times could be readable on the first screen with one small change.\n\n" +
     "Want a quick free look at how the homepage could read on a phone?\n\n" +
     "Best,";
@@ -6838,7 +6839,7 @@ test("Priority #0 gate hard-rejects meta openers, issue-first openers and self-i
   const compliant =
     "Hi Pastor Dana,\n\n" +
     "The way Areumdown Presbyterian describes its Saturday food pantry — neighbours served with dignity, week after week — says a lot about how this church treats people.\n\n" +
-    "That's why the homepage still showing a \"Sunday School (coming soon)\" banner stood out. Families checking times on a phone see a placeholder and quietly move on.\n\n" +
+    "Where it slips: the homepage still shows a \"Sunday School (coming soon)\" banner. Families checking times on a phone see a placeholder and quietly move on.\n\n" +
     "The fix is small: your real service times, readable on the first screen.\n\n" +
     "Want a quick free look at how that could read on your homepage?";
   const accepted = validateEmailQuality({ ...base, body: compliant });
@@ -6974,7 +6975,7 @@ test("zero Sources new user gets a full 4-beat hand-raiser draft in one pass", a
   const draftBody =
     "Hi Pastor Dana,\n\n" +
     "The way Areumdown Presbyterian describes its Saturday food pantry — neighbours served with dignity, week after week — says a lot about how this church treats people.\n\n" +
-    "That's why the homepage still showing a \"Sunday School (coming soon)\" banner stood out. Families checking times on a phone see a placeholder and quietly move on.\n\n" +
+    "Where it slips: the homepage still shows a \"Sunday School (coming soon)\" banner. Families checking times on a phone see a placeholder and quietly move on.\n\n" +
     "The fix is small: your real service times, readable on the first screen.\n\n" +
     "Want a quick free look at how that could read on your homepage?";
 
@@ -7128,7 +7129,7 @@ test("quick onboarding compiles results-only Master Knowledge from taps only", a
 
   // The reveal sample is a real 4-beat hand-raiser that passes the same gate.
   assert.ok(out.sampleEmail.body.includes("pantry"));
-  assert.ok(out.sampleEmail.body.includes("Which is why it stood out"));
+  assert.ok(out.sampleEmail.body.includes("Small thing though"));
   assert.equal(out.sampleEmail.beats.length, 4);
   const check = validateEmailQuality({
     subject: out.sampleEmail.subject,
@@ -7556,7 +7557,7 @@ test("paused Google key never contributes a cooldown and rewrite runs on the nex
                 analysis: { chosenPattern: { framework: "Consultative" } },
                 subject: "a quick note on your mobile menu",
                 subjectOptions: ["a quick note on your mobile menu"],
-                body: "Hi Dana, your team's community work stood out. One quick note: your mobile menu collapses to a single link, which makes key pages hard to reach. Happy to send the exact fix if useful?",
+                body: "Hi Dana, your team's community work is the real deal. One quick note: your mobile menu collapses to a single link, which makes key pages hard to reach. Happy to send the exact fix if useful?",
               }),
             },
           },
@@ -7657,7 +7658,7 @@ test("paused Google key with a live 1-hour cooldown is never tried and rewrite s
             message: {
               content: JSON.stringify({
                 subject: "your mobile menu",
-                body: "Hi Dana, your team's community work stood out. One quick note: your mobile menu collapses to a single link. Happy to send the exact fix if useful?",
+                body: "Hi Dana, your team's community work is the real deal. One quick note: your mobile menu collapses to a single link. Happy to send the exact fix if useful?",
               }),
             },
           },
@@ -7839,4 +7840,101 @@ test("vision critique falls back to NVIDIA/Cloudflare when Google is paused", ()
   assert.ok(providers.has("nvidia"), "NVIDIA vision must be a fallback");
   assert.ok(providers.has("cloudflare"), "Cloudflare vision must be a fallback");
   assert.ok(!providers.has("google"), "the paused Google key must be excluded");
+});
+
+test("quality gate rejects the production crutch email in every unicode variant", () => {
+  // Verbatim shape of the email that shipped: raw scraped page title as the
+  // opener, curly apostrophe, non-breaking hyphens, UX jargon, and a call CTA.
+  const badEmail =
+    "Your page on processing special category personal data of clients\u2011law firms really showcases deep expertise.\n\n" +
+    "That\u2019s why it stood out when the above\u2011the\u2011fold area has no clear button for visitors to act, meaning busy legal professionals may leave without a next step.\n\n" +
+    "Your site could start capturing those high-value visitors the moment they land, turning interest into enquiries.\n\n" +
+    "Would a quick free look at a mobile-friendly homepage be worth a brief chat?";
+
+  const report = validateEmailQuality({
+    subject: "quick note on your page",
+    body: badEmail,
+    kind: "initial",
+    includeOptOutFooter: false,
+  });
+
+  assert.equal(report.passed, false, "the observed production email must never pass the gate");
+  const joined = report.issues.join(" ");
+  assert.ok(/stood out/i.test(joined), `must flag the stood-out crutch: ${joined}`);
+  assert.ok(/above-the-fold/i.test(joined), `must flag the non-breaking-hyphen variant: ${joined}`);
+  assert.ok(/deep expertise/i.test(joined), `must flag showcases-deep-expertise: ${joined}`);
+  assert.ok(/high-value visitors/i.test(joined), `must flag high-value visitors: ${joined}`);
+  assert.ok(/worth a brief chat/i.test(joined), `must flag the call CTA: ${joined}`);
+  assert.ok(/page title/i.test(joined), `must flag the raw page-title opener: ${joined}`);
+});
+
+test("quality gate accepts a warm, specific, jargon-free rewrite", () => {
+  const body =
+    "Hi Dana,\n\n" +
+    "The way your team walks Houston families through paperwork nobody else explains is why people trust you with the hardest week of their lives.\n\n" +
+    "On a phone, though, the first screen is a wall of text with nothing to tap, so the people who need you most have to hunt for where to start.\n\n" +
+    "That could be one clear button and three short lines.\n\n" +
+    "Mind if I send a quick mockup over?\n\n" +
+    "Best,\n" +
+    "Alex";
+
+  const report = validateEmailQuality({
+    subject: "a thought on your intake page",
+    body,
+    kind: "initial",
+    leadBusiness: "Houston Family Law",
+    leadContactName: "Dana",
+    includeOptOutFooter: false,
+  });
+  assert.equal(report.passed, true, report.issues.join("; "));
+});
+
+test("micro-research never builds hooks from SEO titles or policy pages", async () => {
+  const html = `<!doctype html><html><head>
+    <title>Processing special category personal data of clients | Law Firms - Hartwell &amp; Coe</title>
+    <meta name="description" content="We help law firms handle client data protection questions in plain English.">
+  </head><body>
+    <h1>Processing special category personal data of clients - Law Firms</h1>
+    <h2>Privacy Policy</h2>
+    <p>We use cookies to improve your experience.</p>
+    <p>Our team helps families across Houston find weekly community groups and legal aid.</p>
+  </body></html>`;
+
+  const hooks = extractAppreciationHooks(html, analyseSiteHtml(html));
+  assert.ok(hooks.length > 0, "the real mission sentence must survive as a hook");
+  for (const hook of hooks) {
+    assert.equal(
+      /stood out|your page on|special category|privacy policy|cookies/i.test(hook),
+      false,
+      `dirty hook: ${hook}`,
+    );
+    assert.equal(/["\u201C\u201D]/.test(hook), false, `hook must not quote site copy: ${hook}`);
+  }
+  assert.ok(
+    hooks.some((hook) => /law firms|families across Houston/i.test(hook)),
+    `expected a plain observation, got: ${hooks.join(" | ")}`,
+  );
+
+  // End-to-end through the live-site layer: the SEO title never reaches the
+  // facts or the summary the prompt is built from.
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(html, { status: 200, headers: { "content-type": "text/html" } })) as typeof fetch;
+  try {
+    const outcome = await microResearchSite({ website: "https://hartwellcoe.com", maxInternalPages: 0 });
+    assert.equal(outcome.status, "verified");
+    assert.equal(
+      outcome.appreciationHooks.some((hook) => /special category|\|/i.test(hook)),
+      false,
+      `hooks: ${outcome.appreciationHooks.join(" | ")}`,
+    );
+    assert.equal(
+      outcome.websiteFacts.some((fact) => /Page title:.*\|/.test(fact)),
+      false,
+      "an SEO page title must never become a fact the model can paste",
+    );
+    assert.equal(/special category/i.test(outcome.summary), false, "summary must not carry the raw title");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

@@ -207,7 +207,7 @@ export function inspectVisualAndStructuralMess(
       severity: "minor",
       category: "layout_visual",
       issue: "Page has no images at all, so it feels sparse and text-only",
-      fix: "Add one or two real, relevant photos above the fold",
+      fix: "Add one or two real, relevant photos near the top of the homepage",
       evidence_type: "dom_verified",
       proof: "Served HTML contains 0 <img> elements",
     });
@@ -219,7 +219,7 @@ export function inspectVisualAndStructuralMess(
     issues.push({
       severity: "minor",
       category: "missing_pathway",
-      issue: "Above-the-fold copy has no clear call to action",
+      issue: "The top of the homepage has no clear button to enquire or book",
       fix: "Add one plain primary action, such as a booking or contact link",
       evidence_type: "dom_verified",
       proof: "No booking/call/contact action text found in the first 8,000 characters of HTML",

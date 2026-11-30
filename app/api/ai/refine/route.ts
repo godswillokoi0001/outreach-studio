@@ -64,7 +64,11 @@ export async function POST(req: NextRequest) {
       "Rewrite the supplied message faithfully according to the user's instruction without inventing claims or leaving placeholders. " +
       "Flow: greeting, then 1-2 sentences of genuine specific appreciation from verified appreciation hooks, then at most ONE verified opportunity (MAJOR before MINOR) translated into a plain-English benefit, then a low-friction reply question. " +
       "A website flaw must never be sentence 1; never open with 'I came across your website', 'I saw your listing', 'Love your brand' or 'Amazing website'. " +
-      "Do NOT reuse the previous draft's opening. No self-introduction, You/Your at least 2:1 over I/My, 65-115 words for Touch 1, one hand-raiser question.";
+      "Do NOT reuse the previous draft's opening, its bridge wording or its CTA phrasing: every rewrite must feel fresher and sharper, not reskinned. " +
+      "Never open with a scraped page title ('Your page on …', 'Your article on …', 'Your website shows …'), a raw <title> string, or a privacy/cookie/GDPR/terms page: say what their work is for real people in your own plain words. " +
+      "BANNED stock phrasing: 'stood out', 'above-the-fold', 'high-value visitors', 'showcases deep expertise', 'turning interest into enquiries', 'worth a brief chat'. Write plain everyday English with zero marketing/UX jargon. " +
+      "The ask is a quick written reply ('Mind if I send a quick mockup over?') — never 'a brief chat', 'a quick call' or '15 minutes'. " +
+      "No self-introduction, You/Your at least 2:1 over I/My, 65-115 words for Touch 1, one hand-raiser question.";
     const orchestrated = await buildOrchestratedSystemPrompt({
       workflow: isReply ? "handle_reply" : "draft_outreach",
       ownerId: user.ownerId,

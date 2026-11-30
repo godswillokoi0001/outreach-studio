@@ -272,7 +272,7 @@ The opening 1–2 sentences determine whether the prospect reads the rest of the
 ### First-Line Calibration (Weak vs. Elite)
 - **WEAK:** *"Hi Sarah, I hope you're having a great week! I came across Northstar Logistics and love your inspiring mission."*
 - **ELITE (Case Study Hook):** *"Hi Sarah — saw how Northstar cut cold-chain handoff delays for regional grocers, which is rare in mid-market freight."*
-- **ELITE (Appreciation → verified leak):** *"Hi David — your Invisalign page explains the process more clearly than most practices manage. That's why the booking form breaking on mobile stood out: the patients who were ready to book are the ones it stops."*
+- **ELITE (Appreciation → verified leak):** *"Hi David — your Invisalign page explains the process more clearly than most practices manage. The booking form on your mobile view is where that lets people down: it breaks right before they can pick a time."*
 - **ELITE (Voice/Interview Hook):** *"Hi Marcus — caught your LinkedIn post on why most outbound agencies burn domains in 30 days. Spot on."*
 
 ---
@@ -461,7 +461,7 @@ The subject line has ONE job: earn the open honestly by looking like a brief not
 >
 > {{VERIFIED_APPRECIATION_OF_THEIR_WORK_IN_1_SENTENCE}}.
 >
-> Which is why it stood out that {{VERIFIED_PROBLEM}}. When {{THEIR_BUYERS}} run into that, most quietly leave before reaching out.
+> The part worth a look: {{VERIFIED_PROBLEM}}. When {{THEIR_BUYERS}} run into it, most quietly leave before reaching out.
 >
 > The fix is usually simple: {{USER_MECHANISM_PLAIN_ENGLISH}}. Mind if I send over a quick, no-cost {{USER_LEAD_MAGNET}} showing how this could look for {{PROSPECT_COMPANY}}?
 >

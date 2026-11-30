@@ -146,7 +146,7 @@ export function Landing({
                 <span className="proof-label">What you&apos;ll send instead</span>
                 <p className="proof-quote">
                   &ldquo;Hi Pastor Cathleen, holding onto that warm, small-church feel right in the middle of the Energy
-                  Corridor is rare. That&apos;s why it stood out when the desktop menu wouldn&apos;t open and last
+                  Corridor is rare. So when the desktop menu wouldn&apos;t open and last
                   fall&apos;s event flyer was still sitting on the homepage — new families checking you out on Saturday
                   night might wonder if anything&apos;s active. A clean, mobile-ready layout fixes that fast. Want a
                   quick free look at how it could look?&rdquo;
