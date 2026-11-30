@@ -4,6 +4,7 @@ import { clearAllAccountClientData, syncActiveOwnerSessionMarker } from "./clien
 import { NextRequest } from "next/server";
 import { Type } from "@google/genai";
 import { sanitizeAgentContents } from "./agent-meta";
+import { AGENT_TOOLS, compactAgentTools } from "./agent-tools";
 import {
   computeJobProgressAndEta,
   isJobStalled,
@@ -8175,4 +8176,114 @@ test("review copilot prompt stays inside the 3,000-token diet", () => {
   assert.equal(prompt.messages.at(-1)?.role, "user");
   assert.ok(prompt.systemPrompt.includes("CURRENT BODY"), "the current email must survive the diet");
   assert.equal(/q{200}/.test(prompt.systemPrompt), false, "unbounded provenance quotes must be trimmed");
+});
+
+test("operator tool catalogue is compacted without losing callable metadata", () => {
+  const compact = compactAgentTools();
+  assert.equal(compact.length, AGENT_TOOLS.length);
+  assert.ok(
+    JSON.stringify(compact).length < JSON.stringify(AGENT_TOOLS).length * 0.75,
+    `compact catalogue is ${JSON.stringify(compact).length} chars`,
+  );
+  for (const tool of compact) {
+    assert.ok(tool.name && tool.name.length > 0);
+    assert.ok(tool.description && tool.description.length > 10, `${tool.name} lost its description`);
+    assert.ok(tool.parameters?.properties, `${tool.name} lost its parameters`);
+    assert.ok(Object.keys(tool.parameters.properties).length > 0, `${tool.name} has no properties`);
+  }
+  const navigate = compact.find((tool) => tool.name === "navigate_to_page");
+  const route = navigate?.parameters?.properties?.route as { enum?: string[] } | undefined;
+  assert.ok(Array.isArray(route?.enum) && route.enum.length > 0, "route enum must survive compaction");
+});
+
+test("AI Operator with tools and chat history routes through a ready provider", async () => {
+  const prevFetch = globalThis.fetch;
+  const hitProviders: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("nvidia")) hitProviders.push("nvidia");
+    else if (url.includes("cloudflare")) hitProviders.push("cloudflare");
+    else hitProviders.push("groq");
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: "Opened Campaigns and read 12 leads." } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+
+    const model = (id: string, seats: ("smart" | "balanced" | "fast")[], tools = true) => ({
+      id,
+      displayName: id,
+      enabled: true,
+      seats,
+      capabilities: { json: true, tools, vision: false, reasoning: false },
+    });
+    const pausedGoogle = makeSampleAdminKey("adm_g_paused_op", "google", "AIzaPausedOp", {
+      enabled: false,
+      models: [model("gemini-2.5-flash", ["fast", "balanced"])],
+    });
+    const coolingCerebras = makeSampleAdminKey("adm_cb_cooling_op", "cerebras", "csk_CoolingOp", {
+      healthStatus: "cooldown",
+      cooldownUntil: new Date(Date.now() + 60 * 60_000).toISOString(),
+      models: [model("gpt-oss-120b", ["fast", "balanced", "smart"])],
+    });
+    // NVIDIA NIM outside the curated allowlist and on a balanced-only seat.
+    const nvidia = makeSampleAdminKey("adm_nv_op", "nvidia", "nvapi_Op", {
+      models: [model("meta/llama-4-maverick-17b-128e-instruct", ["balanced"])],
+    });
+    const cloudflare = makeSampleAdminKey("adm_cf_op", "cloudflare", "cf_Op", {
+      models: [model("@cf/meta/llama-3.3-70b-instruct-fp8-fast", ["balanced", "smart"])],
+    });
+    const groq = makeSampleAdminKey("adm_groq_op", "groq", "gsk_Op", {
+      models: [model("openai/gpt-oss-120b", ["fast"])],
+    });
+
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" }),
+      adminKeys: [pausedGoogle, coolingCerebras, nvidia, cloudflare, groq],
+      userSettings: {
+        "operator-owner": {
+          ownerId: "operator-owner",
+          mode: "system_auto",
+          fallbackToSystemAuto: false,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      userKeys: { "operator-owner": [] },
+    });
+
+    const result = await LLMGateway.agentTurn({
+      ownerId: "operator-owner",
+      taskType: "balanced",
+      feature: "operator_chat",
+      maxTokens: 2048,
+      // An operator turn carries the whole tool catalogue plus history.
+      systemPrompt: `OPERATOR RULES\n${"rule line\n".repeat(2_000)}`,
+      messages: [],
+      agentContents: [
+        ...Array.from({ length: 10 }, (_, i) => ({
+          role: i % 2 === 0 ? "user" : "model",
+          parts: [{ text: `turn ${i} ${"x".repeat(600)}` }],
+        })),
+      ] as never,
+      tools: compactAgentTools(),
+    });
+
+    assert.equal(result.text, "Opened Campaigns and read 12 leads.");
+    assert.ok(
+      ["nvidia", "cloudflare", "groq"].includes(result.receipt.actualProvider),
+      `unexpected provider ${result.receipt.actualProvider}`,
+    );
+    assert.equal(hitProviders.includes("google"), false, "the paused Google key must never be called");
+    assert.equal(hitProviders.includes("cerebras"), false, "the cooling Cerebras key must never be called");
+    assert.ok(hitProviders.length > 0, "a ready provider must actually be attempted");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
 });

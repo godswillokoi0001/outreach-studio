@@ -1,6 +1,6 @@
 import type { Content } from "@google/genai";
 import { NextRequest, NextResponse } from "next/server";
-import { AGENT_TOOLS, sanitizeAgentContents } from "@/lib/agent-tools";
+import { compactAgentTools, sanitizeAgentContents } from "@/lib/agent-tools";
 import type { AgentContent } from "@/lib/agent-meta";
 import { handleApiError } from "@/lib/api-helpers";
 import { buildOrchestratedSystemPrompt } from "@/lib/ai/orchestrator";
@@ -48,7 +48,7 @@ function knowledgeBlock(knowledge?: string): string {
   return `\n\nKNOWLEDGE BASE — SOURCE OF TRUTH (highest priority, overrides general knowledge)
 Every service, price, offer, claim, tone rule, template and call to action you write MUST come from this. Never invent an offer, price or fact that is not here. If something the user asks for is missing, say exactly what is missing and ask — do not guess.
 --- BEGIN KNOWLEDGE BASE ---
-${trimmed.slice(0, 3_500)}
+${trimmed.slice(0, OPERATOR_LIMITS.knowledgeChars)}
 --- END KNOWLEDGE BASE ---`;
 }
 
@@ -60,15 +60,68 @@ function memoryBlock(memory?: string): string {
   return `\n\nOPERATOR MEMORY — saved from earlier sessions (persists until the user clears it)
 This is what you already did and discussed. Use it to stay consistent, to pick up unfinished work, and to avoid asking for the same information twice. Never claim to remember anything that is not written here.
 --- BEGIN MEMORY ---
-${trimmed.slice(0, 2_500)}
+${trimmed.slice(0, OPERATOR_LIMITS.memoryChars)}
 --- END MEMORY ---`;
+}
+
+/**
+ * Strict operator budget. The router is given `tools` in the token estimate, so
+ * an unbounded knowledge/memory/snapshot block plus long tool outputs used to
+ * push every request past the free-tier input caps and drop ready providers.
+ */
+const OPERATOR_LIMITS = {
+  turns: 6,
+  partTextChars: 400,
+  knowledgeChars: 1_500,
+  memoryChars: 1_200,
+  summaryChars: 600,
+  toolResponseChars: 220,
+} as const;
+
+function summarizeToolResponse(name: string, response: unknown): string {
+  let text = "";
+  try {
+    text = JSON.stringify(response ?? {});
+  } catch {
+    text = "";
+  }
+  const clipped =
+    text.length > OPERATOR_LIMITS.toolResponseChars
+      ? `${text.slice(0, OPERATOR_LIMITS.toolResponseChars)}…`
+      : text;
+  return `${name}: ${clipped}`;
+}
+
+/**
+ * Only the last six turns, with old tool outputs collapsed to a one-line
+ * summary. A tool payload from ten turns ago is never worth re-sending.
+ */
+function dietAgentContents(contents: Content[], maxTurns = OPERATOR_LIMITS.turns): Content[] {
+  return contents.slice(-maxTurns).map((content) => ({
+    ...content,
+    parts: (content.parts ?? []).map((part) => {
+      if (typeof part.text === "string" && part.text.length > 0) {
+        return { text: part.text.replace(/\s+/g, " ").slice(0, OPERATOR_LIMITS.partTextChars) };
+      }
+      if (part.functionResponse) {
+        const name = part.functionResponse.name ?? "tool";
+        return {
+          functionResponse: {
+            name: part.functionResponse.name,
+            response: { summary: summarizeToolResponse(name, part.functionResponse.response) },
+          },
+        };
+      }
+      return part;
+    }),
+  }));
 }
 
 const LIVE_CONTEXT = (ctx: ChatContext) => `LIVE WORKSPACE CONTEXT
 - Current page: ${ctx.currentPath || "/"}
 - Signed-in user: ${ctx.userName || "(unnamed)"} <${ctx.userEmail || "unknown"}>
 - Google Workspace (Gmail & Sheets) session active: ${ctx.workspaceConnected ? "YES" : "NO (if a Gmail or Sheets tool is requested, note that the user should click 'Reconnect Gmail & Sheets')"}
-- Current pipeline snapshot: ${ctx.summary || "Not yet fetched"}`;
+- Current pipeline snapshot: ${(ctx.summary || "Not yet fetched").slice(0, OPERATOR_LIMITS.summaryChars)}`;
 
 function buildSystemInstruction(ctx: ChatContext, mode: OperatorMode): string {
   if (mode === "chat") {
@@ -152,6 +205,8 @@ export async function POST(req: NextRequest) {
     if (trimmedContents.length === 0) {
       return NextResponse.json({ error: "Conversation contents are required." }, { status: 400 });
     }
+    // Last six turns only, old tool outputs reduced to a one-line summary.
+    const dietContents = dietAgentContents(trimmedContents);
 
     const requested: RequestedMode =
       body.mode === "chat" || body.mode === "developer" || body.mode === "agent"
@@ -246,7 +301,7 @@ export async function POST(req: NextRequest) {
         temperature: 0.4,
         systemPrompt: chatPrompt,
         messages: [],
-        agentContents: trimmedContents.slice(-8) as unknown as AgentContent[],
+        agentContents: dietContents as unknown as AgentContent[],
         tools: [],
       });
       return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
@@ -265,10 +320,15 @@ export async function POST(req: NextRequest) {
       ownerId: authUser.ownerId,
       knowledgeDigest: body.context?.knowledge,
       taskInstructions: baseTaskInstructions,
+      // Assistant chat has no Global Brain modules; keep the tenant slice small
+      // so the request fits a 6k-input free tier even with tool schemas.
+      maxStaticPrefixChars: 1_000,
+      maxKnowledgeChars: OPERATOR_LIMITS.knowledgeChars,
     });
 
-    // Chat mode has no tools. Agent and Developer modes have access to all tools to execute changes.
-    const tools = mode === "chat" ? [] : AGENT_TOOLS;
+    // Chat mode has no tools. Agent and Developer modes get the compacted
+    // catalogue: same 35 tools, same names/enums/required, ~35% fewer tokens.
+    const tools = mode === "chat" ? [] : compactAgentTools();
 
     const result = await LLMGateway.agentTurn({
       ownerId: authUser.ownerId,
@@ -278,7 +338,7 @@ export async function POST(req: NextRequest) {
       maxTokens: 2048,
       systemPrompt: orchestrated.system,
       messages: [],
-      agentContents: trimmedContents as unknown as AgentContent[],
+      agentContents: dietContents as unknown as AgentContent[],
       tools,
     });
 

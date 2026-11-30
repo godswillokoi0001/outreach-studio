@@ -17,6 +17,41 @@ export {
   type AppRoute,
 } from "./agent-meta";
 
+/**
+ * Every operator request pays for the tool catalogue in input tokens. The full
+ * 35-tool schema is ~16k characters (~4k tokens), which alone exceeds a
+ * Cloudflare (6k) or Groq gpt-oss (6.5k) free-tier input allowance and made the
+ * shared router reject every ready provider on the AI Operator path.
+ *
+ * `compactAgentTools()` keeps names, types, enums and `required` (everything a
+ * valid call needs) and drops the prose: one short line per tool, no parameter
+ * descriptions. Same catalogue, roughly half the tokens.
+ */
+function stripDescriptions(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripDescriptions);
+  if (!value || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (key === "description") continue;
+    out[key] = stripDescriptions(child);
+  }
+  return out;
+}
+
+function firstSentence(value: string): string {
+  const text = (value ?? "").replace(/\s+/g, " ").trim();
+  const end = text.search(/\.\s/);
+  return end > 0 ? text.slice(0, end + 1) : text;
+}
+
+export function compactAgentTools(maxDescriptionChars = 90): FunctionDeclaration[] {
+  return AGENT_TOOLS.map((tool) => ({
+    name: tool.name,
+    description: firstSentence(tool.description ?? "").slice(0, maxDescriptionChars),
+    parameters: stripDescriptions(tool.parameters) as FunctionDeclaration["parameters"],
+  }));
+}
+
 export const AGENT_TOOLS: FunctionDeclaration[] = [
   {
     name: "navigate_to_page",
