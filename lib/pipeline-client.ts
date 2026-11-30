@@ -35,7 +35,7 @@ import {
   resolveUserSendingTier,
 } from "./guardrails";
 import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData } from "./outreach-utils";
-import { nextOptimalSendTime } from "./send-timing";
+import { planEmailSchedule } from "./scheduler-plan";
 import type { ComposedEmail } from "./compose";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
@@ -613,6 +613,23 @@ export async function runSendBatch(
       errors.push(`${lead.business ?? lead.email}: already sent (${msg.kind} step ${msg.step}).`);
       continue;
     }
+    // Mandatory pre-send kill-switch for queued follow-ups: a reply, bounce or
+    // opt-out that reached the account must stop the message, not race it.
+    if (dueScheduled(msg) && msg.kind === "followup") {
+      const suppressed = suppressedSet.has((lead.email_norm || lead.email || "").toLowerCase());
+      const stoppedStatus = ["replied", "unsubscribed", "bounced", "suppressed", "converted"].includes(
+        lead.status,
+      );
+      if (suppressed || stoppedStatus) {
+        const reason =
+          lead.status === "replied"
+            ? "Stopped automatically — prospect replied"
+            : "Stopped automatically — prospect opted out or bounced";
+        await updateMessageStatus(uid, msg.id, "cancelled", { error: reason });
+        details.push(`${lead.business ?? lead.email}: ${reason}`);
+        continue;
+      }
+    }
     const camp = msg.campaign_id ? campaignMap.get(msg.campaign_id) ?? null : null;
     const gate = evaluateLeadSendEligibility({
       lead,
@@ -703,41 +720,58 @@ export async function runSendBatch(
  */
 export async function scheduleApprovedMessages(
   uid: string,
-  options: { campaignId?: string; limit?: number } = {},
+  options: { campaignId?: string; limit?: number; ids?: string[]; now?: Date } = {},
 ): Promise<{ scheduled: number; nextAt: string | null; info: string }> {
-  const [leads, campaigns, messages] = await Promise.all([
+  const [leads, campaigns, messages, settings] = await Promise.all([
     listLeads(uid),
     listCampaigns(uid),
     listMessages(uid),
+    getSettings(uid),
   ]);
   const leadMap = new Map(leads.map((lead) => [lead.id, lead]));
   const campaignMap = new Map(campaigns.map((campaign) => [campaign.id, campaign]));
+  const wanted = options.ids && options.ids.length ? new Set(options.ids) : null;
 
   const targets = messages
     .filter((m) => m.status === "approved")
     .filter((m) => !options.campaignId || m.campaign_id === options.campaignId)
+    .filter((m) => !wanted || wanted.has(m.id))
     .slice(0, options.limit ?? 500);
 
   if (targets.length === 0) {
     return { scheduled: 0, nextAt: null, info: "Nothing approved to schedule." };
   }
 
-  const nowMs = Date.now();
-  const entries = targets.map((message, index) => {
-    const lead = leadMap.get(message.lead_id) ?? null;
-    const campaign = message.campaign_id ? campaignMap.get(message.campaign_id) ?? null : null;
-    const optimal = nextOptimalSendTime(lead, campaign, nowMs);
-    // Stagger by 90s so a big batch still respects the send interval.
-    const scheduledFor = new Date(new Date(optimal).getTime() + index * 90_000).toISOString();
-    return { id: message.id, scheduledFor };
+  // Real per-lead windows, natural 3–8 minute staggering and the daily cap with
+  // overflow rolling into the next prime day (never 30 emails at 09:00:00).
+  const quota = await getSendQuotaState(uid, settings);
+  const plan = planEmailSchedule({
+    candidates: targets.map((message) => ({
+      id: message.id,
+      lead: leadMap.get(message.lead_id) ?? null,
+      campaign: message.campaign_id ? campaignMap.get(message.campaign_id) ?? null : null,
+      kind: message.kind,
+      step: message.step,
+    })),
+    now: options.now,
+    capacity: { usedToday: quota.sendsTodayCount, dailyCap: settings.daily_limit },
   });
 
-  const scheduled = await scheduleMessages(uid, entries);
-  const nextAt = entries.map((entry) => entry.scheduledFor).sort()[0] ?? null;
+  const scheduled = await scheduleMessages(
+    uid,
+    plan.entries.map((entry) => ({
+      id: entry.id,
+      scheduledFor: entry.scheduledFor,
+      timeZone: entry.timeZone,
+      reason: entry.reason,
+    })),
+  );
+  const nextAt = plan.nextAt;
 
   await writeAuditLog(uid, "messages_scheduled", "campaign", options.campaignId ?? "all", {
     count: scheduled,
     next_at: nextAt,
+    rolled_to_next_day: plan.rolledToNextDay,
   });
 
   return {
@@ -746,8 +780,38 @@ export async function scheduleApprovedMessages(
     info:
       scheduled === 1
         ? "1 email queued for its local prime window."
-        : `${scheduled} emails queued for their local prime windows.`,
+        : `${scheduled} emails queued for their local prime windows.${
+            plan.rolledToNextDay > 0
+              ? ` ${plan.rolledToNextDay} rolled to the next day to respect your daily cap.`
+              : ""
+          }`,
   };
+}
+
+/**
+ * Convenience fallback for the dashboard and review page: if anything is due
+ * right now, send one small batch without blocking the page.
+ */
+export async function flushDueScheduledSends(
+  uid: string,
+  options: { limit?: number } = {},
+): Promise<BatchResult> {
+  try {
+    const messages = await listMessages(uid);
+    const nowMs = Date.now();
+    const due = messages.some(
+      (message) =>
+        message.status === "scheduled" &&
+        Boolean(message.scheduled_for) &&
+        new Date(message.scheduled_for as string).getTime() <= nowMs,
+    );
+    if (!due) {
+      return { processed: 0, remaining: 0, details: [], errors: [] };
+    }
+    return await drainSendQueue(uid, { limit: options.limit ?? 2 });
+  } catch (err) {
+    return { processed: 0, remaining: 0, details: [], errors: [errorMessage(err)] };
+  }
 }
 
 /**
@@ -811,7 +875,9 @@ export async function sendMessageNow(
   if (!msg) throw new Error("That email no longer exists. Reload and try again.");
   if (msg.status === "sent") return { processed: 0, info: "That email was already sent." };
   if (msg.status === "sending") throw new Error("That email is already being sent.");
-  if (msg.status !== "approved") throw new Error("Approve the email before sending it.");
+  if (msg.status !== "approved" && msg.status !== "scheduled") {
+    throw new Error("Approve the email before sending it.");
+  }
 
   const lead = leads.find((l) => l.id === msg.lead_id);
   if (!lead?.email) throw new Error("This prospect has no email address.");

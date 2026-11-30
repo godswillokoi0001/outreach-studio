@@ -24,7 +24,7 @@ import {
 import { BrandLoader } from "@/components/BrandLoader";
 import { BrandLockup, BrandMark } from "@/components/BrandMark";
 import { ThemeToggle } from "@/components/ThemeToggle";
-import { Badge } from "@/components/ui";
+import { Badge, Card } from "@/components/ui";
 import type { AdminNotificationRecord } from "@/lib/platform/notifications";
 import { AdminReauthModal } from "@/components/admin/Admin2faGate";
 import { AdminAssistantDrawer } from "@/components/admin/AdminAssistantDrawer";
@@ -527,6 +527,34 @@ export default function AdminPage() {
           )}
           {section === "health" && (
             <div className="stack" style={{ gap: 20 }}>
+              <Card
+                title="Scheduled sends"
+                sub="The 10-minute worker that drains the scheduled queue"
+              >
+                <div className="stack" style={{ gap: 8 }}>
+                  <p className="tiny muted" style={{ margin: 0 }}>
+                    Vercel Hobby rejects sub-daily crons at deploy time, so the queue is drained by an
+                    external trigger. Add these two repository secrets on GitHub and the included
+                    workflow runs it every 10 minutes for free:
+                  </p>
+                  <ul className="tiny" style={{ margin: 0, paddingLeft: 18 }}>
+                    <li>
+                      <code>APP_URL</code> — your deployment origin, e.g. https://outreach.example.com
+                    </li>
+                    <li>
+                      <code>CRON_SECRET</code> — the same random value set on the deployment
+                    </li>
+                  </ul>
+                  <p className="tiny muted" style={{ margin: 0 }}>
+                    Prefer every 2 minutes at $0? Create a free cron-job.org job that sends
+                    <code> POST /api/cron/process-scheduled</code> with the header
+                    <code> Authorization: Bearer &lt;CRON_SECRET&gt;</code>. GET is accepted too. The
+                    endpoint returns 401 without the secret. Dashboard and Review also flush one small
+                    batch as a fallback. A daily 14:00 UTC Vercel sweep is configured in vercel.json
+                    as a safety net.
+                  </p>
+                </div>
+              </Card>
               <AdminSystemCheckTab
                 role={admin.role}
                 sessionToken="cookie"

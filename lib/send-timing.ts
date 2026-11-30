@@ -45,6 +45,8 @@ export interface AudienceProfile {
 }
 
 export interface LeadLike {
+  /** Prospect id, when the caller has one (used to split a real batch). */
+  id?: string;
   location?: string | null;
   phone?: string | null;
   website?: string | null;
@@ -84,7 +86,6 @@ export interface ResolvedTimeZone {
 /* ------------------------------------------------------------------ */
 
 const TUE_THU = [2, 3, 4];
-const WEEKDAYS = [1, 2, 3, 4, 5];
 
 export const AUDIENCE_PROFILES: Record<AudienceScheduleKey, AudienceProfile> = {
   church_ministry: {
@@ -939,6 +940,8 @@ export function nextOptimalSendTime(
 /* ------------------------------------------------------------------ */
 
 export interface LeadTiming {
+  /** The prospect id, so callers can split a real batch by timing. */
+  leadId?: string;
   timeZone: string | null;
   schedule: AudienceScheduleKey;
   status: SendTimingStatus;
@@ -1006,15 +1009,16 @@ export function evaluateSendTiming(
   const userNow = zonedParts(now, userZone);
 
   const perLead: LeadTiming[] = leads.map((lead) => {
+    const leadId = (lead as { id?: string }).id;
     let campaign: CampaignLike | null | undefined = lead.campaign ?? null;
     if (!campaign && campaignLookup) {
-      const leadId = (lead as { id?: string }).id;
       campaign = typeof campaignLookup === "function" ? campaignLookup(leadId) : null;
     }
     const resolved = resolveLeadTimezoneDetail(lead, campaign);
     const profile = classifyAudienceSchedule(lead, campaign);
     if (!resolved) {
       return {
+        leadId,
         timeZone: null,
         schedule: profile.key,
         status: "fair",
@@ -1027,6 +1031,7 @@ export function evaluateSendTiming(
     const status = statusForMoment(profile, parts.weekday, localMinutes(parts));
     const next = nextWindowStartMs(profile, nowMs, resolved.timeZone);
     return {
+      leadId,
       timeZone: resolved.timeZone,
       schedule: profile.key,
       status,

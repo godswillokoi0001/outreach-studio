@@ -6,12 +6,16 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Check, Clock, Mail, PauseCircle, Send } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
+import { useLeadTiming } from "@/components/SendTimingPanel";
 import { BatchRunner } from "@/components/Runner";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
-import { loadFollowupBoard, updateLeadFields } from "@/lib/store";
+import { drainSendQueue, scheduleApprovedMessages } from "@/lib/pipeline-client";
+import { decideSendCta } from "@/lib/scheduler-plan";
+import { loadFollowupBoard, listCampaigns, listLeads, updateLeadFields } from "@/lib/store";
+import type { Campaign, Lead } from "@/lib/types";
 import { snoozeLastContactedAt, type FollowupBoard } from "@/lib/followups";
 import { fmtDate } from "@/lib/format";
 import { usePersistedPageState } from "@/lib/usePersistedPageState";
@@ -26,12 +30,21 @@ export default function FollowupsPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [tab, setTab] = usePersistedPageState<TabKey>("followups:tab", "due");
+  const [leads, setLeads] = useState<Lead[]>([]);
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
 
   const reload = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      setBoard(await loadFollowupBoard(user.uid));
+      const [nextBoard, nextLeads, nextCampaigns] = await Promise.all([
+        loadFollowupBoard(user.uid),
+        listLeads(user.uid),
+        listCampaigns(user.uid),
+      ]);
+      setBoard(nextBoard);
+      setLeads(nextLeads);
+      setCampaigns(nextCampaigns);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -47,10 +60,12 @@ export default function FollowupsPage() {
 
   useEffect(() => {
     let active = true;
-    loadFollowupBoard(user.uid).then(
-      (res) => {
+    Promise.all([loadFollowupBoard(user.uid), listLeads(user.uid), listCampaigns(user.uid)]).then(
+      ([res, nextLeads, nextCampaigns]) => {
         if (!active) return;
         setBoard(res);
+        setLeads(nextLeads);
+        setCampaigns(nextCampaigns);
         setLoading(false);
       },
       (err) => {
@@ -111,8 +126,56 @@ export default function FollowupsPage() {
     [board],
   );
 
-  const dueRows = board?.due ?? [];
-  const upcomingRows = board?.upcoming ?? [];
+  const dueRows = useMemo(() => board?.due ?? [], [board]);
+  const upcomingRows = useMemo(() => board?.upcoming ?? [], [board]);
+
+  const dueLeads = useMemo(() => {
+    const ids = new Set(dueRows.map((item) => item.leadId));
+    return leads.filter((lead) => ids.has(lead.id));
+  }, [dueRows, leads]);
+  const dueTiming = useLeadTiming(dueLeads, campaigns);
+  const cta = decideSendCta({
+    ready: dueTiming.perLead.filter((item) => item.timeZone && item.status !== "avoid").length,
+    offWindow: dueTiming.perLead.filter((item) => item.timeZone && item.status === "avoid").length,
+    unknown: dueTiming.perLead.filter((item) => !item.timeZone).length,
+  });
+
+  const sendApproved = async () => {
+    setBusy("send");
+    try {
+      const result = await drainSendQueue(user.uid, { limit: 2 });
+      if (result.processed > 0) {
+        toast.success(
+          `Sent ${result.processed} email${result.processed === 1 ? "" : "s"}`,
+          result.errors[0] ?? "Gmail confirmed every send.",
+        );
+      } else {
+        toast.info("Nothing sent", result.info ?? result.errors[0] ?? "Nothing was sent.");
+      }
+      await reload();
+    } catch (err) {
+      toast.error("Could not send", errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const scheduleApproved = async () => {
+    setBusy("schedule");
+    try {
+      const result = await scheduleApprovedMessages(user.uid);
+      if (result.scheduled > 0) {
+        toast.success(result.info, "Each one lands in its prospect's next local prime window.");
+      } else {
+        toast.info("Nothing to schedule", result.info);
+      }
+      await reload();
+    } catch (err) {
+      toast.error("Could not schedule", errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
 
   return (
     <main className="page">
@@ -147,18 +210,65 @@ export default function FollowupsPage() {
 
         <Card title="The follow-up queue" sub="Prepares the next message for everyone who's due.">
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            <BatchRunner type="followup" label="Prepare due" limit={2} variant="primary" onDone={reload} />
-            <BatchRunner
-              type="send"
-              label="Send approved"
-              limit={2}
-              confirmText="Send every approved email now, including follow-ups, from your connected Gmail account? They go to real prospects."
-              onDone={reload}
-            />
+            <BatchRunner type="followup" label="Prepare due" limit={2} onDone={reload} />
+            {cta.primaryAction === "send" ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void sendApproved()}
+                disabled={busy !== null || (board?.due.length ?? 0) === 0}
+              >
+                {busy === "send" ? "Sending…" : cta.primaryLabel}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void scheduleApproved()}
+                disabled={busy !== null}
+              >
+                {busy === "schedule" ? "Scheduling…" : "Schedule"}
+              </button>
+            )}
+            {cta.secondaryAction === "force_send" ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ borderColor: "var(--warn, #b45309)", color: "var(--warn, #b45309)" }}
+                onClick={() => void sendApproved()}
+                disabled={busy !== null}
+              >
+                {busy === "send" ? "Sending…" : "Force send"}
+              </button>
+            ) : cta.primaryAction === "send" ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void scheduleApproved()}
+                disabled={busy !== null}
+              >
+                {busy === "schedule" ? "Scheduling…" : "Schedule"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void sendApproved()}
+                disabled={busy !== null}
+              >
+                {busy === "send" ? "Sending…" : "Send now"}
+              </button>
+            )}
             <Link className="btn btn-sm" href="/review">
-              Review drafts
+              Review
             </Link>
           </div>
+          {dueTiming.leadCount > 0 && (
+            <p className="hint" style={{ marginTop: 8 }}>
+              {dueTiming.headline}
+              {dueTiming.detail ? ` ${dueTiming.detail}` : ""}
+            </p>
+          )}
           <p className="hint" style={{ marginTop: 8 }}>
             Gaps default to Day +3, +7 and +14, configurable per campaign. A reply, bounce or opt-out removes
             someone automatically.
@@ -178,7 +288,7 @@ export default function FollowupsPage() {
           <Card title="Due now" sub="Overdue first, then due today">
             {dueRows.length === 0 ? (
               <Empty title="Nothing due right now">
-                You're all caught up. A prospect becomes due once the campaign gap passes with no reply.
+                You&apos;re all caught up. A prospect becomes due once the campaign gap passes with no reply.
               </Empty>
             ) : (
               <FollowupList
@@ -389,12 +499,12 @@ function FollowupActions({
       <Link
         className="btn btn-sm btn-primary"
         href="/review"
-        title="Draft, review and send"
-        aria-label={`Draft, review and send to ${who}`}
+        title="Review and send"
+        aria-label={`Review and send to ${who}`}
         style={buttonStyle}
       >
-        <Mail size={14} />
-        {iconOnly ? null : "Draft / Review & Send"}
+        {iconOnly ? <Mail size={14} /> : null}
+        {iconOnly ? null : "Review"}
       </Link>
       <button
         type="button"
@@ -405,8 +515,8 @@ function FollowupActions({
         onClick={() => void onSnooze(item.leadId, item.lastContactedAt, item.gapDays)}
         style={buttonStyle}
       >
-        <Clock size={14} />
-        {iconOnly ? null : "Snooze +2d"}
+        {iconOnly ? <Clock size={14} /> : null}
+        {iconOnly ? null : "Snooze"}
       </button>
       <button
         type="button"
@@ -417,8 +527,8 @@ function FollowupActions({
         onClick={() => void onStop(item.leadId, item.business)}
         style={buttonStyle}
       >
-        {disabled ? <PauseCircle size={14} /> : <Check size={14} />}
-        {iconOnly ? null : "Mark done / Stop"}
+        {iconOnly ? disabled ? <PauseCircle size={14} /> : <Check size={14} /> : null}
+        {iconOnly ? null : "Stop"}
       </button>
       {iconOnly ? null : (
         <span className="tiny muted row" style={{ gap: 4 }}>

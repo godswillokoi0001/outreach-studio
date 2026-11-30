@@ -1,0 +1,37 @@
+name: Scheduled sends
+
+# Free replacement for a sub-daily Vercel cron (Hobby plans reject those at
+# deploy time). Every 10 minutes this calls the worker with the shared secret.
+#
+# Repository secrets required:
+#   APP_URL      https://your-deployment.example.com
+#   CRON_SECRET  the same value set on the deployment
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: scheduled-sends
+  cancel-in-progress: false
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Process due scheduled emails
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "APP_URL and CRON_SECRET repository secrets are required." >&2
+            exit 1
+          fi
+          curl --fail-with-body --silent --show-error \
+            --retry 2 --retry-delay 3 \
+            --max-time 45 \
+            -X POST "${APP_URL%/}/api/cron/process-scheduled" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json"

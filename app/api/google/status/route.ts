@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
 import { verifyRequest } from "@/lib/server-auth";
 import { TOKEN_COOKIE, openRecord, oauthConfigured, type RefreshRecord } from "@/lib/google-oauth";
+import { deleteGoogleConnection } from "@/lib/scheduler-server";
 
 export async function POST(req: NextRequest) {
   try {
@@ -22,7 +23,12 @@ export async function POST(req: NextRequest) {
 /** Disconnect: forget the refresh token for this browser. */
 export async function DELETE(req: NextRequest) {
   try {
-    await verifyRequest(req);
+    const user = await verifyRequest(req);
+    try {
+      await deleteGoogleConnection(user.ownerId);
+    } catch (err) {
+      console.warn("[google/status] could not remove the scheduled-send connection:", err);
+    }
     const res = NextResponse.json({ ok: true });
     res.cookies.set({ name: TOKEN_COOKIE, value: "", path: "/", maxAge: 0 });
     return res;

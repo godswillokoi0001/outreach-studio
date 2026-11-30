@@ -2,10 +2,30 @@
 
 import { BrandLoader } from "@/components/BrandLoader";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, Info, Lightbulb, Loader2, Pencil, RefreshCw, Save, Trash2, Undo2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CalendarClock,
+  Check,
+  ChevronLeft,
+  Info,
+  Lightbulb,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  Save,
+  Send,
+  Trash2,
+  Undo2,
+  X,
+} from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { SendConfirmModal, SendWindowStrip, useSendTiming, useUserTimeZone } from "@/components/SendTimingPanel";
+import {
+  SendConfirmModal,
+  SendWindowStrip,
+  useSendTiming,
+  useUserTimeZone,
+  type SendSplit,
+} from "@/components/SendTimingPanel";
 import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
@@ -37,8 +57,15 @@ import {
 } from "@/lib/store";
 import { fmtDate, label, statusTone } from "@/lib/format";
 import { formatEmailHtml } from "@/lib/email-format";
-import { buildLiveKnowledgeDigest, drainSendQueue, scheduleApprovedMessages, sendMessageNow } from "@/lib/pipeline-client";
-import { formatInTimeZone } from "@/lib/send-timing";
+import {
+  buildLiveKnowledgeDigest,
+  drainSendQueue,
+  flushDueScheduledSends,
+  scheduleApprovedMessages,
+  sendMessageNow,
+} from "@/lib/pipeline-client";
+import { decideSendCta, scheduleLabel } from "@/lib/scheduler-plan";
+import { formatInTimeZone, resolveLeadTimezone } from "@/lib/send-timing";
 import type { Campaign, Lead, Message, ReResearchResponse } from "@/lib/types";
 import { LeadResearchModal } from "@/components/LeadResearchModal";
 import {
@@ -55,12 +82,15 @@ interface MessageRow extends Message {
   website: string | null;
   score: number | null;
   industry: string | null;
+  lead_timezone: string | null;
+  place: string | null;
   displayName: string;
 }
 
 const TABS = [
   ["pending_approval", "Awaiting approval"],
-  ["approved", "Approved & scheduled"],
+  ["approved", "Approved"],
+  ["scheduled", "Scheduled"],
   ["sent", "Sent"],
   ["cancelled,failed", "Rejected / failed"],
   ["missing_email", "Missing email (cannot send)"],
@@ -224,6 +254,13 @@ export default function ReviewPage() {
           website: lead?.website ?? null,
           score: lead?.score ?? null,
           industry: lead?.industry ?? null,
+          lead_timezone: lead
+            ? resolveLeadTimezone(
+                lead,
+                lead.campaign_id ? campaigns.find((c) => c.id === lead.campaign_id) ?? null : null,
+              )
+            : null,
+          place: lead?.location?.split(",")[0]?.trim() ?? null,
           displayName: prospectDisplayName({
             business: lead?.business,
             contactName: lead?.contact_name,
@@ -232,7 +269,7 @@ export default function ReviewPage() {
           }),
         };
       });
-  }, [messages, leads]);
+  }, [messages, leads, campaigns]);
 
   const inCampaign = useMemo(
     () => (campaign ? rows.filter((m) => m.campaign_id === campaign) : rows),
@@ -243,7 +280,7 @@ export default function ReviewPage() {
     const sendable = inCampaign.filter((m) => hasSendableEmail(m.lead_email));
     return {
       pending: sendable.filter((m) => m.status === "pending_approval").length,
-      approved: sendable.filter((m) => m.status === "approved" || m.status === "scheduled").length,
+      approved: sendable.filter((m) => m.status === "approved").length,
       scheduled: sendable.filter((m) => m.status === "scheduled").length,
       sent: inCampaign.filter((m) => m.status === "sent").length,
       rejected: inCampaign.filter((m) => m.status === "cancelled" || m.status === "failed").length,
@@ -257,6 +294,7 @@ export default function ReviewPage() {
   const tabCount = (value: string): number => {
     if (value === "pending_approval") return counts.pending;
     if (value === "approved") return counts.approved;
+    if (value === "scheduled") return counts.scheduled;
     if (value === "sent") return counts.sent;
     if (value === "cancelled,failed") return counts.rejected;
     if (value === "missing_email") return counts.missingEmail;
@@ -267,8 +305,7 @@ export default function ReviewPage() {
     if (tab === "missing_email") {
       return inCampaign.filter((m) => !hasSendableEmail(m.lead_email) && m.status !== "sent");
     }
-    const allowed =
-      tab === "all" ? null : new Set(tab === "approved" ? ["approved", "scheduled"] : tab.split(","));
+    const allowed = tab === "all" ? null : new Set(tab.split(","));
     return inCampaign.filter((m) => {
       // An email without an address can never be sent: keep it out of the
       // approval queue so review time is never spent on it.
@@ -283,14 +320,43 @@ export default function ReviewPage() {
     [filtered, page],
   );
 
-  // Live send-window read for exactly what is about to go out.
+  // Live send-window read for exactly what is about to go out (approved only;
+  // the scheduled queue already has its own windows).
   const sendTiming = useSendTiming({
     messages,
     leads,
     campaigns,
     campaignId: campaign || undefined,
+    statuses: ["approved"],
   });
   const userTimeZone = useUserTimeZone();
+
+  const approvedBatch = useMemo(
+    () => inCampaign.filter((m) => m.status === "approved" && hasSendableEmail(m.lead_email)),
+    [inCampaign],
+  );
+
+  const drawerTiming = useSendTiming({
+    messages: review ? [review] : [],
+    leads,
+    campaigns,
+    statuses: review ? [review.status] : [],
+  });
+  const drawerCta = decideSendCta({
+    ready: drawerTiming.status === "avoid" ? 0 : 1,
+    offWindow: drawerTiming.status === "avoid" ? 1 : 0,
+  });
+
+  // One small fallback flush when the page opens, in case the external cron is
+  // not configured yet. It never blocks the page and reloads if anything sent.
+  const flushedDue = useRef(false);
+  useEffect(() => {
+    if (loading || flushedDue.current) return;
+    flushedDue.current = true;
+    void flushDueScheduledSends(user.uid, { limit: 1 }).then((result) => {
+      if (result.processed > 0) void reload();
+    });
+  }, [loading, reload, user.uid]);
 
   const nextBatchIds = useMemo(
     () =>
@@ -506,16 +572,19 @@ export default function ReviewPage() {
     }
   };
 
+  const ensureWorkspace = async () => {
+    if (workspaceToken) return;
+    const ok = await reconnectWorkspace();
+    if (!ok) throw new Error("Connect Google before sending emails.");
+  };
+
   /** Send the whole approved queue now, whatever the clock says. */
   const sendAllNow = async () => {
     setBusy("send");
     setError(null);
     setNotice(null);
     try {
-      if (!workspaceToken) {
-        const ok = await reconnectWorkspace();
-        if (!ok) throw new Error("Connect Google before sending emails.");
-      }
+      await ensureWorkspace();
       const result = await drainSendQueue(user.uid, { campaignId: campaign || undefined, limit: 2 });
       setSendOpen(false);
       await reload();
@@ -534,13 +603,32 @@ export default function ReviewPage() {
     }
   };
 
+  /** Send an explicit subset now (the in-window half of a mixed batch). */
+  const sendChosenNow = async (ids: string[]) => {
+    await ensureWorkspace();
+    let sent = 0;
+    const failures: string[] = [];
+    for (const id of ids) {
+      try {
+        await sendMessageNow(user.uid, id);
+        sent += 1;
+      } catch (err) {
+        failures.push(errorMessage(err));
+      }
+    }
+    return { sent, failures };
+  };
+
   /** Queue the approved queue for each prospect's next local prime window. */
-  const scheduleAll = async () => {
+  const scheduleAll = async (ids?: string[]) => {
     setBusy("schedule");
     setError(null);
     setNotice(null);
     try {
-      const result = await scheduleApprovedMessages(user.uid, { campaignId: campaign || undefined });
+      const result = await scheduleApprovedMessages(user.uid, {
+        campaignId: campaign || undefined,
+        ids,
+      });
       setSendOpen(false);
       await reload();
       if (result.scheduled > 0) {
@@ -560,12 +648,99 @@ export default function ReviewPage() {
     }
   };
 
+  /**
+   * The dialog's primary action. "Send" on a mixed batch sends only the
+   * in-window emails and queues the rest; off-window it schedules instead.
+   */
+  const handlePrimarySend = async (split: SendSplit) => {
+    if (split.scheduleAll && !split.sendIds) {
+      await scheduleAll();
+      return;
+    }
+    setBusy("send");
+    setError(null);
+    setNotice(null);
+    try {
+      await ensureWorkspace();
+      let sent = 0;
+      let failures: string[] = [];
+      if (split.sendIds) {
+        const result = await sendChosenNow(split.sendIds);
+        sent = result.sent;
+        failures = result.failures;
+      } else {
+        const result = await drainSendQueue(user.uid, {
+          campaignId: campaign || undefined,
+          limit: 2,
+        });
+        sent = result.processed;
+        failures = result.errors;
+      }
+      if (split.scheduleIds.length > 0) {
+        await scheduleApprovedMessages(user.uid, { ids: split.scheduleIds });
+      }
+      setSendOpen(false);
+      await reload();
+      if (sent > 0) {
+        toast.success(
+          `Sent ${sent} email${sent === 1 ? "" : "s"}${
+            split.scheduleIds.length ? `, scheduled ${split.scheduleIds.length}` : ""
+          }`,
+          failures[0] ?? "Gmail confirmed every send.",
+        );
+      } else {
+        setNotice(failures[0] ?? "Nothing was sent.");
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Force send every approved email, even outside the window. */
+  const forceSendAll = async () => {
+    setBusy("send");
+    try {
+      await ensureWorkspace();
+      await sendAllNow();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(null);
+    }
+  };
+
+  const scheduleOne = async (messageId: string) => {
+    await scheduleAll([messageId]);
+  };
+
+  /** Send one queued email right now without waiting for its window. */
+  const sendScheduledNow = async (messageId: string) => {
+    setBusy(`send:${messageId}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await ensureWorkspace();
+      const result = await sendMessageNow(user.uid, messageId);
+      toast.success("Sent now", result.info);
+      await reload();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   /** Cancel one queued send and put it back in the approved queue. */
   const cancelSchedule = async (messageId: string) => {
     setBusy(`cancel-schedule:${messageId}`);
     setError(null);
     try {
-      await updateMessageStatus(user.uid, messageId, "approved", { scheduled_for: null });
+      await updateMessageStatus(user.uid, messageId, "approved", {
+        scheduled_for: null,
+        schedule_timezone: null,
+        schedule_reason: null,
+      });
       toast.info("Schedule cancelled", "It stays approved and will not send on its own.");
       await reload();
     } catch (err) {
@@ -702,7 +877,7 @@ export default function ReviewPage() {
         <div>
           <h1 className="page-title">Email review</h1>
           <p className="page-sub">
-            Read, edit, approve. Nothing goes out until you say so — and we'll tell you when the
+            Read, edit, approve. Nothing goes out until you say so — and we&apos;ll tell you when the
             timing is on your side.
           </p>
         </div>
@@ -929,6 +1104,16 @@ export default function ReviewPage() {
                       </td>
                       <td style={{ minWidth: 0 }}>
                         <div className="truncate">{message.subject ?? "—"}</div>
+                        {message.status === "scheduled" && message.scheduled_for && (
+                          <div className="tiny muted truncate">
+                            {scheduleLabel(
+                              message.scheduled_for,
+                              userTimeZone,
+                              message.lead_timezone,
+                              message.place,
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="tiny">
                         {message.kind === "followup"
@@ -968,29 +1153,53 @@ export default function ReviewPage() {
                             <Pencil size={12} aria-hidden="true" />
                           </button>
                         )}
-                        {(message.status === "approved" || message.status === "scheduled") && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            title={
-                              message.status === "scheduled"
-                                ? "Cancel the scheduled send"
-                                : "Move back to Awaiting approval"
-                            }
-                            aria-label={
-                              message.status === "scheduled"
-                                ? `Cancel the scheduled send for ${message.displayName}`
-                                : `Move ${message.displayName} back to review`
-                            }
-                            disabled={busy !== null}
-                            onClick={() =>
-                              message.status === "scheduled"
-                                ? void cancelSchedule(message.id)
-                                : void revertToReview({ scope: "single", ids: [message.id] })
-                            }
-                          >
-                            <Undo2 size={12} aria-hidden="true" />
-                          </button>
+                        {message.status === "scheduled" && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              title="Send this queued email now"
+                              aria-label={`Send ${message.displayName} now, outside its window`}
+                              disabled={busy !== null}
+                              onClick={() => void sendScheduledNow(message.id)}
+                            >
+                              <Send size={12} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              title="Cancel the scheduled send"
+                              aria-label={`Cancel the scheduled send for ${message.displayName}`}
+                              disabled={busy !== null}
+                              onClick={() => void cancelSchedule(message.id)}
+                            >
+                              <Undo2 size={12} aria-hidden="true" />
+                            </button>
+                          </>
+                        )}
+                        {message.status === "approved" && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              title="Schedule for the prospect's prime window"
+                              aria-label={`Schedule ${message.displayName} for their prime window`}
+                              disabled={busy !== null}
+                              onClick={() => void scheduleOne(message.id)}
+                            >
+                              <CalendarClock size={12} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              title="Move back to Awaiting approval"
+                              aria-label={`Move ${message.displayName} back to review`}
+                              disabled={busy !== null}
+                              onClick={() => void revertToReview({ scope: "single", ids: [message.id] })}
+                            >
+                              <Undo2 size={12} aria-hidden="true" />
+                            </button>
+                          </>
                         )}
                       </td>
                     </tr>
@@ -1232,13 +1441,46 @@ export default function ReviewPage() {
                   >
                     {busy === "regenerate" ? "Rewriting…" : "Rewrite"}
                   </button>
+                  {review.status === "scheduled" && review.scheduled_for && (
+                    <div className="tiny muted" style={{ flexBasis: "100%" }}>
+                      Queued for {" "}
+                      {scheduleLabel(
+                        review.scheduled_for,
+                        userTimeZone,
+                        review.lead_timezone,
+                        review.place,
+                      )}
+                      {review.schedule_reason ? ` — ${review.schedule_reason}` : ""}
+                    </div>
+                  )}
                   <button
-                    className="btn btn-sm btn-primary"
+                    className={
+                      drawerCta.primaryAction === "schedule" ? "btn btn-sm btn-primary" : "btn btn-sm"
+                    }
+                    onClick={() => void scheduleOne(review.id)}
+                    disabled={
+                      busy !== null ||
+                      !hasSendableEmail(review.lead_email) ||
+                      (review.status !== "approved" && review.status !== "scheduled")
+                    }
+                    type="button"
+                  >
+                    <CalendarClock size={12} aria-hidden="true" />
+                    Schedule
+                  </button>
+                  <button
+                    className={
+                      drawerCta.primaryAction === "send" ? "btn btn-sm btn-primary" : "btn btn-sm"
+                    }
                     onClick={() => void sendNow(review)}
                     disabled={busy !== null || !hasSendableEmail(review.lead_email)}
                     type="button"
                   >
-                    {busy === `send:${review.id}` ? "Sending…" : "Send now"}
+                    {busy === `send:${review.id}`
+                      ? "Sending…"
+                      : drawerCta.primaryAction === "schedule"
+                        ? "Force send"
+                        : "Send now"}
                   </button>
                   <button
                     className="btn btn-sm btn-danger"
@@ -1319,9 +1561,10 @@ export default function ReviewPage() {
         open={sendOpen}
         count={counts.approved}
         timing={sendTiming}
+        messages={approvedBatch}
         busy={busy === "send" || busy === "schedule"}
-        onSendNow={() => void sendAllNow()}
-        onSchedule={() => void scheduleAll()}
+        onPrimary={(split) => void handlePrimarySend(split)}
+        onForceSend={() => void forceSendAll()}
         onClose={() => setSendOpen(false)}
       />
 

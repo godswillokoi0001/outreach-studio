@@ -572,7 +572,7 @@ function GrowthAdvisorContent() {
         {/* Recommendations List */}
         {completeness.complete && !researching && (!report || report.recommendations.length === 0) && !error && (
           <Empty title="Nothing yet">
-            Hit <strong>Refresh research</strong> and we'll read the market for you.
+            Hit <strong>Refresh research</strong> and we&apos;ll read the market for you.
           </Empty>
         )}
 

@@ -26,7 +26,9 @@ const COLUMNS: Record<string, string[]> = {
   messages: [
     "id", "owner_id", "lead_id", "campaign_id", "step", "kind", "subject", "body",
     "angle", "rationale", "service", "status", "gmail_id", "thread_id",
-    "rfc_message_id", "sent_at", "error", "approved_at", "scheduled_for", "created_at", "updated_at",
+    "rfc_message_id", "sent_at", "error", "approved_at", "scheduled_for",
+    "schedule_timezone", "schedule_reason", "processing_started_at", "send_attempts",
+    "last_send_error", "created_at", "updated_at",
   ],
   replies: [
     "id", "owner_id", "lead_id", "thread_id", "gmail_id", "from_email", "subject",
@@ -50,7 +52,7 @@ const COLUMNS: Record<string, string[]> = {
 };
 
 const TIMESTAMP_COLUMNS = new Set([
-  "created_at", "updated_at", "approved_at", "scheduled_for", "sent_at", "research_at",
+  "created_at", "updated_at", "approved_at", "scheduled_for", "processing_started_at", "sent_at", "research_at",
   "last_contacted_at", "received_at", "opened_at", "at", "started_at", "ended_at",
 ]);
 

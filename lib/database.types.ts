@@ -48,6 +48,7 @@ export type Database = {
       campaigns: LooseTable;
       leads: LooseTable;
       messages: LooseTable;
+      google_connections: LooseTable;
       replies: LooseTable;
       suppressions: LooseTable;
       send_logs: LooseTable;

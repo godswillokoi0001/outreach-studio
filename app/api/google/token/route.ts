@@ -8,6 +8,7 @@ import {
   refreshAccessToken,
   type RefreshRecord,
 } from "@/lib/google-oauth";
+import { saveGoogleConnection } from "@/lib/scheduler-server";
 
 /** Hands the browser a short-lived access token from the stored refresh token. */
 export async function POST(req: NextRequest) {
@@ -25,6 +26,18 @@ export async function POST(req: NextRequest) {
       );
     }
     const { accessToken, expiresIn } = await refreshAccessToken(record.refreshToken);
+    // Older sessions only had the cookie: migrate them to the server-side copy
+    // so scheduled sends work for them too.
+    try {
+      await saveGoogleConnection({
+        ownerId: user.ownerId,
+        supabaseUserId: user.id,
+        email: record.email,
+        sealedToken: sealed as string,
+      });
+    } catch (err) {
+      console.warn("[google/token] could not persist the scheduled-send connection:", err);
+    }
     return NextResponse.json({
       connected: true,
       configured: true,

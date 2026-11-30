@@ -1143,6 +1143,11 @@ function mapMessage(id: string, data: Record<string, unknown>): Message {
     error: data.error ? String(data.error) : null,
     approved_at: data.approved_at ? String(data.approved_at) : null,
     scheduled_for: data.scheduled_for ? String(data.scheduled_for) : null,
+    schedule_timezone: data.schedule_timezone ? String(data.schedule_timezone) : null,
+    schedule_reason: data.schedule_reason ? String(data.schedule_reason) : null,
+    processing_started_at: data.processing_started_at ? String(data.processing_started_at) : null,
+    send_attempts: data.send_attempts === null || data.send_attempts === undefined ? 0 : Number(data.send_attempts),
+    last_send_error: data.last_send_error ? String(data.last_send_error) : null,
     created_at: tsToIso(data.createdAt),
     updated_at: tsToIso(data.updatedAt),
   };
@@ -1180,6 +1185,11 @@ export async function listMessageIndex(uid: string): Promise<Message[]> {
         "error",
         "approved_at",
         "scheduled_for",
+        "schedule_timezone",
+        "schedule_reason",
+        "processing_started_at",
+        "send_attempts",
+        "last_send_error",
         "created_at",
         "updated_at",
       ],
@@ -1427,6 +1437,8 @@ export async function updateMessageStatus(
     thread_id?: string | null;
     /** Set when queueing for the prospect's prime window, null when unscheduling. */
     scheduled_for?: string | null;
+    schedule_timezone?: string | null;
+    schedule_reason?: string | null;
   },
 ): Promise<void> {
   const path = `users/${uid}/messages/${id}`;
@@ -1441,6 +1453,8 @@ export async function updateMessageStatus(
     if (extra?.gmail_id !== undefined) payload.gmail_id = extra.gmail_id;
     if (extra?.thread_id !== undefined) payload.thread_id = extra.thread_id;
     if (extra?.scheduled_for !== undefined) payload.scheduled_for = extra.scheduled_for;
+    if (extra?.schedule_timezone !== undefined) payload.schedule_timezone = extra.schedule_timezone;
+    if (extra?.schedule_reason !== undefined) payload.schedule_reason = extra.schedule_reason;
     await updateDoc(doc(db, "users", uid, "messages", id), payload);
   } catch (err) {
     handleDataError(err, OperationType.UPDATE, path);
@@ -1489,6 +1503,8 @@ export async function recordSendSuccess(
       gmail_id: clampStr(gmailId, 200),
       thread_id: clampStr(threadId, 200),
       sent_at: nowIso,
+      scheduled_for: null,
+      processing_started_at: null,
       error: null,
       updatedAt: serverTimestamp(),
     });
@@ -1562,7 +1578,12 @@ export async function revertApprovedMessages(
 
   let reverted = 0;
   for (const id of targets) {
-    await updateMessageStatus(uid, id, "pending_approval", { approved_at: null, scheduled_for: null });
+    await updateMessageStatus(uid, id, "pending_approval", {
+      approved_at: null,
+      scheduled_for: null,
+      schedule_timezone: null,
+      schedule_reason: null,
+    });
     reverted += 1;
   }
 
@@ -1591,7 +1612,7 @@ export async function revertApprovedMessages(
  */
 export async function scheduleMessages(
   uid: string,
-  entries: { id: string; scheduledFor: string }[],
+  entries: { id: string; scheduledFor: string; timeZone?: string | null; reason?: string | null }[],
 ): Promise<number> {
   if (entries.length === 0) return 0;
   let queued = 0;
@@ -1601,6 +1622,8 @@ export async function scheduleMessages(
       await updateDoc(doc(db, "users", uid, "messages", entry.id), {
         status: "scheduled",
         scheduled_for: entry.scheduledFor,
+        schedule_timezone: entry.timeZone ?? null,
+        schedule_reason: entry.reason ?? null,
         error: null,
         updatedAt: serverTimestamp(),
       });

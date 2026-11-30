@@ -220,6 +220,16 @@ export interface Message {
   approved_at: string | null;
   /** UTC instant the scheduler will send this email, when status is "scheduled". */
   scheduled_for?: string | null;
+  /** IANA zone the send was timed for (e.g. America/Chicago). */
+  schedule_timezone?: string | null;
+  /** Plain-English reason stored with the queue row. */
+  schedule_reason?: string | null;
+  /** Atomic worker claim lock; cleared after a successful send. */
+  processing_started_at?: string | null;
+  /** Transient send failures counted by the worker. */
+  send_attempts?: number | null;
+  /** Last readable send failure, kept even while retrying. */
+  last_send_error?: string | null;
   created_at: string;
   updated_at: string;
 }

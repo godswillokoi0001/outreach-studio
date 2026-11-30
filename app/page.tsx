@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, CalendarClock, Check, Clock, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
@@ -16,6 +16,7 @@ import {
   type StructuredKnowledgeBase,
 } from "@/lib/onboarding";
 import { getOnboardingState, getStructuredKnowledgeBase, loadDashboardBundle } from "@/lib/store";
+import { flushDueScheduledSends } from "@/lib/pipeline-client";
 import { label, statusTone } from "@/lib/format";
 import { formatInTimeZone } from "@/lib/send-timing";
 
@@ -69,6 +70,17 @@ export default function DashboardPage() {
       active = false;
     };
   }, [user]);
+
+  // Convenience fallback if the external 10-minute scheduler is not set up yet:
+  // one small non-blocking flush when the dashboard opens.
+  const flushedDue = useRef(false);
+  useEffect(() => {
+    if (loading || flushedDue.current) return;
+    flushedDue.current = true;
+    void flushDueScheduledSends(user.uid, { limit: 1 }).then((result) => {
+      if (result.processed > 0) void loadData();
+    });
+  }, [loading, loadData, user.uid]);
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
@@ -265,7 +277,7 @@ export default function DashboardPage() {
                   <CalendarClock size={13} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>
                     Next scheduled send: <strong>{formatInTimeZone(data.nextScheduledAt, data.userTimeZone)}</strong>{" "}
-                    your time, landing in each prospect's local morning.
+                    your time, landing in each prospect&apos;s local morning.
                   </span>
                 </div>
               ) : data.sendWindow.leadCount > 0 ? (

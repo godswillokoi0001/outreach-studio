@@ -8,6 +8,8 @@ import {
   redirectUriFor,
   sealRecord,
 } from "@/lib/google-oauth";
+import { resolveOwnerId } from "@/lib/server-auth";
+import { saveGoogleConnection } from "@/lib/scheduler-server";
 
 interface StateRecord {
   uid: string;
@@ -47,6 +49,20 @@ export async function GET(req: NextRequest) {
       email: result.email || state.email,
       refreshToken: result.refreshToken,
     });
+
+    // Mirror the sealed token server-side so scheduled sends can run while
+    // nobody is signed in. The browser cookie stays the primary copy.
+    try {
+      const ownerId = await resolveOwnerId(state.uid, result.email || state.email);
+      await saveGoogleConnection({
+        ownerId,
+        supabaseUserId: state.uid,
+        email: result.email || state.email,
+        sealedToken: sealed,
+      });
+    } catch (err) {
+      console.warn("[google/callback] could not persist the scheduled-send connection:", err);
+    }
 
     const res = NextResponse.redirect(new URL("/integrations?google=connected", url.origin));
     res.cookies.set({

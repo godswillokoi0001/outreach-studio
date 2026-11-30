@@ -7311,3 +7311,183 @@ test("review co-pilot cites stored proof and confesses unverified names", async 
   const safe = sanitizeProposedDraft(snapshot, { subject: "hello", body: "Hi Godswill,\n\nQuick question?" });
   assert.equal(safe?.body.includes("Godswill"), true);
 });
+
+/* ------------------------------------------------------------------ */
+/* Scheduled-send engine                                               */
+/* ------------------------------------------------------------------ */
+
+import { join } from "node:path";
+import {
+  claimScheduledRows,
+  decideSendCta,
+  planEmailSchedule,
+  scheduleLabel,
+  snapFollowupToPrimeWindow,
+  splitMessagesByTiming,
+  staggerGapMinutes,
+} from "./scheduler-plan";
+import { evaluateSendTiming } from "./send-timing";
+
+const CHURCH_HOUSTON = {
+  location: "Houston, TX",
+  industry: "church",
+  business: "Grace Community Church",
+  email: "hello@gracechurch.org",
+};
+
+test("scheduler staggers a church batch into Tue–Thu micro-slots, never one timestamp", () => {
+  const sunday = new Date("2026-11-29T15:00:00Z"); // Sunday 9 AM in Houston
+  const plan = planEmailSchedule({
+    candidates: [1, 2, 3, 4, 5].map((n) => ({
+      id: `msg-${n}`,
+      lead: { ...CHURCH_HOUSTON, email: `pastor${n}@church.org` },
+      campaign: null,
+    })),
+    now: sunday,
+    capacity: { usedToday: 0, dailyCap: 20 },
+  });
+
+  assert.equal(plan.entries.length, 5);
+  const stamps = plan.entries.map((entry) => entry.scheduledFor);
+  assert.equal(new Set(stamps).size, stamps.length, "no two emails share a timestamp");
+
+  for (const entry of plan.entries) {
+    assert.equal(entry.timeZone, "America/Chicago");
+    const label = entry.localLabel ?? "";
+    assert.match(label, /^(Tue|Wed|Thu)\b/, "a church is never queued on Sunday or Monday");
+    const hour = Number(label.split(" ")[1]?.split(":")[0]);
+    assert.ok(hour >= 9 && hour <= 11, `inside the church prime window (${label})`);
+    assert.match(entry.reason, /prime window/);
+  }
+
+  const sorted = [...stamps].sort().map((iso) => new Date(iso).getTime());
+  for (let i = 1; i < sorted.length; i += 1) {
+    const gapMinutes = (sorted[i] - sorted[i - 1]) / 60_000;
+    assert.ok(gapMinutes >= 3 && gapMinutes <= 8, `natural 3–8 minute gap (got ${gapMinutes})`);
+  }
+  for (const sequence of [0, 1, 2, 3, 4, 5]) {
+    const gap = staggerGapMinutes(sequence);
+    assert.ok(gap >= 3 && gap <= 8);
+  }
+});
+
+test("scheduler respects the daily cap and rolls overflow into the next prime day", () => {
+  const monday = new Date("2026-11-30T14:00:00Z");
+  const plan = planEmailSchedule({
+    candidates: Array.from({ length: 5 }, (_, index) => ({
+      id: `lead-${index}`,
+      lead: {
+        location: "Austin, TX",
+        industry: "marketing agency",
+        business: `Agency ${index}`,
+        email: `hello${index}@agency.com`,
+      },
+      campaign: null,
+    })),
+    now: monday,
+    capacity: { usedToday: 0, dailyCap: 2 },
+  });
+
+  const perDay = new Map<string, number>();
+  for (const entry of plan.entries) {
+    const key = entry.scheduledFor.slice(0, 10);
+    perDay.set(key, (perDay.get(key) ?? 0) + 1);
+  }
+  for (const count of perDay.values()) {
+    assert.ok(count <= 2, "the configured daily cap is never exceeded");
+  }
+  assert.ok(perDay.size >= 2, "overflow rolls to another prime day");
+  assert.ok(plan.rolledToNextDay > 0);
+});
+
+test("due follow-ups snap out of off-hours and off a church's Sunday/Monday", () => {
+  const snap = snapFollowupToPrimeWindow({
+    lead: CHURCH_HOUSTON,
+    campaign: null,
+    earliestDueMs: Date.parse("2026-11-29T16:00:00Z"), // Sunday 10 AM Houston
+  });
+  const label = scheduleLabel(snap.scheduledFor, "America/New_York", "America/Chicago", "Houston");
+  assert.match(label, /your time · .*Houston$/);
+  const local = new Date(snap.scheduledFor);
+  const houstonWeekday = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Chicago",
+    weekday: "short",
+  }).format(local);
+  assert.ok(!["Sun", "Mon"].includes(houstonWeekday), "never Sunday or Monday for a church");
+  assert.equal(snap.timeZone, "America/Chicago");
+});
+
+test("dynamic CTA: Send when ready, Schedule+Force Send when off-window, split copy for mixed", () => {
+  const ready = decideSendCta({ ready: 6, offWindow: 0 });
+  assert.equal(ready.mode, "ready");
+  assert.equal(ready.primaryLabel, "Send");
+  assert.equal(ready.secondaryLabel, "Schedule");
+
+  const avoid = decideSendCta({ ready: 0, offWindow: 6 });
+  assert.equal(avoid.mode, "avoid");
+  assert.equal(avoid.primaryAction, "schedule");
+  assert.equal(avoid.primaryLabel, "Schedule");
+  assert.equal(avoid.secondaryAction, "force_send");
+  assert.equal(avoid.secondaryLabel, "Force send");
+
+  const mixed = decideSendCta({ ready: 4, offWindow: 11 });
+  assert.equal(mixed.mode, "mixed");
+  assert.equal(mixed.primaryLabel, "Send 4, schedule 11");
+  assert.equal(mixed.secondaryLabel, "Force send all 15");
+});
+
+test("mixed batch splits the real messages by their lead's timing", () => {
+  const leads = [
+    { id: "ready-1", location: "Houston, TX", industry: "church", business: "Church One" },
+    { id: "ready-2", location: "Austin, TX", industry: "church", business: "Church Two" },
+    { id: "off-1", location: "Los Angeles, CA", industry: "church", business: "Church Three" },
+  ];
+  const timing = evaluateSendTiming(leads, "America/New_York", new Date("2026-12-01T15:30:00Z"));
+  // Force one lead off-window regardless of the fixed clock.
+  const forced = {
+    ...timing,
+    perLead: timing.perLead.map((item) =>
+      item.leadId === "off-1" ? { ...item, status: "avoid" as const } : item,
+    ),
+  };
+  const split = splitMessagesByTiming(
+    [
+      { id: "m1", lead_id: "ready-1" },
+      { id: "m2", lead_id: "ready-2" },
+      { id: "m3", lead_id: "off-1" },
+      { id: "m4", lead_id: "ghost" },
+    ],
+    forced,
+  );
+  assert.deepEqual(split.readyIds, ["m1", "m2"]);
+  assert.deepEqual(split.offWindowIds, ["m3"]);
+  assert.deepEqual(split.unknownIds, ["m4"]);
+});
+
+test("atomic claim locking never hands the same email to two workers", () => {
+  const queue = [
+    { id: "a", status: "scheduled", scheduled_for: "2026-12-01T14:00:00Z", processing_started_at: null },
+    { id: "b", status: "scheduled", scheduled_for: "2026-12-01T14:01:00Z", processing_started_at: null },
+    { id: "c", status: "scheduled", scheduled_for: "2026-12-09T14:01:00Z", processing_started_at: null },
+    { id: "d", status: "sent", scheduled_for: null, processing_started_at: null },
+  ];
+  const now = new Date("2026-12-01T15:00:00Z");
+  const workerOne = claimScheduledRows(queue, { now, limit: 6 });
+  const workerTwo = claimScheduledRows(queue, { now, limit: 6 });
+
+  assert.deepEqual(workerOne.map((row) => row.id), ["a", "b"]);
+  assert.equal(workerTwo.length, 0, "the second worker sees the rows already claimed");
+  assert.ok(workerOne.every((row) => row.status === "sending"));
+  assert.ok(workerOne.every((row) => Boolean(row.processing_started_at)));
+});
+
+test("vercel.json has no sub-daily cron that Vercel Hobby would reject", () => {
+  const path = join(process.cwd(), "vercel.json");
+  const raw = readFileSync(path, "utf8");
+  const parsed = JSON.parse(raw) as { crons?: { path: string; schedule: string }[] };
+  for (const cron of parsed.crons ?? []) {
+    const [minute, hour] = cron.schedule.trim().split(/\s+/);
+    assert.match(minute, /^\d+$/, `minute must be a fixed value, got ${cron.schedule}`);
+    assert.match(hour, /^\d+$/, `hour must be a fixed value, got ${cron.schedule}`);
+  }
+});
