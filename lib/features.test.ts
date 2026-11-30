@@ -83,7 +83,11 @@ import {
   isGemini3Model,
   normalizeModelId,
 } from "./llm/types";
-import { dispatchProviderCall } from "./llm/providers";
+import {
+  dispatchProviderCall,
+  normalizeOpenAIWireMessages,
+  sanitizeToolSchemaForProvider,
+} from "./llm/providers";
 import { sanitizeGatewayErrorMessage, summarizeGatewayFailure, summarizeProviderStates } from "./llm/gateway";
 import { applyCanonicalSignOff, bodyEndsWithSenderName, stripTrailingSignOff } from "./signoff";
 import { GROWTH_PROMPT_TOKEN_BUDGET, compactGrowthPrompt } from "./growth-advisor-server";
@@ -5468,7 +5472,7 @@ test("the greeting fast path stays tiny and needs no tools", async () => {
   const prompt = buildFastChatSystemPrompt({ userName: "Ada", currentPath: "/review" });
   assert.ok(estimateTokens(prompt) < 500);
   assert.ok(getBudgetProfile("operator_chat").attemptMs <= 7_000);
-  assert.ok(getBudgetProfile("operator_chat").wallMs <= 24_000);
+  assert.ok(getBudgetProfile("operator_chat").wallMs <= 30_000);
   // Heavy drafting seats need a real 12s window or a healthy slow provider is
   // mistaken for an outage while other keys sit idle.
   assert.equal(getBudgetProfile("compose_initial").attemptMs, 12_000);
@@ -7245,6 +7249,21 @@ test("duplicate closing blocks collapse to one canonical sign-off", async () => 
   assert.equal((text.match(/Godswill Okoi/g) ?? []).length, 1);
 });
 
+test("plain-text send never repeats the sign-off already in the body", async () => {
+  const { buildOutgoingEmailText } = await import("./email-template");
+  const text = buildOutgoingEmailText({
+    body: "Hi Dana,\n\nWorth a look?\n\nBest,\nGodswill Okoi",
+    footer: "Godswill Okoi\nFounder, Knowrevo\n[Book a call](https://cal.com/g)",
+    senderName: "Godswill Okoi",
+    senderRole: "Founder",
+    senderCompany: "Knowrevo",
+  });
+
+  assert.equal((text.match(/Godswill Okoi/g) ?? []).length, 1);
+  assert.doesNotMatch(text, /Founder, Knowrevo/);
+  assert.match(text, /Book a call: https:\/\/cal\.com\/g/);
+});
+
 test("entity match rejects a different church's staff and facts", async () => {
   const { snippetMatchesEntity, entityTokens } = await import("./research");
   const lead = { business: "Areumdown Presbyterian Church", website: "https://areumdown.org" };
@@ -8506,6 +8525,11 @@ test("Studio Approve All persists the rewrite and status=approved in one verifie
     assert.equal(res.approvedCount, 2);
     assert.deepEqual(res.approvedIds.slice().sort(), ["msg_a", "msg_b"]);
     assert.deepEqual(res.skippedIds.slice().sort(), ["msg_c", "msg_sent"], "sent rows are skipped");
+    assert.deepEqual(
+      res.skipped.map((s) => s.reason),
+      ["already_sent_or_scheduled", "already_sent_or_scheduled"],
+      "the real skip reason is reported, so the UI cannot invent one",
+    );
 
     // The rewritten content AND the status were persisted together.
     assert.equal(rows.get("msg_a")?.subject, "Rewritten subject msg_a");
@@ -9137,6 +9161,208 @@ test("operator bulk chunk rotates across healthy providers after a timeout and a
     assert.deepEqual(hits.slice(0, 3).sort(), ["cerebras", "groq", "nvidia"]);
     assert.ok(receipts[0].fallbackHops >= 1, "the first chunk must record its failover hops");
     assert.equal(hits.includes("google"), false, "a paused or absent provider must never be called");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});
+
+test("tool schemas are sanitized to the shape every provider accepts", () => {
+  const sanitized = sanitizeToolSchemaForProvider(
+    {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "OBJECT",
+      additionalProperties: false,
+      default: {},
+      properties: {
+        query: { type: "STRING", format: "date-time", default: "x", anyOf: [{ type: "string" }] },
+        filters: { type: "object", additionalProperties: false, properties: {} },
+      },
+      required: ["query", "filters"],
+    },
+    "google",
+  );
+  assert.deepEqual(sanitized, {
+    type: "object",
+    properties: {
+      query: { type: "string" },
+      filters: { type: "object", properties: {} },
+    },
+    required: ["query", "filters"],
+  });
+});
+
+test("OpenAI-compatible history drops orphans and merges consecutive roles", () => {
+  const normalized = normalizeOpenAIWireMessages([
+    { role: "user", content: "Hi" },
+    { role: "user", content: "One more thing" },
+    { role: "assistant", content: "", tool_calls: [{ id: "call_1" }, { id: "call_2" }] },
+    { role: "tool", tool_call_id: "call_1", content: "{}" },
+    { role: "tool", tool_call_id: "orphan", content: "{}" },
+    { role: "assistant", content: "   " },
+    { role: "user", content: "Next" },
+  ]);
+
+  assert.deepEqual(normalized, [
+    { role: "user", content: "Hi\n\nOne more thing" },
+    { role: "assistant", content: "", tool_calls: [{ id: "call_1" }] },
+    { role: "tool", tool_call_id: "call_1", content: "{}" },
+    { role: "user", content: "Next" },
+  ]);
+});
+
+test("Groq request with tools never sends json_object mode and sanitizes parameters", async () => {
+  const prevFetch = globalThis.fetch;
+  let sent: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    sent = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    return new Response(JSON.stringify({ choices: [{ message: { content: "{\"ok\":true}" } }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  try {
+    await dispatchProviderCall({
+      cfg: { provider: "groq", model: "openai/gpt-oss-120b", apiKey: "gsk_test" },
+      responseFormat: "json",
+      messages: [{ role: "user", content: "Plan the batch." }],
+      tools: [
+        {
+          name: "plan_batch",
+          description: "Plan it",
+          parameters: {
+            type: Type.OBJECT,
+            properties: { query: { type: Type.STRING } },
+            required: ["query"],
+          },
+        },
+      ],
+    });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  const body = sent as Record<string, unknown> | null;
+  assert.equal("response_format" in (body ?? {}), false, "json_object + tools is an instant 400 on Groq");
+  const tools = (body?.tools ?? []) as { function: { parameters: unknown } }[];
+  assert.deepEqual(tools[0].function.parameters, {
+    type: "object",
+    properties: { query: { type: "string" } },
+    required: ["query"],
+  });
+});
+
+test("provider 400 bodies are captured for ai_execution_logs", async () => {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ error: { message: "Invalid argument: tools[0].parameters is invalid" } }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      () =>
+        dispatchProviderCall({
+          cfg: { provider: "groq", model: "openai/gpt-oss-120b", apiKey: "gsk_test" },
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      (err: unknown) => {
+        const providerErr = err as GatewayProviderError;
+        assert.match(String(providerErr.providerBody), /tools\[0\]\.parameters is invalid/);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("a 400 never aborts failover while another ready provider exists", async () => {
+  const prevFetch = globalThis.fetch;
+  const hits: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const provider = url.includes("generativelanguage")
+      ? "google"
+      : url.includes("nvidia")
+        ? "nvidia"
+        : url.includes("cloudflare")
+          ? "cloudflare"
+          : url.includes("groq")
+            ? "groq"
+            : "cerebras";
+    hits.push(provider);
+    return new Response(
+      JSON.stringify({ error: { message: "Invalid argument: unsupported request field" } }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  const owner = "owner-all-ready-400";
+  const model = (id: string) => [
+    {
+      id,
+      displayName: id,
+      enabled: true,
+      seats: ["balanced" as const],
+      capabilities: { json: true, tools: true, vision: false, reasoning: false },
+    },
+  ];
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings(),
+      adminKeys: [
+        makeSampleAdminKey("adm_400_google", "google", "AIzaTest", {
+          models: model("gemini-2.5-flash"),
+        }),
+        makeSampleAdminKey("adm_400_nvidia", "nvidia", "nvapi_Test", {
+          models: model("meta/llama-3.3-70b-instruct"),
+        }),
+        makeSampleAdminKey("adm_400_cf", "cloudflare", "cf_Test", {
+          accountId: "acct_test",
+          models: model("@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+        }),
+        makeSampleAdminKey("adm_400_groq", "groq", "gsk_Test", {
+          models: model("openai/gpt-oss-120b"),
+        }),
+        makeSampleAdminKey("adm_ok_cerebras", "cerebras", "csk_Test", {
+          models: model("gpt-oss-120b"),
+        }),
+      ],
+      userSettings: {
+        [owner]: {
+          ownerId: owner,
+          mode: "system_auto",
+          activeKeyId: null,
+          activeProvider: null,
+          activeModel: null,
+          fallbackToSystemAuto: false,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      userKeys: { [owner]: [] },
+    });
+
+    await assert.rejects(() =>
+      LLMGateway.complete({
+        ownerId: owner,
+        taskType: "balanced",
+        feature: "dashboard_chat",
+        messages: [{ role: "user", content: "Write one line." }],
+      }),
+    );
+
+    assert.deepEqual(
+      Array.from(new Set(hits)).sort(),
+      ["cerebras", "cloudflare", "google", "groq", "nvidia"],
+      "every ready provider is attempted before the request fails",
+    );
   } finally {
     globalThis.fetch = prevFetch;
     resetGatewayCachesForTests();

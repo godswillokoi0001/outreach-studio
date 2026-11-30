@@ -250,6 +250,7 @@ export function EmailRewriteWorkspace({
           approvedIds?: string[];
           approvedCount?: number;
           skippedIds?: string[];
+          skipped?: Array<{ id: string; reason: string }>;
           updatedMessages?: ApprovedRewriteMessage[];
         }>(
           "/api/ai/review-rewrite/action",
@@ -269,10 +270,21 @@ export function EmailRewriteWorkspace({
       if (isApproval) {
         // Never report approval the database did not confirm.
         if (!res.ok || (res.approvedCount ?? 0) === 0) {
+          // Report the actual skip reason. Saying "already sent or scheduled"
+          // for a missing address or an unsaved edit was simply false.
+          const skipped = res.skipped ?? [];
+          const onlyTerminal =
+            skipped.length > 0 && skipped.every((s) => s.reason === "already_sent_or_scheduled");
           throw new Error(
-            (res.skippedIds?.length ?? 0) > 0
+            onlyTerminal
               ? "Those emails are already sent or scheduled, so they were left untouched. Nothing was approved."
-              : "No rewritten email could be approved. Refresh and try again.",
+              : skipped.some((s) => s.reason === "missing_email")
+                ? "Those emails have a missing, invalid or suppressed address. Fix the contact, then approve again."
+                : skipped.some((s) => s.reason === "missing_copy")
+                  ? "Some rewrites had no subject or body to save. Regenerate them, then approve again."
+                  : skipped.length > 0
+                    ? "Those emails changed on the server before they could be approved. Refresh and try again."
+                    : "No rewritten email could be approved. Refresh and try again.",
           );
         }
         setWorkspace(res.workspace);

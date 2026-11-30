@@ -78,10 +78,13 @@ function diversifyProviders<T extends { key: { provider: string } }>(candidates:
   return ordered;
 }
 
-/** Hard ceiling per provider attempt: a stalled socket aborts, then we hop. */
-const MAX_HOP_TIMEOUT_MS = 10_000;
-/** Distinct providers attempted per request before the pool is exhausted. */
-const MAX_DISTINCT_PROVIDERS = 4;
+/**
+ * Hard ceiling per provider attempt: a stalled socket aborts, then we hop.
+ * NVIDIA NIM serves some instruct models well past 10s, so it gets the full
+ * 20s window instead of being timed out while its answer is still coming.
+ */
+const MAX_HOP_TIMEOUT_MS = 20_000;
+const NVIDIA_HOP_TIMEOUT_MS = 20_000;
 const SHORT_BURST_WAIT_MS = 15_000;
 /** Any cooldown at or below this is a burst, not an outage. */
 const SHORT_BURST_COOLDOWN_MAX_MS = 25_000;
@@ -147,7 +150,12 @@ export function summarizeProviderStates(
       if (row.state === "ready") {
         // Never say "ready" with no explanation when it was dropped anyway.
         const skip = skips?.get(row.provider);
-        return skip ? `${label}: skipped (${skip})` : `${label}: ready`;
+        if (skip) return `${label}: skipped (${skip})`;
+        // Hops exist but this ready provider was never attempted: say so
+        // instead of implying the gateway ignored a healthy provider.
+        const attempted = hops.some((h) => h.provider === row.provider);
+        if (hops.length > 0 && !attempted) return `${label}: not tried (time budget)`;
+        return `${label}: ready`;
       }
       if (row.state === "paused" || row.state === "auth error") {
         return `${label}: ${row.state}`;
@@ -445,8 +453,9 @@ async function runPooledAutoFailover<T>(input: {
   // another healthy one exists, without wasting loop iterations (that is what
   // previously let one provider eat the whole failover budget).
   ranked = diversifyProviders(ranked);
-  // At most four DISTINCT providers are attempted, each hop capped at 10s.
-  const failedProviders = new Set<string>();
+  // Every ready provider is attempted; there is no artificial "four providers
+  // then give up" ceiling. Only the request's real time/attempt budget stops
+  // the loop, so a healthy provider is never reported "ready" while unused.
   for (let i = 0; i < ranked.length && attempts < maxAttempts; i++) {
     const elapsed = Date.now() - input.startedAt;
     const budgetLeft = budget.wallMs - elapsed;
@@ -457,11 +466,6 @@ async function runPooledAutoFailover<T>(input: {
     const candidate = ranked[i];
     if (hasMultipleKeys && (keyFailures.get(candidate.key.id) ?? 0) >= MAX_FAILURES_PER_KEY) {
       continue;
-    }
-    // Never fan out past four distinct providers: beyond that the pool is
-    // exhausted in practice and the client should refresh instead.
-    if (!failedProviders.has(candidate.key.provider) && failedProviders.size >= MAX_DISTINCT_PROVIDERS) {
-      break;
     }
     const trySig = `${candidate.key.id}:${candidate.model.id}`;
     if (triedKeys.has(trySig)) continue;
@@ -491,9 +495,19 @@ async function runPooledAutoFailover<T>(input: {
       (input.req.feature === "growth_execute_score" ||
         input.req.feature === "growth_advisor" ||
         input.req.taskType === "smart");
-    const targetAttemptTimeout = heavyScoringJson ? Math.max(budget.attemptMs, 14_000) : budget.attemptMs;
+    const baseAttemptTimeout = heavyScoringJson ? Math.max(budget.attemptMs, 14_000) : budget.attemptMs;
+    // NVIDIA gets a realistic window even on interactive seats; other
+    // providers keep the tighter seat budget.
+    const targetAttemptTimeout =
+      candidate.key.provider === "nvidia"
+        ? Math.max(baseAttemptTimeout, NVIDIA_HOP_TIMEOUT_MS)
+        : baseAttemptTimeout;
     // Crisp per-hop ceiling: a stalled socket must never hang the whole request.
-    const attemptTimeout = Math.min(remainingMs, targetAttemptTimeout, MAX_HOP_TIMEOUT_MS);
+    const attemptTimeout = Math.min(
+      remainingMs,
+      targetAttemptTimeout,
+      candidate.key.provider === "nvidia" ? NVIDIA_HOP_TIMEOUT_MS : MAX_HOP_TIMEOUT_MS,
+    );
     const attemptStarted = Date.now();
 
     // Non-Google providers cannot run Google Search grounding natively; also skip keys where free-tier rejected grounding
@@ -598,10 +612,10 @@ async function runPooledAutoFailover<T>(input: {
         grounded: false,
         latencyMs: Date.now() - attemptStarted,
         status: "failed",
-        errorSummary: `${candidate.key.provider}/${candidate.model.id} ${gErr.status}: ${hopReason}`.slice(
-          0,
-          300,
-        ),
+        // Include the upstream body so a 400 is diagnosable from Admin alone.
+        errorSummary: `${candidate.key.provider}/${candidate.model.id} ${gErr.status}: ${hopReason}${
+          gErr.providerBody ? ` | body: ${gErr.providerBody}` : ""
+        }`.slice(0, 300),
       } as GatewayReceipt).catch(() => {});
       // On upstream timeout (504), immediately skip remaining models on this stalled provider key in this request
       keyFailures.set(
@@ -613,20 +627,10 @@ async function runPooledAutoFailover<T>(input: {
       // per-model limitation: bench it and let the next healthy key answer.
       if (gErr.modelUnsupported) continue;
 
-      // Only a genuinely model-independent client error stops the loop.
-      if (
-        !gErr.retryable &&
-        gErr.status === 400 &&
-        !gErr.authFailed &&
-        !gErr.modelNotFound &&
-        /invalid (?:argument|request|prompt)|request too large|context length|contents are required/i.test(
-          gErr.message,
-        )
-      ) {
-        break;
-      }
-
-      failedProviders.add(candidate.key.provider);
+      // A 400 never stops the loop while another distinct provider is ready.
+      // "Invalid argument" is model-specific far more often than it is a
+      // request-wide defect, and aborting here is what surfaced
+      // "Google: 400 · NVIDIA: ready · Cloudflare: ready …".
       // Brief jittered pause (600-1,500ms) before hopping to a distinct
       // provider, so a burst on one endpoint is not hammered in a tight loop.
       const budgetLeft = budget.wallMs - (Date.now() - input.startedAt);

@@ -8,7 +8,7 @@
  */
 
 import { escapeEmailHtml, formatEmailHtml, formatEmailText } from "./email-format";
-import { bodyEndsWithSenderName, stripDuplicateSignOff } from "./signoff";
+import { bodyEndsWithSenderName, isSenderNameLine, stripDuplicateSignOff } from "./signoff";
 
 export type EmailTemplateStyle = "plain_personal" | "executive_clean" | "accent_bar";
 
@@ -160,10 +160,45 @@ ${bodyHtml}${signature}
 </body></html>`;
 }
 
+/**
+ * The body already carries the canonical sign-off, so repeating the sender's
+ * name/role from the footer would show the same person twice in plain text.
+ * Keep the footer's real content (links, address) and drop only the identity
+ * lines the signature block already covers.
+ */
+function stripDuplicateIdentityFromFooter(footer: string, input: OutgoingEmailInput): string {
+  const fullName = (input.senderName ?? "").trim();
+  if (!fullName) return footer;
+  const role = (input.senderRole ?? "").trim().toLowerCase();
+  const company = (input.senderCompany ?? "").trim().toLowerCase();
+  const identity = { fullName, role: input.senderRole, company: input.senderCompany };
+  return footer
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((line) => {
+      const text = line.trim();
+      if (!text) return false;
+      if (isSenderNameLine(text, identity)) return false;
+      const bareLine = text.toLowerCase().replace(/[.,!;:'"()]+$/g, "").trim();
+      if (role && (bareLine === role || bareLine.startsWith(`${role},`) || bareLine.startsWith(`${role} |`))) {
+        return false;
+      }
+      if (company && (bareLine === company || bareLine.startsWith(`${company},`))) return false;
+      return true;
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /** Plain-text twin: markdown links become `Label: url`, never raw brackets. */
 export function buildOutgoingEmailText(input: OutgoingEmailInput): string {
   const body = stripDuplicateSignOff(input.body ?? "", input.senderName).replace(/\r\n/g, "\n").trim();
   const footer = (input.footer ?? "").replace(/\r\n/g, "\n").trim();
-  const combined = footer ? `${body}\n\n${footer}` : body;
+  const alreadySigned =
+    Boolean((input.senderName ?? "").trim()) &&
+    bodyEndsWithSenderName(body, { fullName: input.senderName });
+  const footerText = alreadySigned ? stripDuplicateIdentityFromFooter(footer, input) : footer;
+  const combined = footerText ? `${body}\n\n${footerText}` : body;
   return formatEmailText(combined);
 }

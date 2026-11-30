@@ -26,6 +26,8 @@ export class GatewayProviderError extends Error {
   /** The model exists but cannot serve this request shape (tools, multi-turn, vision). */
   modelUnsupported: boolean;
   retryAfterMs?: number;
+  /** First 300 chars of the upstream body, persisted to ai_execution_logs. */
+  providerBody?: string;
 
   constructor(
     message: string,
@@ -39,6 +41,7 @@ export class GatewayProviderError extends Error {
       modelNotFound?: boolean;
       modelUnsupported?: boolean;
       retryAfterMs?: number;
+      providerBody?: string;
     } = {},
   ) {
     super(message);
@@ -52,6 +55,7 @@ export class GatewayProviderError extends Error {
     this.modelNotFound = opts.modelNotFound ?? this.status === 404;
     this.modelUnsupported = opts.modelUnsupported ?? false;
     this.retryAfterMs = opts.retryAfterMs;
+    this.providerBody = opts.providerBody;
   }
 }
 
@@ -191,6 +195,9 @@ function classifyHttpFailure(
     modelNotFound,
     modelUnsupported,
     retryAfterMs,
+    // Keep the provider's own words (first 300 chars) so a 400 is never a
+    // mystery in ai_execution_logs. The UI never sees this raw text.
+    providerBody: rawText.replace(/\s+/g, " ").trim().slice(0, 300),
   });
 }
 
@@ -297,6 +304,162 @@ function schemaToJsonSchema(schema: Schema | undefined): Record<string, unknown>
     out.properties = props;
   }
   if (!out.type && out.properties) out.type = "object";
+  return out;
+}
+
+/**
+ * JSON-Schema keywords that providers in the pool reject outright. Gemini
+ * refuses additionalProperties/$schema/default/const/anyOf; Groq and Cerebras
+ * refuse several of the same and 400 the whole request, not just the tool.
+ */
+const UNSUPPORTED_TOOL_SCHEMA_KEYS = new Set([
+  "$schema",
+  "$id",
+  "$ref",
+  "$comment",
+  "$defs",
+  "definitions",
+  "additionalProperties",
+  "patternProperties",
+  "unevaluatedProperties",
+  "default",
+  "const",
+  "examples",
+  "title",
+  "nullable",
+  "format",
+  "anyOf",
+  "oneOf",
+  "allOf",
+  "not",
+  "if",
+  "then",
+  "else",
+  "dependentSchemas",
+  "dependencies",
+  "propertyNames",
+]);
+
+/**
+ * One tool-schema shape every provider accepts. This is the last line of
+ * defence before dispatch: it strips unsupported keywords recursively and
+ * makes every `object` carry `properties`, which Groq/Cerebras require.
+ */
+export function sanitizeToolSchemaForProvider(
+  schema: Record<string, unknown> | undefined,
+  provider: GatewayProviderId,
+): Record<string, unknown> {
+  const walk = (node: unknown): Record<string, unknown> => {
+    if (!node || typeof node !== "object") return { type: "string" };
+    const src = node as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(src)) {
+      if (UNSUPPORTED_TOOL_SCHEMA_KEYS.has(key)) continue;
+      if (key === "properties" && value && typeof value === "object") {
+        const props: Record<string, unknown> = {};
+        for (const [name, prop] of Object.entries(value as Record<string, unknown>)) {
+          props[name] = walk(prop);
+        }
+        out.properties = props;
+      } else if (key === "items") {
+        out.items = walk(value);
+      } else if (key === "required" && Array.isArray(value)) {
+        out.required = value.filter((v): v is string => typeof v === "string");
+      } else if (key === "enum" && Array.isArray(value)) {
+        out.enum = value;
+      } else {
+        out[key] = value;
+      }
+    }
+    if (typeof out.type === "string") out.type = out.type.toLowerCase();
+    if (out.type === "object" && !out.properties) out.properties = {};
+    if (out.type === "array" && !out.items) out.items = { type: "string" };
+    return out;
+  };
+  const result = walk(schema ?? { type: "object", properties: {} });
+  // Gemini's declaration parser also rejects an empty `required` array.
+  if (provider === "google" && Array.isArray(result.required) && result.required.length === 0) {
+    delete result.required;
+  }
+  return result;
+}
+
+/**
+ * Provider-neutral history rules for OpenAI-compatible adapters: drop empty
+ * turns, merge consecutive same-role text, and never send a tool result that
+ * has no matching assistant tool_call (or a tool_call with no result). One
+ * orphan turn makes Groq/Cerebras reject the entire request with HTTP 400.
+ */
+export function normalizeOpenAIWireMessages(
+  messages: Record<string, unknown>[],
+): Record<string, unknown>[] {
+  // An assistant tool_call is only valid when a tool result answers it, and a
+  // tool result is only valid when that assistant turn exists. Compute both
+  // sides first, then rebuild the history in order.
+  const callIds = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
+    for (const call of message.tool_calls as { id?: unknown }[]) {
+      if (call && typeof call.id === "string" && call.id) callIds.add(call.id);
+    }
+  }
+  const answered = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "tool") continue;
+    const id = typeof message.tool_call_id === "string" ? message.tool_call_id : "";
+    if (id && callIds.has(id)) answered.add(id);
+  }
+
+  const out: Record<string, unknown>[] = [];
+  const seenToolResult = new Set<string>();
+  for (const message of messages) {
+    const role = typeof message.role === "string" ? message.role : "";
+    if (!role) continue;
+
+    if (role === "tool") {
+      const id = typeof message.tool_call_id === "string" ? message.tool_call_id : "";
+      if (!id || !answered.has(id) || seenToolResult.has(id)) continue;
+      seenToolResult.add(id);
+      out.push({ ...message });
+      continue;
+    }
+
+    if (role === "assistant") {
+      const calls = Array.isArray(message.tool_calls)
+        ? (message.tool_calls as { id?: unknown }[]).filter((call) => {
+            const id = typeof call?.id === "string" ? call.id : "";
+            return Boolean(id && answered.has(id));
+          })
+        : [];
+      const text = typeof message.content === "string" ? message.content.trim() : "";
+      if (calls.length > 0) {
+        out.push({ ...message, tool_calls: calls });
+        continue;
+      }
+      if (!text) continue;
+      const last = out[out.length - 1];
+      if (last?.role === "assistant" && typeof last.content === "string" && !Array.isArray(last.tool_calls)) {
+        last.content = `${String(last.content).trim()}\n\n${text}`.trim();
+        continue;
+      }
+      out.push({ role: "assistant", content: text });
+      continue;
+    }
+
+    if (role === "user") {
+      const text = typeof message.content === "string" ? message.content : "";
+      if (!text.trim()) continue;
+      const last = out[out.length - 1];
+      if (last?.role === "user" && typeof last.content === "string") {
+        last.content = `${String(last.content).trim()}\n\n${text.trim()}`.trim();
+        continue;
+      }
+      out.push({ ...message });
+      continue;
+    }
+
+    out.push({ ...message });
+  }
   return out;
 }
 
@@ -663,7 +826,9 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
   }
   if (input.responseFormat === "json" && !input.useGrounding) {
     genConfig.responseMimeType = "application/json";
-    if (input.schema) genConfig.responseSchema = input.schema;
+    if (input.schema) {
+      genConfig.responseSchema = sanitizeToolSchemaForProvider(schemaToJsonSchema(input.schema), "google");
+    }
   }
   // Gemini 3.x takes a thinking LEVEL only (never a budget). Legacy
   // 2.5-flash-lite is the one model that still accepts thinkingBudget: 0.
@@ -686,7 +851,19 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
   const toolsList: Record<string, unknown>[] = [];
   if (input.useGrounding) toolsList.push({ googleSearch: {} });
   if (input.tools && input.tools.length > 0) {
-    toolsList.push({ functionDeclarations: input.tools });
+    // Gemini rejects additionalProperties/$schema/default in declarations.
+    toolsList.push({
+      functionDeclarations: input.tools
+        .filter((tool) => Boolean(tool.name))
+        .map((tool) => ({
+          name: tool.name,
+          description: tool.description ?? "",
+          parameters: sanitizeToolSchemaForProvider(
+            schemaToJsonSchema(tool.parameters),
+            "google",
+          ),
+        })),
+    });
   }
   if (toolsList.length > 0) body.tools = toolsList;
 
@@ -819,11 +996,9 @@ async function callOpenAICompatAdapter(
       : "";
   const sysText = [input.systemPrompt?.trim(), schemaAppendix].filter(Boolean).join("\n").trim();
 
-  const wireMessages: Record<string, unknown>[] = [];
-  if (sysText) wireMessages.push({ role: "system", content: sysText });
-
+  const conversation: Record<string, unknown>[] = [];
   if (input.agentContents && input.agentContents.length > 0) {
-    wireMessages.push(...agentContentsToOpenAI(input.agentContents));
+    conversation.push(...agentContentsToOpenAI(input.agentContents));
   } else {
     for (const m of input.messages) {
       if (m.role === "system") continue;
@@ -842,7 +1017,7 @@ async function callOpenAICompatAdapter(
           : isCloudflare && typeof m.content !== "string"
             ? JSON.stringify(m.content ?? "")
             : m.content;
-      wireMessages.push({
+      conversation.push({
         role: m.role,
         content: contentPayload,
         ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
@@ -850,6 +1025,10 @@ async function callOpenAICompatAdapter(
       });
     }
   }
+
+  const wireMessages: Record<string, unknown>[] = [];
+  if (sysText) wireMessages.push({ role: "system", content: sysText });
+  wireMessages.push(...normalizeOpenAIWireMessages(conversation));
 
   const body: Record<string, unknown> = {
     model: cfg.model.trim(),
@@ -864,7 +1043,9 @@ async function callOpenAICompatAdapter(
       body.max_tokens = input.maxTokens;
     }
   }
-  if (input.responseFormat === "json" && !forceNoJsonFormat && !isCloudflare) {
+  // Groq and Cerebras reject json_object mode in the same request as tools.
+  const hasTools = Boolean(input.tools && input.tools.length > 0);
+  if (input.responseFormat === "json" && !forceNoJsonFormat && !isCloudflare && !hasTools) {
     body.response_format = { type: "json_object" };
   }
   // Reasoning-capable open-weight models otherwise spend the whole output
@@ -874,18 +1055,22 @@ async function callOpenAICompatAdapter(
   if (input.disableThinking && reasoningModel && !isCloudflare) {
     body.reasoning_effort = "low";
   }
-  if (input.tools && input.tools.length > 0) {
-    body.tools = input.tools
+  if (hasTools) {
+    const tools = input.tools!
       .filter((t) => Boolean(t.name))
       .map((t) => ({
         type: "function",
         function: {
           name: t.name,
           description: t.description ?? "",
-          parameters: schemaToJsonSchema(t.parameters),
+          parameters: sanitizeToolSchemaForProvider(schemaToJsonSchema(t.parameters), provider),
         },
       }));
-    body.tool_choice = "auto";
+    // An empty tools array is itself a 400 on several providers.
+    if (tools.length > 0) {
+      body.tools = tools;
+      body.tool_choice = "auto";
+    }
   }
 
   const headers: Record<string, string> = {
@@ -1065,7 +1250,7 @@ async function callAnthropicAdapter(input: AdapterCallInput): Promise<AdapterCal
       .map((t) => ({
         name: t.name,
         description: t.description ?? "",
-        input_schema: schemaToJsonSchema(t.parameters),
+        input_schema: sanitizeToolSchemaForProvider(schemaToJsonSchema(t.parameters), "anthropic"),
       }));
     body.tool_choice = { type: "auto" };
   }

@@ -104,7 +104,9 @@ export interface BudgetProfile {
 // Heavy drafting seats (compose/rewrite/research/growth advisor) get a real
 // 12s per-attempt budget: a 5s cap was killing healthy but slow providers and
 // surfacing "could not complete this request" while other keys sat idle.
-const INTERACTIVE_BUDGET: BudgetProfile = { wallMs: 24_000, attemptMs: 7_000, maxAttempts: 4 };
+// 30s wall: a fast 400/timeout hop must still leave room for the remaining
+// ready providers instead of ending the request while they sit untried.
+const INTERACTIVE_BUDGET: BudgetProfile = { wallMs: 30_000, attemptMs: 7_000, maxAttempts: 6 };
 const DRAFTING_BUDGET: BudgetProfile = { wallMs: 48_000, attemptMs: 12_000, maxAttempts: 6 };
 const DEFAULT_BUDGET: BudgetProfile = { wallMs: 42_000, attemptMs: 10_000, maxAttempts: 6 };
 

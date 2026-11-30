@@ -1638,6 +1638,18 @@ export async function rewriteEmailsForOperator(input: {
   return { items, workspace };
 }
 
+export type RewriteSkipReason =
+  | "already_sent_or_scheduled"
+  | "missing_email"
+  | "missing_copy"
+  | "changed_on_server"
+  | "not_found";
+
+export interface RewriteSkip {
+  id: string;
+  reason: RewriteSkipReason;
+}
+
 export interface RewriteApprovalResult {
   ok: boolean;
   workspace: EmailRewriteWorkspaceState;
@@ -1645,6 +1657,8 @@ export interface RewriteApprovalResult {
   approvedIds: string[];
   approvedCount: number;
   skippedIds: string[];
+  /** Why each row was skipped, so the UI never invents "already sent". */
+  skipped: RewriteSkip[];
   updatedMessages: ApprovedRewriteMessage[];
 }
 
@@ -1655,6 +1669,7 @@ export type RewriteActionResult = {
   approvedIds?: string[];
   approvedCount?: number;
   skippedIds?: string[];
+  skipped?: RewriteSkip[];
   updatedMessages?: ApprovedRewriteMessage[];
 };
 
@@ -1715,25 +1730,30 @@ export async function approveRewrittenMessages(input: {
   const nextItems = { ...workspace.itemsByMessageId };
   const approvedIds: string[] = [];
   const skippedIds: string[] = [];
+  const skipped: RewriteSkip[] = [];
   const updatedMessages: ApprovedRewriteMessage[] = [];
+  const skip = (id: string, reason: RewriteSkipReason) => {
+    skippedIds.push(id);
+    skipped.push({ id, reason });
+  };
 
   for (const id of targetIds) {
     const ownedMsg = snap.messages.find((m) => m.id === id);
     const item = nextItems[id];
     const edit = editsById.get(id);
     if (!ownedMsg || (!item && !edit)) {
-      skippedIds.push(id);
+      skip(id, "not_found");
       continue;
     }
     if (NON_APPROVABLE_STATUSES.has(ownedMsg.status) || ownedMsg.sent_at) {
-      skippedIds.push(id);
+      skip(id, "already_sent_or_scheduled");
       continue;
     }
     // Only a human blocker (missing/invalid address, suppressed contact) stops
     // approval. Fixable copy nits were already auto-resolved by the rewrite.
     const lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
     if (lead && rewriteHumanBlockerReason(lead)) {
-      skippedIds.push(id);
+      skip(id, "missing_email");
       continue;
     }
 
@@ -1744,7 +1764,7 @@ export async function approveRewrittenMessages(input: {
       (edit?.body ?? item?.rewrittenBody ?? ownedMsg.body ?? "").trim(),
     );
     if (!subject || !body) {
-      skippedIds.push(id);
+      skip(id, "missing_copy");
       continue;
     }
 
@@ -1759,7 +1779,7 @@ export async function approveRewrittenMessages(input: {
 
     if (!row || row.status !== "approved") {
       // The database kept something else (already sent, or a different owner).
-      skippedIds.push(id);
+      skip(id, "changed_on_server");
       continue;
     }
 
@@ -1784,6 +1804,7 @@ export async function approveRewrittenMessages(input: {
     approvedIds,
     approvedCount: approvedIds.length,
     skippedIds,
+    skipped,
     updatedMessages,
   };
 }
