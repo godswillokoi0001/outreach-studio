@@ -141,10 +141,6 @@ export function summarizeGatewayFailure(
   if (hops.length === 0) return "The AI service could not complete this request. Please try again in a moment.";
   const providers = Array.from(new Set(hops.map((h) => PROVIDER_LABELS[h.provider] ?? h.provider)));
   const across = providers.join(" & ");
-  const reset =
-    typeof opts.soonestCooldownMs === "number" && opts.soonestCooldownMs > 0
-      ? ` (resets in ${Math.max(1, Math.ceil(opts.soonestCooldownMs / 1000))}s)`
-      : "";
   const isRate = (h: GatewayHop) => h.status === 429 || /rate limit|quota|too many requests/i.test(h.reason);
   const isJson = (h: GatewayHop) =>
     /json|parse|structured|empty (?:subject|body|completion|rewrite|response)/i.test(h.reason);
@@ -156,16 +152,16 @@ export function summarizeGatewayFailure(
   const keys = opts.keyCount ?? new Set(hops.map((h) => h.keyId)).size;
 
   if (rate.length === hops.length) {
-    return `All ${Math.max(1, keys)} active AI keys hit rate limits${reset} — click Retry.`;
+    return `All ${Math.max(1, keys)} active AI keys hit rate limits — click Retry.`;
   }
   if (json.length === hops.length) {
     return `Structured JSON failed across ${across} — click Retry.`;
   }
   if (timeout.length === hops.length) {
-    return `${across} timed out on ${hops.length} attempt${hops.length === 1 ? "" : "s"}${reset} — click Retry.`;
+    return `${across} timed out on ${hops.length} attempt${hops.length === 1 ? "" : "s"} — click Retry.`;
   }
   if (rate.length + timeout.length === hops.length) {
-    return `${hops.length} AI attempts across ${across} were rate limited or timed out${reset} — click Retry.`;
+    return `${hops.length} AI attempts across ${across} were rate limited or timed out — click Retry.`;
   }
   return `Tried ${hops.length} AI attempt${hops.length === 1 ? "" : "s"} across ${across}; none returned a usable answer — click Retry.`;
 }
@@ -246,10 +242,14 @@ async function runPooledAutoFailover<T>(input: {
   cooldownRetryDone?: boolean;
   parseResult: (raw: Awaited<ReturnType<typeof dispatchProviderCall>>) => T;
 }): Promise<{ parsed: T; raw: Awaited<ReturnType<typeof dispatchProviderCall>>; receipt: GatewayReceipt }> {
-  const [adminSettings, adminKeys] = await Promise.all([
+  const [adminSettings, storedAdminKeys] = await Promise.all([
     getAdminAiSettings(),
     listAdminAiKeys(),
   ]);
+  // Strict paused-key exclusion at the very first query step: a disabled key
+  // must never rank, never be retried, and never contribute to a cooldown wait
+  // or a provider-state summary (that is what produced the "116s" stall).
+  const adminKeys = storedAdminKeys.filter((key) => key.enabled);
 
   // Input-only estimate: context checks and the free-tier ITPM pre-flight both
   // care about what we send, not the output budget we ask for.
@@ -302,13 +302,13 @@ async function runPooledAutoFailover<T>(input: {
       soonestMs !== null &&
       soonestMs <= MAX_TRANSIENT_COOLDOWN_MS &&
       describeProviderAvailability(adminKeys).every(
-        (row) => row.state === "paused" || row.state === "auth error" || /^\d+s$/.test(row.state),
+        (row) => row.state === "paused" || row.state === "auth error" || row.state === "cooling down",
       );
     const errMsg =
       adminKeys.length === 0
         ? "No platform AI provider keys are configured yet. Ask an administrator to add free-tier or paid keys in Admin → AI Engine, or add your own key in Settings."
         : shortWait
-          ? `All enabled AI providers are briefly rate limited (${providerStates}) — retrying shortly.`
+          ? `All enabled AI providers are cooling down (${providerStates}) — click Retry in a moment.`
           : `No enabled AI provider could take this request (${providerStates}). Enable another provider, unpause a key, or try a smaller request.`;
 
     const failReceipt: GatewayReceipt = {
@@ -468,13 +468,35 @@ async function runPooledAutoFailover<T>(input: {
         void quarantineAdminKeyModel(candidate.key.id, candidate.model.id).catch(() => {});
       }
       recordCandidateFailure(candidate.key, candidate.model.id, gErr);
+      const hopReason = (gErr.message || "").replace(/\s+/g, " ").slice(0, 160);
       hops.push({
         keyId: candidate.key.id,
         provider: candidate.key.provider,
         model: candidate.model.id,
         status: gErr.status,
-        reason: (gErr.message || "").replace(/\s+/g, " ").slice(0, 160),
+        reason: hopReason,
       });
+      // One receipt per hop, so Admin can see exactly which provider rejected
+      // the request and why instead of only the final collapsed failure.
+      void appendAiExecutionLog({
+        ownerId: input.req.ownerId,
+        taskType: input.req.taskType,
+        feature: input.req.feature || input.req.taskType,
+        requestedMode: input.requestedMode,
+        requestedModel: input.requestedModel,
+        actualProvider: candidate.key.provider,
+        actualKeyId: candidate.key.id,
+        actualModel: candidate.model.id,
+        fallbackHops: input.initialHops + Math.max(0, attempts - 1),
+        fallbackUsed: input.fallbackUsedFromByok || i > 0,
+        grounded: false,
+        latencyMs: Date.now() - attemptStarted,
+        status: "failed",
+        errorSummary: `${candidate.key.provider}/${candidate.model.id} ${gErr.status}: ${hopReason}`.slice(
+          0,
+          300,
+        ),
+      } as GatewayReceipt).catch(() => {});
       // On upstream timeout (504), immediately skip remaining models on this stalled provider key in this request
       keyFailures.set(
         candidate.key.id,

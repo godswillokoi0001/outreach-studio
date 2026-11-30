@@ -8,7 +8,7 @@
  * provider can accept it on the first hop.
  */
 
-export const REWRITE_INPUT_TOKEN_LIMIT = 3_000;
+export const REWRITE_INPUT_TOKEN_LIMIT = 2_800;
 /** Conservative chars-per-token: code, URLs and punctuation tokenize worse than prose. */
 const CHARS_PER_TOKEN = 3.5;
 
@@ -54,21 +54,53 @@ export function assembleRewritePrompt(input: {
   );
   const instruction = clip(input.instruction ?? "", REWRITE_PROMPT_CAPS.instructionChars);
 
+  // Hard total ceiling: even after per-block clipping, trim the two optional
+  // evidence blocks until the whole request fits every free-tier ITPM cap.
+  let knowledgeBudget = knowledge.length;
+  let leadFactsBudget = leadFacts.length;
+  let fittedKnowledge = knowledge;
+  let fittedLeadFacts = leadFacts;
+  const buildSystem = (rulesText: string) =>
+    [
+      "GLOBAL BRAIN RULES (highest priority):",
+      rulesText,
+      "Return the JSON object exactly as requested. Every claim must come from the knowledge or verified lead facts below; never invent one.",
+    ].join("\n\n");
+  const buildUser = (knowledgeText: string, factsText: string, instructionText: string) =>
+    [
+      `USER KNOWLEDGE BASE\n${knowledgeText || "(empty)"}`,
+      `LEAD VERIFIED FACTS (major issues first)\n${factsText || "(none verified)"}`,
+      `PREVIOUS DRAFT\n${draft || "(empty)"}`,
+      instructionText ? `SPECIAL USER REWRITE INSTRUCTION\n${instructionText}` : "",
+      "Write the rewrite now. Lead with one verified MAJOR issue if any exists, after the warm personalised opening.",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  const totalTokens = (knowledgeText: string, factsText: string) =>
+    estimatePromptTokens(buildSystem(rules) + buildUser(knowledgeText, factsText, instruction));
+
+  while (
+    totalTokens(fittedKnowledge, fittedLeadFacts) > REWRITE_INPUT_TOKEN_LIMIT &&
+    (knowledgeBudget > 0 || leadFactsBudget > 0)
+  ) {
+    if (leadFactsBudget >= knowledgeBudget && leadFactsBudget > 0) {
+      leadFactsBudget = Math.floor(leadFactsBudget * 0.7);
+      fittedLeadFacts = clip(leadFacts, leadFactsBudget);
+    } else if (knowledgeBudget > 0) {
+      knowledgeBudget = Math.floor(knowledgeBudget * 0.7);
+      fittedKnowledge = clip(knowledge, knowledgeBudget);
+    } else {
+      break;
+    }
+  }
+
   const system = [
     "GLOBAL BRAIN RULES (highest priority):",
     rules,
     "Return the JSON object exactly as requested. Every claim must come from the knowledge or verified lead facts below; never invent one.",
   ].join("\n\n");
 
-  const user = [
-    `USER KNOWLEDGE BASE\n${knowledge || "(empty)"}`,
-    `LEAD VERIFIED FACTS (major issues first)\n${leadFacts || "(none verified)"}`,
-    `PREVIOUS DRAFT\n${draft || "(empty)"}`,
-    instruction ? `SPECIAL USER REWRITE INSTRUCTION\n${instruction}` : "",
-    "Write the rewrite now. Lead with one verified MAJOR issue if any exists, after the warm personalised opening.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  const user = buildUser(fittedKnowledge, fittedLeadFacts, instruction);
 
   return {
     system,

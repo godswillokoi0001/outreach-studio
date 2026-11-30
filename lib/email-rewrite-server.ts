@@ -1438,7 +1438,11 @@ export async function runEmailRewriteJobPipeline(input: {
           const completedCount = Object.values(workspace.itemsByMessageId).filter(
             (x) => x.status === "rewritten" || x.status === "accepted" || x.status === "needs_attention",
           ).length;
-          const pauseMsg = `Paused safely after processing ${completedCount} email(s) because an AI provider quota/rate limit was hit. Your progress is saved — wait a moment or add your own API key in Settings -> Integrations, then click Retry failed / remaining.`;
+          // Keep the gateway's real per-provider breakdown (e.g. "Cerebras: 429 ·
+          // Groq: 413 · NVIDIA: timeout") instead of collapsing it into a vague
+          // "quota hit" banner that hides which providers were actually tried.
+          const detail = err instanceof Error ? err.message.trim() : "";
+          const pauseMsg = `Paused after processing ${completedCount} email(s): ${detail || "every enabled AI provider was rate limited or timed out."} Your progress is saved — wait a moment, then click Retry failed / remaining.`;
           workspace = {
             ...workspace,
             pausedForQuota: true,

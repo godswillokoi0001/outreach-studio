@@ -214,8 +214,10 @@ export function describeProviderAvailability(
       })
       .filter((ms): ms is number => ms !== null);
     if (cooldowns.length >= enabled.length) {
-      const seconds = Math.max(1, Math.ceil(Math.min(...cooldowns) / 1000));
-      rows.push({ provider, state: `${seconds}s` });
+      // Never surface a seconds countdown: the user reads "Google: 116s" as a
+      // global stall even while other providers are trying. A provider is
+      // either ready or cooling down; the exact reset is in ai_execution_logs.
+      rows.push({ provider, state: "cooling down" });
       continue;
     }
     rows.push({ provider, state: "ready" });
@@ -405,6 +407,10 @@ const CURATED_AUTO_TIERS: Record<string, { tier1: RegExp[]; tier2: RegExp[] }> =
   },
   groq: {
     tier1: [
+      // Llama 4 Scout has a 30K TPM allowance on Groq's free tier — an order of
+      // magnitude above gpt-oss (6,000-8,000 TPM). Ranking it first stops a
+      // 3k-token rewrite from eating a 413/TPM rejection before failover.
+      /^(?:meta-llama\/)?llama-4-scout[\w.-]*$/i,
       /^(?:openai\/)?gpt-oss-120b$/i,
       /^(?:openai\/)?gpt-oss-20b$/i,
       /^(?:qwen\/)?qwen3?(?:\.\d+)?-\d+b$/i,

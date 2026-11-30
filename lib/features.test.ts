@@ -36,6 +36,7 @@ import {
   autoModelTier,
   clearAllInMemoryModelCooldowns,
   clearRouterStateForTests,
+  describeProviderAvailability,
   evaluateKeyHeadroom,
   isBannedAutoModelId,
   isCandidateCoolingDown,
@@ -47,6 +48,13 @@ import {
   recordKeyUsageHit,
 } from "./llm/router";
 import { assembleRewritePrompt, estimatePromptTokens } from "./rewrite-budget";
+import {
+  assertStopContactApplied,
+  findStopContactCancellations,
+  normalizeStopContactEmail,
+  resolveStopContactTargets,
+  StopContactError,
+} from "./stop-contact";
 import { inspectVisualAndStructuralMess } from "./search/visualAudit";
 import {
   classifyChatIntent,
@@ -6298,7 +6306,7 @@ test("gateway failure messages name the real cause instead of a blind dead end",
       [hop("google", 429, "rate limit exceeded"), hop("cerebras", 429, "quota"), hop("groq", 429, "too many requests")],
       { keyCount: 4, soonestCooldownMs: 22_000 },
     ),
-    "All 4 active AI keys hit rate limits (resets in 22s) — click Retry.",
+    "All 4 active AI keys hit rate limits — click Retry.",
   );
 
   assert.equal(
@@ -7600,6 +7608,148 @@ test("paused Google key never contributes a cooldown and rewrite runs on the nex
     resetGatewayCachesForTests();
     clearRouterStateForTests();
   }
+});
+
+test("paused Google key with a live 1-hour cooldown is never tried and rewrite succeeds on Cerebras", async () => {
+  clearRouterStateForTests();
+  const pausedGoogle = makeSampleAdminKey("adm_google_paused_cooldown", "google", "AIzaPausedCooldown", {
+    enabled: false,
+    healthStatus: "cooldown",
+    cooldownUntil: new Date(Date.now() + 60 * 60_000).toISOString(),
+  });
+
+  assert.deepEqual(describeProviderAvailability([pausedGoogle]), [
+    { provider: "google", state: "paused" },
+  ]);
+  assert.equal(
+    getSoonestCooldownRemainingMs([pausedGoogle]),
+    null,
+    "a paused key's 1h cooldown must never become a visible wait",
+  );
+
+  const prompt = assembleRewritePrompt({
+    rules: "Rules. ".repeat(400),
+    knowledge: "Knowledge. ".repeat(400),
+    leadFacts: "Facts. ".repeat(400),
+    previousBody: "Draft. ".repeat(400),
+  });
+  assert.ok(
+    prompt.estimatedTokens <= 2_800,
+    `rewrite prompt must stay under the TPM-safe ceiling, got ${prompt.estimatedTokens}`,
+  );
+
+  const prevFetch = globalThis.fetch;
+  const hits: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (url.includes("googleapis.com")) {
+      hits.push("google");
+      return new Response(JSON.stringify({ error: { message: "quota exceeded" } }), {
+        status: 429,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    hits.push(url.includes("cerebras") ? "cerebras" : "other");
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                subject: "your mobile menu",
+                body: "Hi Dana, your team's community work stood out. One quick note: your mobile menu collapses to a single link. Happy to send the exact fix if useful?",
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  try {
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+    seedGatewayCachesForTests({
+      adminSettings: makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" }),
+      adminKeys: [pausedGoogle, makeSampleAdminKey("adm_cerebras_live", "cerebras", "csk_LiveKey")],
+    });
+
+    const res = await LLMGateway.completeJSON<{ subject: string; body: string }>({
+      ownerId: "owner_paused_cooldown",
+      taskType: "balanced",
+      feature: "email_rewrite",
+      systemPrompt: prompt.system,
+      messages: [{ role: "user", content: prompt.user }],
+    });
+
+    assert.equal(res.receipt.actualProvider, "cerebras");
+    assert.ok(!hits.includes("google"), "a paused Google key must never be called");
+    const surfaces = `${JSON.stringify(res.receipt)} ${JSON.stringify(
+      describeProviderAvailability([pausedGoogle]),
+    )}`;
+    assert.ok(!/resets in/i.test(surfaces), "no countdown text may reach the UI");
+    assert.ok(!/\b\d+s\b/.test(surfaces), "no provider state may be a raw seconds count");
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});
+
+test("stop contact resolves by lead, conversation or email and cancels every unsent message", () => {
+  const leads = [
+    { id: "lead_1", email: "Lead@Domain.com", email_norm: "lead@domain.com", status: "contacted" },
+    { id: "lead_2", email: "lead@domain.com", email_norm: "lead@domain.com", status: "new" },
+    { id: "lead_3", email: "other@domain.com", email_norm: "other@domain.com", status: "new" },
+  ];
+
+  assert.deepEqual(
+    resolveStopContactTargets({ leadId: "lead_1", leads }).leadIds.sort(),
+    ["lead_1", "lead_2"],
+    "one lead id must pull in every sibling lead on the same address",
+  );
+
+  assert.deepEqual(
+    resolveStopContactTargets({ email: "LEAD@Domain.com", leads }),
+    { leadIds: ["lead_1", "lead_2"], emails: ["lead@domain.com"] },
+    "email matching is case-insensitive",
+  );
+
+  const byThread = resolveStopContactTargets({
+    threadId: "thread_9",
+    leads,
+    replies: [
+      { id: "rep_1", lead_id: null, thread_id: "thread_9", from_email: "Lead@Domain.com" },
+      { id: "rep_2", lead_id: "lead_3", thread_id: "thread_other", from_email: "other@domain.com" },
+    ],
+  });
+  assert.deepEqual(byThread.leadIds.sort(), ["lead_1", "lead_2"]);
+  assert.deepEqual(byThread.emails, ["lead@domain.com"]);
+  assert.equal(normalizeStopContactEmail("  Lead@Domain.COM "), "lead@domain.com");
+
+  const messages = [
+    { id: "m_draft", lead_id: "lead_1", status: "draft" },
+    { id: "m_pending", lead_id: "lead_2", status: "pending_approval" },
+    { id: "m_approved", lead_id: "lead_1", status: "approved" },
+    { id: "m_scheduled", lead_id: "lead_1", status: "scheduled" },
+    { id: "m_sending", lead_id: "lead_1", status: "sending" },
+    { id: "m_sent", lead_id: "lead_1", status: "sent" },
+    { id: "m_other", lead_id: "lead_3", status: "approved" },
+  ];
+  assert.deepEqual(findStopContactCancellations(messages, ["lead_1", "lead_2"]).sort(), [
+    "m_approved",
+    "m_draft",
+    "m_pending",
+    "m_scheduled",
+  ]);
+
+  assert.throws(
+    () => assertStopContactApplied({ leads: 0, cancelled: 0, suppressions: 0 }),
+    (err: unknown) => err instanceof StopContactError && err.status === 404,
+    "an update that changed nothing must fail instead of reporting success",
+  );
+  assert.doesNotThrow(() => assertStopContactApplied({ leads: 1, cancelled: 0, suppressions: 0 }));
 });
 
 test("visual audit catches major messes first, with proof, and rejects unproven findings", () => {

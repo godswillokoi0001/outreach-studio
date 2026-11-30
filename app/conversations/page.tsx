@@ -11,13 +11,13 @@ import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import {
-  addSuppression,
   deleteReplies,
   deleteReplyDraftMessage,
   getSettings,
   listLeads,
   listMessages,
   listReplies,
+  listSuppressions,
   recordOutgoingReply,
   replyDraftMessageId,
   saveReplyDraftMessage,
@@ -88,6 +88,7 @@ export default function ConversationsPage() {
   const [replies, setReplies] = useState<Reply[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [suppressedEmails, setSuppressedEmails] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [draftStatus, setDraftStatus] = useState<Record<string, "saving" | "saved">>({});
@@ -148,14 +149,16 @@ export default function ConversationsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [r, l, m] = await Promise.all([
+      const [r, l, m, suppressions] = await Promise.all([
         listReplies(user.uid),
         listLeads(user.uid),
         listMessages(user.uid),
+        listSuppressions(user.uid).catch(() => []),
       ]);
       setReplies(r);
       setLeads(l);
       setMessages(m);
+      setSuppressedEmails(suppressions.map((entry) => entry.email.trim().toLowerCase()));
       applyStoredDrafts(r, m);
     } catch (err) {
       setError(errorMessage(err));
@@ -170,12 +173,14 @@ export default function ConversationsPage() {
       listReplies(user.uid),
       listLeads(user.uid),
       listMessages(user.uid),
+      listSuppressions(user.uid).catch(() => []),
     ]).then(
-      ([r, l, m]) => {
+      ([r, l, m, suppressions]) => {
         if (!active) return;
         setReplies(r);
         setLeads(l);
         setMessages(m);
+        setSuppressedEmails(suppressions.map((entry) => entry.email.trim().toLowerCase()));
         applyStoredDrafts(r, m);
         setLoading(false);
       },
@@ -202,6 +207,26 @@ export default function ConversationsPage() {
       };
     });
   }, [replies, leads]);
+
+  /**
+   * A prospect is stopped when the lead itself is suppressed/opted out, or the
+   * address is on the suppression list. Read from the database, so the badge
+   * survives a full page refresh instead of reverting.
+   */
+  const stoppedReplyIds = useMemo(() => {
+    const leadById = new Map(leads.map((lead) => [lead.id, lead]));
+    const suppressed = new Set(suppressedEmails);
+    return new Set(
+      rows
+        .filter((reply) => {
+          const lead = reply.lead_id ? leadById.get(reply.lead_id) : undefined;
+          if (lead && (lead.status === "suppressed" || lead.status === "unsubscribed")) return true;
+          const email = (reply.from_email || lead?.email || "").trim().toLowerCase();
+          return Boolean(email) && suppressed.has(email);
+        })
+        .map((reply) => reply.id),
+    );
+  }, [rows, leads, suppressedEmails]);
 
   const threads = useMemo(() => {
     const map: Record<string, Message[]> = {};
@@ -285,15 +310,26 @@ export default function ConversationsPage() {
     setError(null);
     setNotice(null);
     try {
-      const targetEmail = reply.from_email || (reply.lead_id ? leads.find((l) => l.id === reply.lead_id)?.email : null);
-      if (targetEmail) {
-        await addSuppression(user.uid, targetEmail, "Stopped via Conversations");
+      // One atomic, verified server operation: lead status, suppression list and
+      // every unsent draft/approved/scheduled message. A success note is only
+      // shown after the API confirms rows actually changed.
+      const result = await authedPost<{
+        ok: boolean;
+        stopped: boolean;
+        leads: number;
+        cancelled: number;
+        suppressions: number;
+        message: string;
+      }>("/api/leads/stop-contact", {
+        leadId: reply.lead_id ?? undefined,
+        replyId: reply.id,
+        threadId: reply.thread_id ?? undefined,
+        email: reply.from_email ?? undefined,
+      });
+      if (!result.ok || !result.stopped) {
+        throw new Error("The server did not confirm that contact was stopped.");
       }
-      if (reply.lead_id) {
-        await updateLeadFields(user.uid, reply.lead_id, { status: "suppressed" });
-      }
-      await updateReplyHandled(user.uid, reply.id, true);
-      setNotice("Prospect suppressed. No further emails will be sent.");
+      setNotice(result.message || "Prospect stopped. No further emails will be sent.");
       await reload();
     } catch (err) {
       setError(errorMessage(err));
@@ -546,6 +582,7 @@ export default function ConversationsPage() {
                       </div>
                     </div>
                     <div className="row-end row">
+                      {stoppedReplyIds.has(reply.id) && <Badge tone="bad">Stopped</Badge>}
                       <Badge tone={classTone(reply.classification)}>
                         {CLASS_LABELS[reply.classification ?? "other"] ?? reply.classification}
                       </Badge>
@@ -729,10 +766,10 @@ export default function ConversationsPage() {
                     <button
                       className="btn btn-sm btn-danger"
                       onClick={() => void suppressReply(reply)}
-                      disabled={busy === reply.id}
+                      disabled={busy === reply.id || stoppedReplyIds.has(reply.id)}
                       type="button"
                     >
-                      Stop contact
+                      {stoppedReplyIds.has(reply.id) ? "Stopped" : "Stop contact"}
                     </button>
                     <button
                       className="btn btn-sm btn-ghost"
