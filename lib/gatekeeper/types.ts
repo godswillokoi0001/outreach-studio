@@ -54,6 +54,11 @@ export interface GatekeeperReport {
   suggestedBody?: string;
   fixSummary?: string;
   verifiedProofUrl?: string | null;
+  /** True when all 4 email-recovery tiers & protocol repairs were exhausted. */
+  cantBeFixed?: boolean;
+  cantBeFixedReason?: string;
+  /** Exact step-by-step proof of what Fix & Re-run repaired on this email. */
+  fixesApplied?: string[];
   /**
    * sha256(subject + "\n" + body) of the copy that passed Layer 1 + Layer 2.
    * Scheduling that exact copy re-runs Layer 1 and this hash instead of a fresh

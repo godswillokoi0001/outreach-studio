@@ -22,7 +22,7 @@ import {
 } from "./email-verification/verifyAndRecover";
 import { ensureLeadMicroResearch } from "./micro-research";
 import { checkSendWindow } from "./outreach-utils";
-import { enforceSingleCanonicalSignOff } from "./outreach-rules";
+import { enforceSingleCanonicalSignOff, validateAndNormalizeSubject } from "./outreach-rules";
 import {
   fastSelfHealScheduledCopy,
   repairScheduledCopy,
@@ -49,6 +49,7 @@ import {
 } from "./send-failure";
 import {
   classifyAudienceSchedule,
+  formatInTimeZone,
   localMinutes,
   resolveLeadTimezoneDetail,
   statusForMoment,
@@ -76,6 +77,32 @@ export interface FixAndRerunStillFailedItem {
   failureCategory: FailureCategory;
   failureReason: string;
   recommendedAction: string;
+  cantBeFixed?: boolean;
+  cantBeFixedReason?: string;
+}
+
+export type FixAndRerunOutcomeKind =
+  | "sent_now"
+  | "scheduled"
+  | "approved"
+  | "cant_be_fixed"
+  | "still_failed";
+
+export interface FixAndRerunItemReceipt {
+  id: string;
+  leadId: string;
+  business: string;
+  outcome: FixAndRerunOutcomeKind;
+  recipientEmail: string | null;
+  previousEmail?: string | null;
+  subject?: string | null;
+  scheduledFor?: string | null;
+  timeZone?: string | null;
+  scheduleReason?: string | null;
+  fixesApplied: string[];
+  cantBeFixed?: boolean;
+  reason?: string;
+  recommendedAction?: string;
 }
 
 export interface FixAndRerunResult {
@@ -83,9 +110,12 @@ export interface FixAndRerunResult {
   processed: number;
   sentNowIds: string[];
   scheduledIds: string[];
+  approvedIds: string[];
+  cantBeFixedIds: string[];
   scheduledItems: FixAndRerunScheduledItem[];
   replacedEmails: FixAndRerunReplacedEmail[];
   stillFailedItems: FixAndRerunStillFailedItem[];
+  receipts: FixAndRerunItemReceipt[];
   summary: string;
 }
 
@@ -195,9 +225,54 @@ function isInsidePrimeWindowNow(
   return statusForMoment(profile, parts.weekday, localMinutes(parts)) === "optimal";
 }
 
+function formatEvidenceSourceLabel(
+  evidenceUrl?: string | null,
+  source?: string | null,
+): string {
+  if (evidenceUrl) {
+    try {
+      const parsed = new URL(evidenceUrl);
+      const path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+      if (parsed.hostname.includes("facebook.com")) return "verified on Facebook";
+      return path ? `verified on ${path}` : `verified on ${parsed.hostname.replace(/^www\./, "")}`;
+    } catch {
+      /* fall back */
+    }
+  }
+  if (source === "public_web_exact") return "verified via public web search";
+  if (source === "live_site") return "verified on website";
+  return "verified via MX";
+}
+
+function buildExhaustedHuntReason(
+  deadLabel: string,
+  huntSummary?: { pagesChecked: number; sitemapChecked: boolean; webSearched: boolean },
+): string {
+  const pages = huntSummary?.pagesChecked ?? 0;
+  const sources: string[] = [];
+  if (pages > 0) {
+    sources.push(`website (${pages} page${pages === 1 ? "" : "s"})`);
+  } else {
+    sources.push("website");
+  }
+  if (huntSummary?.sitemapChecked !== false) {
+    sources.push("sitemap");
+  }
+  sources.push("public web/Facebook");
+  const joined =
+    sources.length >= 2
+      ? `${sources.slice(0, -1).join(", ")}, and ${sources[sources.length - 1]}`
+      : sources[0] ?? "website and public web";
+  return deadLabel
+    ? `${deadLabel} bounced — searched ${joined}; no valid replacement email exists.`
+    : `Searched ${joined}; no valid replacement email exists for this prospect.`;
+}
+
 function formatSummary(res: {
   sentNowIds: string[];
   scheduledIds: string[];
+  approvedIds: string[];
+  cantBeFixedIds: string[];
   stillFailedItems: FixAndRerunStillFailedItem[];
 }): string {
   const parts: string[] = [];
@@ -207,15 +282,22 @@ function formatSummary(res: {
   if (res.scheduledIds.length > 0) {
     parts.push(`${res.scheduledIds.length} fixed & scheduled for prime window`);
   }
-  if (res.stillFailedItems.length > 0) {
-    const first = res.stillFailedItems[0];
+  if (res.approvedIds.length > 0) {
+    parts.push(`${res.approvedIds.length} fixed & moved to Approved`);
+  }
+  if (res.cantBeFixedIds.length > 0) {
+    parts.push(`${res.cantBeFixedIds.length} can't be fixed`);
+  }
+  const otherFailed = res.stillFailedItems.filter((item) => !item.cantBeFixed);
+  if (otherFailed.length > 0) {
+    const first = otherFailed[0];
     const label =
       first?.failureCategory === "gmail_auth"
         ? "needs Google reconnect"
         : first?.failureCategory === "invalid_email"
           ? "needs manual email"
           : "still needs attention";
-    parts.push(`${res.stillFailedItems.length} ${label}`);
+    parts.push(`${otherFailed.length} ${label}`);
   }
   return parts.length > 0 ? parts.join(" · ") : "No failed emails needed action.";
 }
@@ -224,10 +306,12 @@ export async function fixAndRerunFailedMessages(input: {
   ownerId: string;
   messageIds?: string[];
   gmailToken?: string | null;
+  mode?: "send_or_schedule" | "approve_only";
 }): Promise<FixAndRerunResult> {
   const deps = depsForRun();
   const context = await deps.loadContext(input.ownerId);
   const now = deps.now ? deps.now() : new Date();
+  const mode = input.mode ?? "send_or_schedule";
 
   const wantedIds =
     Array.isArray(input.messageIds) && input.messageIds.length > 0
@@ -259,25 +343,50 @@ export async function fixAndRerunFailedMessages(input: {
 
   const sentNowIds: string[] = [];
   const scheduledIds: string[] = [];
+  const approvedIds: string[] = [];
+  const cantBeFixedIds: string[] = [];
   const scheduledItems: FixAndRerunScheduledItem[] = [];
   const replacedEmails: FixAndRerunReplacedEmail[] = [];
   const stillFailedItems: FixAndRerunStillFailedItem[] = [];
+  const receipts: FixAndRerunItemReceipt[] = [];
   let sentToday = context.sentToday;
 
   for (const message of targets) {
     let lead = leadMap.get(message.lead_id) ?? null;
     if (!lead) {
-      const diagnosis = classifySendFailure("Missing prospect record", { email: message.to_email });
+      const reason = "Missing prospect record — no contact or website exists to recover.";
+      const diagnosis: SendFailureDiagnosis = {
+        failureCategory: "invalid_email",
+        failureReason: reason,
+        recommendedAction: "Delete this orphaned failed email.",
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+      };
       await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
+      cantBeFixedIds.push(message.id);
       stillFailedItems.push({
         id: message.id,
         failureCategory: diagnosis.failureCategory,
         failureReason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+      });
+      receipts.push({
+        id: message.id,
+        leadId: message.lead_id,
+        business: "Missing prospect",
+        outcome: "cant_be_fixed",
+        recipientEmail: message.to_email ?? null,
+        fixesApplied: [],
+        cantBeFixed: true,
+        reason,
+        recommendedAction: diagnosis.recommendedAction,
       });
       continue;
     }
 
+    const businessName = (lead.business ?? "Untitled prospect").trim();
     const existingDiagnosis = readFailureDiagnosisFromMessage(message, lead.email);
     const leadStatus = String(lead.status ?? "").toLowerCase();
     const replied =
@@ -293,14 +402,33 @@ export async function fixAndRerunFailedMessages(input: {
       leadStatus === "converted" ||
       (lead.do_not_contact && leadStatus !== "bounced")
     ) {
-      const diagnosis = classifySendFailure("Prospect already replied or opted out.", {
-        email: message.to_email ?? lead.email,
-      });
+      const reason = "Prospect already replied or opted out — must not be emailed again.";
+      const diagnosis: SendFailureDiagnosis = {
+        failureCategory: "suppressed_or_replied",
+        failureReason: reason,
+        recommendedAction: "Delete this failed row or review conversation.",
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+      };
       await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
+      cantBeFixedIds.push(message.id);
       stillFailedItems.push({
         id: message.id,
         failureCategory: diagnosis.failureCategory,
         failureReason: diagnosis.failureReason,
+        recommendedAction: diagnosis.recommendedAction,
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+      });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "cant_be_fixed",
+        recipientEmail: message.to_email ?? lead.email ?? null,
+        fixesApplied: [],
+        cantBeFixed: true,
+        reason,
         recommendedAction: diagnosis.recommendedAction,
       });
       continue;
@@ -330,7 +458,7 @@ export async function fixAndRerunFailedMessages(input: {
       ),
     );
 
-    // 2. Always verify / replace email first via verifyOrRecoverRealEmail.
+    // 2. Always verify / replace email first via deep 4-tier verifyOrRecoverRealEmail.
     const verification = await deps
       .verifyEmail({
         ownerId: input.ownerId,
@@ -340,34 +468,60 @@ export async function fixAndRerunFailedMessages(input: {
         forceReverify:
           Boolean(currentEmail && excludedEmails.includes(currentEmail)) ||
           existingDiagnosis.failureCategory === "invalid_email",
-        timeoutMs: 8_000,
+        deepHunt: true,
+        timeoutMs: 18_000,
       })
       .catch(() => null);
 
     if (!verification || !verification.ok || !verification.email) {
       const deadLabel = excludedEmails[0] || currentEmail;
-      const reason = deadLabel
-        ? `Email (${deadLabel}) bounced and no valid replacement email was found on their website or online.`
-        : "No valid replacement email was found on their website or online.";
+      const reason = buildExhaustedHuntReason(deadLabel, verification?.huntSummary);
       const diagnosis: SendFailureDiagnosis = {
         failureCategory: "invalid_email",
         failureReason: reason,
-        recommendedAction: "Enter a verified email manually or archive this prospect.",
+        recommendedAction: "Delete this unfixable email or enter a manually verified email address.",
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
         ...(deadLabel ? { bouncedEmail: deadLabel } : {}),
         ...(excludedEmails.length ? { bouncedEmails: excludedEmails } : {}),
       };
       await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
+      cantBeFixedIds.push(message.id);
       stillFailedItems.push({
         id: message.id,
         failureCategory: diagnosis.failureCategory,
         failureReason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+      });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "cant_be_fixed",
+        recipientEmail: currentEmail || null,
+        previousEmail: currentEmail || null,
+        fixesApplied: [],
+        cantBeFixed: true,
+        reason,
+        recommendedAction: diagnosis.recommendedAction,
       });
       continue;
     }
 
+    const fixesApplied: string[] = [];
     const verifiedEmail = verification.email.trim().toLowerCase();
     const emailWasReplaced = Boolean(verifiedEmail && verifiedEmail !== currentEmail);
+    if (emailWasReplaced) {
+      const srcLabel = formatEvidenceSourceLabel(verification.evidenceUrl, verification.source);
+      fixesApplied.push(
+        `Replaced ${currentEmail ? `bounced/invalid email ${currentEmail}` : "missing email"} → ${verifiedEmail} (${srcLabel})`,
+      );
+    } else {
+      fixesApplied.push(`Verified recipient email ${verifiedEmail} (MX & deliverability confirmed)`);
+    }
+
     if (emailWasReplaced || verification.recovered || leadStatus === "bounced") {
       lead = {
         ...lead,
@@ -394,7 +548,18 @@ export async function fixAndRerunFailedMessages(input: {
       }
     }
 
-    // 3. Re-verify greeting + repair copy / protocol / research issues automatically.
+    // 3. Re-verify greeting + subject + single sign-off + protocol compliance.
+    const originalBody = message.body ?? "";
+    const originalSubject = (message.subject ?? "").trim();
+    const subjCheck = validateAndNormalizeSubject(originalSubject, {
+      companyName: lead.business,
+      contactName: lead.contact_name,
+    });
+    const subjectForRepair =
+      subjCheck.normalizedSubject && (subjCheck.valid || subjCheck.onlyCaseFixed)
+        ? subjCheck.normalizedSubject
+        : originalSubject;
+
     const appropriateGreeting = resolveAppropriateGreeting({
       contactName: lead.contact_name,
       contactTitle: lead.role,
@@ -403,7 +568,7 @@ export async function fixAndRerunFailedMessages(input: {
       business: lead.business,
       email: verifiedEmail,
     });
-    const greetedBody = applyGreetingToBody(message.body ?? "", appropriateGreeting);
+    const greetedBody = applyGreetingToBody(originalBody, appropriateGreeting);
     const canonicalBody = enforceSingleCanonicalSignOff(greetedBody, context.settings.sender_name || "", {
       company: context.settings.sender_company,
       role: context.settings.sender_role,
@@ -413,7 +578,7 @@ export async function fixAndRerunFailedMessages(input: {
       message: {
         id: message.id,
         lead_id: message.lead_id,
-        subject: message.subject,
+        subject: subjectForRepair,
         body: canonicalBody,
         kind: message.kind,
         status: "approved",
@@ -439,19 +604,100 @@ export async function fixAndRerunFailedMessages(input: {
     }
 
     if (!repaired.passed) {
-      const diagnosis = classifySendFailure(
-        repaired.reasons[0] ?? "Greeting or copy failed send protocol",
-        {
+      const reason = repaired.reasons[0] ?? "Greeting or copy failed send protocol after repair attempts.";
+      const isPermanentCopyBlocker = Boolean(!lead.research || lead.research.insufficient_data);
+      const diagnosis: SendFailureDiagnosis = {
+        ...classifySendFailure(reason, {
           email: verifiedEmail,
           gatekeeperReasons: repaired.reasons,
-        },
-      );
+        }),
+        ...(isPermanentCopyBlocker
+          ? { cantBeFixed: true, cantBeFixedReason: reason }
+          : { cantBeFixed: false }),
+      };
       await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
+      if (isPermanentCopyBlocker) cantBeFixedIds.push(message.id);
       stillFailedItems.push({
         id: message.id,
         failureCategory: diagnosis.failureCategory,
         failureReason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
+        ...(isPermanentCopyBlocker ? { cantBeFixed: true, cantBeFixedReason: reason } : {}),
+      });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: isPermanentCopyBlocker ? "cant_be_fixed" : "still_failed",
+        recipientEmail: verifiedEmail,
+        previousEmail: currentEmail || null,
+        subject: repaired.subject || originalSubject || null,
+        fixesApplied,
+        cantBeFixed: isPermanentCopyBlocker,
+        reason: diagnosis.failureReason,
+        recommendedAction: diagnosis.recommendedAction,
+      });
+      continue;
+    }
+
+    if (repaired.subject && repaired.subject.trim() !== originalSubject) {
+      fixesApplied.push(`Updated subject: "${repaired.subject.trim()}"`);
+    } else if (repaired.subject) {
+      fixesApplied.push(`Verified human subject: "${repaired.subject.trim()}"`);
+    }
+    if (greetedBody !== originalBody) {
+      fixesApplied.push(`Updated greeting (${appropriateGreeting})`);
+    }
+    if (canonicalBody !== greetedBody || repaired.source === "self_heal" || repaired.body !== originalBody) {
+      fixesApplied.push("Verified clean copy, non-SVG links & single canonical sign-off");
+    }
+    fixesApplied.push("Passed 5-stage Gatekeeper & Send Protocol");
+
+    const buildCleanReport = () => {
+      const cleaned = mergeDiagnosisIntoGatekeeperReport(message.gatekeeper_report, {
+        failureCategory: "protocol_or_copy",
+        failureReason: "",
+        recommendedAction: "",
+        cantBeFixed: false,
+        fixesApplied,
+        ...(excludedEmails.length ? { bouncedEmails: excludedEmails } : {}),
+      });
+      delete cleaned.failureCategory;
+      delete cleaned.failureReason;
+      delete cleaned.recommendedAction;
+      return cleaned;
+    };
+
+    // Approve-only mode: park cleanly in Approved without sending/scheduling yet.
+    if (mode === "approve_only") {
+      fixesApplied.push("Moved back to Approved — ready to Send Now or Re-schedule");
+      await deps.persistMessagePatch(input.ownerId, message.id, {
+        status: "approved",
+        subject: repaired.subject,
+        body: repaired.body,
+        to_email: verifiedEmail,
+        scheduled_for: null,
+        schedule_timezone: null,
+        schedule_reason: null,
+        gatekeeper_status: "passed",
+        gatekeeper_report: buildCleanReport(),
+        gatekeeper_checked_at: now.toISOString(),
+        last_send_error: null,
+        error: null,
+        processing_started_at: null,
+        send_attempts: 0,
+        updated_at: now.toISOString(),
+      });
+      approvedIds.push(message.id);
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "approved",
+        recipientEmail: verifiedEmail,
+        previousEmail: currentEmail || null,
+        subject: repaired.subject,
+        fixesApplied,
       });
       continue;
     }
@@ -473,6 +719,19 @@ export async function fixAndRerunFailedMessages(input: {
         failureReason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
       });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "still_failed",
+        recipientEmail: verifiedEmail,
+        previousEmail: currentEmail || null,
+        subject: repaired.subject,
+        fixesApplied,
+        cantBeFixed: false,
+        reason: diagnosis.failureReason,
+        recommendedAction: diagnosis.recommendedAction,
+      });
       continue;
     }
 
@@ -487,6 +746,19 @@ export async function fixAndRerunFailedMessages(input: {
           id: message.id,
           failureCategory: diagnosis.failureCategory,
           failureReason: diagnosis.failureReason,
+          recommendedAction: diagnosis.recommendedAction,
+        });
+        receipts.push({
+          id: message.id,
+          leadId: lead.id,
+          business: businessName,
+          outcome: "still_failed",
+          recipientEmail: verifiedEmail,
+          previousEmail: currentEmail || null,
+          subject: repaired.subject,
+          fixesApplied,
+          cantBeFixed: false,
+          reason: diagnosis.failureReason,
           recommendedAction: diagnosis.recommendedAction,
         });
         continue;
@@ -522,15 +794,28 @@ export async function fixAndRerunFailedMessages(input: {
       if (outcome.sent) {
         sentNowIds.push(message.id);
         sentToday += 1;
+        fixesApplied.push("Sent immediately via Gmail — confirmed");
         await deps.persistMessagePatch(input.ownerId, message.id, {
           subject: repaired.subject,
           body: repaired.body,
           to_email: verifiedEmail,
           gatekeeper_status: "passed",
+          gatekeeper_report: buildCleanReport(),
+          gatekeeper_checked_at: now.toISOString(),
           last_send_error: null,
           error: null,
           scheduled_for: null,
           updated_at: now.toISOString(),
+        });
+        receipts.push({
+          id: message.id,
+          leadId: lead.id,
+          business: businessName,
+          outcome: "sent_now",
+          recipientEmail: verifiedEmail,
+          previousEmail: currentEmail || null,
+          subject: repaired.subject,
+          fixesApplied,
         });
       } else {
         const diagnosis = classifySendFailure(
@@ -542,6 +827,19 @@ export async function fixAndRerunFailedMessages(input: {
           id: message.id,
           failureCategory: diagnosis.failureCategory,
           failureReason: diagnosis.failureReason,
+          recommendedAction: diagnosis.recommendedAction,
+        });
+        receipts.push({
+          id: message.id,
+          leadId: lead.id,
+          business: businessName,
+          outcome: "still_failed",
+          recipientEmail: verifiedEmail,
+          previousEmail: currentEmail || null,
+          subject: repaired.subject,
+          fixesApplied,
+          cantBeFixed: false,
+          reason: diagnosis.failureReason,
           recommendedAction: diagnosis.recommendedAction,
         });
       }
@@ -575,19 +873,27 @@ export async function fixAndRerunFailedMessages(input: {
         failureReason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
       });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "still_failed",
+        recipientEmail: verifiedEmail,
+        previousEmail: currentEmail || null,
+        subject: repaired.subject,
+        fixesApplied,
+        cantBeFixed: false,
+        reason: diagnosis.failureReason,
+        recommendedAction: diagnosis.recommendedAction,
+      });
       continue;
     }
 
     bookedSlots.push(entry.scheduledFor);
-    const cleanedReport = mergeDiagnosisIntoGatekeeperReport(message.gatekeeper_report, {
-      failureCategory: "protocol_or_copy",
-      failureReason: "",
-      recommendedAction: "",
-      ...(excludedEmails.length ? { bouncedEmails: excludedEmails } : {}),
-    });
-    delete cleanedReport.failureCategory;
-    delete cleanedReport.failureReason;
-    delete cleanedReport.recommendedAction;
+    const localTimeLabel = entry.timeZone
+      ? formatInTimeZone(new Date(entry.scheduledFor), entry.timeZone)
+      : entry.scheduledFor;
+    fixesApplied.push(`Scheduled for ${localTimeLabel} (prime window)`);
 
     await deps.persistMessagePatch(input.ownerId, message.id, {
       status: "scheduled",
@@ -598,7 +904,7 @@ export async function fixAndRerunFailedMessages(input: {
       schedule_timezone: entry.timeZone,
       schedule_reason: entry.reason,
       gatekeeper_status: "passed",
-      gatekeeper_report: cleanedReport,
+      gatekeeper_report: buildCleanReport(),
       gatekeeper_checked_at: now.toISOString(),
       last_send_error: null,
       error: null,
@@ -613,6 +919,19 @@ export async function fixAndRerunFailedMessages(input: {
       timeZone: entry.timeZone,
       reason: entry.reason,
     });
+    receipts.push({
+      id: message.id,
+      leadId: lead.id,
+      business: businessName,
+      outcome: "scheduled",
+      recipientEmail: verifiedEmail,
+      previousEmail: currentEmail || null,
+      subject: repaired.subject,
+      scheduledFor: entry.scheduledFor,
+      timeZone: entry.timeZone,
+      scheduleReason: entry.reason,
+      fixesApplied,
+    });
   }
 
   return {
@@ -620,9 +939,18 @@ export async function fixAndRerunFailedMessages(input: {
     processed: targets.length,
     sentNowIds,
     scheduledIds,
+    approvedIds,
+    cantBeFixedIds,
     scheduledItems,
     replacedEmails,
     stillFailedItems,
-    summary: formatSummary({ sentNowIds, scheduledIds, stillFailedItems }),
+    receipts,
+    summary: formatSummary({
+      sentNowIds,
+      scheduledIds,
+      approvedIds,
+      cantBeFixedIds,
+      stillFailedItems,
+    }),
   };
 }

@@ -22,6 +22,9 @@ export interface SendFailureDiagnosis {
   recommendedAction: string;
   bouncedEmail?: string;
   bouncedEmails?: string[];
+  cantBeFixed?: boolean;
+  cantBeFixedReason?: string;
+  fixesApplied?: string[];
 }
 
 export interface ClassifyFailureContext {
@@ -166,7 +169,7 @@ export function mergeDiagnosisIntoGatekeeperReport(
     existingReport && typeof existingReport === "object" && !Array.isArray(existingReport)
       ? { ...(existingReport as Record<string, unknown>) }
       : {};
-  return {
+  const merged: Record<string, unknown> = {
     ...base,
     failureCategory: diagnosis.failureCategory,
     failureReason: diagnosis.failureReason,
@@ -181,6 +184,19 @@ export function mergeDiagnosisIntoGatekeeperReport(
         }
       : {}),
   };
+  if (diagnosis.cantBeFixed) {
+    merged.cantBeFixed = true;
+    if (diagnosis.cantBeFixedReason) {
+      merged.cantBeFixedReason = diagnosis.cantBeFixedReason;
+    }
+  } else if (diagnosis.cantBeFixed === false) {
+    delete merged.cantBeFixed;
+    delete merged.cantBeFixedReason;
+  }
+  if (Array.isArray(diagnosis.fixesApplied)) {
+    merged.fixesApplied = diagnosis.fixesApplied;
+  }
+  return merged;
 }
 
 /** Read or derive the structured diagnosis for any failed/bounced message row. */
@@ -202,6 +218,12 @@ export function readFailureDiagnosisFromMessage(
     : bouncedEmail
       ? [bouncedEmail]
       : undefined;
+  const cantBeFixed = report?.cantBeFixed === true;
+  const cantBeFixedReason =
+    typeof report?.cantBeFixedReason === "string" ? report.cantBeFixedReason.trim() : undefined;
+  const fixesApplied = Array.isArray(report?.fixesApplied)
+    ? (report.fixesApplied as unknown[]).map((v) => String(v ?? "").trim()).filter(Boolean)
+    : undefined;
 
   if (
     (category === "invalid_email" ||
@@ -218,15 +240,24 @@ export function readFailureDiagnosisFromMessage(
       recommendedAction: action,
       ...(bouncedEmail ? { bouncedEmail } : {}),
       ...(bouncedEmails?.length ? { bouncedEmails } : {}),
+      ...(cantBeFixed ? { cantBeFixed: true } : {}),
+      ...(cantBeFixedReason ? { cantBeFixedReason } : {}),
+      ...(fixesApplied?.length ? { fixesApplied } : {}),
     };
   }
 
-  return classifySendFailure(message.last_send_error || message.error, {
+  const derived = classifySendFailure(message.last_send_error || message.error, {
     email: message.to_email || leadEmail,
     bouncedEmail,
     bouncedEmails,
     isBounce: message.status === "bounced",
   });
+  return {
+    ...derived,
+    ...(cantBeFixed ? { cantBeFixed: true } : {}),
+    ...(cantBeFixedReason ? { cantBeFixedReason } : {}),
+    ...(fixesApplied?.length ? { fixesApplied } : {}),
+  };
 }
 
 /** Read previously bounced emails stored on a lead (in `research.bounced_emails` or `notes`/`extra`). */

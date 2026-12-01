@@ -68,7 +68,8 @@ import {
 import { fmtDate, label, statusTone } from "@/lib/format";
 import { isVerifiedSent } from "@/lib/send-counts";
 import { readFailureDiagnosisFromMessage } from "@/lib/send-failure";
-import { runFixAndRerunFailed } from "@/lib/fix-and-rerun-client";
+import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
+import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
 import { startGoogleConnection } from "@/lib/workspace";
 import { formatEmailHtml } from "@/lib/email-format";
 import {
@@ -178,6 +179,8 @@ export default function ReviewPage() {
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [gatekeeperRun, setGatekeeperRun] = useState<GatekeeperRun | null>(null);
   const [fixProgress, setFixProgress] = useState<string | null>(null);
+  const [fixLiveState, setFixLiveState] = useState<FixAndRerunLiveState | null>(null);
+  const fixStopRef = useRef(false);
   const [researchBatch, setResearchBatch] = useState<{
     paused: boolean;
     done: number;
@@ -238,6 +241,28 @@ export default function ReviewPage() {
       active = false;
     };
   }, [user.uid]);
+
+  // Reconcile Sent vs Failed strictly against Gmail once when viewing Sent/Failed tabs
+  // (server-throttled at 90s to protect Vercel bandwidth).
+  useEffect(() => {
+    if (loading) return;
+    if (tab !== "sent" && tab !== "cancelled,failed,bounced") return;
+    let active = true;
+    authedPost<{ bounced?: number; unconfirmedFailed?: number; throttled?: boolean }>(
+      "/api/emails/sync-bounces",
+      {},
+      { silent: true, attachWorkspace: true },
+    )
+      .then((res) => {
+        if (active && !res.throttled && ((res.bounced ?? 0) > 0 || (res.unconfirmedFailed ?? 0) > 0)) {
+          void reload();
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [loading, tab, reload]);
 
   useEffect(() => {
     const onRefresh = () => void reload();
@@ -414,6 +439,7 @@ export default function ReviewPage() {
       // An email without an address can never be sent: keep it out of the
       // approval queue so review time is never spent on it.
       if (!hasSendableEmail(m.lead_email) && m.status === "pending_approval") return false;
+      if (tab === "sent") return isVerifiedSent(m);
       if (allowed && !allowed.has(m.status)) return false;
       return true;
     });
@@ -441,6 +467,16 @@ export default function ReviewPage() {
   );
   const failedIds = useMemo(
     () => inCampaign.filter((m) => m.status === "failed" || m.status === "bounced").map((m) => m.id),
+    [inCampaign],
+  );
+  const unfixableIds = useMemo(
+    () =>
+      inCampaign
+        .filter((m) => {
+          if (m.status !== "failed" && m.status !== "bounced") return false;
+          return readFailureDiagnosisFromMessage(m, m.lead_email).cantBeFixed === true;
+        })
+        .map((m) => m.id),
     [inCampaign],
   );
   const cancelledIds = useMemo(
@@ -1321,18 +1357,26 @@ export default function ReviewPage() {
 
   const fixAndRerun = async (ids: string[]) => {
     if (ids.length === 0) return;
+    fixStopRef.current = false;
+    const businessById: Record<string, string> = {};
+    for (const row of rows) {
+      businessById[row.id] = row.displayName;
+    }
     setBusy(ids.length === 1 ? `fix:${ids[0]}` : "fix_all_failed");
     setError(null);
     setNotice(null);
     setFixProgress(
       ids.length === 1
-        ? "Fixing email: verifying address & scheduling…"
+        ? `Fixing ${businessById[ids[0]] ?? "email"}: verifying address & scheduling…`
         : `Fixing 1 of ${ids.length}: finding valid email & scheduling…`,
     );
     try {
       const outcome = await runFixAndRerunFailed({
         messageIds: ids,
+        businessById,
+        stopRef: fixStopRef,
         onProgress: (msg) => setFixProgress(msg),
+        onLiveState: (state) => setFixLiveState(state),
       });
       await reload();
       if (outcome.sentNowIds.length > 0 || outcome.scheduledIds.length > 0) {
@@ -1347,6 +1391,35 @@ export default function ReviewPage() {
       setError(errorMessage(err));
     } finally {
       setFixProgress(null);
+      setBusy(null);
+    }
+  };
+
+  const deleteUnfixableFailed = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    if (ids.length > 1) {
+      const ok = await confirmDialog({
+        title: `Delete ${ids.length} unfixable failed email${ids.length === 1 ? "" : "s"}?`,
+        message:
+          "These emails exhausted every website, sitemap, and public-web search and could not be repaired. Prospects remain in Leads.",
+        confirmLabel: "Delete unfixable",
+        tone: "bad",
+      });
+      if (!ok) return;
+    }
+    setBusy(ids.length === 1 ? `delete:${ids[0]}` : "delete_unfixable");
+    setError(null);
+    try {
+      const removed = await deleteMessages(user.uid, ids);
+      await reload();
+      if (review && ids.includes(review.id)) closeDrawer();
+      toast.success(
+        removed === 1 ? "Failed email deleted" : `Deleted ${removed} unfixable emails`,
+        "They are removed from the Failed queue.",
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
       setBusy(null);
     }
   };
@@ -1931,45 +2004,71 @@ export default function ReviewPage() {
                 </button>
               </div>
             )}
-            {tab === "cancelled,failed,bounced" && (failedIds.length > 0 || fixProgress) && (
-              <div
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  flexWrap: "wrap",
-                  padding: "10px 12px",
-                  marginBottom: 12,
-                  borderRadius: 10,
-                  border: "1px solid var(--line)",
-                  background: "var(--surface-2)",
-                }}
-              >
-                <div className="stack" style={{ gap: 2 }}>
-                  <span className="strong" style={{ fontSize: 13 }}>
-                    {fixProgress ?? `${failedIds.length} failed email${failedIds.length === 1 ? "" : "s"} ready to diagnose & fix`}
-                  </span>
-                  <span className="tiny muted">
-                    Automatically replaces bounced/guessed addresses, repairs copy, and sends now or schedules for the next prime window.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy !== null || failedIds.length === 0}
-                  onClick={() => void fixAndRerun(failedIds)}
+            {tab === "cancelled,failed,bounced" && (failedIds.length > 0 || fixProgress || fixLiveState) && (
+              <>
+                <div
+                  className="row"
+                  style={{
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    padding: "10px 12px",
+                    marginBottom: 12,
+                    borderRadius: 10,
+                    border: "1px solid var(--line)",
+                    background: "var(--surface-2)",
+                  }}
                 >
-                  {busy === "fix_all_failed" ? (
-                    <>
-                      <Loader2 size={12} className="spin" aria-hidden="true" />
-                      Fixing…
-                    </>
-                  ) : (
-                    `Fix & Re-run All Failed (${failedIds.length})`
-                  )}
-                </button>
-              </div>
+                  <div className="stack" style={{ gap: 2 }}>
+                    <span className="strong" style={{ fontSize: 13 }}>
+                      {fixProgress ?? `${failedIds.length} failed email${failedIds.length === 1 ? "" : "s"} ready to diagnose & fix`}
+                    </span>
+                    <span className="tiny muted">
+                      Runs 1-by-1 across website, sitemap, and web search; repairs copy and sends now or schedules for the next prime window.
+                    </span>
+                  </div>
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    {unfixableIds.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={busy !== null}
+                        onClick={() => void deleteUnfixableFailed(unfixableIds)}
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                        {busy === "delete_unfixable"
+                          ? "Deleting…"
+                          : `Delete All Unfixable (${unfixableIds.length})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy !== null || failedIds.length === 0}
+                      onClick={() => void fixAndRerun(failedIds)}
+                    >
+                      {busy === "fix_all_failed" ? (
+                        <>
+                          <Loader2 size={12} className="spin" aria-hidden="true" />
+                          Fixing…
+                        </>
+                      ) : (
+                        `Fix & Re-run All Failed (${failedIds.length})`
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <FixAndRerunReport
+                  state={fixLiveState}
+                  busy={busy !== null}
+                  onStop={() => {
+                    fixStopRef.current = true;
+                  }}
+                  onDismiss={() => setFixLiveState(null)}
+                  onDeleteMessage={(id) => void deleteUnfixableFailed([id])}
+                />
+              </>
             )}
           </div>
 
@@ -2061,7 +2160,8 @@ export default function ReviewPage() {
                       </div>
                     )}
                     {diagnosis && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6 }}>
+                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                        {diagnosis.cantBeFixed && <Badge tone="bad">Can&apos;t Be Fixed</Badge>}
                         {diagnosis.failureCategory === "gmail_auth" ? (
                           <button
                             type="button"
@@ -2079,6 +2179,17 @@ export default function ReviewPage() {
                             onClick={() => void fixAndRerun([message.id])}
                           >
                             {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                          </button>
+                        )}
+                        {diagnosis.cantBeFixed && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={busy !== null}
+                            onClick={() => void deleteUnfixableFailed([message.id])}
+                          >
+                            <Trash2 size={12} aria-hidden="true" />
+                            Delete
                           </button>
                         )}
                       </div>
@@ -2173,19 +2284,22 @@ export default function ReviewPage() {
                       </td>
                       <td className="num">{message.score ?? "—"}</td>
                       <td>
-                        <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
-                        {message.opened_at && message.status === "sent" && (
-                          <Badge tone="ok">
-                            Opened ·{" "}
-                            {new Date(message.opened_at).toLocaleTimeString([], {
-                              hour: "numeric",
-                              minute: "2-digit",
-                            })}
-                          </Badge>
-                        )}
-                        {message.gatekeeper_status === "held" && (
-                          <Badge tone="warn">Held by Gatekeeper</Badge>
-                        )}
+                        <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                          <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
+                          {diagnosis?.cantBeFixed && <Badge tone="bad">Can&apos;t Be Fixed</Badge>}
+                          {message.opened_at && message.status === "sent" && (
+                            <Badge tone="ok">
+                              Opened ·{" "}
+                              {new Date(message.opened_at).toLocaleTimeString([], {
+                                hour: "numeric",
+                                minute: "2-digit",
+                              })}
+                            </Badge>
+                          )}
+                          {message.gatekeeper_status === "held" && (
+                            <Badge tone="warn">Held by Gatekeeper</Badge>
+                          )}
+                        </div>
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
                         {diagnosis && (
@@ -2200,15 +2314,29 @@ export default function ReviewPage() {
                               Reconnect Google
                             </button>
                           ) : (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              style={{ marginRight: 4 }}
-                              disabled={busy !== null}
-                              onClick={() => void fixAndRerun([message.id])}
-                            >
-                              {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                style={{ marginRight: 4 }}
+                                disabled={busy !== null}
+                                onClick={() => void fixAndRerun([message.id])}
+                              >
+                                {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                              </button>
+                              {diagnosis.cantBeFixed && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-danger"
+                                  style={{ marginRight: 4 }}
+                                  disabled={busy !== null}
+                                  onClick={() => void deleteUnfixableFailed([message.id])}
+                                >
+                                  <Trash2 size={12} aria-hidden="true" />
+                                  Delete
+                                </button>
+                              )}
+                            </>
                           )
                         )}
                         <button
@@ -2667,47 +2795,65 @@ export default function ReviewPage() {
                   </button>
                 </div>
 
-                {(review.status === "failed" || review.status === "bounced") && (() => {
-                  const diag = readFailureDiagnosisFromMessage(review, review.lead_email);
-                  return (
-                    <div
-                      className="stack tiny"
-                      style={{
-                        gap: 6,
-                        padding: 10,
-                        borderRadius: 8,
-                        border: "1px solid rgba(185, 28, 28, 0.28)",
-                        background: "rgba(185, 28, 28, 0.05)",
-                      }}
-                    >
-                      <span className="strong" style={{ color: "var(--bad, #b91c1c)" }}>
-                        {diag.failureReason}
-                      </span>
-                      <span className="muted">{diag.recommendedAction}</span>
-                      {diag.failureCategory === "gmail_auth" ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          style={{ alignSelf: "flex-start" }}
-                          disabled={busy !== null}
-                          onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
-                        >
-                          Reconnect Google
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          style={{ alignSelf: "flex-start" }}
-                          disabled={busy !== null}
-                          onClick={() => void fixAndRerun([review.id])}
-                        >
-                          {busy === `fix:${review.id}` ? "Fixing…" : "Fix & Re-run"}
-                        </button>
-                      )}
-                    </div>
-                  );
-                })()}
+                {(review.status === "failed" || review.status === "bounced") && (
+                  <div
+                    className="stack tiny"
+                    style={{
+                      gap: 6,
+                      padding: 10,
+                      borderRadius: 8,
+                      border: "1px solid rgba(185, 28, 28, 0.28)",
+                      background: "rgba(185, 28, 28, 0.05)",
+                    }}
+                  >
+                    {(() => {
+                      const diag = readFailureDiagnosisFromMessage(review, review.lead_email);
+                      return (
+                        <>
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            {diag.cantBeFixed && <Badge tone="bad">Can&apos;t Be Fixed</Badge>}
+                            <span className="strong" style={{ color: "var(--bad, #b91c1c)" }}>
+                              {diag.cantBeFixedReason || diag.failureReason}
+                            </span>
+                          </div>
+                          <span className="muted">{diag.recommendedAction}</span>
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                            {diag.failureCategory === "gmail_auth" ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={busy !== null}
+                                onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                              >
+                                Reconnect Google
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={busy !== null}
+                                onClick={() => void fixAndRerun([review.id])}
+                              >
+                                {busy === `fix:${review.id}` ? "Fixing…" : "Fix & Re-run"}
+                              </button>
+                            )}
+                            {diag.cantBeFixed && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={busy !== null}
+                                onClick={() => void deleteUnfixableFailed([review.id])}
+                              >
+                                <Trash2 size={12} aria-hidden="true" />
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
 
                 {review.gatekeeper_status === "held" && review.gatekeeper_report && (
                   <div

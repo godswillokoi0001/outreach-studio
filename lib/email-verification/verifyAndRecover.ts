@@ -60,7 +60,9 @@ export interface VerifyRecoverInput {
   /** Specific dead/bounced addresses that must NEVER be returned or reused for this lead. */
   excludedEmails?: string[];
   forceReverify?: boolean;
-  /** Whole hunt budget. Sending passes 8s. */
+  /** Exhaustive 4-tier crawl (sitemap + 15+ org paths + all web queries), used by Fix & Re-run. */
+  deepHunt?: boolean;
+  /** Whole hunt budget. Sending passes 8s; Fix & Re-run passes 18s. */
   timeoutMs?: number;
   /** Default true when a Supabase client is configured and the lead has an id. */
   persist?: boolean;
@@ -89,6 +91,12 @@ export interface VerifyRecoverResult {
   greetingUpdated?: boolean;
   /** True when the fast path was used (no page crawl). */
   fastPath?: boolean;
+  /** How many sources were checked during Step B hunt (for exact diagnostic receipts). */
+  huntSummary?: {
+    pagesChecked: number;
+    sitemapChecked: boolean;
+    webSearched: boolean;
+  };
 }
 
 const NOT_FOUND_REASON =
@@ -200,13 +208,18 @@ const HIGH_SIGNAL_PATHS = [
   "/contact",
   "/contact-us",
   "/staff",
+  "/our-staff",
   "/leadership",
   "/pastors",
+  "/meet-the-pastor",
   "/about",
   "/about-us",
   "/connect",
-  "/team",
   "/visit",
+  "/give",
+  "/ministries",
+  "/team",
+  "/elders",
 ];
 
 function withScheme(raw: string): string | null {
@@ -260,7 +273,48 @@ async function fetchCapped(url: string, timeoutMs: number, maxBytes = PAGE_BYTE_
   }
 }
 
-/** Contact/staff pages discovered in the homepage nav. */
+const SITEMAP_PRIORITY_RE =
+  /contact|staff|about|leader|pastor|ministry|ministries|bulletin|team|connect|visit|give|elder|directory|people/i;
+
+/** Parse `<loc>` URLs from XML sitemaps, prioritizing contact/staff/about/ministry pages. */
+export function discoverSitemapUrls(xml: string, root: string): string[] {
+  if (!xml || !/<(?:urlset|sitemapindex|loc)\b/i.test(xml)) return [];
+  const rootOrigin = (() => {
+    try {
+      return new URL(root).origin;
+    } catch {
+      return "";
+    }
+  })();
+  const priority: string[] = [];
+  const secondary: string[] = [];
+  const seen = new Set<string>();
+  const locRe = /<loc>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/loc>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = locRe.exec(xml)) !== null) {
+    const raw = (match[1] ?? "").trim();
+    if (!raw || /\.(?:pdf|jpg|jpeg|png|svg|gif|webp|zip|mp4|mp3)$/i.test(raw)) continue;
+    let absolute: string;
+    try {
+      const parsed = new URL(raw, root);
+      if (rootOrigin && parsed.origin !== rootOrigin) continue;
+      absolute = parsed.toString();
+    } catch {
+      continue;
+    }
+    const key = absolute.replace(/\/$/, "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (SITEMAP_PRIORITY_RE.test(absolute)) {
+      priority.push(absolute);
+    } else {
+      secondary.push(absolute);
+    }
+  }
+  return [...priority, ...secondary].slice(0, 12);
+}
+
+/** Contact/staff/ministry/bulletin pages discovered in the homepage nav & footer. */
 export function discoverContactLinks(html: string, root: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -268,7 +322,9 @@ export function discoverContactLinks(html: string, root: string): string[] {
   let match: RegExpExecArray | null;
   while ((match = hrefRe.exec(html ?? "")) !== null) {
     const href = match[1] ?? "";
-    if (!/contact|staff|team|about|leader|pastor|connect|visit|people/i.test(href)) continue;
+    if (!/contact|staff|team|about|leader|pastor|ministry|ministries|bulletin|connect|visit|give|elder|people/i.test(href)) {
+      continue;
+    }
     if (/\.(?:pdf|jpg|jpeg|png|svg|zip|mp4)$/i.test(href)) continue;
     let absolute: string;
     try {
@@ -281,7 +337,7 @@ export function discoverContactLinks(html: string, root: string): string[] {
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(absolute);
-    if (out.length >= 6) break;
+    if (out.length >= 10) break;
   }
   return out;
 }
@@ -349,8 +405,9 @@ export function rankEmailCandidates(
     if (contactTokens.length >= 2 && contactTokens.every((token) => baseLocal.includes(token))) score = 105;
   if (domain === ownDomain) score += 10;
     if (isFreeMail(email)) {
-      // A free mailbox is accepted only when it was published on their own site.
-      score = candidate.via === "public_web_exact" ? score - 40 : score - 5;
+      // Free-mail org inboxes (common for small churches) remain selectable when
+      // entity-locked, but custom-domain leadership/org emails rank much higher.
+      score = candidate.via === "public_web_exact" ? score - 15 : score - 5;
     }
     ranked.push({ email, url: candidate.url, score, via: candidate.via ?? "live_site" });
   }
@@ -450,25 +507,48 @@ export function matchesExactEntity(input: {
 }
 
 async function searchPublicWeb(
-  input: { business: string; location?: string | null; domain?: string | null },
+  input: {
+    business: string;
+    location?: string | null;
+    domain?: string | null;
+    excludedEmails?: Set<string>;
+    previousEmail?: string;
+  },
   search: (query: string) => Promise<{ title: string; url: string; snippet: string; email?: string }[]>,
   deadline: number,
 ): Promise<{ email: string; url: string }[]> {
   const place = (input.location ?? "").split(",")[0]?.trim() || "";
-  const queries = [
-    `"${input.business}"${place ? ` "${place}"` : ""} ("@" OR email OR contact)`,
-    `site:facebook.com "${input.business}"${place ? ` "${place}"` : ""} "@"`,
-  ];
+  const org = (input.business ?? "").trim();
+  const domain = (input.domain ?? "").replace(/^www\./, "").trim().toLowerCase();
+  const queries: string[] = [];
+  if (domain) {
+    queries.push(`site:${domain} "@" OR "mailto"`);
+  }
+  if (org) {
+    queries.push(`"${org}"${place ? ` "${place}"` : ""} ("@" OR email OR pastor OR office)`);
+    queries.push(`site:facebook.com "${org}"${place ? ` "${place}"` : ""} "@"`);
+    queries.push(`"${org}"${place ? ` "${place}"` : ""} (directory OR churchfinder OR yelp OR mapquest OR faithstreet) "@"`);
+  } else if (domain) {
+    queries.push(`"${domain}" ("@" OR contact OR email)`);
+  }
+
   const out: { email: string; url: string }[] = [];
+  const hasUsableNonExcluded = () =>
+    out.some(
+      (item) =>
+        item.email !== input.previousEmail &&
+        !(input.excludedEmails?.has(sanitizeAddress(item.email))),
+    );
+
   for (const query of queries) {
     if (Date.now() >= deadline) break;
     const results = await search(query).catch(() => []);
-    for (const result of results.slice(0, 6)) {
+    for (const result of results.slice(0, 8)) {
       if (
         !matchesExactEntity({
-          business: input.business,
+          business: org || domain,
           location: input.location,
-          domain: input.domain,
+          domain: domain || null,
           title: result.title,
           url: result.url,
           snippet: result.snippet,
@@ -485,7 +565,7 @@ async function searchPublicWeb(
         if (clean && !isJunkAddress(clean)) out.push({ email: clean, url: result.url });
       }
     }
-    if (out.length > 0) break;
+    if (hasUsableNonExcluded()) break;
   }
   return out;
 }
@@ -719,36 +799,73 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     }
   }
 
-  // Step B: hunt the real address.
+  // Step B: hunt the real address across Tier 1 (website + sitemap) & Tier 2 (public web).
   const evidence: { email: string; url: string; via: "live_site" | "public_web_exact" }[] = [];
+  let pagesChecked = 0;
+  let sitemapChecked = false;
+  let webSearched = false;
 
   const root = withScheme(lead.website ?? (ownDomain ? `https://${ownDomain}` : ""));
   const sitePages = input.sitePages;
   if (sitePages) {
     for (const [url, html] of Object.entries(sitePages)) {
+      pagesChecked += 1;
+      if (/sitemap/i.test(url) || /<(?:urlset|sitemapindex)\b/i.test(html)) {
+        sitemapChecked = true;
+      }
       for (const found of extractPageEmails(html, url)) {
         evidence.push({ ...found, via: "live_site" });
       }
     }
   } else if (root && !input.skipSiteFetch) {
     const fetcher = input.fetchImpl ?? fetchCapped;
-    const homepage = await fetcher(`${root}/`, Math.min(6_000, Math.max(1_000, deadline - Date.now())));
+    const [homepage, sitemapXml] = await Promise.all([
+      fetcher(`${root}/`, Math.min(6_000, Math.max(1_000, deadline - Date.now()))),
+      fetcher(`${root}/sitemap.xml`, Math.min(4_000, Math.max(1_000, deadline - Date.now()))),
+    ]);
     if (homepage) {
+      pagesChecked += 1;
       for (const found of extractPageEmails(homepage, `${root}/`)) evidence.push({ ...found, via: "live_site" });
-      const links = discoverContactLinks(homepage, `${root}/`);
-      const pages = Array.from(new Set([...links, ...HIGH_SIGNAL_PATHS.map((path) => `${root}${path}`)])).slice(0, 11);
-      const remaining = Math.max(1_000, deadline - Date.now());
-      const results = await Promise.all(
-        pages.map(async (url) => ({
-          url,
-          html: await fetcher(url, Math.min(4_000, remaining)),
-        })),
-      );
-      for (const page of results) {
-        if (!page.html) continue;
-        for (const found of extractPageEmails(page.html, page.url)) {
-          evidence.push({ ...found, via: "live_site" });
+    }
+    let sitemapLinks: string[] = [];
+    if (sitemapXml) {
+      sitemapChecked = true;
+      const topLocs = discoverSitemapUrls(sitemapXml, `${root}/`);
+      if (/<sitemapindex\b/i.test(sitemapXml)) {
+        const subSitemaps = topLocs.filter((u) => /\.xml(?:$|\?)/i.test(u)).slice(0, 2);
+        const subXmls = await Promise.all(
+          subSitemaps.map((u) => fetcher(u, Math.min(3_000, Math.max(800, deadline - Date.now())))),
+        );
+        for (const sub of subXmls) {
+          if (sub) sitemapLinks.push(...discoverSitemapUrls(sub, `${root}/`));
         }
+      } else {
+        sitemapLinks = topLocs;
+      }
+    }
+    const navLinks = homepage ? discoverContactLinks(homepage, `${root}/`) : [];
+    const maxSubpages = input.deepHunt ? 16 : 12;
+    const seenUrls = new Set<string>([`${root}/`]);
+    const pages: string[] = [];
+    for (const url of [...navLinks, ...sitemapLinks, ...HIGH_SIGNAL_PATHS.map((p) => `${root}${p}`)]) {
+      const key = url.replace(/\/$/, "");
+      if (seenUrls.has(key) || /\.xml(?:$|\?)/i.test(url)) continue;
+      seenUrls.add(key);
+      pages.push(url);
+      if (pages.length >= maxSubpages) break;
+    }
+    const remaining = Math.max(1_000, deadline - Date.now());
+    const results = await Promise.all(
+      pages.map(async (url) => ({
+        url,
+        html: await fetcher(url, Math.min(4_500, remaining)),
+      })),
+    );
+    for (const page of results) {
+      if (!page.html) continue;
+      pagesChecked += 1;
+      for (const found of extractPageEmails(page.html, page.url)) {
+        evidence.push({ ...found, via: "live_site" });
       }
     }
   }
@@ -764,7 +881,7 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     const search =
       input.searchImpl ??
       (async (query: string) => {
-        const response = await WebSearchService.search(query, { maxResults: 6 });
+        const response = await WebSearchService.search(query, { maxResults: 8 });
         return (response?.results ?? []).map((result) => ({
           title: result.title,
           url: result.url,
@@ -773,14 +890,23 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
         }));
       });
     if (!input.skipWebSearch) {
+      webSearched = true;
       const web = await searchPublicWeb(
-        { business: lead.business ?? "", location: lead.location ?? null, domain: ownDomain || null },
+        {
+          business: lead.business ?? "",
+          location: lead.location ?? null,
+          domain: ownDomain || null,
+          excludedEmails: excludedSet,
+          previousEmail,
+        },
         search,
         deadline,
       );
       for (const found of web) evidence.push({ ...found, via: "public_web_exact" });
     }
   }
+
+  const huntSummary = { pagesChecked, sitemapChecked, webSearched };
 
   const ranked = rankEmailCandidates(evidence, {
     contactName: lead.contact_name ?? null,
@@ -819,6 +945,7 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
       reason: "Auto-updated recipient to verified email found on website",
       messagesUpdated: persisted.messagesUpdated,
       greetingUpdated: persisted.greetingUpdated,
+      huntSummary,
     };
   }
 
@@ -839,5 +966,6 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     previousEmail,
     recovered: false,
     reason: NOT_FOUND_REASON,
+    huntSummary,
   };
 }

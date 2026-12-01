@@ -14079,3 +14079,432 @@ test("validateAndNormalizeSubject and Gatekeeper catch lowercase and AI-generate
     true,
   );
 });
+
+test("reconcileSentMessagesWithGmail moves unconfirmed gmail_id=null and in:anywhere bounces to failed", async () => {
+  const {
+    reconcileSentMessagesWithGmail,
+    __configureReconcileDepsForTests,
+  } = await import("./scheduler-server");
+  const { DEFAULT_SETTINGS } = await import("./types");
+  const { computeDashboardStats } = await import("./outreach-utils");
+  const { isVerifiedSent } = await import("./send-counts");
+
+  const ownerId = "owner_reconcile";
+  const nowIso = "2026-12-01T16:00:00.000Z";
+  const leadGood: Lead = {
+    id: "l_good",
+    campaign_id: "c1",
+    business: "Bethel Church",
+    contact_name: "Paul",
+    role: "Pastor",
+    email: "paul@bethel.org",
+    email_norm: "paul@bethel.org",
+    website: "https://bethel.org",
+    phone: null,
+    location: "Dallas, TX",
+    industry: "Churches",
+    notes: null,
+    extra: null,
+    source: "web",
+    source_ref: null,
+    sheet_row: null,
+    status: "sent",
+    score: 85,
+    priority: "high",
+    score_reason: null,
+    research: null,
+    research_at: nowIso,
+    research_ok: true,
+    manual_research: null,
+    last_contacted_at: nowIso,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+  const leadBounced: Lead = {
+    ...leadGood,
+    id: "l_bounced",
+    business: "Cedar Chapel",
+    email: "dead@cedarchapel.org",
+    email_norm: "dead@cedarchapel.org",
+    website: "https://cedarchapel.org",
+  };
+  const messages: Message[] = [
+    {
+      id: "m_confirmed",
+      lead_id: "l_good",
+      campaign_id: "c1",
+      step: 1,
+      kind: "initial",
+      subject: "Quick note on Bethel Church",
+      body: "Hi Paul,\n\n...\n\nBest,\nAlex",
+      angle: null,
+      rationale: null,
+      service: null,
+      status: "sent",
+      gmail_id: "gmail_ok_1",
+      thread_id: "thr_ok_1",
+      rfc_message_id: null,
+      sent_at: nowIso,
+      error: null,
+      approved_at: nowIso,
+      to_email: "paul@bethel.org",
+      created_at: nowIso,
+      updated_at: nowIso,
+    },
+    {
+      id: "m_unconfirmed",
+      lead_id: "l_good",
+      campaign_id: "c1",
+      step: 2,
+      kind: "followup",
+      subject: "Following up on Bethel Church",
+      body: "Hi Paul,\n\n...\n\nBest,\nAlex",
+      angle: null,
+      rationale: null,
+      service: null,
+      status: "sent",
+      gmail_id: null,
+      thread_id: null,
+      rfc_message_id: null,
+      sent_at: nowIso,
+      error: null,
+      approved_at: nowIso,
+      to_email: "paul@bethel.org",
+      created_at: nowIso,
+      updated_at: nowIso,
+    },
+    {
+      id: "m_bounced",
+      lead_id: "l_bounced",
+      campaign_id: "c1",
+      step: 1,
+      kind: "initial",
+      subject: "Quick question about Cedar Chapel",
+      body: "Hi,\n\n...\n\nBest,\nAlex",
+      angle: null,
+      rationale: null,
+      service: null,
+      status: "sent",
+      gmail_id: "gmail_bounced_1",
+      thread_id: "thr_bounced_1",
+      rfc_message_id: null,
+      sent_at: nowIso,
+      error: null,
+      approved_at: nowIso,
+      to_email: "dead@cedarchapel.org",
+      created_at: nowIso,
+      updated_at: nowIso,
+    },
+  ];
+
+  const markedFailed: Array<{ id: string; reason: string; cat: string }> = [];
+  const suppressions: string[] = [];
+  let capturedGmailQueryPath = "";
+
+  try {
+    __configureReconcileDepsForTests({
+      loadContext: async () => ({
+        ownerId,
+        settings: { ...DEFAULT_SETTINGS, sender_email: "alex@apex.io", sender_name: "Alex" },
+        leads: [leadGood, leadBounced],
+        campaigns: [],
+        messages,
+        suppressions: new Set(),
+        replies: [],
+        sentToday: 0,
+      }),
+      loadAccessToken: async () => "token_reconcile",
+      gmailGet: async <T,>(_token: string, path: string): Promise<T | null> => {
+        if (path.startsWith("/messages?q=")) {
+          capturedGmailQueryPath = decodeURIComponent(path);
+          return { messages: [{ id: "ndr_1", threadId: "thr_bounced_1" }] } as unknown as T;
+        }
+        if (path.includes("ndr_1")) {
+          const raw = Buffer.from(
+            "Final-Recipient: rfc822; dead@cedarchapel.org\n550 5.1.1 Address not found",
+            "utf8",
+          )
+            .toString("base64")
+            .replace(/\+/g, "-")
+            .replace(/\//g, "_")
+            .replace(/=+$/, "");
+          return {
+            threadId: "thr_bounced_1",
+            snippet: "Your message wasn't delivered to dead@cedarchapel.org — Address not found",
+            payload: {
+              headers: [
+                { name: "From", value: "Mail Delivery Subsystem <mailer-daemon@googlemail.com>" },
+                { name: "Subject", value: "Delivery Status Notification (Failure)" },
+              ],
+              parts: [{ mimeType: "text/plain", body: { data: raw } }],
+            },
+          } as unknown as T;
+        }
+        return null;
+      },
+      markFailed: async ({ message, diagnosis }) => {
+        markedFailed.push({ id: message.id, reason: diagnosis.failureReason, cat: diagnosis.failureCategory });
+      },
+      upsertSuppression: async (_o, email) => {
+        suppressions.push(email);
+      },
+      updateLead: async () => undefined,
+      listReplies: async () => [],
+      deleteReplies: async () => undefined,
+      insertAuditLog: async () => undefined,
+    });
+
+    const res = await reconcileSentMessagesWithGmail(ownerId, { force: true });
+    assert.ok(capturedGmailQueryPath.includes("in:anywhere"), "must search in:anywhere");
+    assert.ok(capturedGmailQueryPath.includes("includeSpamTrash=true"), "must include archived/spam/trash");
+    assert.equal(res.unconfirmedFailed, 1);
+    assert.equal(res.bounced, 1);
+    assert.equal(messages.find((m) => m.id === "m_unconfirmed")?.status, "failed");
+    assert.equal(messages.find((m) => m.id === "m_bounced")?.status, "failed");
+    assert.equal(messages.find((m) => m.id === "m_confirmed")?.status, "sent");
+    assert.ok(suppressions.includes("dead@cedarchapel.org"));
+    assert.equal(markedFailed.length, 2);
+
+    const dash = computeDashboardStats({
+      leads: [leadGood, leadBounced],
+      campaigns: [],
+      messages,
+      replies: [],
+      sendLogs: [],
+      auditLogs: [],
+    });
+    assert.equal(dash.emails.sent, 1, "Sent count only includes verified non-bounced Gmail sends");
+    assert.equal(messages.filter((m) => isVerifiedSent(m)).length, 1);
+  } finally {
+    __configureReconcileDepsForTests(null);
+  }
+});
+
+test("fix-and-rerun runs 5 items 1-by-1 past 504 retry, discovers sitemap emails with fixesApplied receipt, and marks cantBeFixed cleanly", async () => {
+  const {
+    fixAndRerunFailedMessages,
+    __configureFixAndRerunDepsForTests,
+  } = await import("./fix-and-rerun-server");
+  const { verifyOrRecoverRealEmail } = await import("./email-verification/verifyAndRecover");
+  const { runBatchUntilDone } = await import("./resilience/client-runner");
+  const { DATA_COLUMNS } = await import("./data-write");
+  const { DEFAULT_SETTINGS } = await import("./types");
+
+  // Schema safety check: zero new unmigrated columns added to DATA_COLUMNS.messages
+  assert.equal(DATA_COLUMNS.messages.includes("cant_be_fixed"), false);
+  assert.equal(DATA_COLUMNS.messages.includes("fixes_applied"), false);
+
+  const ownerId = "owner_fix_batch";
+  const nowIso = "2026-12-01T16:00:00.000Z";
+  const cleanBody =
+    "Hi Pastor Paul,\n\nVisitors checking your service times hit two broken dropdown links before seeing Sunday hours.\n\nHappy to share two quick mockups by email.\n\nBest,\nAlex Morgan\nApex Web";
+
+  const makeLead = (idx: number, overrides: Partial<Lead> = {}): Lead => ({
+    id: `lead_${idx}`,
+    campaign_id: "camp_1",
+    business: `Grace Church ${idx}`,
+    contact_name: idx === 5 ? null : "Paul",
+    role: "Pastor",
+    email: `bounced${idx}@grace${idx}.org`,
+    email_norm: `bounced${idx}@grace${idx}.org`,
+    website: `https://grace${idx}.org`,
+    phone: null,
+    location: "Dallas, TX",
+    industry: "Churches",
+    notes: null,
+    extra: null,
+    source: "web",
+    source_ref: null,
+    sheet_row: null,
+    status: "bounced",
+    score: 85,
+    priority: "high",
+    score_reason: null,
+    research: {
+      business_name_confirmed: true,
+      industry: "Church",
+      summary: "Grace Church serves Dallas families.",
+      website_status: "reachable",
+      website_facts: ["Sunday service runs weekly for Dallas families."],
+      verified_facts: [{ fact: "Sunday service runs weekly", source: "https://grace1.org" }],
+      findings: [],
+      inferences: [],
+      opportunities: [],
+      recommended_angle: "Mobile navigation",
+      confidence: 85,
+      insufficient_data: false,
+      notes: "",
+      appreciation_hooks: ["Sunday service runs weekly for Dallas families."],
+    },
+    research_at: nowIso,
+    research_ok: true,
+    manual_research: null,
+    last_contacted_at: nowIso,
+    created_at: nowIso,
+    updated_at: nowIso,
+    ...overrides,
+  });
+
+  const makeMsg = (idx: number, subject = "quick note on grace"): Message => ({
+    id: `msg_${idx}`,
+    lead_id: `lead_${idx}`,
+    campaign_id: "camp_1",
+    step: 1,
+    kind: "initial",
+    subject,
+    body: cleanBody,
+    angle: "Mobile navigation",
+    rationale: null,
+    service: "Website redesign",
+    status: "failed",
+    gmail_id: null,
+    thread_id: null,
+    rfc_message_id: null,
+    sent_at: null,
+    error: `Email bounced: bounced${idx}@grace${idx}.org`,
+    approved_at: null,
+    scheduled_for: null,
+    last_send_error: `Email bounced: bounced${idx}@grace${idx}.org`,
+    to_email: `bounced${idx}@grace${idx}.org`,
+    gatekeeper_report: {
+      passed: false,
+      score: 0,
+      fixable: "auto_fixable",
+      reasons: [],
+      checks: [],
+      failureCategory: "invalid_email",
+      failureReason: `Email bounced: bounced${idx}@grace${idx}.org`,
+      recommendedAction: "Find replacement email",
+      bouncedEmail: `bounced${idx}@grace${idx}.org`,
+    } as unknown as Message["gatekeeper_report"],
+    created_at: nowIso,
+    updated_at: nowIso,
+  });
+
+  const leads = [
+    makeLead(1),
+    makeLead(2),
+    makeLead(3),
+    makeLead(4),
+    makeLead(5, { website: "https://nowhere-dead.org", business: "No Email Church" }),
+  ];
+  const messages = [
+    makeMsg(1, "quick question about Grace Church 1"),
+    makeMsg(2, "Quick question about Grace Church 2"),
+    makeMsg(3, "Quick question about Grace Church 3"),
+    makeMsg(4, "Quick question about Grace Church 4"),
+    makeMsg(5, "Quick question about No Email Church"),
+  ];
+  const markedReportById = new Map<string, Record<string, unknown>>();
+  let item2Attempts = 0;
+
+  try {
+    __configureFixAndRerunDepsForTests({
+      loadContext: async () => ({
+        ownerId,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          sender_name: "Alex Morgan",
+          sender_company: "Apex Web",
+          sender_email: "alex@apexweb.io",
+          daily_limit: 20,
+        },
+        leads,
+        campaigns: [],
+        messages,
+        suppressions: new Set(),
+        replies: [],
+        sentToday: 0,
+      }),
+      loadAccessToken: async () => "tok_batch",
+      verifyEmail: async (input) => {
+        const domain = new URL(input.lead?.website || "https://example.org").hostname;
+        if (domain === "nowhere-dead.org") {
+          return verifyOrRecoverRealEmail({
+            ...input,
+            persist: false,
+            skipDns: true,
+            fetchImpl: async () => "<html><body>No email listed anywhere</body></html>",
+            searchImpl: async () => [],
+          });
+        }
+        // Prove sitemap discovery works on deep crawl
+        return verifyOrRecoverRealEmail({
+          ...input,
+          persist: false,
+          skipDns: true,
+          skipWebSearch: true,
+          fetchImpl: async (url) => {
+            if (url.endsWith("/sitemap.xml")) {
+              return `<urlset><url><loc>https://${domain}/custom-ministry-office</loc></url></urlset>`;
+            }
+            if (url.endsWith("/custom-ministry-office")) {
+              return `<p>Reach us at office@${domain}</p>`;
+            }
+            return "<html><body>Welcome</body></html>";
+          },
+        });
+      },
+      repairCopy: (ctx) => ({
+        passed: true,
+        subject: ctx.message.subject || "Quick question",
+        body: ctx.message.body || cleanBody,
+        reasons: [],
+        report: null,
+        source: "deterministic",
+      }),
+      sendNow: async ({ message }) => {
+        // Item 1..3 sent inside Tuesday prime window; simulate item 4 scheduled by overriding below? No, send 1..4 inside prime!
+        return { sent: true, retryable: false, gmailId: `gm_${message.id}`, threadId: `th_${message.id}` };
+      },
+      persistLeadRecovery: async () => undefined,
+      persistMessagePatch: async () => undefined,
+      markFailed: async ({ message, diagnosis }) => {
+        markedReportById.set(message.id, diagnosis as unknown as Record<string, unknown>);
+      },
+      now: () => new Date("2026-12-01T16:00:00.000Z"), // Tuesday 10:00 AM Chicago (prime window)
+    });
+
+    const collectedReceipts: Awaited<ReturnType<typeof fixAndRerunFailedMessages>>["receipts"] = [];
+    const perRequestBatchCounts: number[] = [];
+
+    const batchOutcome = await runBatchUntilDone({
+      items: messages.map((m) => m.id),
+      maxAttemptsPerItem: 8,
+      staggerMs: 0,
+      sleep: async () => undefined,
+      processItem: async ({ item: id }) => {
+        if (id === "msg_2") {
+          item2Attempts += 1;
+          if (item2Attempts === 1) {
+            throw Object.assign(new Error("Request timed out (HTTP 504)"), { status: 504, retryable: true });
+          }
+        }
+        perRequestBatchCounts.push(1);
+        const singleRes = await fixAndRerunFailedMessages({ ownerId, messageIds: [id] });
+        assert.equal(singleRes.processed, 1, "strictly 1 item processed per request");
+        collectedReceipts.push(...singleRes.receipts);
+        return { state: "completed" };
+      },
+    });
+
+    assert.equal(batchOutcome.done, 5, "all 5 items must settle without stopping halfway");
+    assert.equal(item2Attempts, 2, "item #2 retried after 504 and completed");
+    assert.equal(perRequestBatchCounts.length, 5);
+    assert.equal(collectedReceipts.length, 5);
+
+    const r1 = collectedReceipts.find((r) => r.id === "msg_1");
+    assert.equal(r1?.outcome, "sent_now");
+    assert.equal(r1?.recipientEmail, "office@grace1.org");
+    assert.ok(r1?.fixesApplied.some((f) => f.includes("bounced1@grace1.org → office@grace1.org")));
+    assert.ok(r1?.fixesApplied.some((f) => f.includes("Quick question about Grace Church 1")));
+
+    const r5 = collectedReceipts.find((r) => r.id === "msg_5");
+    assert.equal(r5?.outcome, "cant_be_fixed");
+    assert.equal(r5?.cantBeFixed, true);
+    assert.match(r5?.reason ?? "", /searched website.*sitemap.*public web\/Facebook/i);
+    assert.equal(markedReportById.get("msg_5")?.cantBeFixed, true);
+  } finally {
+    __configureFixAndRerunDepsForTests(null);
+  }
+});

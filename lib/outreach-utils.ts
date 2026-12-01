@@ -1,6 +1,7 @@
 import { b64url } from "./crypto";
 import { formatOutboundEmailMime } from "./email-mime";
 import { evaluateGreetingName, safeGreeting, sanitizeContactName } from "./contact-name";
+import { isVerifiedSent } from "./send-counts";
 import type {
   AuditLog,
   Campaign,
@@ -457,7 +458,7 @@ export function computeDashboardStats(input: {
   const emails = {
     generated: input.messages.length,
     pending: input.messages.filter((m) => m.status === "pending_approval").length,
-    sent: input.messages.filter((m) => m.status === "sent").length,
+    sent: input.messages.filter((m) => isVerifiedSent(m)).length,
     failed: input.messages.filter((m) => m.status === "failed").length,
   };
 
@@ -499,7 +500,7 @@ export function computeDashboardStats(input: {
       name: c.name,
       status: c.status,
       leads: campLeads.length,
-      sent: campMsgs.filter((m) => m.status === "sent").length,
+      sent: campMsgs.filter((m) => isVerifiedSent(m)).length,
       pending: campMsgs.filter((m) => m.status === "pending_approval").length,
       replies: campReplies.length,
     };
@@ -558,14 +559,14 @@ export function computeAnalyticsMetrics(input: {
   }
 
   const delivery = {
-    sent: input.messages.filter((m) => m.status === "sent").length,
+    sent: input.messages.filter((m) => isVerifiedSent(m)).length,
     failed: input.messages.filter((m) => m.status === "failed").length,
     pending: input.messages.filter((m) => m.status === "pending_approval").length,
   };
 
   const sendsByDayMap = new Map<string, number>();
   for (const m of input.messages) {
-    if (m.status !== "sent" || !m.sent_at) continue;
+    if (!isVerifiedSent(m) || !m.sent_at) continue;
     const day = m.sent_at.slice(0, 10);
     sendsByDayMap.set(day, (sendsByDayMap.get(day) ?? 0) + 1);
   }
@@ -575,13 +576,13 @@ export function computeAnalyticsMetrics(input: {
 
   const replyLeadIds = new Set(realReplies.map((r) => r.lead_id).filter(Boolean) as string[]);
   const sentLeadIds = new Set(
-    input.messages.filter((m) => m.status === "sent").map((m) => m.lead_id),
+    input.messages.filter((m) => isVerifiedSent(m)).map((m) => m.lead_id),
   );
 
   const campaigns = input.campaigns.map((c) => {
     const campLeads = input.leads.filter((l) => l.campaign_id === c.id);
     const campLeadIds = new Set(campLeads.map((l) => l.id));
-    const campMsgs = input.messages.filter((m) => m.campaign_id === c.id && m.status === "sent");
+    const campMsgs = input.messages.filter((m) => m.campaign_id === c.id && isVerifiedSent(m));
     const campReplies = realReplies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
     return {
       id: c.id,
@@ -610,7 +611,7 @@ export function computeAnalyticsMetrics(input: {
 
   const angleMap = new Map<string, { sent: number; replied: number }>();
   for (const m of input.messages) {
-    if (m.status !== "sent" || !m.angle) continue;
+    if (!isVerifiedSent(m) || !m.angle) continue;
     const row = angleMap.get(m.angle) ?? { sent: 0, replied: 0 };
     row.sent += 1;
     if (replyLeadIds.has(m.lead_id)) row.replied += 1;

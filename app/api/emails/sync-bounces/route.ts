@@ -1,19 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { extractWorkspaceToken, handleApiError } from "@/lib/api-helpers";
 import { verifyRequest } from "@/lib/server-auth";
-import { syncGmailBounces, type DetectedBounceNoticeInput } from "@/lib/scheduler-server";
+import { reconcileSentMessagesWithGmail, type DetectedBounceNoticeInput } from "@/lib/scheduler-server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
 /**
- * Reconcile Gmail's delivery-failure notices with the sent list and purge any
- * false bounce entries from Conversations/Replies.
+ * Reconcile Sent vs Failed strictly against Gmail (`gmail_id` + `in:anywhere`
+ * bounce notices) and purge any false bounce entries from Conversations/Replies.
  *
- * Called when `/sent` or `/conversations` loads, during inbox reply sync, and
- * by the scheduled worker before every batch. A bounced message moves straight
- * to `failed` with a clear reason & recommended action, and only the bounced
- * email address is blacklisted so recovery can still find a real email.
+ * Server-throttled to at most once every 90s per owner unless `detectedBounces`
+ * or `force: true` is supplied.
  */
 export async function POST(req: NextRequest) {
   try {
@@ -26,10 +24,12 @@ export async function POST(req: NextRequest) {
     }
     const body = (await req.json().catch(() => ({}))) as {
       detectedBounces?: DetectedBounceNoticeInput[];
+      force?: boolean;
     };
-    const summary = await syncGmailBounces(user.ownerId, {
+    const summary = await reconcileSentMessagesWithGmail(user.ownerId, {
       gmailToken,
       detectedBounces: Array.isArray(body.detectedBounces) ? body.detectedBounces : undefined,
+      force: Boolean(body.force),
     });
     return NextResponse.json(
       { ok: true, ...summary },

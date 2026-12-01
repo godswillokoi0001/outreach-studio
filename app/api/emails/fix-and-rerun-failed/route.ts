@@ -29,16 +29,19 @@ export async function POST(req: NextRequest) {
 
     const body = (await req.json().catch(() => ({}))) as {
       messageIds?: unknown;
+      mode?: unknown;
     };
 
     const messageIds = Array.isArray(body.messageIds)
       ? body.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean).slice(0, 10)
       : undefined;
+    const mode = body.mode === "approve_only" ? "approve_only" : "send_or_schedule";
 
     const result = await fixAndRerunFailedMessages({
       ownerId: user.ownerId,
       messageIds,
       gmailToken,
+      mode,
     });
 
     return NextResponse.json(result, {
