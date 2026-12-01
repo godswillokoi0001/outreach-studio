@@ -9,6 +9,7 @@ import {
 } from "@/lib/guardrails";
 import { verifyRequest } from "@/lib/server-auth";
 import { buildOpenPixelUrl, buildRawEmail, encodeBase64Url, type RawEmailInput } from "@/lib/outreach-utils";
+import { enforceSingleCanonicalSignOff } from "@/lib/outreach-rules";
 import { getSupabaseSettingsServer, supabaseServer } from "@/lib/supabase-server";
 import { clientIpFromHeaders, hashSenderIp } from "@/lib/tracking-guard";
 import { gateScheduledSend } from "@/lib/gatekeeper/inspect";
@@ -289,8 +290,15 @@ export async function POST(req: NextRequest) {
         accountFooter = "";
       }
 
+      // The last exit point before Gmail: whatever the draft carried, exactly
+      // one canonical sign-off leaves the building.
+      const finalBody = enforceSingleCanonicalSignOff(body.email.body, senderName || "", {
+        company: senderCompany,
+        role: senderRole,
+      });
+
       const templateInput = {
-        body: body.email.body,
+        body: finalBody,
         // Free-form signature text is treated as footer copy, then upgraded
         // with icon links by the template renderer.
         footer: [accountFooter, accountSignature].filter(Boolean).join("\n\n"),
@@ -333,7 +341,7 @@ export async function POST(req: NextRequest) {
 
       const raw = buildRawEmail({
         ...body.email,
-        body: body.email.body,
+        body: finalBody,
         htmlBody: buildOutgoingEmailHtml(templateInput),
         plainBody: buildOutgoingEmailText(templateInput),
         openPixelUrl: pixelUrl,

@@ -7,7 +7,8 @@ import { ensureFreshResearchForDraft, strongestVerifiedIssue } from "./research"
 import { cleanEmailText, normalizeEmailGreeting } from "./outreach-utils";
 import { auditCopy, hasSenderContext, offersPreview } from "./copy-quality";
 import { describeGreetingProblem, evaluateGreetingName } from "./contact-name";
-import { applyCanonicalSignOff, splitSenderName, type SenderIdentity } from "./signoff";
+import { enforceSingleCanonicalSignOff, validateOutreachCopy } from "./outreach-rules";
+import { splitSenderName, type SenderIdentity } from "./signoff";
 import type { CampaignConfig, Lead, Message, ResearchResult, Settings } from "./types";
 
 export interface ComposedEmail {
@@ -118,6 +119,10 @@ export interface EmailQualityInput {
    * of the old email. "surgical" is an explicit micro-edit and skips that check.
    */
   mode?: "full_rebuild" | "surgical";
+  /** The prospect's own scraped copy, so a We→You recitation is detected. */
+  leadSiteText?: string | null;
+  /** Master Knowledge may explicitly allow booking a call on Touch 1. */
+  allowCallAsk?: boolean;
 }
 
 const GROUNDING_STOPWORDS = new Set([
@@ -525,6 +530,19 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     issues.push("End with one clear, low-friction question.");
   }
 
+  // The shared rulebook: Compose, Rewrite and the Gatekeeper must agree. A
+  // recitation of their About page, a robotic jump, a polluted greeting or a
+  // stacked sign-off fails here exactly as it fails Layer 1.
+  for (const violation of validateOutreachCopy({
+    body,
+    kind: input.kind,
+    leadCompany: input.leadBusiness,
+    leadSiteText: input.leadSiteText,
+    allowCallAsk: input.allowCallAsk,
+  })) {
+    issues.push(violation.reason);
+  }
+
   return {
     passed: issues.length === 0,
     wordCount: words,
@@ -700,7 +718,12 @@ function sanitizeComposedDraft(
   );
   // The AI's own "Best,\nGodswill" plus the signature's "Godswill Okoi" is the
   // duplicate prospects see. Keep exactly the configured display name once.
-  const cleanBody = sender ? applyCanonicalSignOff(greeted, sender) : greeted;
+  const cleanBody = sender
+    ? enforceSingleCanonicalSignOff(greeted, sender.fullName, {
+        company: sender.company,
+        role: sender.role,
+      })
+    : greeted;
   const cleanSubject = cleanEmailText(stripUnresolvedPlaceholders(raw.subject)).split("\n")[0];
   const deliv = checkSendingTierDeliverability({
     tier: sendingTier,

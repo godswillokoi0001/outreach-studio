@@ -10,9 +10,18 @@ export type GatekeeperCheckId =
   | "sender_context"
   | "link_format"
   | "first_line_quality"
+  | "robotic_flow"
+  | "salutation_hygiene"
   | "proof_confirmed"
   | "hygiene_and_format"
   | "semantic_quality";
+
+/**
+ * `auto_fixable` means a rewrite (or a $0 patch) can repair this without any
+ * new information. `human_only_blocker` is reserved for a missing/invalid
+ * address, a stopped contact or a dead site with zero stored context.
+ */
+export type GatekeeperFixability = "auto_fixable" | "human_only_blocker";
 
 export interface GatekeeperCheck {
   id: GatekeeperCheckId;
@@ -38,6 +47,8 @@ export interface GatekeeperReport {
   score: number;
   checks: GatekeeperCheck[];
   reasons: string[];
+  /** Drives the modal: a one-click fix, or an honest human blocker. */
+  fixable?: GatekeeperFixability;
   suggestedSubject?: string;
   suggestedBody?: string;
   fixSummary?: string;
@@ -63,6 +74,7 @@ export interface GatekeeperLead {
   status?: string | null;
   research?: {
     summary?: string;
+    website_status?: string;
     website_facts?: string[];
     appreciation_hooks?: string[];
     personalized_hook_candidates?: string[];
@@ -90,6 +102,8 @@ export interface GatekeeperMessageInput {
 export interface GatekeeperDeterministicResult {
   checks: GatekeeperCheck[];
   passed: boolean;
+  /** Whether this email can be repaired without a human chasing a detail. */
+  fixable: GatekeeperFixability;
   /** Exactly what changed in the deterministic suggestion. */
   fix: GatekeeperFix | null;
   /** True when only a semantic/LLM rewrite can repair the copy. */

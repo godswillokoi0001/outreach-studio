@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, Loader2, Wand2 } from "lucide-react";
 import { authedPost, errorMessage } from "@/lib/client";
+import { gatekeeperCardLabel } from "@/lib/gatekeeper/label";
 import type { GatekeeperInspection } from "@/lib/gatekeeper/types";
 import { Badge, Banner, Modal } from "./ui";
 import { useToast } from "./Feedback";
@@ -25,10 +26,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface FixResponse {
+  ready: string[];
+  held: { id: string; reasons: string[] }[];
+  failed: { id: string; error: string }[];
+}
+
 /**
  * The calm Gatekeeper checkpoint: checks every selected email in small chunks,
  * lets the passing ones continue immediately, and keeps the failing ones aside
- * with plain-English reasons and a one-click fix.
+ * with plain-English reasons and a one-click, verified fix.
  */
 export function GatekeeperCheckpoint({
   run,
@@ -113,16 +120,17 @@ export function GatekeeperCheckpoint({
     }
   };
 
-  const applyFix = async (ids: string[]) => {
+  /**
+   * `/api/gatekeeper/auto-fix` rebuilds a missing suggestion and applies it;
+   * `/api/gatekeeper/apply-fix` applies the stored one. Both re-run the whole
+   * Gatekeeper, so only genuinely passing emails are ever released.
+   */
+  const runFix = async (ids: string[], endpoint: "/api/gatekeeper/auto-fix" | "/api/gatekeeper/apply-fix") => {
     if (ids.length === 0) return;
     setBusy(ids.join(","));
     setError(null);
     try {
-      const result = await authedPost<{
-        ready: string[];
-        held: { id: string; reasons: string[] }[];
-        failed: { id: string; error: string }[];
-      }>("/api/gatekeeper/apply-fix", { messageIds: ids, intent: run.intent });
+      const result = await authedPost<FixResponse>(endpoint, { messageIds: ids, intent: run.intent });
       const ready = new Set(result.ready);
       setHeld((prev) =>
         prev
@@ -138,14 +146,11 @@ export function GatekeeperCheckpoint({
           }),
       );
       if (result.failed.length > 0) {
-        toast.info(
-          "Some emails still need you",
-          result.failed.map((item) => item.error).slice(0, 2).join(" "),
-        );
+        toast.info("Some emails still need you", result.failed.map((item) => item.error).slice(0, 2).join(" "));
       }
       onHeld?.();
       if (result.ready.length === 0) {
-        toast.info("Still held", "The fix didn't clear every check. Try editing this one by hand.");
+        toast.info("Still held", "The fix didn't clear every check. Try Auto-Fix Now once more.");
         return;
       }
       if (run.repairOnly) {
@@ -164,7 +169,7 @@ export function GatekeeperCheckpoint({
     }
   };
 
-  const withFix = held.filter((entry) => entry.report.suggestedBody);
+  const fixableHeld = held.filter((entry) => entry.report.fixable !== "human_only_blocker");
   const title = run.repairOnly
     ? "Gatekeeper fixes"
     : `${intentLabel === "Send" ? "Sending" : "Scheduling"} ${total} email${total === 1 ? "" : "s"}`;
@@ -255,23 +260,29 @@ export function GatekeeperCheckpoint({
               <span className="tiny muted">We kept these out so nothing shaky goes out.</span>
             </div>
 
-            {withFix.length > 1 && (
+            {fixableHeld.length > 1 && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm btn-primary"
                 disabled={busy !== null}
-                onClick={() => void applyFix(withFix.map((entry) => entry.messageId))}
+                onClick={() => void runFix(fixableHeld.map((entry) => entry.messageId), "/api/gatekeeper/auto-fix")}
               >
                 <Wand2 size={13} aria-hidden="true" />
                 {busy
                   ? "Fixing…"
-                  : `Apply all suggested fixes & re-check (${withFix.length})`}
+                  : run.repairOnly
+                    ? `Fix All (${fixableHeld.length})`
+                    : `Fix All & ${intentLabel} (${fixableHeld.length})`}
               </button>
             )}
 
             {held.map((entry) => {
-              const name = run.labelFor?.(entry.messageId) ?? "This email";
-              const fixing = busy === entry.messageId;
+              const label = gatekeeperCardLabel({
+                company: run.labelFor?.(entry.messageId) ?? null,
+                fallback: `Email ${entry.messageId.slice(-6)}`,
+              });
+              const fixing = busy?.split(",").includes(entry.messageId) ?? false;
+              const humanOnly = entry.report.fixable === "human_only_blocker";
               return (
                 <div
                   key={entry.messageId}
@@ -285,7 +296,7 @@ export function GatekeeperCheckpoint({
                   }}
                 >
                   <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <span className="strong tiny">{name}</span>
+                    <span className="strong tiny">{label}</span>
                     <Badge tone="warn">Score {entry.report.score}</Badge>
                   </div>
                   <ul className="tiny" style={{ margin: 0, paddingLeft: 16 }}>
@@ -298,30 +309,33 @@ export function GatekeeperCheckpoint({
                   {entry.report.suggestedBody ? (
                     <details>
                       <summary className="tiny strong" style={{ cursor: "pointer" }}>
-                        See Gatekeeper&apos;s suggested fix ▸
+                        Preview Fixed Email ▸
                       </summary>
                       <div className="stack tiny" style={{ gap: 6, marginTop: 8 }}>
-                        {entry.report.fixSummary && (
-                          <div className="muted">{entry.report.fixSummary}</div>
-                        )}
+                        {entry.report.fixSummary && <div className="muted">{entry.report.fixSummary}</div>}
                         <div className="strong">{entry.report.suggestedSubject}</div>
                         <div style={{ whiteSpace: "pre-wrap", maxHeight: 200, overflowY: "auto" }}>
                           {entry.report.suggestedBody}
                         </div>
                       </div>
                     </details>
+                  ) : humanOnly ? (
+                    <span className="tiny muted">
+                      This one needs a valid recipient first — add the address in Leads, then check again.
+                    </span>
                   ) : (
                     <span className="tiny muted">
-                      This one needs a detail we don&apos;t have yet — fix it by hand, then check again.
+                      This one is copy-fixable. Auto-Fix Now rebuilds it from your research and re-checks it before
+                      anything moves.
                     </span>
                   )}
                   <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                    {entry.report.suggestedBody && (
+                    {entry.report.suggestedBody ? (
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
                         disabled={busy !== null}
-                        onClick={() => void applyFix([entry.messageId])}
+                        onClick={() => void runFix([entry.messageId], "/api/gatekeeper/apply-fix")}
                       >
                         {fixing ? (
                           <>
@@ -334,6 +348,27 @@ export function GatekeeperCheckpoint({
                           `Apply Fix & ${intentLabel}`
                         )}
                       </button>
+                    ) : (
+                      !humanOnly && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy !== null}
+                          onClick={() => void runFix([entry.messageId], "/api/gatekeeper/auto-fix")}
+                        >
+                          {fixing ? (
+                            <>
+                              <Loader2 size={12} className="spin" aria-hidden="true" />
+                              Auto-fixing…
+                            </>
+                          ) : (
+                            <>
+                              <Wand2 size={12} aria-hidden="true" />
+                              Auto-Fix Now
+                            </>
+                          )}
+                        </button>
+                      )
                     )}
                     <button
                       type="button"

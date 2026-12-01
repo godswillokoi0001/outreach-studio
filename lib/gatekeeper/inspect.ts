@@ -5,15 +5,23 @@
  * possible, an exact patch that can be applied for $0.
  */
 
-import { applyCanonicalSignOff, splitSenderName, stripDuplicateSignOff } from "../signoff";
+import { splitSenderName } from "../signoff";
 import { describeGreetingProblem, evaluateGreetingName } from "../contact-name";
 import { auditCopy, replaceJargon } from "../copy-quality";
 import { formatEmailHtml } from "../email-format";
 import { hasRawMarkdownLink } from "../email-mime";
+import {
+  countClosingSalutations,
+  enforceSingleCanonicalSignOff,
+  stripRuleBreachingSentences,
+  validateOutreachCopy,
+  type OutreachRuleViolation,
+} from "../outreach-rules";
 import type {
   GatekeeperCheck,
   GatekeeperDeterministicResult,
   GatekeeperFix,
+  GatekeeperFixability,
   GatekeeperLead,
   GatekeeperMessageInput,
   GatekeeperReport,
@@ -260,6 +268,29 @@ function rawUrlDuplicates(body: string): boolean {
   return false;
 }
 
+/**
+ * The prospect's own scraped lines, used to catch a We→You recitation of their
+ * homepage. Only literal page copy counts; a two-word heading never does.
+ */
+function siteCopyOf(lead: GatekeeperLead | null): string {
+  const facts = lead?.research?.website_facts ?? [];
+  return facts
+    .filter((fact) => /^(?:meta description|main heading|homepage headline)\s*:/i.test(String(fact ?? "")))
+    .map((fact) => String(fact).replace(/^[^:]+:\s*/, ""))
+    .join(" ")
+    .trim();
+}
+
+function ruleViolationsOf(input: DeterministicInspectionInput): OutreachRuleViolation[] {
+  return validateOutreachCopy({
+    body: input.message.body ?? "",
+    kind: input.message.kind,
+    leadCompany: input.lead?.business ?? null,
+    leadSiteText: siteCopyOf(input.lead),
+    allowCallAsk: input.allowCallAsk,
+  });
+}
+
 function hasCleanSignature(body: string, senderName: string): boolean {
   if (!senderName.trim()) return true;
   const { full, first } = splitSenderName(senderName);
@@ -325,6 +356,16 @@ export function inspectEmailDeterministically(
   const checks: GatekeeperCheck[] = [];
   const fixNotes: string[] = [];
   let needsCopyRewrite = false;
+  // One shared rulebook: the same deterministic failures that block a rewrite
+  // block the Gatekeeper, so the two can never contradict each other again.
+  const ruleViolations = ruleViolationsOf(input);
+  const parroted = ruleViolations.find((violation) => violation.code === "parroted_opener") ?? null;
+  const noSenderContext =
+    ruleViolations.find((violation) => violation.code === "missing_sender_context") ?? null;
+  const robotic = ruleViolations.filter((violation) => violation.code === "robotic_flow");
+  const pollutedGreeting =
+    ruleViolations.find((violation) => violation.code === "salutation_hygiene") ?? null;
+  const prematureCall = ruleViolations.find((violation) => violation.code === "cta_alignment") ?? null;
 
   /* 1. Contact & suppression safety ---------------------------------- */
   const email = String(lead?.email ?? "").trim();
@@ -479,6 +520,15 @@ export function inspectEmailDeterministically(
       reason: `The opening ${openingHit.label}. Lead with warm, specific appreciation of their real work instead.`,
       layer: "deterministic",
     });
+  } else if (parroted || noSenderContext) {
+    checks.push({
+      id: "first_line_quality",
+      label: parroted ? "Recited their copy" : "No sender context",
+      passed: false,
+      reason: [parroted?.reason, noSenderContext?.reason].filter(Boolean).join(" "),
+      layer: "deterministic",
+    });
+    needsCopyRewrite = true;
   } else {
     checks.push({ id: "first_line_quality", label: "Strong first line", passed: true, layer: "deterministic" });
   }
@@ -546,6 +596,11 @@ export function inspectEmailDeterministically(
   if (CALL_PUSH.test(body) && input.allowCallAsk) {
     // Explicitly permitted by Master Knowledge.
   }
+  if (countClosingSalutations(body) >= 2 && !greetsTwice) {
+    hygieneReasons.push("Double sign-off — the email closes with more than one sign-off");
+    fixNotes.push("collapsed the stacked sign-offs into one");
+  }
+  if (prematureCall) hygieneReasons.push(prematureCall.reason);
   if (hygieneReasons.length > 0) {
     checks.push({
       id: "hygiene_and_format",
@@ -558,6 +613,42 @@ export function inspectEmailDeterministically(
     checks.push({ id: "hygiene_and_format", label: "Clean format", passed: true, layer: "deterministic" });
   }
 
+  if (robotic.length > 0) {
+    checks.push({
+      id: "robotic_flow",
+      label: "Robotic flow",
+      passed: false,
+      reason: robotic.map((violation) => violation.reason).join(" "),
+      layer: "deterministic",
+    });
+    needsCopyRewrite = true;
+  } else {
+    checks.push({ id: "robotic_flow", label: "Natural flow", passed: true, layer: "deterministic" });
+  }
+
+  if (pollutedGreeting) {
+    checks.push({
+      id: "salutation_hygiene",
+      label: "Polluted greeting",
+      passed: false,
+      reason: pollutedGreeting.reason,
+      layer: "deterministic",
+    });
+    fixNotes.push("replaced the polluted greeting with a safe one");
+  } else {
+    checks.push({ id: "salutation_hygiene", label: "Clean greeting", passed: true, layer: "deterministic" });
+  }
+
+  // A detail we do not have (no address, a stopped contact, a dead site with no
+  // stored facts) is the only true dead end. Everything else is fixable.
+  const deadSiteWithoutContext =
+    !hasProof &&
+    (!lead?.website ||
+      lead.research?.website_status === "unreachable" ||
+      lead.research?.website_status === "no_site_known");
+  const fixable: GatekeeperFixability =
+    !emailLooksValid || stopped || deadSiteWithoutContext ? "human_only_blocker" : "auto_fixable";
+
   const passed = checks.every((check) => check.passed);
   const fix = passed ? null : buildDeterministicFix(input, fixNotes);
   const verifiedProofUrl =
@@ -566,6 +657,7 @@ export function inspectEmailDeterministically(
   return {
     checks,
     passed,
+    fixable,
     fix: fix && fix.body.trim() && fix.body !== body ? fix : null,
     needsCopyRewrite,
     verifiedProofUrl,
@@ -622,11 +714,29 @@ export function buildDeterministicFix(
     }
   }
 
+  // A recitation of their own copy, or a mockup pitch with no sender context,
+  // is not repairable by deletion: only a from-scratch rewrite fixes it.
+  const initialRules = ruleViolationsOf(input);
+  if (
+    initialRules.some(
+      (violation) => violation.code === "parroted_opener" || violation.code === "missing_sender_context",
+    )
+  ) {
+    return null;
+  }
+
   // Remove every flaw-first / cliché sentence inside the opening two.
   const openingRemoval = removeBannedOpeningSentences(body);
   if (openingRemoval.removed.length > 0) {
     body = openingRemoval.body;
     for (const label of openingRemoval.removed) changes.push(`removed an opening that ${label}`);
+  }
+
+  // Remove brochure filler and abrupt paragraph openers ($0, no model call).
+  const roboticRemoval = stripRuleBreachingSentences(body);
+  if (roboticRemoval.removed.length > 0) {
+    body = roboticRemoval.body;
+    for (const label of Array.from(new Set(roboticRemoval.removed))) changes.push(`removed copy that ${label}`);
   }
 
   // Call-push on Touch 1 -> written ask.
@@ -668,15 +778,10 @@ export function buildDeterministicFix(
   });
   if (body !== beforeUrl) changes.push("removed the duplicated raw link");
 
-  // One canonical signature.
+  // Exactly one canonical signature, whatever closings arrived.
   const sender = splitSenderName(input.senderName || "");
   if (sender.full) {
-    const deduped = stripDuplicateSignOff(body, sender.full);
-    body = applyCanonicalSignOff(deduped, {
-      fullName: sender.full,
-      firstName: sender.first,
-      company: input.senderCompany ?? "",
-    });
+    body = enforceSingleCanonicalSignOff(body, sender.full, { company: input.senderCompany ?? "" });
   }
 
   if (body.trim() === originalBody.trim() && subject === originalSubject) return null;

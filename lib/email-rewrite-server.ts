@@ -42,7 +42,8 @@ import {
   type LiveResearchConfirmation,
 } from "./research";
 import { validateEmailQuality } from "./compose";
-import { applyCanonicalSignOff, splitSenderName } from "./signoff";
+import { enforceSingleCanonicalSignOff } from "./outreach-rules";
+import { splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
 import { supabaseServer } from "./supabase-server";
 import type { Campaign, EmailOpen, Lead, Message, Reply, Settings } from "./types";
@@ -1045,16 +1046,15 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     const sender = splitSenderName(
       snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
     );
-    candidateBody = applyCanonicalSignOff(
+    candidateBody = enforceSingleCanonicalSignOff(
       normalizeEmailGreeting(
         stripUnresolvedPlaceholders(String(generated.body ?? "")),
         lead.contact_name,
         lead.role,
         lead.contact_name_verified,
       ),
+      sender.full,
       {
-        fullName: sender.full,
-        firstName: sender.first,
         company: snap.settings.sender_company,
         role: snap.settings.sender_role,
       },
@@ -1147,6 +1147,11 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     const matchesBrandVoice = detAudit.clearCtaAndLengthFit;
 
     // The same Priority #0 gate as compose/refine: rewrite can never bypass it.
+    const leadSiteText = (lead.research?.website_facts ?? [])
+      .filter((fact) => /^(?:meta description|main heading|homepage headline)\s*:/i.test(String(fact ?? "")))
+      .map((fact) => String(fact).replace(/^[^:]+:\s*/, ""))
+      .join(" ")
+      .trim();
     const priorityGate = validateEmailQuality({
       subject: candidateSubject,
       body: candidateBody,
@@ -1158,6 +1163,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       previousSubject: originalSubject,
       previousBody: originalBody,
       mode: promptMode,
+      leadSiteText: leadSiteText || null,
     });
 
     lastCheckIssues = Array.from(new Set([...detAudit.issues, ...priorityGate.issues]));

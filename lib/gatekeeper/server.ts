@@ -10,9 +10,10 @@ import { supabaseServer } from "../supabase-server";
 import { getSupabaseSettingsServer } from "../supabase-server";
 import { confirmLeadResearchLive, ensureFreshResearchForDraft } from "../research";
 import { researchIsStale } from "../research-batch";
-import { applyCanonicalSignOff, splitSenderName, stripDuplicateSignOff } from "../signoff";
+import { enforceSingleCanonicalSignOff } from "../outreach-rules";
+import { splitSenderName } from "../signoff";
 import { inspectEmailDeterministically } from "./inspect";
-import { auditEmailSemantics } from "./semantic";
+import { auditEmailSemantics, type GatekeeperSemanticInput } from "./semantic";
 import type {
   GatekeeperCheck,
   GatekeeperFix,
@@ -125,11 +126,7 @@ function sanitizeSuggested(
   const sender = splitSenderName(senderName);
   let body = input.body.trim();
   if (sender.full) {
-    body = applyCanonicalSignOff(stripDuplicateSignOff(body, sender.full), {
-      fullName: sender.full,
-      firstName: sender.first,
-      company: senderCompany,
-    });
+    body = enforceSingleCanonicalSignOff(body, sender.full, { company: senderCompany });
   }
   const subject = input.subject.trim() || "A quick thought";
   if (body.length < 40) return null;
@@ -154,6 +151,7 @@ async function checkOne(input: {
       checkedAt: new Date().toISOString(),
       passed: false,
       score: 0,
+      fixable: "human_only_blocker",
       checks: [
         {
           id: "contact_safety",
@@ -218,25 +216,61 @@ async function checkOne(input: {
 
   let fix: GatekeeperFix | null = deterministic.fix;
 
+  // A suggested fix is only ever shown when it passes Layer 1 itself. A copy
+  // rewrite gets up to two judged attempts; nothing is offered on trust.
+  const judgeEmail = (feedback?: string[]): GatekeeperSemanticInput => ({
+    subject: message.subject ?? "",
+    body: message.body ?? "",
+    business: lead?.business ?? "",
+    contactName: lead?.contact_name ?? null,
+    hooks: lead?.research?.appreciation_hooks ?? [],
+    issues: (lead?.research?.verified_site_issues ?? []).map((issue) => ({
+      issue: String(issue.issue ?? ""),
+      proof: String(issue.proof ?? ""),
+      severity: issue.severity,
+    })),
+    masterKnowledge: input.knowledge.masterKnowledge,
+    samples: input.knowledge.samples,
+    ...(feedback && feedback.length > 0 ? { feedback } : {}),
+  });
+
+  const passesLayerOne = (candidate: GatekeeperFix): boolean =>
+    inspectEmailDeterministically({
+      message: { ...message, subject: candidate.subject, body: candidate.body },
+      lead,
+      senderName,
+      senderCompany,
+      allowCallAsk: input.allowCallAsk,
+    }).passed;
+
+  const generateVerifiedFix = async (seed: string[]): Promise<GatekeeperFix | null> => {
+    let feedback = seed.slice(0, 4);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const semantic = await auditEmailSemantics({
+        ownerId,
+        email: judgeEmail(feedback),
+      });
+      if (!semantic.suggested) return null;
+      const candidate = sanitizeSuggested(semantic.suggested, senderName, senderCompany);
+      if (!candidate) return null;
+      if (passesLayerOne(candidate)) return candidate;
+      const recheck = inspectEmailDeterministically({
+        message: { ...message, subject: candidate.subject, body: candidate.body },
+        lead,
+        senderName,
+        senderCompany,
+        allowCallAsk: input.allowCallAsk,
+      });
+      feedback = recheck.checks
+        .filter((check) => !check.passed && check.reason)
+        .map((check) => check.reason as string)
+        .slice(0, 4);
+    }
+    return null;
+  };
+
   if (deterministic.passed) {
-    const researchNow = lead.research;
-    const semantic = await auditEmailSemantics({
-      ownerId,
-      email: {
-        subject: message.subject ?? "",
-        body: message.body ?? "",
-        business: lead.business ?? "",
-        contactName: lead.contact_name ?? null,
-        hooks: researchNow?.appreciation_hooks ?? [],
-        issues: (researchNow?.verified_site_issues ?? []).map((issue) => ({
-          issue: String(issue.issue ?? ""),
-          proof: String(issue.proof ?? ""),
-          severity: issue.severity,
-        })),
-        masterKnowledge: input.knowledge.masterKnowledge,
-        samples: input.knowledge.samples,
-      },
-    });
+    const semantic = await auditEmailSemantics({ ownerId, email: judgeEmail() });
     if (!semantic.passed) {
       checks.push({
         id: "semantic_quality",
@@ -246,12 +280,11 @@ async function checkOne(input: {
         layer: "semantic",
       });
       reasons.push(...semantic.reasons);
-      if (!fix && semantic.suggested) {
-        fix = sanitizeSuggested(
-          { subject: semantic.suggested.subject, body: semantic.suggested.body },
-          senderName,
-          senderCompany,
-        );
+      if (!fix) {
+        const candidate = semantic.suggested
+          ? sanitizeSuggested(semantic.suggested, senderName, senderCompany)
+          : null;
+        fix = candidate && passesLayerOne(candidate) ? candidate : await generateVerifiedFix(semantic.reasons);
       }
     }
   } else {
@@ -261,30 +294,7 @@ async function checkOne(input: {
       (lead.research?.appreciation_hooks?.length ?? 0) > 0 ||
       (lead.research?.verified_site_issues?.length ?? 0) > 0;
     if (!fix && deterministic.needsCopyRewrite && hasStoredProof) {
-      const semantic = await auditEmailSemantics({
-        ownerId,
-        email: {
-          subject: message.subject ?? "",
-          body: message.body ?? "",
-          business: lead.business ?? "",
-          contactName: lead.contact_name ?? null,
-          hooks: lead.research?.appreciation_hooks ?? [],
-          issues: (lead.research?.verified_site_issues ?? []).map((issue) => ({
-            issue: String(issue.issue ?? ""),
-            proof: String(issue.proof ?? ""),
-            severity: issue.severity,
-          })),
-          masterKnowledge: input.knowledge.masterKnowledge,
-          samples: input.knowledge.samples,
-        },
-      });
-      if (semantic.suggested) {
-        fix = sanitizeSuggested(
-          { subject: semantic.suggested.subject, body: semantic.suggested.body },
-          senderName,
-          senderCompany,
-        );
-      }
+      fix = await generateVerifiedFix(reasons);
     }
   }
 
@@ -295,6 +305,7 @@ async function checkOne(input: {
     score: scoreChecks(checks),
     checks,
     reasons: passed ? [] : Array.from(new Set(reasons)).slice(0, 6),
+    fixable: deterministic.fixable,
     ...(fix
       ? {
           suggestedSubject: fix.subject,
@@ -397,14 +408,36 @@ export async function applyGatekeeperFixes(input: {
 
   if (ids.length === 0) return { ready, held: [], failed };
 
+  const columns = "id, subject, body, gatekeeper_report";
   const { data } = await supabaseServer
     .from("messages")
-    .select("id, subject, body, gatekeeper_report")
+    .select(columns)
     .eq("owner_id", input.ownerId)
     .in("id", ids);
 
+  let rows = (data ?? []) as Record<string, unknown>[];
+
+  // A card with no stored suggestion is not a dead end: rebuild it now, with
+  // the same verification, instead of telling the user to fix it by hand.
+  const missing = rows
+    .filter((row) => {
+      const id = String(row.id ?? "");
+      const report = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
+      return id && !input.customEdits?.[id] && !String(report?.suggestedBody ?? "").trim();
+    })
+    .map((row) => String(row.id ?? ""));
+  if (missing.length > 0) {
+    await inspectGatekeeperBatch({ ownerId: input.ownerId, messageIds: missing, intent: input.intent });
+    const refreshed = await supabaseServer
+      .from("messages")
+      .select(columns)
+      .eq("owner_id", input.ownerId)
+      .in("id", ids);
+    rows = (refreshed.data ?? []) as Record<string, unknown>[];
+  }
+
   const fixable: string[] = [];
-  for (const row of (data ?? []) as Record<string, unknown>[]) {
+  for (const row of rows) {
     const id = String(row.id ?? "");
     const report = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
     const edit = input.customEdits?.[id];
@@ -413,7 +446,7 @@ export async function applyGatekeeperFixes(input: {
     if (!subject || !body) {
       failed.push({
         id,
-        error: "No ready fix for this email yet — add the missing detail by hand and try again.",
+        error: "We couldn't rebuild a passing version of this email. Try Auto-Fix Now again.",
       });
       continue;
     }

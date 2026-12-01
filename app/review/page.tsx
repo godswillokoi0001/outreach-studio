@@ -33,6 +33,7 @@ import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
 import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
+import { gatekeeperCardLabel } from "@/lib/gatekeeper/label";
 import { AutopilotMissionStrip } from "@/components/AutopilotMissionStrip";
 import type { AutopilotGoal, AutopilotMission } from "@/lib/autopilot/types";
 import { autopilotPollingMode, missionIsActive } from "@/lib/autopilot/plan";
@@ -663,7 +664,11 @@ export default function ReviewPage() {
         repairOnly,
         labelFor: (id) => {
           const row = rows.find((item) => item.id === id);
-          return row?.business || row?.contact_name || row?.lead_email || "This email";
+          return gatekeeperCardLabel({
+            company: row?.business,
+            contactName: row?.contact_name,
+            email: row?.lead_email,
+          });
         },
       });
     },

@@ -3567,7 +3567,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
                 },
                 subject: "quick question for quiet co",
                 subjectOptions: ["quick question for quiet co", "austin outreach idea"],
-                body: "Hi team at Quiet Co,\n\nQuiet Co's site already tells visitors clearly what you do and why it matters. What it does not do is make the next step obvious: someone ready to book has to hunt for a way to start.\n\nYour enquiries could turn into booked calls with one clear button on the first screen.\n\nWant a quick look at how that could work for your team?\n\nBest,\nAlex · Apex Web",
+                body: "Hi there,\n\nQuiet Co's site already tells visitors clearly what you do and why it matters. What it does not do is make the next step obvious: someone ready to book has to hunt for a way to start.\n\nYour enquiries could turn into booked calls with one clear button on the first screen.\n\nWant a quick look at how that could work for your team?\n\nBest,\nAlex · Apex Web",
               }),
             },
           },
@@ -9816,6 +9816,195 @@ test("Gatekeeper's send-time cron guard refuses a bad scheduled email and offers
     senderName: GK_SENDER,
   });
   assert.equal(doubleSignoff.allowed, false);
+});
+
+test("the robotic church draft that was rubber-stamped now hard-fails rewrite and Gatekeeper as auto-fixable", async () => {
+  const { validateEmailQuality } = await import("./compose");
+  const { inspectEmailDeterministically } = await import("./gatekeeper/inspect");
+
+  const robotic =
+    "Hi there,\n\n" +
+    "You are a worshipping community of people — from different backgrounds, in different seasons of life, but united in Christ.\n\n" +
+    "When first\u2011time visitors land on the homepage, there's no clear button to call or reach out, so many people on phones likely leave before connecting.\n\n" +
+    "Your site could guide visitors straight to a contact point, turning those visits into meaningful conversations.\n\n" +
+    "Mind if I send a quick mockup over?\n\n" +
+    "Best,\nGodswill Okoi";
+
+  const rewrite = validateEmailQuality({
+    subject: "a quick thought on your homepage",
+    body: robotic,
+    kind: "initial",
+    leadBusiness: "Grace Community Church",
+    includeOptOutFooter: false,
+  });
+  assert.equal(rewrite.passed, false, "a parroted robot draft must never be returned as a rewrite");
+  const rewriteIssues = rewrite.issues.join(" ");
+  assert.match(rewriteIssues, /You are a|recites their own|Copied their homepage|reuses \d+%/i);
+  assert.match(rewriteIssues, /when visitors land/i);
+  assert.match(rewriteIssues, /contact point|turning those visits into/i);
+  assert.match(rewriteIssues, /who is sending it|sender context/i);
+
+  const lead = gkLead({
+    research: {
+      ...GK_RESEARCH,
+      appreciation_hooks: [
+        "We are a worshipping community of people — from different backgrounds, in different seasons of life, but united in Christ.",
+      ],
+    },
+  });
+  const gate = inspectEmailDeterministically({
+    message: {
+      id: "msg-robotic",
+      lead_id: lead.id,
+      subject: "a quick thought on your homepage",
+      body: robotic,
+      kind: "initial",
+      status: "approved",
+    },
+    lead,
+    senderName: GK_SENDER,
+  });
+  assert.equal(gate.passed, false, "the Gatekeeper must never rubber-stamp this draft");
+  assert.equal(gate.fixable, "auto_fixable", "robotic copy is fixable by a rewrite, not a human blocker");
+  const gateReasons = gate.checks.filter((check) => !check.passed).map((check) => check.reason ?? "").join(" ");
+  assert.match(gateReasons, /recites their own|Copied their homepage/i);
+  assert.match(gateReasons, /when visitors land/i);
+  assert.match(gateReasons, /contact point|turning those visits into/i);
+});
+
+test("Gatekeeper flags \"I noticed\" and a stacked sign-off but never the approved free-mockup CTA", async () => {
+  const { inspectEmailDeterministically } = await import("./gatekeeper/inspect");
+  const { enforceSingleCanonicalSignOff } = await import("./outreach-rules");
+
+  const body =
+    "Hi there,\n\n" +
+    "I love how your community brings together people from all walks of life, united in Christ.\n\n" +
+    "The care your volunteers show every Sunday is real, and it shows in how people talk about you.\n\n" +
+    "I noticed that visitors on a phone have to hunt for your service times.\n\n" +
+    "If you're open to it, I can send a brief mockup of a simpler first screen.\n\n" +
+    "Blessings,\n\nBest,\nGodswill Okoi";
+
+  const lead = gkLead({
+    research: {
+      ...GK_RESEARCH,
+      appreciation_hooks: ["We are a community of people from all walks of life, united in Christ."],
+    },
+  });
+  const gate = inspectEmailDeterministically({
+    message: {
+      id: "msg-double",
+      lead_id: lead.id,
+      subject: "a thought on your service times",
+      body,
+      kind: "initial",
+      status: "approved",
+    },
+    lead,
+    senderName: GK_SENDER,
+  });
+
+  const reasons = gate.checks.filter((check) => !check.passed).map((check) => check.reason ?? "").join(" ");
+  assert.match(reasons, /I noticed/i, "an abrupt 'I noticed' paragraph opener is named");
+  assert.match(reasons, /Double sign-off/i, "stacked sign-offs are named");
+  assert.equal(
+    /premature call|worth a brief chat|schedule a call/i.test(reasons),
+    false,
+    "a free mockup offer is the approved Touch 1 CTA, never a premature call ask",
+  );
+
+  const once = enforceSingleCanonicalSignOff(body, GK_SENDER);
+  assert.equal(once.endsWith("Best,\nGodswill Okoi"), true, "one canonical sign-off ends the email");
+  assert.equal((once.match(/Best,/g) ?? []).length, 1);
+  assert.equal(/Blessings/i.test(once), false, "the stray blessing is stripped");
+});
+
+test("a warm, reaction-first email with sender context and a free mockup passes both layers' rules", async () => {
+  const { validateEmailQuality } = await import("./compose");
+  const { inspectEmailDeterministically } = await import("./gatekeeper/inspect");
+
+  const clean =
+    "Hi there,\n\n" +
+    "The way your volunteers keep the Saturday pantry running for 200 families is the kind of steady care that changes a neighbourhood.\n\n" +
+    "On a phone, your service times sit below a wall of text, so your visitors have to hunt for them.\n\n" +
+    "I build simple pages for churches, and your first screen could carry those times in one clean block.\n\n" +
+    "Mind if I send a quick free mockup?\n\n" +
+    "Best,\nGodswill Okoi";
+
+  const research = {
+    business_name_confirmed: true,
+    industry: "Church",
+    summary: "Grace Church serves West Houston families through its Saturday food pantry.",
+    website_status: "reachable" as const,
+    website_facts: ["Live fetch reached https://gracechurch.org (HTTP 200)"],
+    verified_facts: [],
+    findings: [],
+    inferences: [],
+    opportunities: [],
+    recommended_angle: "Lead with the pantry, then the buried service times.",
+    confidence: 82,
+    insufficient_data: false,
+    notes: "",
+    research_status: "verified" as const,
+    appreciation_hooks: ["Their Saturday food pantry serves 200 families every week."],
+    verified_site_issues: [
+      {
+        category: "layout_visual" as const,
+        severity: "major" as const,
+        issue: "Service times sit below a wall of text on a phone",
+        fix: "Move the times into the first screen",
+        evidence_type: "dom_verified" as const,
+        proof: "Service times appear below three screens of text.",
+      },
+    ],
+  };
+
+  const rewrite = validateEmailQuality({
+    subject: "your service times on a phone",
+    body: clean,
+    kind: "initial",
+    leadBusiness: "Grace Community Church",
+    research: research as never,
+    includeOptOutFooter: false,
+  });
+  assert.equal(rewrite.passed, true, rewrite.issues.join("; "));
+
+  const gate = inspectEmailDeterministically({
+    message: {
+      id: "msg-clean",
+      lead_id: "lead-clean",
+      subject: "your service times on a phone",
+      body: clean,
+      kind: "initial",
+      status: "approved",
+    },
+    lead: gkLead({ research }),
+    senderName: GK_SENDER,
+  });
+  assert.equal(
+    gate.passed,
+    true,
+    gate.checks.filter((check) => !check.passed).map((check) => check.reason).join("; "),
+  );
+  assert.equal(gate.fixable, "auto_fixable");
+});
+
+test("held Gatekeeper cards always resolve a real organisation, domain or email — never N/A", async () => {
+  const { gatekeeperCardLabel } = await import("./gatekeeper/label");
+  assert.equal(
+    gatekeeperCardLabel({
+      company: "N/A",
+      contactName: "n/a",
+      website: "https://www.gracechurch.org/about",
+      email: "pastor@gracechurch.org",
+    }),
+    "gracechurch.org",
+  );
+  assert.equal(
+    gatekeeperCardLabel({ company: null, contactName: null, website: null, email: "pastor@gracechurch.org" }),
+    "pastor@gracechurch.org",
+  );
+  assert.equal(gatekeeperCardLabel({ company: "Grace Community Church" }), "Grace Community Church");
+  assert.notEqual(gatekeeperCardLabel({ company: "N/A", contactName: "  " }), "N/A");
 });
 
 test("Gatekeeper's semantic prompt stays inside the 2,200-token provider budget", () => {

@@ -10,6 +10,7 @@
 import { randomId } from "./crypto";
 import { buildOutgoingEmailHtml, buildOutgoingEmailText, normalizeEmailTemplate } from "./email-template";
 import { openRecord, refreshAccessToken, type RefreshRecord } from "./google-oauth";
+import { enforceSingleCanonicalSignOff } from "./outreach-rules";
 import {
   checkSendingTierDeliverability,
   evaluateLeadSendEligibility,
@@ -531,8 +532,13 @@ async function sendWithGmail(input: {
   const pixelUrl = deliverability.preferPlainText || !origin
     ? null
     : buildOpenPixelUrl(origin, { ownerId: input.ownerId, messageId: message.id, leadId: lead.id });
+  // Scheduled sends leave through the same canonical sign-off as manual ones.
+  const finalBody = enforceSingleCanonicalSignOff(message.body ?? "", settings.sender_name || "", {
+    company: settings.sender_company,
+    role: settings.sender_role,
+  });
   const templateInput = {
-    body: message.body ?? "",
+    body: finalBody,
     footer: [settings.email_footer, settings.signature].filter(Boolean).join("\n\n"),
     template: normalizeEmailTemplate(settings.email_template),
     appUrl: origin,
@@ -550,7 +556,7 @@ async function sendWithGmail(input: {
     from: senderEmail,
     fromName: settings.sender_name || settings.sender_company || senderEmail,
     subject: message.subject ?? "(no subject)",
-    body: message.body ?? "",
+    body: finalBody,
     rfcMessageId,
     inReplyTo: message.kind === "followup" ? previousSent?.rfc_message_id ?? null : null,
     htmlBody: buildOutgoingEmailHtml(templateInput),

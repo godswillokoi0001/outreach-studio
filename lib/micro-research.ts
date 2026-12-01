@@ -253,12 +253,25 @@ function headingObservation(value: string): string {
  * expertise." Everything returned is readable plain English about what the
  * organisation actually does and who it serves.
  */
+/**
+ * Visitor-facing slogans (“You are welcome here”, “Join us for Sunday Worship”)
+ * are written for the prospect's congregation, never for a cold email. They
+ * must never become an appreciation hook, or the writer ends up parroting the
+ * homepage back at them.
+ */
+const VISITOR_SLOGAN_RE =
+  /\b(you are welcome here|you'?re welcome here|all are welcome|come as you are|join us (?:this|every|each|for|on)|we invite you to|welcome home|plan your visit|visit us (?:this|every)|sunday worship|service times?)\b/i;
+
+export function isVisitorSlogan(text: string): boolean {
+  return VISITOR_SLOGAN_RE.test(String(text ?? ""));
+}
+
 export function extractAppreciationHooks(html: string, parsed: ParsedSite): string[] {
   const hooks: string[] = [];
   const seen = new Set<string>();
   const push = (value: string) => {
     const text = toPlainObservation(value);
-    if (!isUsableObservation(text)) return;
+    if (!isUsableObservation(text) || isVisitorSlogan(text)) return;
     const key = text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     if (seen.has(key)) return;
     seen.add(key);
@@ -667,7 +680,9 @@ export function mergeMicroResearch(
     opportunity_findings: verifiedIssues,
     appreciation_hooks: Array.from(
       new Set([...(base.appreciation_hooks ?? []), ...outcome.appreciationHooks]),
-    ).slice(0, 6),
+    )
+      .filter((hook) => !isVisitorSlogan(hook))
+      .slice(0, 6),
     personalized_hook_candidates: Array.from(
       new Set([...(base.personalized_hook_candidates ?? []), ...outcome.hookCandidates]),
     ).slice(0, 6),
