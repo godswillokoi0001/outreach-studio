@@ -1325,6 +1325,31 @@ function isQuotaOrRateLimitFailure(err: unknown): boolean {
   return /quota|rate limit|cooling down|exhausted|429/i.test(msg);
 }
 
+/** A single item's hiccup: worth one automatic retry, never worth stopping the batch. */
+function isTransientRewriteFailure(err: unknown): boolean {
+  if (err instanceof LLMGatewayError) {
+    return [408, 425, 429, 500, 502, 503, 504].includes(err.status ?? 0);
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /429|502|503|504|timed? ?out|timeout|network|fetch failed|aborted|temporarily unavailable|overloaded/i.test(
+    msg,
+  );
+}
+
+function rewriteSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** One clean line for the item badge; a stack trace is never shown in the Studio. */
+function oneLineFailure(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const line = raw.replace(/\s+/g, " ").trim() || "Rewrite error";
+  return line.length > 140 ? `${line.slice(0, 137)}…` : line;
+}
+
+const MAX_ITEM_ATTEMPTS = 2;
+const ITEM_RETRY_DELAY_MS = 2_500;
+
 export function signRewriteContinuationToken(ownerId: string, jobId: string, expMs: number): string {
   const secret = process.env.ENCRYPTION_KEY?.trim() || process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "local-rewrite-secret";
   return createHmac("sha256", secret).update(`${ownerId}:${jobId}:${expMs}`).digest("hex");
@@ -1504,19 +1529,31 @@ export async function runEmailRewriteJobPipeline(input: {
         const expMs = Date.now() + 120_000;
         const sig = signRewriteContinuationToken(input.ownerId, input.jobId, expMs);
         await touchBackgroundJob(input.ownerId, input.jobId);
-        void fetch(`${input.continueOrigin.replace(/\/$/, "")}/api/ai/review-rewrite/continue`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ownerId: input.ownerId,
-            jobId: input.jobId,
-            targetIds: remainingIds,
-            instruction: input.instruction ?? "",
-            expMs,
-            sig,
-          }),
-        }).catch(() => {});
-        return workspace;
+        // A handoff that is fired and forgotten can silently drop the rest of the
+        // batch (cold start, deploy, blocked self-request). Only yield when the
+        // continuation was actually accepted; otherwise keep working here.
+        let handedOff = false;
+        try {
+          const continued = await fetch(
+            `${input.continueOrigin.replace(/\/$/, "")}/api/ai/review-rewrite/continue`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ownerId: input.ownerId,
+                jobId: input.jobId,
+                targetIds: remainingIds,
+                instruction: input.instruction ?? "",
+                expMs,
+                sig,
+              }),
+            },
+          );
+          handedOff = continued.ok;
+        } catch {
+          handedOff = false;
+        }
+        if (handedOff) return workspace;
       }
 
       const stepKey = `msg_${idx}`;
@@ -1546,75 +1583,83 @@ export async function runEmailRewriteJobPipeline(input: {
         `Deep researching & rewriting ${idx + 1} of ${input.targetIds.length}: ${lead.business ?? lead.email ?? "Prospect"}`,
       );
 
-      try {
-        // Mandatory micro-research before rewriting: never rewrite from a thin
-        // record. Unreachable sites are marked limited_public_info instead of
-        // letting the model invent website flaws.
-        // Batch Re-Research & Rewrite: forced fresh so the 600 existing leads
-        // are upgraded in place instead of recycling weak stored research.
-        const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead, { forceRefresh: true });
-        leadMap.set(lead.id, enrichedLead);
-        const rewrittenItem = await rewriteAndSelfCheckOneMessage({
-          ownerId: input.ownerId,
-          message: msg,
-          lead: enrichedLead,
-          snap,
-          kb,
-          existingItem: workspace.itemsByMessageId[msgId],
-          instruction: input.instruction,
-          onProgressStep: async (detail) => {
-            await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "in_progress", detail);
-          },
-        });
+      // One item = one isolated unit of work. A 429/timeout/502 gets exactly one
+      // automatic retry (the gateway rotates provider on the server); after that
+      // ONLY this item is marked failed and the loop keeps going. The batch must
+      // never end early on a single item's failure.
+      let itemFailure: unknown = null;
+      let itemSucceeded = false;
+      for (let attempt = 1; attempt <= MAX_ITEM_ATTEMPTS; attempt += 1) {
+        itemFailure = null;
+        try {
+          // Mandatory micro-research before rewriting: never rewrite from a thin
+          // record. Unreachable sites are marked limited_public_info instead of
+          // letting the model invent website flaws.
+          // Batch Re-Research & Rewrite: forced fresh so the 600 existing leads
+          // are upgraded in place instead of recycling weak stored research.
+          const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead, { forceRefresh: true });
+          leadMap.set(lead.id, enrichedLead);
+          const rewrittenItem = await rewriteAndSelfCheckOneMessage({
+            ownerId: input.ownerId,
+            message: msg,
+            lead: enrichedLead,
+            snap,
+            kb,
+            existingItem: workspace.itemsByMessageId[msgId],
+            instruction: input.instruction,
+            onProgressStep: async (detail) => {
+              await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "in_progress", detail);
+            },
+          });
 
-        workspace = {
-          ...workspace,
-          kbSectionsUsed: kb.sectionsUsed,
-          kbGaps: kb.gaps,
-          itemsByMessageId: {
-            ...workspace.itemsByMessageId,
-            [msgId]: rewrittenItem,
-          },
-          updatedAt: new Date().toISOString(),
-        };
-        await store.saveWorkspace(input.ownerId, workspace);
-        await advanceBackgroundJobStep(
-          input.ownerId,
-          input.jobId,
-          stepKey,
-          "done",
-          rewrittenItem.status === "rewritten"
-            ? "Passed self-check"
-            : `Flagged: ${rewrittenItem.statusReason ?? "Needs attention"}`,
-        );
-      } catch (err) {
-        if (isQuotaOrRateLimitFailure(err)) {
-          const completedCount = Object.values(workspace.itemsByMessageId).filter(
-            (x) => x.status === "rewritten" || x.status === "accepted" || x.status === "needs_attention",
-          ).length;
-          // Keep the gateway's real per-provider breakdown (e.g. "Cerebras: 429 ·
-          // Groq: 413 · NVIDIA: timeout") instead of collapsing it into a vague
-          // "quota hit" banner that hides which providers were actually tried.
-          const detail = err instanceof Error ? err.message.trim() : "";
-          const pauseMsg = `Paused after processing ${completedCount} email(s): ${detail || "every enabled AI provider was rate limited or timed out."} Your progress is saved — wait a moment, then click Retry failed / remaining.`;
           workspace = {
             ...workspace,
-            pausedForQuota: true,
-            pausedMessage: pauseMsg,
+            kbSectionsUsed: kb.sectionsUsed,
+            kbGaps: kb.gaps,
+            itemsByMessageId: {
+              ...workspace.itemsByMessageId,
+              [msgId]: rewrittenItem,
+            },
             updatedAt: new Date().toISOString(),
           };
           await store.saveWorkspace(input.ownerId, workspace);
-          await failBackgroundJob(input.ownerId, input.jobId, pauseMsg, stepKey);
-          return workspace;
+          await advanceBackgroundJobStep(
+            input.ownerId,
+            input.jobId,
+            stepKey,
+            "done",
+            rewrittenItem.status === "rewritten"
+              ? "Passed self-check"
+              : `Flagged: ${rewrittenItem.statusReason ?? "Needs attention"}`,
+          );
+          itemSucceeded = true;
+          break;
+        } catch (err) {
+          itemFailure = err;
+          const transient = isQuotaOrRateLimitFailure(err) || isTransientRewriteFailure(err);
+          if (attempt < MAX_ITEM_ATTEMPTS && transient) {
+            await rewriteSleep(ITEM_RETRY_DELAY_MS);
+            continue;
+          }
+          break;
         }
+      }
 
-        const reason = err instanceof Error ? err.message : "Rewrite error";
+      if (!itemSucceeded) {
+        const reason = oneLineFailure(itemFailure);
         const prev = workspace.itemsByMessageId[msgId];
         if (prev) {
-          workspace.itemsByMessageId[msgId] = {
-            ...prev,
-            status: "failed",
-            statusReason: reason,
+          workspace = {
+            ...workspace,
+            itemsByMessageId: {
+              ...workspace.itemsByMessageId,
+              [msgId]: {
+                ...prev,
+                status: "failed",
+                statusReason: reason,
+                updatedAt: new Date().toISOString(),
+              },
+            },
             updatedAt: new Date().toISOString(),
           };
           await store.saveWorkspace(input.ownerId, workspace);

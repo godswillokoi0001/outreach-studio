@@ -1809,7 +1809,12 @@ export default function ReviewPage() {
             aria-label="Email review panel"
             className="review-drawer"
             style={{
-              width: drawerPane === "assist" ? "min(1120px, 100vw)" : "min(760px, 100vw)",
+              width:
+                drawerMode === "rewrite"
+                  ? "min(1080px, 94vw)"
+                  : drawerPane === "assist"
+                    ? "min(1120px, 100vw)"
+                    : "min(760px, 100vw)",
               height: "100%",
               overflowY: "auto",
               background: "var(--surface)",

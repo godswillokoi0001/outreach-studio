@@ -82,7 +82,13 @@ export async function authedPost<T>(
   path: string,
   body?: unknown,
   /** `silent` is for pollers: failures are shown inline, never as a toast. */
-  options?: { requireWorkspace?: boolean; retryTransient?: boolean; silent?: boolean },
+  options?: {
+    requireWorkspace?: boolean;
+    retryTransient?: boolean;
+    silent?: boolean;
+    /** Per-request deadline owned by the caller (Studio queue items). */
+    signal?: AbortSignal;
+  },
 ): Promise<T> {
   const sessionToken = await getAccessToken();
   if (!sessionToken) {
@@ -130,6 +136,7 @@ export async function authedPost<T>(
       body: serialized,
       cache: "no-store",
       credentials: "same-origin",
+      signal: options?.signal,
     });
 
     const contentType = res.headers.get("content-type") ?? "";

@@ -10496,3 +10496,226 @@ test("Plain-English rules and the conversational bridge are shared by writer and
     true,
   );
 });
+
+test("Studio queue keeps running after a failed item and survives parent re-renders", async () => {
+  const { runStudioQueue } = await import("./studio-queue");
+
+  const attempts: string[] = [];
+  const sleeps: number[] = [];
+  const failed: Array<{ id: string; reason: string }> = [];
+  const renders = { count: 0 };
+
+  const result = await runStudioQueue({
+    items: ["m1", "m2", "m3", "m4", "m5"].map((messageId) => ({ messageId })),
+    rewrite: async (messageId) => {
+      attempts.push(messageId);
+      if (messageId === "m2") {
+        const err = new Error("429 rate limit on every provider") as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      }
+    },
+    // Stands in for the Studio re-rendering after each completed item: the loop
+    // must never read its own position from React state.
+    onItemDone: () => {
+      renders.count += 1;
+    },
+    onItemFailed: (messageId, reason) => {
+      renders.count += 1;
+      failed.push({ id: messageId, reason });
+    },
+    onProgress: () => {
+      renders.count += 1;
+    },
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
+  });
+
+  // m2 is attempted twice (one 2.5s retry), then items 3-5 still run.
+  assert.deepEqual(attempts, ["m1", "m2", "m2", "m3", "m4", "m5"]);
+  assert.equal(result.done, 4);
+  assert.equal(result.failed, 1);
+  assert.equal(result.stopped, false);
+  assert.deepEqual(failed.map((f) => f.id), ["m2"]);
+  assert.match(failed[0].reason, /429/);
+  assert.equal(sleeps.filter((ms) => ms === 2_500).length, 1);
+  assert.equal(sleeps.filter((ms) => ms === 400).length, 4);
+  assert.ok(renders.count >= 5);
+});
+
+test("Studio prospect labels never show scraped placeholders", async () => {
+  const { studioProspectLabel } = await import("./studio-queue");
+
+  assert.equal(
+    studioProspectLabel({ business: "Verified Google listing", contactName: "Maya Patel", email: "maya@brightdental.com" }),
+    "Maya Patel",
+  );
+  assert.equal(
+    studioProspectLabel({ business: "N/A", contactName: "N/A", website: "https://www.st-andrews.org/about" }),
+    "St Andrews",
+  );
+  assert.equal(studioProspectLabel({ business: "Andrews Presbyterian Church" }), "Andrews Presbyterian Church");
+  assert.equal(
+    studioProspectLabel({ business: "N/A", contactName: "", email: "office@standrews-church.org" }),
+    "Standrews Church",
+  );
+
+  for (const label of [
+    studioProspectLabel({ business: "Verified Google listing", contactName: "N/A", email: "info@brightdental.com" }),
+    studioProspectLabel({ business: "Find", contactName: "Unnamed prospect", email: "info@standrews.org" }),
+  ]) {
+    assert.notEqual(label, "Verified Google listing");
+    assert.notEqual(label, "N/A");
+    assert.ok(label.trim().length > 0);
+  }
+});
+
+test("Studio Approve & Move and Approve All Ready save approved copy and clear the queue", async () => {
+  const { __configureEmailRewriteStoreForTests, approveRewrittenMessages } = await import(
+    "./email-rewrite-server"
+  );
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+
+  const nowIso = new Date().toISOString();
+  const ownerId = "owner_studio_approve";
+  const rewrittenBody = [
+    "Hi Maya,",
+    "",
+    "Bright Dental's new-patient page is genuinely clear, and the care for Austin families comes through in the copy.",
+    "",
+    "The booking page doesn't fit a phone screen, so patients have to pinch and zoom before they can pick a time.",
+    "",
+    "I build booking flows for clinics, and I can send a quick mockup of that page on a phone - mind if I send it over?",
+    "",
+    "Alex · Apex Web",
+  ].join("\n");
+  const rewrittenSubject = "quick booking note";
+
+  const messagesDb = new Map<string, Record<string, unknown>>();
+  for (const id of ["m1", "m2", "m3"]) {
+    messagesDb.set(id, {
+      id,
+      ownerId,
+      lead_id: "lead_studio",
+      campaign_id: null,
+      step: 1,
+      kind: "initial",
+      subject: "old subject",
+      body: "Old body.",
+      status: "pending_approval",
+      sent_at: null,
+      approved_at: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+  }
+
+  const item = (messageId: string) => ({
+    messageId,
+    leadId: "lead_studio",
+    campaignId: null,
+    business: "Verified Google listing",
+    leadEmail: "maya@brightdental.com",
+    kind: "initial" as const,
+    step: 1,
+    originalSubject: "old subject",
+    originalBody: "Old body.",
+    rewrittenSubject,
+    rewrittenBody,
+    subjectOptions: [rewrittenSubject],
+    status: "rewritten" as const,
+    analysis: null,
+    check: null,
+    versions: [],
+    kbGapsNoted: [],
+    updatedAt: nowIso,
+  });
+
+  const workspace: EmailRewriteWorkspaceState = {
+    ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: { m1: item("m1"), m2: item("m2"), m3: item("m3") },
+    updatedAt: nowIso,
+  };
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(messagesDb.values()),
+        leads: [
+          {
+            id: "lead_studio",
+            ownerId,
+            business: "Bright Dental",
+            contact_name: "Maya",
+            contact_name_verified: true,
+            email: "maya@brightdental.com",
+            website: "",
+            status: "new",
+            research: null,
+          },
+        ],
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {
+          sender_name: "Alex",
+          sender_company: "Apex Web",
+          sender_role: "",
+          include_opt_out_footer: false,
+        },
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async () => workspace,
+    saveWorkspace: async (_owner, state) => {
+      workspace.itemsByMessageId = state.itemsByMessageId;
+    },
+    updateMessageFields: async (_owner, messageId, patch) => {
+      const row = messagesDb.get(messageId);
+      if (!row) return null;
+      Object.assign(row, patch);
+      return { id: messageId, status: (row.status as never) ?? "draft" };
+    },
+  });
+
+  try {
+    // "Approve & Move": one row is approved and leaves the Studio immediately.
+    const one = await approveRewrittenMessages({
+      ownerId,
+      messageIds: ["m1"],
+      edits: [{ messageId: "m1", subject: rewrittenSubject, body: rewrittenBody }],
+    });
+    assert.equal(one.approvedCount, 1, JSON.stringify(one.skipped));
+    assert.equal(messagesDb.get("m1")?.status, "approved");
+    assert.ok(messagesDb.get("m1")?.approved_at);
+    assert.equal(messagesDb.get("m1")?.subject, rewrittenSubject);
+    // The approved body is the protocol-canonical copy (one sign-off, no repeats).
+    const approvedBody = String(messagesDb.get("m1")?.body ?? "");
+    assert.match(approvedBody, /^Hi Maya,/);
+    assert.match(approvedBody, /booking flows for clinics/);
+    assert.equal((approvedBody.match(/Alex/g) ?? []).length, 1);
+    assert.ok(approvedBody.trim().endsWith("Alex"));
+    assert.equal(one.workspace.itemsByMessageId["m1"], undefined);
+    assert.ok(one.workspace.itemsByMessageId["m2"]);
+
+    // "Approve All Ready": every remaining ready row is approved + removed.
+    const all = await approveRewrittenMessages({ ownerId, messageIds: ["m2", "m3"] });
+    assert.equal(all.approvedCount, 2, JSON.stringify(all.skipped));
+    assert.equal(messagesDb.get("m2")?.status, "approved");
+    assert.equal(messagesDb.get("m3")?.status, "approved");
+    assert.equal(messagesDb.get("m3")?.body, approvedBody);
+    assert.deepEqual(Object.keys(all.workspace.itemsByMessageId), []);
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
