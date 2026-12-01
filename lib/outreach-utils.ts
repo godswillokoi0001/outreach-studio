@@ -242,15 +242,19 @@ export interface RawEmailInput {
 }
 
 
-/** Builds a signed-less but unguessable tracking URL for one sent message. */
+/**
+ * The tracking pixel URL for one sent message.
+ *
+ * Path form: the tracking id is the message id, which the pixel route resolves
+ * against `messages.tracking_id` (falling back to the row id for old sends).
+ * Kept short because it is repeated in every HTML part.
+ */
 export function buildOpenPixelUrl(
   origin: string,
   params: { ownerId: string; messageId: string; leadId?: string | null },
 ): string {
   const base = origin.replace(/\/$/, "");
-  const query = new URLSearchParams({ u: params.ownerId, m: params.messageId });
-  if (params.leadId) query.set("l", params.leadId);
-  return `${base}/api/track/open?${query.toString()}`;
+  return `${base}/api/track/open/${encodeURIComponent(params.messageId)}`;
 }
 
 /**

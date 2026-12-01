@@ -922,6 +922,8 @@ export function DashboardChat({
     if (!open || !live || busy || pendingConfirm) return undefined;
     let cancelled = false;
     const look = async () => {
+      // A hidden tab never polls: this summary is a full workspace read.
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const summary = await buildQuickWorkspaceSummary(user.uid);
         if (cancelled) return;

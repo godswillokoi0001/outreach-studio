@@ -3,8 +3,9 @@
  *
  * Plain inline CSS, a 600px column, system fonts and no newsletter chrome:
  * the kind of message that stays in Gmail's Primary tab. Signature links are
- * rendered as email-client-safe <table>/<a>/<img> badges, never <svg> (Gmail
- * and Outlook strip SVG), using the hosted PNGs in public/icons/email.
+ * rendered as clean native text anchors — no <svg>, no icon images and no
+ * attachments. A remote icon (SVG or PNG) is what Gmail shows as a broken
+ * image or a paperclip, so the portfolio and LinkedIn links are plain words.
  */
 
 import { escapeEmailHtml, formatEmailHtml, formatEmailText } from "./email-format";
@@ -14,7 +15,7 @@ export type EmailTemplateStyle = "plain_personal" | "executive_clean" | "accent_
 
 export const EMAIL_TEMPLATE_OPTIONS: { id: EmailTemplateStyle; label: string; blurb: string }[] = [
   { id: "plain_personal", label: "Plain Personal", blurb: "Bare text and clean links. Reads like a one-to-one note." },
-  { id: "executive_clean", label: "Executive Clean", blurb: "Crisp type, a hairline divider and icon links. Recommended." },
+  { id: "executive_clean", label: "Executive Clean", blurb: "Crisp type, a hairline divider and plain text links. Recommended." },
   { id: "accent_bar", label: "Accent Bar", blurb: "A slim accent bar beside the signature block." },
 ];
 
@@ -22,24 +23,26 @@ export function normalizeEmailTemplate(raw: unknown): EmailTemplateStyle {
   return raw === "plain_personal" || raw === "accent_bar" ? raw : "executive_clean";
 }
 
-export type SignatureIcon = "globe" | "linkedin" | "x" | "github" | "instagram" | "calendar" | "mail";
-
 export interface SignatureLink {
   label: string;
   url: string;
-  icon: SignatureIcon;
 }
 
-export function iconForUrl(url: string, label = ""): SignatureIcon {
-  const clean = url.toLowerCase();
-  const text = label.toLowerCase();
-  if (clean.startsWith("mailto:") || text.includes("email")) return "mail";
-  if (/linkedin\.com/.test(clean)) return "linkedin";
-  if (/(?:^|\/\/)(?:www\.)?(?:x\.com|twitter\.com)/.test(clean)) return "x";
-  if (/github\.com/.test(clean)) return "github";
-  if (/instagram\.com/.test(clean)) return "instagram";
-  if (/calendly|cal\.com|calendar|booking|savvycal|tidycal/.test(clean)) return "calendar";
-  return "globe";
+/**
+ * The visible word for a signature link. A markdown label wins; otherwise the
+ * domain decides, so a bare URL never prints as a 60-character string.
+ */
+export function signatureLabelForUrl(url: string, label = ""): string {
+  const cleanLabel = (label ?? "").trim();
+  if (cleanLabel && !/^https?:\/\//i.test(cleanLabel)) return cleanLabel;
+  const clean = (url ?? "").toLowerCase();
+  if (clean.startsWith("mailto:")) return "Email";
+  if (/linkedin\.com/.test(clean)) return "LinkedIn";
+  if (/(?:^|\/\/)(?:www\.)?(?:x\.com|twitter\.com)/.test(clean)) return "X";
+  if (/github\.com/.test(clean)) return "GitHub";
+  if (/instagram\.com/.test(clean)) return "Instagram";
+  if (/calendly|cal\.com|calendar|booking|savvycal|tidycal/.test(clean)) return "Book a call";
+  return "Portfolio";
 }
 
 /** Only http(s), mailto and tel survive into an email href. */
@@ -61,7 +64,7 @@ export function signatureLinksFromText(text: string): SignatureLink[] {
     const url = safeEmailUrl(rawUrl);
     if (!url || seen.has(url)) return;
     seen.add(url);
-    links.push({ label: label.trim() || url.replace(/^https?:\/\//, ""), url, icon: iconForUrl(url, label) });
+    links.push({ label: signatureLabelForUrl(url, label), url });
   };
 
   for (const match of (text ?? "").matchAll(MARKDOWN_LINK)) {
@@ -74,32 +77,23 @@ export function signatureLinksFromText(text: string): SignatureLink[] {
 }
 
 /**
- * Icon + label badge. A table keeps Gmail/Outlook from collapsing the image
- * and text onto separate lines. `alt` is the fallback when images are blocked.
+ * Clean native text links: `Portfolio · LinkedIn`. No icon, no image, no
+ * attachment and no raw URL printed beside the label — a remote image is what
+ * Gmail and Outlook render as a broken SVG or a paperclip.
  */
-export function renderSignatureLinksHtml(
-  links: SignatureLink[],
-  appUrl: string,
-  accentColor = "#1F2937",
-): string {
-  if (links.length === 0) return "";
-  const base = (appUrl || "").replace(/\/$/, "");
-  const cells = links
+export function renderSignatureLinksHtml(links: SignatureLink[], _appUrl = ""): string {
+  void _appUrl;
+  const anchors = links
     .map((link) => {
       const href = safeEmailUrl(link.url);
       if (!href) return "";
-      const src = `${base}/icons/email/${link.icon}.png`;
-      return `<td style="padding:0 14px 0 0;vertical-align:middle;">
-  <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
-    <td style="padding:0 6px 0 0;vertical-align:middle;"><a href="${escapeEmailHtml(href)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;"><img src="${escapeEmailHtml(src)}" width="16" height="16" alt="${escapeEmailHtml(link.label)}" style="display:block;width:16px;height:16px;border:0;outline:none;text-decoration:none;" /></a></td>
-    <td style="vertical-align:middle;"><a href="${escapeEmailHtml(href)}" target="_blank" rel="noopener noreferrer" style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;color:${accentColor};text-decoration:none;">${escapeEmailHtml(link.label)}</a></td>
-  </tr></table>
-</td>`;
+      return `<a href="${escapeEmailHtml(href)}" target="_blank" rel="noopener noreferrer" style="color:#1a73e8;text-decoration:underline;">${escapeEmailHtml(link.label)}</a>`;
     })
-    .filter(Boolean)
-    .join("");
-  if (!cells) return "";
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:14px 0 0;"><tr>${cells}</tr></table>`;
+    .filter(Boolean);
+  if (anchors.length === 0) return "";
+  return `<div style="margin:14px 0 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.7;color:#1F2937;">${anchors.join(
+    " &nbsp;&middot;&nbsp; ",
+  )}</div>`;
 }
 
 export interface OutgoingEmailInput {
@@ -191,6 +185,20 @@ function stripDuplicateIdentityFromFooter(footer: string, input: OutgoingEmailIn
     .trim();
 }
 
+/**
+ * The footer as plain text: every link is `Label: https://…`, joined with `|`
+ * style separators and never a raw Markdown bracket or a lone long URL.
+ */
+function plainTextFooter(footer: string): string {
+  let out = formatEmailText(footer);
+  for (const link of signatureLinksFromText(footer)) {
+    const labelled = `${link.label}: ${link.url}`;
+    if (out.includes(labelled)) continue;
+    if (out.includes(link.url)) out = out.replace(link.url, labelled);
+  }
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 /** Plain-text twin: markdown links become `Label: url`, never raw brackets. */
 export function buildOutgoingEmailText(input: OutgoingEmailInput): string {
   const body = stripDuplicateSignOff(input.body ?? "", input.senderName).replace(/\r\n/g, "\n").trim();
@@ -199,6 +207,6 @@ export function buildOutgoingEmailText(input: OutgoingEmailInput): string {
     Boolean((input.senderName ?? "").trim()) &&
     bodyEndsWithSenderName(body, { fullName: input.senderName });
   const footerText = alreadySigned ? stripDuplicateIdentityFromFooter(footer, input) : footer;
-  const combined = footerText ? `${body}\n\n${footerText}` : body;
+  const combined = footerText ? `${body}\n\n${plainTextFooter(footerText)}` : body;
   return formatEmailText(combined);
 }

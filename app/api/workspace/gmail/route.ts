@@ -14,6 +14,7 @@ import { receiptReasons, runProtocol, type ProtocolLead } from "@/lib/protocol/p
 import { getSupabaseSettingsServer, supabaseServer } from "@/lib/supabase-server";
 import { clientIpFromHeaders, hashSenderIp } from "@/lib/tracking-guard";
 import { gateScheduledSend } from "@/lib/gatekeeper/inspect";
+import { sanitizeRecipientEmail } from "@/lib/scheduled-repair";
 import {
   buildOutgoingEmailHtml,
   buildOutgoingEmailText,
@@ -339,8 +340,8 @@ export async function POST(req: NextRequest) {
 
       const templateInput = {
         body: finalBody,
-        // Free-form signature text is treated as footer copy, then upgraded
-        // with icon links by the template renderer.
+        // Free-form signature text is treated as footer copy, then rendered as
+        // clean text links (never an icon or an SVG) by the template renderer.
         footer: [accountFooter, accountSignature].filter(Boolean).join("\n\n"),
         template,
         appUrl: publicOrigin,
@@ -379,8 +380,20 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      // A stored address can carry angle brackets, a newline or a trailing
+      // period from a spreadsheet import. Gmail rejects that as a 400, so the
+      // one dispatch route trims it before building the message.
+      const recipient = sanitizeRecipientEmail(body.email.to);
+      if (!recipient) {
+        return NextResponse.json(
+          { error: "The recipient email address is missing or not valid." },
+          { status: 400 },
+        );
+      }
+
       const raw = buildRawEmail({
         ...body.email,
+        to: recipient,
         body: finalBody,
         htmlBody: buildOutgoingEmailHtml(templateInput),
         plainBody: buildOutgoingEmailText(templateInput),
@@ -402,7 +415,11 @@ export async function POST(req: NextRequest) {
         try {
           await supabaseServer
             .from("messages")
-            .update({ sender_ip_hash: hashSenderIp(clientIpFromHeaders(req.headers)) } as never)
+            .update({
+              sender_ip_hash: hashSenderIp(clientIpFromHeaders(req.headers)),
+              // The pixel path uses this id to find the row without a scan.
+              tracking_id: tracking.messageId,
+            } as never)
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId);
         } catch {

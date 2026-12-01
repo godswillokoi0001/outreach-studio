@@ -304,9 +304,15 @@ export default function SentPage() {
                       </td>
                       <td>
                         {openStats.get(message.id) ? (
-                          <Badge tone="ok">Opened {openStats.get(message.id)!.count}×</Badge>
+                          <Badge tone="ok">
+                            Opened ·{" "}
+                            {new Date(openStats.get(message.id)!.last).toLocaleTimeString([], {
+                              hour: "numeric",
+                              minute: "2-digit",
+                            })}
+                          </Badge>
                         ) : message.status === "sent" ? (
-                          <span className="tiny">Not yet</span>
+                          <span className="tiny">Sent · Not opened yet</span>
                         ) : (
                           <span className="tiny">—</span>
                         )}

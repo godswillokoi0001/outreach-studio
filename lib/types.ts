@@ -239,6 +239,12 @@ export interface Message {
   send_attempts?: number | null;
   /** Last readable send failure, kept even while retrying. */
   last_send_error?: string | null;
+  /** Opaque id embedded in the tracking pixel (the message id when sent). */
+  tracking_id?: string | null;
+  /** First real prospect open, never a self-open or an instant scanner hit. */
+  opened_at?: string | null;
+  last_opened_at?: string | null;
+  open_count?: number | null;
   created_at: string;
   updated_at: string;
 }

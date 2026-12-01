@@ -1,0 +1,243 @@
+/**
+ * Pre-send repair for scheduled email.
+ *
+ * A scheduled row is old copy: it may have been scheduled before a rule was
+ * tightened, or written when the greeting still carried a scraped nav string.
+ * Failing it at send time is what produced "scheduled → failed" with nothing the
+ * user could see. This module repairs it instead:
+ *
+ *   1. deterministic cleanup ($0): recipient sanitising, placeholder removal,
+ *      greeting repair and one canonical sign-off,
+ *   2. the exact Gatekeeper + protocol rules used everywhere else,
+ *   3. one fast self-healing rewrite (<= 12s) when a fixable copy rule still
+ *      fails, re-checked before it is accepted.
+ *
+ * If the copy still cannot pass, the caller parks the row as `approved` +
+ * `gatekeeper_status = 'held'` with the reason and a ready suggestion — never
+ * `failed`.
+ */
+
+import { sanitizeGatekeeperCopy, verifyGatekeeperCopy } from "./gatekeeper/repair";
+import { gateScheduledSend, type DeterministicInspectionInput } from "./gatekeeper/inspect";
+import type { GatekeeperLead, GatekeeperReport } from "./gatekeeper/types";
+import { receiptReasons, runProtocol } from "./protocol/pipeline";
+
+export const FAST_SELF_HEAL_TIMEOUT_MS = 12_000;
+
+export interface ScheduledCopy {
+  id: string;
+  lead_id?: string | null;
+  subject?: string | null;
+  body?: string | null;
+  kind?: "initial" | "followup" | "reply";
+  status?: string;
+}
+
+export interface ScheduledRepairContext {
+  message: ScheduledCopy;
+  lead: GatekeeperLead | null;
+  senderName: string;
+  senderCompany?: string | null;
+  senderRole?: string | null;
+}
+
+export interface ScheduledRepairResult {
+  passed: boolean;
+  subject: string;
+  body: string;
+  reasons: string[];
+  report: GatekeeperReport | null;
+  /** "deterministic" when no model was called, "self_heal" after one rewrite. */
+  source: "deterministic" | "self_heal";
+}
+
+/**
+ * Trim a stored recipient into the address Gmail accepts.
+ *
+ * Real rows arrive as `" Ada <ada@example.com> "`, `ada@example.com.` or with a
+ * newline from a spreadsheet cell. An unsanitised value is a send failure the
+ * user never caused.
+ */
+export function sanitizeRecipientEmail(raw: string | null | undefined): string | null {
+  let value = String(raw ?? "").trim();
+  if (!value) return null;
+  const angled = /<([^<>]+)>/.exec(value);
+  if (angled?.[1]) value = angled[1];
+  value = value
+    .replace(/^mailto:/i, "")
+    .replace(/[\s"'`;]+/g, "")
+    .replace(/[.,;:]+$/g, "")
+    .trim()
+    .toLowerCase();
+  if (!value || !/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(value)) return null;
+  return value;
+}
+
+function inspectionInput(context: ScheduledRepairContext, subject: string, body: string): DeterministicInspectionInput {
+  return {
+    message: {
+      id: context.message.id,
+      lead_id: context.message.lead_id ?? context.lead?.id ?? "",
+      subject,
+      body,
+      kind: context.message.kind ?? "initial",
+      status: context.message.status ?? "scheduled",
+    },
+    lead: context.lead,
+    senderName: context.senderName,
+    senderCompany: context.senderCompany ?? "",
+    allowCallAsk: false,
+  };
+}
+
+/** Deterministic repair + the shared rules, with no network or model call. */
+export function repairScheduledCopy(context: ScheduledRepairContext): ScheduledRepairResult {
+  const originalSubject = context.message.subject ?? "";
+  const originalBody = context.message.body ?? "";
+  const cleaned =
+    sanitizeGatekeeperCopy({
+      subject: originalSubject,
+      body: originalBody,
+      lead: context.lead,
+      senderName: context.senderName,
+      senderCompany: context.senderCompany ?? "",
+    }) ?? { subject: originalSubject, body: originalBody };
+
+  const reasons: string[] = [];
+  const gate = gateScheduledSend(inspectionInput(context, cleaned.subject, cleaned.body));
+  if (!gate.allowed) reasons.push(gate.reason ?? "Held by the Gatekeeper before sending.");
+
+  let body = cleaned.body;
+  let subject = cleaned.subject;
+  const protocol = runProtocol({
+    message: {
+      id: context.message.id,
+      subject,
+      body,
+      kind: context.message.kind ?? "initial",
+      status: context.message.status ?? "scheduled",
+    },
+    lead: context.lead as unknown as Parameters<typeof runProtocol>[0]["lead"],
+    senderName: context.senderName,
+    senderCompany: context.senderCompany ?? "",
+    senderRole: context.senderRole ?? "",
+    intent: "schedule",
+  });
+  if (protocol.passed) {
+    body = protocol.body;
+    subject = protocol.subject;
+  } else {
+    for (const reason of receiptReasons(protocol)) if (!reasons.includes(reason)) reasons.push(reason);
+  }
+
+  const passed = gate.allowed && protocol.passed;
+  return {
+    passed,
+    subject,
+    body,
+    reasons: Array.from(new Set(reasons)).slice(0, 6),
+    report: gate.report,
+    source: "deterministic",
+  };
+}
+
+/**
+ * One fast self-healing rewrite, bounded to 12 seconds.
+ *
+ * The deterministic repair runs first; only copy that is still fixable reaches
+ * the model. A timeout or a failed model answer simply returns the deterministic
+ * verdict, so the caller always has a reason to show.
+ */
+export async function fastSelfHealScheduledCopy(
+  context: ScheduledRepairContext,
+  options: { timeoutMs?: number; knowledge?: { masterKnowledge?: string; samples?: string } } = {},
+): Promise<ScheduledRepairResult> {
+  const deterministic = repairScheduledCopy(context);
+  if (deterministic.passed) return deterministic;
+  if (!context.lead) return deterministic;
+
+  const timeoutMs = Math.max(1_000, options.timeoutMs ?? FAST_SELF_HEAL_TIMEOUT_MS);
+  const failedReasons = deterministic.reasons;
+
+  // Imported lazily: the scheduler must stay loadable in tests without the LLM
+  // gateway, and a repair that cannot load simply keeps the deterministic hold.
+  let attempt: Promise<{ subject: string; body: string } | null>;
+  try {
+    const { generateVerifiedGatekeeperFix } = await import("./gatekeeper/repair");
+    attempt = generateVerifiedGatekeeperFix({
+      ownerId: "scheduler",
+      message: inspectionInput(context, deterministic.subject, deterministic.body).message,
+      lead: context.lead,
+      senderName: context.senderName,
+      senderCompany: context.senderCompany ?? "",
+      allowCallAsk: false,
+      knowledge: {
+        masterKnowledge: options.knowledge?.masterKnowledge ?? "",
+        samples: options.knowledge?.samples ?? "",
+      },
+      failedReasons,
+      previousBody: context.message.body ?? "",
+      attempts: 1,
+    }).then((fix) => (fix ? { subject: fix.subject, body: fix.body } : null));
+  } catch {
+    return deterministic;
+  }
+
+  let fix: { subject: string; body: string } | null = null;
+  try {
+    fix = await Promise.race([
+      attempt,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+  } catch {
+    fix = null;
+  }
+  if (!fix) return deterministic;
+
+  const verification = verifyGatekeeperCopy({
+    message: inspectionInput(context, fix.subject, fix.body).message,
+    lead: context.lead,
+    senderName: context.senderName,
+    senderCompany: context.senderCompany ?? "",
+    allowCallAsk: false,
+  });
+  if (!verification.passed) {
+    return {
+      ...deterministic,
+      subject: fix.subject,
+      body: fix.body,
+      reasons: verification.reasons.length ? verification.reasons : deterministic.reasons,
+      source: "self_heal",
+    };
+  }
+
+  return {
+    passed: true,
+    subject: fix.subject,
+    body: fix.body,
+    reasons: [],
+    report: null,
+    source: "self_heal",
+  };
+}
+
+/** The report persisted for a row that still cannot pass, with a ready fix. */
+export function heldReportFor(
+  result: ScheduledRepairResult,
+  fallback: ScheduledRepairResult,
+): GatekeeperReport {
+  const base = result.report ?? fallback.report;
+  const reasons = result.reasons.length ? result.reasons : fallback.reasons;
+  const report: GatekeeperReport = {
+    checkedAt: new Date().toISOString(),
+    passed: false,
+    score: base?.score ?? 0,
+    checks: base?.checks ?? [],
+    reasons,
+    fixable: "auto_fixable",
+    suggestedSubject: result.subject,
+    suggestedBody: result.body,
+    fixSummary: "Repaired copy that could not pass the Gatekeeper before sending.",
+  };
+  return report;
+}

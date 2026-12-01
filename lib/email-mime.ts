@@ -38,6 +38,31 @@ function anchorFor(label: string, url: string): string {
   return `<a href="${escapeEmailHtml(href)}" target="_blank" rel="noopener noreferrer" style="color:#1a73e8;text-decoration:underline;">${escapeEmailHtml(label)}</a>`;
 }
 
+/**
+ * Hard final guard: an outbound inbox never receives an SVG.
+ *
+ * Gmail and Outlook show an inline/attached SVG as a broken image or a
+ * paperclip, and some clients refuse the message outright. Whatever a saved
+ * template, footer or pasted signature contains, the blocks, the `data:`
+ * payloads, the `.svg` images and any `image/svg+xml` mention are removed here
+ * — the single exit every sender goes through.
+ */
+export function stripSvgFromEmailHtml(html: string): string {
+  return (html ?? "")
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, "")
+    .replace(/<svg\b[^>]*\/?>/gi, "")
+    .replace(/<img\b[^>]*\bsrc\s*=\s*["'][^"']*(?:\.svg(?:\?|#|["'])|image\/svg\+xml)[^"']*["'][^>]*>/gi, "")
+    .replace(/data:image\/svg\+xml[^"')\s>]*/gi, "")
+    .replace(/\bsrc\s*=\s*["'][^"']*\.svg[^"']*["']/gi, "");
+}
+
+/** Same guard for the text/plain part: no SVG data URI ever leaks through. */
+export function stripSvgFromEmailText(text: string): string {
+  return (text ?? "")
+    .replace(/data:image\/svg\+xml[^\s"')]*/gi, "")
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, "");
+}
+
 /** Any leftover `[Label](url)` in an HTML part becomes a real anchor. */
 function ensureHtmlLinks(html: string): string {
   return (html ?? "").replace(MARKDOWN_LINK, (_match, label: string, url: string) => anchorFor(label, url));
@@ -81,8 +106,10 @@ export function formatOutboundEmailMime(input: OutboundEmailMimeInput): string {
   const rawHtml = input.htmlBody
     ? input.htmlBody.replace(/<\/body>/i, `${pixel}</body>`)
     : wrapEmailHtml(input.body ?? "", pixel);
-  const html = ensureHtmlLinks(rawHtml);
-  const plainText = ensureTextLinks((input.plainBody ?? formatEmailText(input.body ?? "")).trim());
+  const html = stripSvgFromEmailHtml(ensureHtmlLinks(rawHtml));
+  const plainText = stripSvgFromEmailText(
+    ensureTextLinks((input.plainBody ?? formatEmailText(input.body ?? "")).trim()),
+  );
 
   const boundary = `os_alt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   const headers = [

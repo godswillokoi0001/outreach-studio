@@ -217,6 +217,9 @@ export function useGrowthAdvisor(
     if (!isJobActive) return;
     let cancelled = false;
     const poll = () => {
+      // A job poll every 1.8s in a hidden tab is pure transfer for output the
+      // user cannot see; it resumes on the next visible tick.
+      if (typeof document !== "undefined" && document.hidden) return;
       void authedGet<{ job: BackgroundJobRecord | null }>("/api/ai/growth-advisor/jobs")
         .then(async (res) => {
           if (cancelled || !res.job) return;

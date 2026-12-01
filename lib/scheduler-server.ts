@@ -11,7 +11,7 @@ import { randomId } from "./crypto";
 import { buildOutgoingEmailHtml, buildOutgoingEmailText, normalizeEmailTemplate } from "./email-template";
 import { openRecord, refreshAccessToken, type RefreshRecord } from "./google-oauth";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
-import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
+
 import {
   checkSendingTierDeliverability,
   evaluateLeadSendEligibility,
@@ -32,13 +32,23 @@ import {
   type ScheduleCandidate,
 } from "./scheduler-plan";
 import { DEFAULT_SETTINGS, type Campaign, type Lead, type Message, type Settings } from "./types";
-import { gateScheduledSend } from "./gatekeeper/inspect";
+import {
+  fastSelfHealScheduledCopy,
+  heldReportFor,
+  repairScheduledCopy,
+  sanitizeRecipientEmail,
+  type ScheduledRepairContext,
+  type ScheduledRepairResult,
+} from "./scheduled-repair";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
 const STALE_LOCK_MS = 5 * 60_000;
-const WORKER_BATCH_SIZE = 6;
-const SEND_PAUSE_MS = 1_200;
-const MAX_ATTEMPTS = 3;
+const WORKER_BATCH_SIZE = 8;
+const SEND_PAUSE_MS = 1_000;
+/** Transient Gmail failures (429/5xx/timeout) are retried, never failed on strike 0. */
+const MAX_ATTEMPTS = 5;
+const RETRY_DELAY_MS = 10 * 60_000;
+const GMAIL_TIMEOUT_MS = 20_000;
 
 type Row = Record<string, unknown>;
 
@@ -280,7 +290,74 @@ export async function scheduleEmailsForBestWindows(
     return { scheduled: 0, nextAt: null, rolledToNextDay: 0, info: "Nothing waiting to schedule." };
   }
 
-  const candidates: ScheduleCandidate[] = targets.map((message) => ({
+  // Exact minutes already promised to another email. A new batch must never
+  // land on a timestamp the queue already holds.
+  const bookedSlots = context.messages
+    .filter(
+      (message) =>
+        (message.status === "scheduled" || message.status === "sending") && message.scheduled_for,
+    )
+    .map((message) => message.scheduled_for as string)
+    .filter(Boolean);
+
+  // The same protocol rules that guard a send also guard the queue: a fixable
+  // row is repaired before it is scheduled, and a row that cannot pass is held
+  // on the Approved tab instead of being queued to fail later.
+  const repairedById = new Map<string, { subject: string; body: string }>();
+  const blocked: { id: string; result: ScheduledRepairResult }[] = [];
+  const schedulable: Message[] = [];
+  for (const message of targets) {
+    const lead = leadMap.get(message.lead_id) ?? null;
+    const repair = repairScheduledCopy({
+      message,
+      lead: lead as unknown as ScheduledRepairContext["lead"],
+      senderName: context.settings.sender_name,
+      senderCompany: context.settings.sender_company,
+      senderRole: context.settings.sender_role,
+    });
+    if (!repair.passed) {
+      blocked.push({ id: message.id, result: repair });
+      continue;
+    }
+    if (repair.body !== (message.body ?? "") || repair.subject !== (message.subject ?? "")) {
+      repairedById.set(message.id, { subject: repair.subject, body: repair.body });
+    }
+    schedulable.push(message);
+  }
+
+  const client = requireClient();
+  for (const held of blocked) {
+    const nowIso = new Date().toISOString();
+    await client
+      .from("messages")
+      .update({
+        status: "approved",
+        scheduled_for: null,
+        schedule_timezone: null,
+        schedule_reason: null,
+        gatekeeper_status: "held",
+        gatekeeper_score: held.result.report?.score ?? 0,
+        gatekeeper_report: held.result.report ?? heldReportFor(held.result, held.result),
+        gatekeeper_checked_at: nowIso,
+        last_send_error: held.result.reasons[0] ?? "Held by the outreach protocol before scheduling.",
+        updated_at: nowIso,
+      } as never)
+      .eq("owner_id", ownerId)
+      .eq("id", held.id);
+  }
+
+  if (schedulable.length === 0) {
+    return {
+      scheduled: 0,
+      nextAt: null,
+      rolledToNextDay: 0,
+      info: blocked.length
+        ? `${blocked.length} email${blocked.length === 1 ? " is" : "s are"} held on the Approved tab with an exact reason.`
+        : "Nothing waiting to schedule.",
+    };
+  }
+
+  const candidates: ScheduleCandidate[] = schedulable.map((message) => ({
     id: message.id,
     lead: leadMap.get(message.lead_id) ?? null,
     campaign: message.campaign_id ? campaignMap.get(message.campaign_id) ?? null : null,
@@ -292,11 +369,12 @@ export async function scheduleEmailsForBestWindows(
     candidates,
     now: options.now,
     capacity: { usedToday: context.sentToday, dailyCap: context.settings.daily_limit },
+    bookedSlots,
   });
 
-  const client = requireClient();
   let scheduled = 0;
   for (const entry of plan.entries) {
+    const repaired = repairedById.get(entry.id);
     const { error } = await client
       .from("messages")
       .update({
@@ -307,6 +385,8 @@ export async function scheduleEmailsForBestWindows(
         error: null,
         processing_started_at: null,
         send_attempts: 0,
+        last_send_error: null,
+        ...(repaired ? { subject: repaired.subject, body: repaired.body } : {}),
         updated_at: new Date().toISOString(),
       } as never)
       .eq("owner_id", ownerId)
@@ -507,11 +587,23 @@ async function sendWithGmail(input: {
   context: OwnerContext;
   /** Stage 4 copy approved by the protocol in the scheduler loop. */
   approvedBody?: string;
+  /** Subject that passed with the repaired body. */
+  approvedSubject?: string;
 }): Promise<SendOutcome> {
   const { message, lead, settings, context } = input;
   const senderEmail = settings.sender_email?.trim() || "";
   if (!senderEmail) {
     return { sent: false, retryable: false, error: "No sender email is saved in Settings." };
+  }
+  // A stored address can carry angle brackets, a trailing period or a newline
+  // from a spreadsheet import. Clean it before it becomes a Gmail 400.
+  const recipient = sanitizeRecipientEmail(lead.email);
+  if (!recipient) {
+    return {
+      sent: false,
+      retryable: false,
+      error: `Prospect email is missing or invalid: "${String(lead.email ?? "").slice(0, 120)}".`,
+    };
   }
   const gate = evaluateLeadSendEligibility({
     lead,
@@ -555,10 +647,10 @@ async function sendWithGmail(input: {
     .sort((a, b) => (b.sent_at ?? "").localeCompare(a.sent_at ?? ""))[0];
 
   const raw = buildRawEmail({
-    to: lead.email ?? "",
+    to: recipient,
     from: senderEmail,
     fromName: settings.sender_name || settings.sender_company || senderEmail,
-    subject: message.subject ?? "(no subject)",
+    subject: input.approvedSubject ?? message.subject ?? "(no subject)",
     body: finalBody,
     rfcMessageId,
     inReplyTo: message.kind === "followup" ? previousSent?.rfc_message_id ?? null : null,
@@ -581,6 +673,9 @@ async function sendWithGmail(input: {
         : {}),
     }),
     cache: "no-store",
+    // A hung Gmail call would burn the whole serverless budget and leave the
+    // row locked. Time out cleanly and treat it as a transient failure.
+    signal: AbortSignal.timeout(GMAIL_TIMEOUT_MS),
   });
 
   const text = await res.text().catch(() => "");
@@ -599,21 +694,35 @@ async function sendWithGmail(input: {
   let threadId = previousSent?.thread_id ?? "";
   try {
     const parsed = JSON.parse(text) as { id?: string; threadId?: string };
-    sentId = parsed.id ?? "";
+    sentId = typeof parsed.id === "string" ? parsed.id.trim() : "";
     threadId = parsed.threadId ?? threadId;
   } catch {
-    /* Gmail always returns JSON; keep the send successful regardless */
+    sentId = "";
+  }
+
+  // `sent` is a claim about Gmail, not about our own HTTP call: without a real
+  // message id the email is not marked sent.
+  if (!sentId) {
+    return {
+      sent: false,
+      retryable: false,
+      error: "Gmail returned no message id, so this email was not confirmed as sent.",
+    };
   }
 
   const client = requireClient();
   const nowIso = new Date().toISOString();
+  // One atomic write: the status, the Gmail id and `sent_at` move together, so a
+  // row can never read as sent without the id that proves it.
   await client
     .from("messages")
     .update({
       status: "sent",
-      gmail_id: sentId || null,
+      gmail_id: sentId,
       thread_id: threadId || null,
       sent_at: nowIso,
+      tracking_id: message.id,
+      send_attempts: num(message.send_attempts, 0) + 1,
       processing_started_at: null,
       last_send_error: null,
       error: null,
@@ -758,10 +867,11 @@ export async function processScheduledBatch(
         continue;
       }
 
-      // Last-second Gatekeeper guard. A scheduled email that would fail the
-      // deterministic checks is never handed to Gmail: it goes back to the
-      // Approved tab as "held" with the exact reason and a ready fix.
-      const gate = gateScheduledSend({
+      // Auto-fix immediately before dispatch. A row marked "scheduled" is
+      // never trusted: deterministic cleanup runs first ($0), then the exact
+      // Gatekeeper + protocol rules, then — for copy a rewrite can still fix —
+      // one fast self-healing pass (<= 12s). A fixable email never fails here.
+      const repairContext: ScheduledRepairContext = {
         message: {
           id: message.id,
           lead_id: message.lead_id,
@@ -770,13 +880,19 @@ export async function processScheduledBatch(
           kind: message.kind,
           status: message.status,
         },
-        lead: lead as unknown as Parameters<typeof gateScheduledSend>[0]["lead"],
+        lead: lead as unknown as ScheduledRepairContext["lead"],
         senderName: context.settings.sender_name,
         senderCompany: context.settings.sender_company,
-        allowCallAsk: false,
-      });
-      if (!gate.allowed) {
+        senderRole: context.settings.sender_role,
+      };
+      let repaired = repairScheduledCopy(repairContext);
+      if (!repaired.passed) repaired = await fastSelfHealScheduledCopy(repairContext);
+
+      if (!repaired.passed) {
+        // Unfixable: park it on the Approved tab as held, with the reason and a
+        // ready suggestion. It is never marked failed for copy it cannot help.
         const nowIso = new Date().toISOString();
+        const report = repaired.report ?? heldReportFor(repaired, repaired);
         await client
           .from("messages")
           .update({
@@ -785,10 +901,10 @@ export async function processScheduledBatch(
             schedule_timezone: null,
             schedule_reason: null,
             gatekeeper_status: "held",
-            gatekeeper_score: gate.report?.score ?? 0,
-            gatekeeper_report: gate.report,
+            gatekeeper_score: report.score ?? 0,
+            gatekeeper_report: report,
             gatekeeper_checked_at: nowIso,
-            last_send_error: gate.reason ?? "Held by the Gatekeeper before sending.",
+            last_send_error: repaired.reasons[0] ?? "Held by the outreach protocol before sending.",
             processing_started_at: null,
             updated_at: nowIso,
           } as never)
@@ -798,43 +914,20 @@ export async function processScheduledBatch(
         continue;
       }
 
-      // Stages 1, 3 and 4 again, live, on the exact copy about to leave. A row
-      // marked "scheduled" is never trusted: a polluted greeting, banned
-      // cliché or stacked sign-off aborts the send and returns it to Held.
-      const protocol = runProtocol({
-        message: {
-          id: message.id,
-          subject: message.subject ?? "",
-          body: message.body ?? "",
-          kind: message.kind,
-          status: message.status,
-        },
-        lead: lead as unknown as ProtocolLead,
-        senderName: context.settings.sender_name,
-        senderCompany: context.settings.sender_company,
-        senderRole: context.settings.sender_role,
-        intent: "send",
-        background: true,
-        missionAuthorized: true,
-      });
-      if (!protocol.passed) {
-        const heldReasons = receiptReasons(protocol);
+      // Persist the repaired copy before it leaves, so the row and the inbox
+      // always show the same email.
+      if (repaired.body !== (message.body ?? "") || repaired.subject !== (message.subject ?? "")) {
         await client
           .from("messages")
           .update({
-            status: "approved",
-            scheduled_for: null,
-            schedule_timezone: null,
-            schedule_reason: null,
-            gatekeeper_status: "held",
-            last_send_error: heldReasons[0] ?? "Held by the outreach protocol before sending.",
-            processing_started_at: null,
+            subject: repaired.subject,
+            body: repaired.body,
+            gatekeeper_status: "passed",
+            gatekeeper_checked_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
           } as never)
           .eq("owner_id", ownerId)
           .eq("id", message.id);
-        summary.skipped += 1;
-        continue;
       }
 
       if (!accessToken) {
@@ -893,7 +986,8 @@ export async function processScheduledBatch(
           campaign,
           settings: context.settings,
           context,
-          approvedBody: protocol.body,
+          approvedBody: repaired.body,
+          approvedSubject: repaired.subject,
         });
       } catch (error) {
         outcome = {
@@ -927,14 +1021,17 @@ export async function processScheduledBatch(
         }
       } else {
         const nextAttempt = num(message.send_attempts, 0) + 1;
-        const errorText = outcome.error ?? "Send failed.";
+        // Hard law: a failed row always carries a readable reason. An empty
+        // string here is what made "failed" rows with last_send_error = null
+        // impossible to diagnose.
+        const errorText = (outcome.error ?? "").trim() || "Send failed with no error detail returned.";
         summary.errors.push(`${lead.email}: ${errorText}`);
         if (outcome.retryable && nextAttempt < MAX_ATTEMPTS) {
           await client
             .from("messages")
             .update({
               status: "scheduled",
-              scheduled_for: new Date(now.getTime() + 15 * 60_000).toISOString(),
+              scheduled_for: new Date(now.getTime() + RETRY_DELAY_MS).toISOString(),
               schedule_reason: `Retrying after a temporary Gmail error (try ${nextAttempt + 1} of ${MAX_ATTEMPTS}).`,
               send_attempts: nextAttempt,
               last_send_error: errorText,
@@ -966,4 +1063,100 @@ export async function processScheduledBatch(
   }
 
   return summary;
+}
+
+/**
+ * One-click recovery for the rows that used to need a manual retry.
+ *
+ * Covers failed rows with no recorded attempt (the silent-failure class) and
+ * rows held by the Gatekeeper. Each row is repaired with the same rules as a
+ * live send; passing copy is re-queued, anything still failing is parked as
+ * held with its exact reason and suggestion.
+ */
+export interface RequeueSummary {
+  examined: number;
+  repaired: number;
+  held: number;
+  scheduled: number;
+}
+
+export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSummary> {
+  const context = await loadOwnerContext(ownerId);
+  const client = requireClient();
+  const leadMap = new Map(context.leads.map((lead) => [lead.id, lead]));
+  const targets = context.messages.filter(
+    (message) =>
+      (message.status === "failed" && (num(message.send_attempts, 0) === 0 || !message.last_send_error)) ||
+      (message.gatekeeper_status === "held" && message.status === "approved"),
+  );
+
+  const repairedIds: string[] = [];
+  let held = 0;
+
+  for (const message of targets) {
+    const lead = leadMap.get(message.lead_id) ?? null;
+    const repair = repairScheduledCopy({
+      message,
+      lead: lead as unknown as ScheduledRepairContext["lead"],
+      senderName: context.settings.sender_name,
+      senderCompany: context.settings.sender_company,
+      senderRole: context.settings.sender_role,
+    });
+    const nowIso = new Date().toISOString();
+
+    if (!repair.passed) {
+      const report = repair.report ?? heldReportFor(repair, repair);
+      await client
+        .from("messages")
+        .update({
+          status: "approved",
+          scheduled_for: null,
+          schedule_timezone: null,
+          schedule_reason: null,
+          gatekeeper_status: "held",
+          gatekeeper_score: report.score ?? 0,
+          gatekeeper_report: report,
+          gatekeeper_checked_at: nowIso,
+          last_send_error: repair.reasons[0] ?? "Still held by the outreach protocol.",
+          processing_started_at: null,
+          updated_at: nowIso,
+        } as never)
+        .eq("owner_id", ownerId)
+        .eq("id", message.id);
+      held += 1;
+      continue;
+    }
+
+    await client
+      .from("messages")
+      .update({
+        status: "approved",
+        subject: repair.subject,
+        body: repair.body,
+        scheduled_for: null,
+        schedule_timezone: null,
+        schedule_reason: null,
+        gatekeeper_status: "passed",
+        gatekeeper_checked_at: nowIso,
+        send_attempts: 0,
+        last_send_error: null,
+        error: null,
+        processing_started_at: null,
+        updated_at: nowIso,
+      } as never)
+      .eq("owner_id", ownerId)
+      .eq("id", message.id);
+    repairedIds.push(message.id);
+  }
+
+  let scheduled = 0;
+  if (repairedIds.length > 0) {
+    const result = await scheduleEmailsForBestWindows(ownerId, {
+      messageIds: repairedIds,
+      limit: repairedIds.length,
+    });
+    scheduled = result.scheduled;
+  }
+
+  return { examined: targets.length, repaired: repairedIds.length, held, scheduled };
 }

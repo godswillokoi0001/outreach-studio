@@ -1188,6 +1188,35 @@ export default function ReviewPage() {
     }
   };
 
+  /**
+   * Repair and re-queue the rows a manual "Retry" used to be needed for:
+   * failed rows with no recorded attempt and rows held by the Gatekeeper.
+   */
+  const autoFixFailed = async () => {
+    setBusy("auto_fix_failed");
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await authedPost<{
+        examined: number;
+        repaired: number;
+        held: number;
+        scheduled: number;
+      }>("/api/emails/requeue-failed", {});
+      await reload();
+      toast.success(
+        "Auto-fix finished",
+        `${result.repaired} repaired \u00b7 ${result.scheduled} re-queued${
+          result.held ? ` \u00b7 ${result.held} still need a human` : ""
+        }.`,
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   /** Clear the whole rejected/failed pile in one confirmed action. */
   const removeRejected = async () => {
     const ids = rows
@@ -1251,7 +1280,10 @@ export default function ReviewPage() {
     const missionId = autopilotMissionId;
     let cancelled = false;
     const run = async () => {
+      // A background tab must not keep loading the mission: every tick loads a
+      // full owner context on the server and streams it back.
       if (cancelled || autopilotTick.current) return;
+      if (typeof document !== "undefined" && document.hidden) return;
       autopilotTick.current = true;
       try {
         const result = await authedPost<{ ok?: boolean; error?: string; paused?: boolean }>(
@@ -1279,7 +1311,7 @@ export default function ReviewPage() {
       }
     };
     const first = window.setTimeout(() => void run(), 800);
-    const timer = window.setInterval(() => void run(), 5_000);
+    const timer = window.setInterval(() => void run(), 8_000);
     return () => {
       cancelled = true;
       window.clearTimeout(first);
@@ -1291,7 +1323,10 @@ export default function ReviewPage() {
   // bar clears within 10s even when every tick is failing.
   useEffect(() => {
     if (!autopilotMissionId || autopilotMode === "idle") return undefined;
-    const timer = window.setInterval(() => void refreshAutopilot(), 10_000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshAutopilot();
+    }, 15_000);
     return () => window.clearInterval(timer);
   }, [autopilotMissionId, autopilotMode, refreshAutopilot]);
 
@@ -1639,6 +1674,20 @@ export default function ReviewPage() {
                       onSelect: () => void act("approve_all"),
                       disabled: !campaign || busy !== null,
                     },
+                    ...(() => {
+                      const repairable = rows.filter(
+                        (row) => row.status === "failed" || row.gatekeeper_status === "held",
+                      ).length;
+                      return repairable > 0
+                        ? [
+                            {
+                              label: `Auto-Fix & Re-Queue Failed (${repairable})`,
+                              onSelect: () => void autoFixFailed(),
+                              disabled: busy !== null,
+                            },
+                          ]
+                        : [];
+                    })(),
                     ...(counts.rejected > 0
                       ? [
                           {
@@ -1764,6 +1813,15 @@ export default function ReviewPage() {
                       <td className="num">{message.score ?? "—"}</td>
                       <td>
                         <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
+                        {message.opened_at && message.status === "sent" && (
+                          <Badge tone="ok">
+                            Opened ·{" "}
+                            {new Date(message.opened_at).toLocaleTimeString([], {
+                              hour: "numeric",
+                              minute: "2-digit",
+                            })}
+                          </Badge>
+                        )}
                         {message.gatekeeper_status === "held" && (
                           <Badge tone="warn">Held by Gatekeeper</Badge>
                         )}

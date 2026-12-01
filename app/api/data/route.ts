@@ -9,6 +9,8 @@ import {
   normalizeWritePayload,
   resolveColumns,
   resolveDataTable,
+  slimListColumns,
+  slimListRow,
   resolveOrder,
   unsupportedColumnFromError,
   type DataRow,
@@ -105,7 +107,11 @@ export async function GET(req: NextRequest) {
     const params = req.nextUrl.searchParams;
     const table = resolveTable(params.get("table"));
     const id = params.get("id");
-    const columns = resolveColumns(table, params.get("columns"));
+    // A list/poll gets the slim projection; one row (`?id=…`) keeps the full
+    // research payload so a drawer can load it on demand.
+    const columns = id
+      ? resolveColumns(table, params.get("columns"))
+      : slimListColumns(table, params.get("columns"));
     const order = resolveOrder(table, params.get("order"));
     const requestedLimit = Number(params.get("limit"));
     const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
@@ -138,7 +144,9 @@ export async function GET(req: NextRequest) {
       );
     });
     return NextResponse.json(
-      id ? { row: rows[0] ?? null } : { rows },
+      id
+        ? { row: rows[0] ?? null }
+        : { rows: rows.map((row) => slimListRow(table, row)) },
       { headers: { "Cache-Control": "private, no-store, max-age=0" } },
     );
   } catch (err) {

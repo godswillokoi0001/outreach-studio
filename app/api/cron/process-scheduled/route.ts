@@ -39,7 +39,7 @@ async function handle(req: NextRequest) {
   }
 
   const requested = Number(req.nextUrl.searchParams.get("limit"));
-  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 20) : 6;
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 20) : 8;
 
   try {
     const summary = await processScheduledBatch({ limit });

@@ -33,7 +33,8 @@ export const DATA_COLUMNS: Record<string, string[]> = {
     "angle", "rationale", "service", "status", "gmail_id", "thread_id",
     "rfc_message_id", "sent_at", "error", "approved_at", "scheduled_for",
     "schedule_timezone", "schedule_reason", "processing_started_at", "send_attempts",
-    "last_send_error", "created_at", "updated_at",
+    "last_send_error", "tracking_id", "opened_at", "last_opened_at", "open_count",
+    "created_at", "updated_at",
   ],
   replies: [
     "id", "owner_id", "lead_id", "thread_id", "gmail_id", "from_email", "subject",
@@ -94,6 +95,75 @@ export function resolveColumns(table: string, raw: string | null): string {
   // Every row needs its id: the client turns it into the document handle.
   if (!requested.includes("id")) requested.unshift("id");
   return requested.join(",");
+}
+
+/* ------------------------------------------------------------------ */
+/* Slim list projection (Fast Origin Transfer)                         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Columns a list/poll never needs. `leads.research` is the heavy one: it holds
+ * page HTML, Lighthouse payloads and screenshot data URLs that used to be sent
+ * with every poll of every screen.
+ */
+export const LIST_OMITTED_COLUMNS: Record<string, string[]> = {
+  // Nothing is dropped outright: the drawers and filters read these fields.
+  // The weight is removed inside the values by `slimListRow` instead.
+};
+
+/**
+ * The explicit column list a list request gets when it does not name one.
+ * A single row (`?id=…`) still returns everything, so a research drawer can
+ * load its heavy payload on demand.
+ */
+export function slimListColumns(table: string, raw: string | null): string {
+  const requested = resolveColumns(table, raw);
+  if (requested !== "*") return requested;
+  const omitted = new Set(LIST_OMITTED_COLUMNS[table] ?? []);
+  const keep = (DATA_COLUMNS[table] ?? []).filter((column) => !omitted.has(column));
+  if (keep.length === 0) return "*";
+  if (!keep.includes("id")) keep.unshift("id");
+  return keep.join(",");
+}
+
+const HEAVY_VALUE_KEY = /(?:raw_html|scraped_html|screenshot|pagespeed|research_payload|html_source)/i;
+const MAX_STRING_CHARS = 2_000;
+
+/** Deep-strip base64/HTML blobs from a research object before it is sent. */
+function slimValue(value: unknown, key: string, depth: number): unknown {
+  if (depth > 6) return undefined;
+  if (typeof value === "string") {
+    if (HEAVY_VALUE_KEY.test(key)) return undefined;
+    if (/^data:[a-z]+\/[a-z0-9.+-]+;base64,/i.test(value)) return undefined;
+    if (/<html|<!doctype html|<body/i.test(value)) return undefined;
+    return value.length > MAX_STRING_CHARS ? `${value.slice(0, MAX_STRING_CHARS)}…` : value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 50)
+      .map((item) => slimValue(item, key, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
+      if (HEAVY_VALUE_KEY.test(childKey)) continue;
+      const cleaned = slimValue(child, childKey, depth + 1);
+      if (cleaned !== undefined) out[childKey] = cleaned;
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Drop raw HTML, base64 blobs and oversized strings from a list row.
+ * `research` stays useful for a card or a drawer header, without the payload.
+ */
+export function slimListRow(table: string, row: DataRow): DataRow {
+  if (table !== "leads" || !row.research || typeof row.research !== "object") return row;
+  const research = slimValue(row.research, "research", 0);
+  return { ...row, research: research ?? null };
 }
 
 export function resolveOrder(table: string, raw: string | null): { column: string; ascending: boolean } | null {

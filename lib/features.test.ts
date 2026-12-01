@@ -5440,7 +5440,7 @@ test("in-app previews strip the tracking pixel before rendering", async () => {
   assert.doesNotMatch(formatEmailHtml(html), /api\/track\/open/);
 });
 
-test("footer Markdown renders as real links with hosted PNG icons and no raw brackets", async () => {
+test("footer Markdown renders clean text links with zero icons, zero SVG and no raw brackets", async () => {
   const { buildOutgoingEmailHtml, buildOutgoingEmailText } = await import("./email-template");
   const footer = [
     "— Ada · Knowrevo",
@@ -5459,14 +5459,20 @@ test("footer Markdown renders as real links with hosted PNG icons and no raw bra
   });
 
   assert.match(html, /<a href="https:\/\/godswillokoi.site"[^>]*>Portfolio<\/a>/);
-  assert.match(html, /\/icons\/email\/linkedin\.png/);
-  assert.match(html, /\/icons\/email\/globe\.png/);
-  assert.match(html, /\/icons\/email\/calendar\.png/);
-  assert.doesNotMatch(html, /\[Portfolio\]\(/);
+  assert.match(html, /<a href="https:\/\/www.linkedin.com\/in\/ada"[^>]*>LinkedIn<\/a>/);
+  // No icon image, no SVG and no attachment of any kind.
+  assert.doesNotMatch(html, /\/icons\/email\//);
+  assert.doesNotMatch(html, /<img/i);
   assert.doesNotMatch(html, /<svg/i);
+  assert.doesNotMatch(html, /image\/svg\+xml/i);
+  assert.doesNotMatch(html, /\[Portfolio\]\(/);
+  // The URL lives once, inside href — never printed beside the label.
+  assert.equal((html.match(/https:\/\/godswillokoi\.site/g) ?? []).length, 1);
 
   const text = buildOutgoingEmailText({ body: "Hi Sam,", footer });
   assert.match(text, /Portfolio: https:\/\/godswillokoi\.site/);
+  assert.match(text, /LinkedIn: https:\/\/www\.linkedin\.com\/in\/ada/);
+  assert.match(text, /Book a call: https:\/\/cal\.com\/ada/);
   assert.doesNotMatch(text, /\]\(/);
 
   const unsafe = buildOutgoingEmailHtml({ body: "[click](javascript:alert(1))", footer: "", template: "accent_bar" });
@@ -10076,12 +10082,12 @@ test("Rate-limit failures are recognised as provider capacity, not email faults"
   assert.equal(isRateLimitFailure(new Error("Lead is suppressed")), false);
 });
 
-test("Mission activity feed is newest-first and capped at 50 entries", () => {
+test("Mission activity feed is newest-first and capped at 15 entries", () => {
   let feed: ReturnType<typeof pushActivity> = [];
   for (let index = 0; index < 60; index += 1) {
     feed = pushActivity(feed, { at: new Date(2026, 0, 1, 0, index).toISOString(), text: `step ${index}` });
   }
-  assert.equal(feed.length, 50);
+  assert.equal(feed.length, 15);
   assert.equal(feed[0].text, "step 59");
 });
 
@@ -12648,4 +12654,261 @@ test("every non-sending workflow shares one flat 8-attempt cap with no nested lo
   assert.equal(computeRetryDelayMs(8, null, () => 0.5), 25_000);
   assert.equal(computeRetryDelayMs(1, 90_000), 45_000);
   assert.equal(computeRetryDelayMs(1, 500), 2_000);
+});
+
+/* ------------------------------------------------------------------ */
+/* Outbound hygiene, scheduled auto-repair, tracking, slim projections */
+/* ------------------------------------------------------------------ */
+
+test("outbound MIME carries zero SVG and renders Portfolio & LinkedIn as clean text anchors", async () => {
+  const { buildOutgoingEmailHtml, buildOutgoingEmailText } = await import("./email-template");
+  const { buildRawEmail, encodeBase64Url } = await import("./outreach-utils");
+  const { decodeOutboundMime, stripSvgFromEmailHtml } = await import("./email-mime");
+
+  const footer = [
+    "Godswill Okoi",
+    "[Portfolio](https://godswillokoi.site)",
+    "[LinkedIn](https://www.linkedin.com/in/godswill)",
+  ].join("\n");
+  const input = {
+    body: "Hi Ada,\n\nQuick idea for your homepage.",
+    footer,
+    template: "executive_clean" as const,
+    appUrl: "https://www.knowrevo.site",
+    senderName: "Godswill Okoi",
+  };
+
+  // A template that somehow carries an SVG still sends without one.
+  const poisoned = `${buildOutgoingEmailHtml(input)}<svg width="16" height="16"><image href="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" /></svg>`;
+  const raw = buildRawEmail({
+    to: "ada@example.com",
+    from: "sender@example.com",
+    fromName: "Godswill",
+    subject: "A quick idea",
+    body: input.body,
+    rfcMessageId: "<svgcheck@example.com>",
+    htmlBody: poisoned,
+    plainBody: buildOutgoingEmailText(input),
+  });
+  const decoded = decodeOutboundMime(raw);
+
+  assert.doesNotMatch(decoded.html, /<svg/i);
+  assert.doesNotMatch(decoded.html, /image\/svg\+xml/i);
+  assert.doesNotMatch(decoded.html, /\/icons\/email\//);
+  assert.doesNotMatch(decoded.html, /<img/i);
+  assert.match(decoded.html, /<a href="https:\/\/godswillokoi.site"[^>]*>Portfolio<\/a>/);
+  assert.match(decoded.html, /<a href="https:\/\/www.linkedin.com\/in\/godswill"[^>]*>LinkedIn<\/a>/);
+  assert.equal((decoded.html.match(/https:\/\/godswillokoi.site/g) ?? []).length, 1);
+
+  assert.doesNotMatch(decoded.text, /image\/svg\+xml/i);
+  assert.match(decoded.text, /Portfolio: https:\/\/godswillokoi\.site/);
+  assert.match(decoded.text, /LinkedIn: https:\/\/www\.linkedin\.com\/in\/godswill/);
+  assert.doesNotMatch(decoded.text, /\]\(/);
+
+  assert.equal(stripSvgFromEmailHtml('<p>a</p><svg><circle /></svg><p>b</p>'), "<p>a</p><p>b</p>");
+  assert.equal(encodeBase64Url("x").length > 0, true);
+});
+
+test("recipient sanitising plus the scheduled auto-repair and hold contract", async () => {
+  const {
+    sanitizeRecipientEmail,
+    repairScheduledCopy,
+    heldReportFor,
+    FAST_SELF_HEAL_TIMEOUT_MS,
+  } = await import("./scheduled-repair");
+
+  assert.equal(sanitizeRecipientEmail("  Ada <Ada@Example.COM> . "), "ada@example.com");
+  assert.equal(sanitizeRecipientEmail("\"ada@example.com\"\n"), "ada@example.com");
+  assert.equal(sanitizeRecipientEmail("not-an-email"), null);
+  assert.equal(sanitizeRecipientEmail(null), null);
+
+  assert.ok(FAST_SELF_HEAL_TIMEOUT_MS <= 12_000);
+
+  // A scheduled row with a polluted greeting is repaired deterministically.
+  const repaired = repairScheduledCopy({
+    message: {
+      id: "msg_repair",
+      lead_id: "lead_1",
+      subject: "Quick question",
+      body: "Hi Church Office,\n\nI noticed your homepage is slow. Worth a look?\n\nBest,\nAda",
+      kind: "initial",
+      status: "scheduled",
+    },
+    lead: {
+      id: "lead_1",
+      business: "Grace Chapel",
+      email: "ada@example.com",
+      contact_name: "Ada",
+      contact_name_verified: true,
+      research: { summary: "A community church in Houston." },
+    },
+    senderName: "Godswill Okoi",
+    senderCompany: "Knowrevo",
+    senderRole: "Founder",
+  });
+  assert.equal(typeof repaired.passed, "boolean");
+  assert.doesNotMatch(repaired.body, /Hi Church Office,/);
+  assert.ok(repaired.reasons.length > 0 || repaired.passed);
+
+  const held = heldReportFor(
+    { ...repaired, passed: false, reasons: ["Paragraph 3 opens with 'I noticed'"], report: null },
+    repaired,
+  );
+  assert.equal(held.passed, false);
+  assert.equal(held.fixable, "auto_fixable");
+  assert.ok(held.reasons.length > 0);
+  assert.equal(typeof held.suggestedBody, "string");
+});
+
+test("the scheduler never claims sent without a Gmail id and never fails silently", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("./scheduler-server.ts", import.meta.url), "utf8");
+
+  // `status: "sent"` is only reachable after the non-empty-id guard.
+  const sentGuard = source.indexOf("if (!sentId)");
+  const sentWrite = source.indexOf('status: "sent"');
+  assert.ok(sentGuard > 0, "the sent-id guard must exist");
+  assert.ok(sentWrite > sentGuard, "the sent write must come after the guard");
+  assert.match(source, /gmail_id: sentId,/);
+  assert.match(source, /sent_at: nowIso,/);
+
+  // Every failed write carries a readable reason and a counted attempt.
+  const failedBlocks = source.split('status: "failed"').slice(1);
+  assert.ok(failedBlocks.length > 0);
+  for (const block of failedBlocks) {
+    assert.match(block.slice(0, 400), /last_send_error: errorText/);
+    assert.match(block.slice(0, 400), /send_attempts: nextAttempt/);
+  }
+  assert.match(source, /const errorText =\s*\(outcome\.error \?\? ""\)\.trim\(\) \|\|/);
+  assert.match(source, /MAX_ATTEMPTS = 5/);
+
+  // Unfixable copy is parked as approved + held, never failed.
+  assert.match(source, /status: "approved",\s*\n\s*scheduled_for: null,[\s\S]{0,400}gatekeeper_status: "held"/);
+  assert.match(source, /fastSelfHealScheduledCopy/);
+});
+
+test("scheduled planning steps past minutes the queue already holds", async () => {
+  const { planEmailSchedule } = await import("./scheduler-plan");
+  const now = new Date("2026-12-01T14:00:00.000Z");
+  const booked = [
+    new Date(now.getTime() + 5 * 60_000).toISOString(),
+    new Date(now.getTime() + 6 * 60_000).toISOString(),
+  ];
+
+  const plan = planEmailSchedule({
+    candidates: [
+      { id: "a", lead: null },
+      { id: "b", lead: null },
+    ],
+    now,
+    capacity: { usedToday: 0, dailyCap: 50 },
+    bookedSlots: booked,
+  });
+
+  const instants = plan.entries.map((entry) => entry.scheduledFor);
+  assert.equal(new Set(instants).size, instants.length);
+  for (const instant of instants) assert.ok(!booked.includes(instant));
+  assert.equal(instants[0], new Date(now.getTime() + 7 * 60_000).toISOString());
+});
+
+test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and the first 60s", async () => {
+  const {
+    decideOpen,
+    hashSenderIp,
+    IMMEDIATE_OPEN_GRACE_MS,
+    OPEN_PIXEL_GIF_BASE64,
+    OPEN_PIXEL_HEADERS,
+  } = await import("./tracking-guard");
+
+  assert.equal(IMMEDIATE_OPEN_GRACE_MS, 60_000);
+  assert.equal(Buffer.from(OPEN_PIXEL_GIF_BASE64, "base64").length, 43);
+  assert.equal(OPEN_PIXEL_HEADERS["Content-Type"], "image/gif");
+  assert.match(OPEN_PIXEL_HEADERS["Cache-Control"], /no-store/);
+
+  const headers = { get: () => null };
+  const sentAt = new Date(Date.now() - 59_000).toISOString();
+  assert.deepEqual(
+    decideOpen({ cookieNames: [], headers, userAgent: "Mozilla/5.0", sentAt }),
+    { record: false, reason: "too_soon" },
+  );
+  assert.equal(
+    decideOpen({
+      cookieNames: [],
+      headers,
+      userAgent: "Mozilla/5.0",
+      sentAt: new Date(Date.now() - 61_000).toISOString(),
+    }).record,
+    true,
+  );
+
+  // The sender's own browser, and the scanners that pre-fetch every link.
+  assert.equal(
+    decideOpen({
+      cookieNames: ["sb-abcdefgh-auth-token"],
+      headers,
+      userAgent: "Mozilla/5.0",
+      sentAt: new Date(Date.now() - 600_000).toISOString(),
+    }).reason,
+    "sender_session",
+  );
+  for (const ua of ["HeadlessChrome/120", "curl/8.4.0", "python-requests/2.31", "Slackbot-LinkExpanding 1.0"]) {
+    assert.equal(
+      decideOpen({
+        cookieNames: [],
+        headers,
+        userAgent: ua,
+        sentAt: new Date(Date.now() - 600_000).toISOString(),
+      }).reason,
+      "scanner",
+    );
+  }
+
+  // A same-IP render is the sender even without a cookie.
+  const ipHash = hashSenderIp("203.0.113.9");
+  assert.equal(
+    decideOpen({
+      cookieNames: [],
+      headers,
+      userAgent: "Mozilla/5.0",
+      sentAt: new Date(Date.now() - 600_000).toISOString(),
+      senderIpHash: ipHash,
+      requestIpHash: ipHash,
+    }).reason,
+    "same_ip",
+  );
+});
+
+test("list projections strip research blobs and keep list columns slim", async () => {
+  const { slimListColumns, slimListRow, DATA_COLUMNS } = await import("./data-write");
+
+  const leadColumns = slimListColumns("leads", null).split(",");
+  assert.ok(leadColumns.includes("id"));
+  assert.ok(leadColumns.includes("business"));
+  // A list never becomes an unconstrained `select('*')`.
+  assert.notEqual(slimListColumns("leads", null), "*");
+
+  // A single-row read can still ask for research explicitly.
+  assert.equal(slimListColumns("leads", "business,research"), "id,business,research");
+
+  const rows = DATA_COLUMNS.messages;
+  assert.ok(rows.includes("opened_at"));
+  assert.ok(rows.includes("open_count"));
+
+  const slim = slimListRow("leads", {
+    id: "lead_1",
+    business: "Grace Chapel",
+    research: {
+      summary: "A community church.",
+      raw_html: "<html><body>huge</body></html>",
+      screenshot_base64: "data:image/png;base64,AAAA",
+      pagespeed_raw: { score: 40 },
+      long_note: "x".repeat(5_000),
+    },
+  });
+  const research = slim.research as Record<string, unknown>;
+  assert.equal(research.summary, "A community church.");
+  assert.equal(research.raw_html, undefined);
+  assert.equal(research.screenshot_base64, undefined);
+  assert.equal(research.pagespeed_raw, undefined);
+  assert.ok(String(research.long_note).length <= 2_001);
 });

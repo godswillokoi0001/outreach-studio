@@ -145,8 +145,18 @@ export function planEmailSchedule(input: {
   capacity: ScheduleCapacity;
   /** Ignore the cap (used by the "send without cap" escape hatch in tests). */
   respectDailyCap?: boolean;
+  /** Instants already promised to another queued email (`scheduled_for`). */
+  bookedSlots?: (string | null | undefined)[];
 }): SchedulePlan {
   const nowMs = (input.now ?? new Date()).getTime();
+  // Every minute already booked by this owner is unavailable, so two batches
+  // can never land on the same timestamp.
+  const booked = new Set<string>();
+  for (const slot of input.bookedSlots ?? []) {
+    if (!slot) continue;
+    const ms = Date.parse(String(slot));
+    if (Number.isFinite(ms)) booked.add(new Date(ms).toISOString());
+  }
   const dailyCap = Math.max(1, Math.round(input.capacity.dailyCap || 1));
   const respectCap = input.respectDailyCap !== false;
 
@@ -165,8 +175,13 @@ export function planEmailSchedule(input: {
     const timeZone = resolved?.timeZone ?? null;
 
     if (!timeZone) {
-      // No invented timezone: use the sender's next sensible slot (now + 5 min).
-      const atMs = nowMs + 5 * MINUTE_MS;
+      // No invented timezone: use the sender's next sensible slot (now + 5 min),
+      // stepping past any minute the queue already holds.
+      let atMs = nowMs + 5 * MINUTE_MS;
+      for (let guard = 0; guard < 60 && booked.has(new Date(atMs).toISOString()); guard += 1) {
+        atMs += MINUTE_MS;
+      }
+      booked.add(new Date(atMs).toISOString());
       entries.push({
         id: candidate.id,
         scheduledFor: new Date(atMs).toISOString(),
@@ -192,13 +207,14 @@ export function planEmailSchedule(input: {
         const key = dayKey(new Date(slot.atMs));
         const used = usedPerDay.get(key) ?? 0;
         if (respectCap && used >= dailyCap) break;
-        if (entries.some((entry) => entry.scheduledFor === new Date(slot.atMs).toISOString())) {
-          continue;
-        }
+        const slotIso = new Date(slot.atMs).toISOString();
+        if (booked.has(slotIso)) continue;
+        if (entries.some((entry) => entry.scheduledFor === slotIso)) continue;
         chosen = slot.atMs;
         sequence = probe + 1;
         takenPerWindow.set(windowKey, sequence);
         usedPerDay.set(key, used + 1);
+        booked.add(slotIso);
         break;
       }
 
@@ -211,8 +227,15 @@ export function planEmailSchedule(input: {
       sequence = 0;
     }
 
-    // A window that could not be found in two weeks still must not vanish.
-    const atMs = chosen ?? nowMs + 2 * 60 * MINUTE_MS;
+    // A window that could not be found in two weeks still must not vanish —
+    // but it also must not collide with an instant already booked.
+    let atMs = chosen ?? nowMs + 2 * 60 * MINUTE_MS;
+    if (chosen === null) {
+      for (let guard = 0; guard < 120 && booked.has(new Date(atMs).toISOString()); guard += 1) {
+        atMs += MINUTE_MS;
+      }
+      booked.add(new Date(atMs).toISOString());
+    }
     if (rolled) rolledToNextDay += 1;
     const copy = reasonFor({ atMs, timeZone, profile, sequence });
     entries.push({

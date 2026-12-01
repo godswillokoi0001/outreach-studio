@@ -9,6 +9,27 @@
 
 import { createHash } from "node:crypto";
 
+/**
+ * The 1x1 transparent GIF every open hit returns: 43 bytes, `image/gif`.
+ *
+ * Never an SVG (a 200-byte SVG is a document, not an image, and some proxies
+ * block it) and never a generated PNG. 43 bytes per load is effectively zero
+ * Fast Origin Transfer.
+ */
+export const OPEN_PIXEL_GIF_BASE64 = "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+
+export const OPEN_PIXEL_HEADERS: Record<string, string> = {
+  "Content-Type": "image/gif",
+  "Content-Length": "43",
+  "Cache-Control": "no-store, no-cache, must-revalidate, private",
+  Pragma: "no-cache",
+  Expires: "0",
+};
+
+export function openPixelBytes(): Uint8Array {
+  return new Uint8Array(Buffer.from(OPEN_PIXEL_GIF_BASE64, "base64"));
+}
+
 /** The logged-in sender's own browser always carries a Supabase auth cookie. */
 export const AUTH_COOKIE_PATTERN = /^sb-.*-auth-token(?:\.\d+)?$/i;
 
@@ -30,7 +51,7 @@ export function isPrefetchRequest(headers: { get(name: string): string | null })
 }
 
 const BOT_PATTERN =
-  /googleimageproxy|ggpht|google-?proxy|googlebot|bingpreview|bingbot|yahoo!?\s?slurp|outlook-?image|microsoft\s?preview|barracuda|proofpoint|mimecast|symantec|messagelabs|sophos|forcepoint|fireeye|cloudmark|spamhaus|bitdefender|kaspersky|mailchimp|sendgrid|postmark|mandrill|amazonses|bot\b|spider|crawler|scanner|preview/i;
+  /googleimageproxy|ggpht|google-?proxy|googlebot|bingpreview|bingbot|yahoo!?\s?slurp|outlook-?image|microsoft\s?preview|barracuda|proofpoint|mimecast|symantec|messagelabs|sophos|forcepoint|fireeye|cloudmark|spamhaus|bitdefender|kaspersky|mailchimp|sendgrid|postmark|mandrill|amazonses|headlesschrome|phantomjs|puppeteer|playwright|python-requests|python-urllib|go-http-client|axios\/|curl\/|wget\/|slackbot|slack-imgproxy|discordbot|telegrambot|whatsapp|facebookexternalhit|linkedinbot|twitterbot|bot\b|spider|crawler|scanner|preview/i;
 
 export function isScannerUserAgent(userAgent: string | null | undefined): boolean {
   const ua = (userAgent ?? "").trim();
@@ -54,7 +75,14 @@ export function clientIpFromHeaders(headers: { get(name: string): string | null 
   return headers.get("x-real-ip")?.trim() || headers.get("cf-connecting-ip")?.trim() || null;
 }
 
-export const IMMEDIATE_OPEN_GRACE_MS = 20_000;
+/**
+ * Nothing counts as an open in the first minute after send.
+ *
+ * The sender's own Sent-folder render, Gmail's instant image proxy and every
+ * link-protection scanner pre-fetch the pixel within seconds of delivery. A
+ * real prospect reading an email takes longer than this.
+ */
+export const IMMEDIATE_OPEN_GRACE_MS = 60_000;
 
 export interface OpenDecisionInput {
   cookieNames: string[];

@@ -1263,6 +1263,11 @@ function mapMessage(id: string, data: Record<string, unknown>): Message {
     processing_started_at: data.processing_started_at ? String(data.processing_started_at) : null,
     send_attempts: data.send_attempts === null || data.send_attempts === undefined ? 0 : Number(data.send_attempts),
     last_send_error: data.last_send_error ? String(data.last_send_error) : null,
+    tracking_id: data.tracking_id ? String(data.tracking_id) : null,
+    opened_at: data.opened_at ? String(data.opened_at) : null,
+    last_opened_at: data.last_opened_at ? String(data.last_opened_at) : null,
+    open_count:
+      data.open_count === null || data.open_count === undefined ? 0 : Number(data.open_count),
     created_at: tsToIso(data.createdAt),
     updated_at: tsToIso(data.updatedAt),
   };
@@ -1319,6 +1324,10 @@ export async function listMessageIndex(uid: string): Promise<Message[]> {
         "processing_started_at",
         "send_attempts",
         "last_send_error",
+        "tracking_id",
+        "opened_at",
+        "last_opened_at",
+        "open_count",
         "created_at",
         "updated_at",
       ],
@@ -1606,10 +1615,19 @@ export async function markMessageSending(uid: string, id: string, rfcMessageId: 
 
 export async function markMessageFailed(uid: string, id: string, error: string): Promise<void> {
   const path = `users/${uid}/messages/${id}`;
+  // Never a silent failure: a row that is marked failed always carries the
+  // readable reason in BOTH the legacy `error` column and `last_send_error`,
+  // and the attempt counter moves. `status = 'failed'` with an empty reason and
+  // zero attempts is what made four live rows impossible to diagnose.
+  const reason = clampStr(error, 1000) || "Send failed with no error detail returned.";
   try {
+    const current = await getDoc(doc(db, "users", uid, "messages", id)).catch(() => null);
+    const attempts = Number((current?.data() as { send_attempts?: number } | undefined)?.send_attempts ?? 0);
     await updateDoc(doc(db, "users", uid, "messages", id), {
       status: "failed",
-      error: clampStr(error, 1000),
+      error: reason,
+      last_send_error: reason,
+      send_attempts: Number.isFinite(attempts) ? attempts + 1 : 1,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1624,6 +1642,10 @@ export async function recordSendSuccess(
   gmailId: string,
   threadId: string,
 ): Promise<void> {
+  // `sent` is a claim about Gmail: without a real message id it is not sent.
+  if (!gmailId?.trim()) {
+    throw new Error("Gmail returned no message id, so this email was not marked sent.");
+  }
   const nowIso = new Date().toISOString();
   const msgPath = `users/${uid}/messages/${message.id}`;
   try {
@@ -1632,6 +1654,7 @@ export async function recordSendSuccess(
       gmail_id: clampStr(gmailId, 200),
       thread_id: clampStr(threadId, 200),
       sent_at: nowIso,
+      tracking_id: message.id,
       scheduled_for: null,
       processing_started_at: null,
       error: null,

@@ -32,7 +32,11 @@ export const AUTOPILOT_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
 /** Consecutive fatal tick errors before the mission pauses itself. */
 export const AUTOPILOT_MAX_FATAL_ERRORS = 2;
 export const AUTOPILOT_MAX_REPAIRS = MAX_PROCESS_ATTEMPTS;
-export const AUTOPILOT_ACTIVITY_LIMIT = 50;
+/**
+ * The strip only ever shows the last few lines. Fifty entries per mission row
+ * were re-sent on every poll — pure bandwidth for text nobody can see.
+ */
+export const AUTOPILOT_ACTIVITY_LIMIT = 15;
 export const AUTOPILOT_MIN_NAP_MS = 60_000;
 export const AUTOPILOT_MAX_NAP_MS = 10 * 60_000;
 
