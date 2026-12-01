@@ -1268,10 +1268,20 @@ function mapMessage(id: string, data: Record<string, unknown>): Message {
   };
 }
 
-export async function listMessages(uid: string): Promise<Message[]> {
+export async function listMessages(
+  uid: string,
+  /**
+   * `force` bypasses the 5-minute read cache. Server-side writers (the Studio's
+   * approve/schedule routes) never touch the browser cache, so an explicit
+   * refresh must read the database or it will show the pre-write snapshot.
+   */
+  options: { force?: boolean } = {},
+): Promise<Message[]> {
   const path = `users/${uid}/messages`;
   try {
-    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)));
+    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
+      force: options.force,
+    });
     return snap.docs
       .map((d) => mapMessage(d.id, d.data()))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));

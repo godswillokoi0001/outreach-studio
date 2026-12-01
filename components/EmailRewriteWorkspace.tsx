@@ -4,8 +4,8 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  CalendarClock,
   Check,
-  CheckCircle2,
   ChevronDown,
   Edit3,
   History,
@@ -13,7 +13,9 @@ import {
   Pencil,
   Play,
   RotateCcw,
+  ShieldCheck,
   Square,
+  Wand2,
 } from "lucide-react";
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
 import { authedGet, authedPost, errorMessage } from "@/lib/client";
@@ -24,7 +26,6 @@ import {
   type EmailRewriteItem,
   type EmailRewriteWorkspaceState,
   type RewriteItemStatus,
-  type RewritePreflightSummary,
   type RewriteProofReceipt,
   type RewriteScope,
 } from "@/lib/email-rewrite";
@@ -34,18 +35,23 @@ import { useToast } from "./Feedback";
 interface EmailRewriteWorkspaceProps {
   selectedIds: string[];
   preflightTrigger?: { scope: RewriteScope; selectedIds?: string[]; nonce: number } | null;
+  /** /review's "rewrite next N" ids, so the first batch needs no extra request. */
+  nextBatchIds?: string[];
   onAcceptedChanges: () => Promise<void> | void;
   /**
-   * Called with the rows the server verified as saved AND approved, so the
-   * parent can merge them into its own state and re-fetch immediately.
+   * Called with the rows the server verified as saved AND approved/scheduled,
+   * so the parent can merge them into its own state and re-fetch immediately.
    */
   onApprovedMessages?: (messages: ApprovedRewriteMessage[]) => Promise<void> | void;
+  /** Live count of drafts waiting in the Studio, for /review's badge. */
+  onQueueCountChange?: (count: number) => void;
 }
 
 type StatusFilter = "all" | "ready" | "pending" | "failed";
 
 interface ActionResponse {
   workspace: EmailRewriteWorkspaceState;
+  targetIds?: string[];
   updatedCount?: number;
   ok?: boolean;
   approvedIds?: string[];
@@ -53,6 +59,11 @@ interface ActionResponse {
   skippedIds?: string[];
   skipped?: Array<{ id: string; reason: string }>;
   updatedMessages?: ApprovedRewriteMessage[];
+  scheduledIds?: string[];
+  scheduled?: Array<{ id: string; scheduledFor: string | null; timeZone: string | null; reason: string | null }>;
+  held?: Array<{ id: string; reasons: string[] }>;
+  uncheckedIds?: string[];
+  info?: string;
 }
 
 interface StudioRow extends EmailRewriteItem {
@@ -61,30 +72,47 @@ interface StudioRow extends EmailRewriteItem {
   failureReason?: string;
 }
 
+const BATCH_SIZES = [10, 25] as const;
+
 function approvalErrorMessage(skipped: Array<{ id: string; reason: string }>): string {
   if (skipped.length > 0 && skipped.every((s) => s.reason === "already_sent_or_scheduled")) {
-    return "Those emails are already sent or scheduled, so they were left untouched. Nothing was approved.";
+    return "Those emails are already sent or scheduled, so they were left untouched. Nothing was saved.";
   }
   if (skipped.some((s) => s.reason === "missing_email")) {
-    return "Those emails have a missing, invalid or suppressed address. Fix the contact, then approve again.";
+    return "Those emails have a missing, invalid or suppressed address. Fix the contact, then try again.";
   }
   if (skipped.some((s) => s.reason === "missing_copy")) {
-    return "Some rewrites had no subject or body to save. Rewrite them again, then approve.";
+    return "Some rewrites had no subject or body to save. Rewrite them again, then retry.";
   }
   if (skipped.some((s) => s.reason === "failed_protocol")) {
     return "Some rewrites did not pass the send protocol (greeting, research proof, copy or sign-off). Rewrite them again.";
   }
   if (skipped.length > 0) {
-    return "Those emails changed on the server before they could be approved. Refresh and try again.";
+    return "Those emails changed on the server before they could be saved. Refresh and try again.";
   }
-  return "No rewritten email could be approved. Refresh and try again.";
+  return "No rewritten email could be saved. Refresh and try again.";
+}
+
+function scheduleLabelFor(entry: { scheduledFor: string | null; timeZone: string | null }): string {
+  if (!entry.scheduledFor) return "scheduled";
+  const when = new Date(entry.scheduledFor);
+  const label = Number.isNaN(when.getTime())
+    ? entry.scheduledFor
+    : when.toLocaleString(undefined, {
+        weekday: "short",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+  return entry.timeZone ? `${label} ${entry.timeZone}` : label;
 }
 
 export function EmailRewriteWorkspace({
   selectedIds,
   preflightTrigger,
+  nextBatchIds,
   onAcceptedChanges,
   onApprovedMessages,
+  onQueueCountChange,
 }: EmailRewriteWorkspaceProps) {
   const toast = useToast();
 
@@ -100,19 +128,14 @@ export function EmailRewriteWorkspace({
   const [regenOpen, setRegenOpen] = useState(false);
   const [regenInstruction, setRegenInstruction] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [batchInstruction, setBatchInstruction] = useState("");
   /** Items this browser saw fail in the queue, so the badge survives a re-render. */
   const [itemFailures, setItemFailures] = useState<Record<string, string>>({});
+  /** Gatekeeper hold reasons, keyed by message id (saved + approved, not scheduled). */
+  const [holds, setHolds] = useState<Record<string, string[]>>({});
   const [queue, setQueue] = useState<{ index: number; total: number; messageId: string | null; label: string } | null>(
     null,
   );
-
-  // Preflight modal state
-  const [preflightOpen, setPreflightOpen] = useState(false);
-  const [preflightScope, setPreflightScope] = useState<RewriteScope>("all");
-  const [preflightSelectedIds, setPreflightSelectedIds] = useState<string[]>([]);
-  const [preflight, setPreflight] = useState<RewritePreflightSummary | null>(null);
-  const [preflightLoading, setPreflightLoading] = useState(false);
-  const [startInstruction, setStartInstruction] = useState("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Self-healing status. While a transient hiccup is being retried the editor
@@ -169,42 +192,6 @@ export function EmailRewriteWorkspace({
     return () => window.clearInterval(t);
   }, [job, loadState]);
 
-  // Open preflight modal whenever parent triggers it ("Rewrite all with AI" or per-row "Rewrite")
-  const loadPreflight = useCallback(async (scope: RewriteScope, ids: string[]) => {
-    setPreflightLoading(true);
-    setError(null);
-    try {
-      const qs = new URLSearchParams({ preflight: "1", scope });
-      if (ids.length > 0) qs.set("selected", ids.join(","));
-      const res = await authedGet<{
-        preflight: RewritePreflightSummary;
-        workspace: EmailRewriteWorkspaceState;
-        latestJob: BackgroundJobRecord | null;
-      }>(`/api/ai/review-rewrite?${qs.toString()}`);
-      setPreflight(res.preflight);
-      setWorkspace(res.workspace);
-      if (res.latestJob) setJob(res.latestJob);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setPreflightLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!preflightTrigger) return;
-    const ids = preflightTrigger.selectedIds ?? selectedIds;
-    const t = window.setTimeout(() => {
-      setPreflightScope(preflightTrigger.scope);
-      setPreflightSelectedIds(ids);
-      setStartInstruction("");
-      setPreflightOpen(true);
-      void loadPreflight(preflightTrigger.scope, ids);
-    }, 0);
-    return () => window.clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preflightTrigger?.nonce]);
-
   const rows: StudioRow[] = useMemo(() => {
     const raw = Object.values(workspace?.itemsByMessageId ?? {});
     raw.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -223,6 +210,11 @@ export function EmailRewriteWorkspace({
       };
     });
   }, [workspace, itemFailures]);
+
+  // Keep /review's direct-entry badge in step with what is actually queued.
+  useEffect(() => {
+    onQueueCountChange?.(rows.length);
+  }, [rows.length, onQueueCountChange]);
 
   const counts = useMemo(() => {
     const c = { ready: 0, pending: 0, failed: 0, saved: 0 };
@@ -273,7 +265,7 @@ export function EmailRewriteWorkspace({
 
   const queueRunning = queue !== null;
   const activeRunning = Boolean(job && (job.status === "running" || job.status === "queued"));
-  const showPanel = Boolean(activeRunning || rows.length > 0 || workspace?.pausedForQuota);
+  const showPanel = true;
   const isRewriting = (messageId: string) => queue?.messageId === messageId;
 
   const postAction = useCallback(
@@ -384,46 +376,88 @@ export function EmailRewriteWorkspace({
     stopRequestedRef.current = true;
   }, []);
 
-  const startRewrite = async (opts?: { retryFailedOnly?: boolean }) => {
-    setBusyAction(opts?.retryFailedOnly ? "retry" : "start");
-    setError(null);
-    const controller = new AbortController();
-    healingAbortRef.current = controller;
-    try {
-      const res = await runAutoHealingRewrite({
-        signal: controller.signal,
-        onStatus: setHealing,
-        request: () =>
-          authedPost<{
-            job: BackgroundJobRecord;
-            workspace: EmailRewriteWorkspaceState;
-            reused: boolean;
-          }>(
-            "/api/ai/review-rewrite",
-            {
-              scope: preflightScope,
-              selectedIds: preflightSelectedIds,
-              retryFailedOnly: Boolean(opts?.retryFailedOnly),
-              instruction: startInstruction.trim() || undefined,
-            },
-            { retryTransient: false },
-          ),
-      });
-      setJob(res.job);
-      setWorkspace(res.workspace);
-      setPreflightOpen(false);
-      toast.success(
-        opts?.retryFailedOnly ? "Retrying remaining emails" : "AI Rewrite started",
-        "You can stay or leave this page — progress is saved automatically.",
-      );
-    } catch (err) {
-      if (!controller.signal.aborted) setError(errorMessage(err));
-    } finally {
-      healingAbortRef.current = null;
-      setHealing(null);
-      setBusyAction(null);
-    }
-  };
+  /**
+   * Load explicit emails into the Studio and start writing immediately. This is
+   * the only rewrite entry: there is no scope/preflight modal in front of it.
+   */
+  const enqueueAndRun = useCallback(
+    async (ids: string[]) => {
+      const unique = Array.from(new Set(ids.filter(Boolean)));
+      if (unique.length === 0) {
+        setError("Select at least one email first.");
+        return;
+      }
+      setBusyAction("load");
+      setError(null);
+      try {
+        const res = await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
+          action: "enqueue",
+          messageIds: unique,
+        });
+        setWorkspace(res.workspace);
+        const items = res.workspace.itemsByMessageId;
+        const targets = (res.targetIds ?? [])
+          .map((id) => {
+            const item = items[id];
+            return {
+              messageId: id,
+              label: item ? studioProspectLabel({ business: item.business, email: item.leadEmail }) : "Prospect",
+            };
+          })
+          .filter((t) => Boolean(items[t.messageId]));
+        setBusyAction(null);
+        if (targets.length === 0) {
+          toast.info("Nothing left to rewrite", "Those emails already have a finished draft here.");
+          return;
+        }
+        await startQueue(targets, { instruction: batchInstruction.trim() || undefined });
+      } catch (err) {
+        setError(errorMessage(err));
+        setBusyAction(null);
+      }
+    },
+    [batchInstruction, startQueue, toast],
+  );
+
+  const loadNext = useCallback(
+    async (count: number) => {
+      setBusyAction("load");
+      setError(null);
+      try {
+        if (count === BATCH_SIZES[0] && nextBatchIds && nextBatchIds.length > 0) {
+          setBusyAction(null);
+          await enqueueAndRun(nextBatchIds.slice(0, count));
+          return;
+        }
+        const res = await authedGet<{ preflight: { messageIdsInScope: string[] } }>(
+          "/api/ai/review-rewrite?preflight=1&scope=unapproved",
+        );
+        const ids = (res.preflight?.messageIdsInScope ?? []).slice(0, count);
+        setBusyAction(null);
+        if (ids.length === 0) {
+          toast.info("No emails left to rewrite", "Everything in review already has a draft.");
+          return;
+        }
+        await enqueueAndRun(ids);
+      } catch (err) {
+        setError(errorMessage(err));
+        setBusyAction(null);
+      }
+    },
+    [enqueueAndRun, nextBatchIds, toast],
+  );
+
+  // "Rewrite" on /review lands straight in this queue and starts writing.
+  useEffect(() => {
+    if (!preflightTrigger) return;
+    const ids = preflightTrigger.selectedIds ?? selectedIds;
+    const t = window.setTimeout(() => {
+      if (ids.length > 0) void enqueueAndRun(ids);
+      else void loadNext(BATCH_SIZES[0]);
+    }, 0);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preflightTrigger?.nonce]);
 
   const advanceAfter = (nextWorkspace: EmailRewriteWorkspaceState | undefined, removedIds: string[]) => {
     setItemFailures((prev) => {
@@ -438,8 +472,8 @@ export function EmailRewriteWorkspace({
     setActiveMessageId(remaining[0]?.messageId ?? null);
   };
 
-  /** Approve & Move / Approve All Ready — one verified server pass each. */
-  const approve = async (ids: string[], kind: "one" | "all") => {
+  /** Save to Approved (single or all ready). */
+  const saveToApproved = async (ids: string[], kind: "one" | "all") => {
     if (ids.length === 0) return;
     const current = activeRow;
     setBusyAction(kind === "all" ? "approve_all" : `approve:${ids[0]}`);
@@ -461,14 +495,93 @@ export function EmailRewriteWorkspace({
       const count = res.approvedCount ?? 0;
       setEditing(false);
       advanceAfter(res.workspace, res.approvedIds ?? ids);
-      // The parent merges the verified rows and refreshes before the toast.
       await onApprovedMessages?.(res.updatedMessages ?? []);
       toast.success(
         kind === "all"
-          ? `Approved ${count} rewritten email${count === 1 ? "" : "s"} — moved to Approved`
-          : "Approved & moved to Approved",
-        "Saved and ready to send.",
+          ? `Saved ${count} email${count === 1 ? "" : "s"} to Approved`
+          : "Saved to Approved",
+        "It stays in the Approved tab until you schedule or send it.",
       );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  /** Save + Gatekeeper + schedule in one press (single or all ready). */
+  const schedule = async (ids: string[], kind: "one" | "all") => {
+    if (ids.length === 0) return;
+    setBusyAction(kind === "all" ? "schedule_all" : `schedule:${ids[0]}`);
+    setError(null);
+    try {
+      const res = await postAction("schedule", { messageIds: ids });
+      const scheduled = res.scheduledIds?.length ?? 0;
+      const held = res.held ?? [];
+      if (scheduled === 0 && held.length === 0 && (res.uncheckedIds?.length ?? 0) === 0) {
+        throw new Error(approvalErrorMessage(res.skipped ?? []));
+      }
+      setEditing(false);
+      setHolds((prev) => {
+        const next = { ...prev };
+        for (const id of res.scheduledIds ?? []) delete next[id];
+        for (const entry of held) next[entry.id] = entry.reasons;
+        for (const id of res.uncheckedIds ?? []) {
+          next[id] = ["Approved, but not checked yet — press Schedule again to finish."];
+        }
+        return next;
+      });
+      if (res.workspace) setWorkspace(res.workspace);
+      advanceAfter(res.workspace, res.scheduledIds ?? []);
+      if ((res.updatedMessages?.length ?? 0) > 0) {
+        await onApprovedMessages?.(res.updatedMessages ?? []);
+      }
+      const first = res.scheduled?.[0];
+      if (scheduled > 0) {
+        toast.success(
+          kind === "all"
+            ? `Scheduled ${scheduled} email${scheduled === 1 ? "" : "s"}`
+            : `Scheduled for ${first ? scheduleLabelFor(first) : "the next prime window"}`,
+          held.length > 0
+            ? `${held.length} held by the Gatekeeper — fix ${held.length === 1 ? "it" : "them"} right here.`
+            : "It will send in the prospect's local prime window.",
+        );
+      } else {
+        toast.info(
+          "Gatekeeper held it",
+          held[0]?.reasons[0] ?? "Nothing was scheduled. Use Apply Fix & Schedule.",
+        );
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  /** One-click repair for a held email, then schedule it again. */
+  const applyFixAndSchedule = async (messageId: string) => {
+    setBusyAction(`fix:${messageId}`);
+    setError(null);
+    try {
+      const res = await authedPost<{ ready?: string[]; held?: Array<{ id: string; reasons: string[] }> }>(
+        "/api/gatekeeper/apply-fix",
+        { messageIds: [messageId], intent: "schedule" },
+      );
+      const ready = res.ready ?? [];
+      if (ready.length === 0) {
+        setHolds((prev) => ({
+          ...prev,
+          [messageId]:
+            res.held?.find((entry) => entry.id === messageId)?.reasons ?? [
+              "This one still needs a human fix before it can be scheduled.",
+            ],
+        }));
+        toast.info("Still held", "The Gatekeeper needs a real fix: check the contact and the copy.");
+        return;
+      }
+      setBusyAction(null);
+      await schedule(ready, "one");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -521,6 +634,11 @@ export function EmailRewriteWorkspace({
     setError(null);
     try {
       const res = await postAction("dismiss", { messageId: activeRow.messageId });
+      setHolds((prev) => {
+        const next = { ...prev };
+        delete next[activeRow.messageId];
+        return next;
+      });
       advanceAfter(res.workspace, [activeRow.messageId]);
     } catch (err) {
       setError(errorMessage(err));
@@ -542,6 +660,11 @@ export function EmailRewriteWorkspace({
         },
         { healing: true },
       );
+      setHolds((prev) => {
+        const next = { ...prev };
+        delete next[activeRow.messageId];
+        return next;
+      });
       setRegenOpen(false);
       setRegenInstruction("");
       toast.success("Email rewritten");
@@ -564,7 +687,7 @@ export function EmailRewriteWorkspace({
     : activeRunning && job
       ? `${job.currentStep || "Running AI rewrite…"} · ${job.progressPct}%`
       : rows.length === 0
-        ? "No emails in the Studio yet."
+        ? "Nothing queued — load a batch to start."
         : `${counts.ready} ready · ${counts.pending} pending · ${counts.failed} failed`;
 
   const progressPct = queueRunning
@@ -635,7 +758,7 @@ export function EmailRewriteWorkspace({
                   {headerStatus}
                 </div>
               </div>
-              <div className="row" style={{ gap: 8, flexShrink: 0 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
                 {queueRunning ? (
                   <button
                     type="button"
@@ -655,18 +778,40 @@ export function EmailRewriteWorkspace({
                         className="btn btn-sm btn-primary"
                         style={{ height: 36 }}
                         disabled={busy || activeRunning}
-                        onClick={() => void approve(readyIds, "all")}
-                        title="Saves and approves every ready rewrite, moving it to the Approved tab"
+                        onClick={() => (void schedule(readyIds, "all"))}
+                        title="Saves every ready rewrite, checks it with the Gatekeeper and puts it in the prospect's prime window"
+                      >
+                        {busyAction === "schedule_all" ? (
+                          <>
+                            <Loader2 size={12} className="spin" aria-hidden="true" />
+                            Checking Gatekeeper &amp; scheduling…
+                          </>
+                        ) : (
+                          <>
+                            <CalendarClock size={13} aria-hidden="true" />
+                            Schedule All Ready ({counts.ready})
+                          </>
+                        )}
+                      </button>
+                    )}
+                    {counts.ready > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ height: 36 }}
+                        disabled={busy || activeRunning}
+                        onClick={() => void saveToApproved(readyIds, "all")}
+                        title="Saves every ready rewrite and moves it to the Approved tab"
                       >
                         {busyAction === "approve_all" ? (
                           <>
                             <Loader2 size={12} className="spin" aria-hidden="true" />
-                            Approving…
+                            Saving…
                           </>
                         ) : (
                           <>
                             <Check size={13} aria-hidden="true" />
-                            Approve All Ready ({counts.ready})
+                            Save All to Approved ({counts.ready})
                           </>
                         )}
                       </button>
@@ -674,15 +819,11 @@ export function EmailRewriteWorkspace({
                     {retryTargets.length > 0 && (
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className="btn btn-sm btn-ghost"
                         style={{ height: 36 }}
                         disabled={busy || activeRunning}
-                        title={
-                          activeRunning
-                            ? "A background rewrite is already running"
-                            : "Rewrites every pending and failed email, one at a time"
-                        }
-                        onClick={() => void startQueue(retryTargets)}
+                        onClick={() => void enqueueAndRun(retryTargets.map((t) => t.messageId))}
+                        title="Rewrites every pending and failed email, one at a time"
                       >
                         <RotateCcw size={12} aria-hidden="true" />
                         Retry Remaining ({retryTargets.length})
@@ -794,527 +935,546 @@ export function EmailRewriteWorkspace({
               </div>
             )}
 
-            {rows.length > 0 && (
+            {rows.length === 0 ? (
               <div
-                className="row"
+                className="stack"
                 style={{
-                  gap: 6,
-                  marginBottom: 12,
-                  flexWrap: "nowrap",
-                  overflowX: "auto",
-                  paddingBottom: 2,
+                  gap: 10,
+                  padding: "26px 18px",
+                  border: "1px dashed var(--line)",
+                  borderRadius: 12,
+                  alignItems: "center",
+                  textAlign: "center",
                 }}
               >
-                {filterPills.map(([key, text, count]) => (
+                <Wand2 size={22} aria-hidden="true" />
+                <div className="strong" style={{ fontSize: 14 }}>
+                  Nothing queued yet
+                </div>
+                <div className="tiny muted" style={{ maxWidth: 420 }}>
+                  Load a batch and the Studio writes each email from verified research, one at a time. Close this
+                  drawer any time — the queue is saved and waiting here when you come back.
+                </div>
+                <input
+                  className="input"
+                  style={{ maxWidth: 420, width: "100%", height: 34, fontSize: 12.5 }}
+                  placeholder="Optional note for this batch (e.g. keep it under 80 words)…"
+                  value={batchInstruction}
+                  onChange={(e) => setBatchInstruction(e.target.value)}
+                  aria-label="Optional note for this batch"
+                />
+                <div className="row" style={{ gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
                   <button
-                    key={key}
                     type="button"
-                    className={`btn btn-sm ${statusFilter === key ? "btn-primary" : "btn-ghost"}`}
-                    style={{ whiteSpace: "nowrap" }}
-                    onClick={() => setStatusFilter(key)}
+                    className="btn btn-sm btn-primary"
+                    disabled={busy}
+                    onClick={() => void loadNext(BATCH_SIZES[0])}
                   >
-                    {text} ({count})
+                    {busyAction === "load" ? (
+                      <>
+                        <Loader2 size={12} className="spin" aria-hidden="true" />
+                        Loading…
+                      </>
+                    ) : (
+                      <>Load Next {BATCH_SIZES[0]}</>
+                    )}
                   </button>
-                ))}
-              </div>
-            )}
-
-            {filteredRows.length === 0 ? (
-              <div
-                className="tiny muted"
-                style={{ padding: "22px 10px", textAlign: "center", border: "1px dashed var(--line)", borderRadius: 10 }}
-              >
-                {rows.length === 0
-                  ? "Start a rewrite to see emails here."
-                  : "Nothing in this filter — pick another one."}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy || selectedIds.length === 0}
+                    onClick={() => void enqueueAndRun(selectedIds)}
+                    title={
+                      selectedIds.length === 0
+                        ? "Select emails in the review list first"
+                        : `Load the ${selectedIds.length} selected email(s)`
+                    }
+                  >
+                    Load Selected ({selectedIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={busy}
+                    onClick={() => void loadNext(BATCH_SIZES[1])}
+                  >
+                    Load Next {BATCH_SIZES[1]}
+                  </button>
+                </div>
               </div>
             ) : (
-              <div className="rewrite-layout">
-                {/* Left: one clean row per email */}
-                <div className="stack" style={{ gap: 6, maxHeight: "62vh", overflowY: "auto", paddingRight: 2 }}>
-                  {filteredRows.map((row) => {
-                    const selected = row.messageId === activeRow?.messageId;
-                    return (
-                      <button
-                        key={row.messageId}
-                        type="button"
-                        onClick={() => {
-                          setActiveMessageId(row.messageId);
-                          setEditing(false);
-                          setRegenOpen(false);
-                          setRegenInstruction("");
-                        }}
-                        aria-current={selected ? "true" : undefined}
-                        style={{
-                          textAlign: "left",
-                          width: "100%",
-                          padding: "9px 10px",
-                          borderRadius: 10,
-                          cursor: "pointer",
-                          border: `1.5px solid ${selected ? "var(--teal, #20ccc8)" : "var(--line)"}`,
-                          background: selected ? "var(--accent-soft)" : "var(--surface)",
-                        }}
-                      >
-                        <div className="row" style={{ justifyContent: "space-between", gap: 6, minWidth: 0 }}>
-                          <span
-                            className="strong tiny"
-                            style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                          >
-                            {row.label}
-                          </span>
-                          <StatusBadge status={row.effectiveStatus} rewriting={isRewriting(row.messageId)} />
-                        </div>
-                        <div
-                          className="tiny muted"
-                          style={{
-                            marginTop: 3,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {row.rewrittenSubject || row.originalSubject || "(no subject)"}
-                        </div>
-                      </button>
-                    );
-                  })}
+              <>
+                <div
+                  className="row"
+                  style={{
+                    gap: 6,
+                    marginBottom: 12,
+                    flexWrap: "nowrap",
+                    overflowX: "auto",
+                    paddingBottom: 2,
+                  }}
+                >
+                  {filterPills.map(([key, text, count]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`btn btn-sm ${statusFilter === key ? "btn-primary" : "btn-ghost"}`}
+                      style={{ whiteSpace: "nowrap" }}
+                      onClick={() => setStatusFilter(key)}
+                    >
+                      {text} ({count})
+                    </button>
+                  ))}
                 </div>
 
-                {/* Right: one focused email canvas */}
-                {activeRow && (
-                  <div className="stack" style={{ gap: 12, minWidth: 0 }}>
-                    <div
-                      className="row"
-                      style={{ justifyContent: "space-between", gap: 10, alignItems: "flex-start", flexWrap: "wrap" }}
-                    >
-                      <div style={{ minWidth: 0, flex: "1 1 200px" }}>
-                        <div
-                          className="strong"
-                          style={{
-                            fontSize: 15,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={activeRow.label}
-                        >
-                          {activeRow.label}
-                        </div>
-                        <div className="tiny muted" style={{ marginTop: 2 }}>
-                          {activeRow.leadEmail || "no email address on file"}
-                        </div>
-                      </div>
-                      <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                        {activeRow.rewriteProof && <ProofBadge proof={activeRow.rewriteProof} />}
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${compareOriginal ? "btn-primary" : "btn-ghost"}`}
-                          onClick={() => setCompareOriginal((v) => !v)}
-                          aria-pressed={compareOriginal}
-                          title="Show the original email next to the rewrite"
-                        >
-                          Compare Original
-                        </button>
-                        {!editing ? (
+                {filteredRows.length === 0 ? (
+                  <div
+                    className="tiny muted"
+                    style={{
+                      padding: "22px 10px",
+                      textAlign: "center",
+                      border: "1px dashed var(--line)",
+                      borderRadius: 10,
+                    }}
+                  >
+                    Nothing in this filter — pick another one.
+                  </div>
+                ) : (
+                  <div className="rewrite-layout">
+                    {/* Left: one clean row per email */}
+                    <div className="stack" style={{ gap: 6, maxHeight: "62vh", overflowY: "auto", paddingRight: 2 }}>
+                      {filteredRows.map((row) => {
+                        const selected = row.messageId === activeRow?.messageId;
+                        return (
                           <button
+                            key={row.messageId}
                             type="button"
-                            className="btn btn-sm btn-ghost"
-                            disabled={busy}
                             onClick={() => {
-                              setEditSubject(activeRow.rewrittenSubject);
-                              setEditBody(activeRow.rewrittenBody);
-                              setEditing(true);
+                              setActiveMessageId(row.messageId);
+                              setEditing(false);
+                              setRegenOpen(false);
+                              setRegenInstruction("");
+                            }}
+                            aria-current={selected ? "true" : undefined}
+                            style={{
+                              textAlign: "left",
+                              width: "100%",
+                              padding: "9px 10px",
+                              borderRadius: 10,
+                              cursor: "pointer",
+                              border: `1.5px solid ${selected ? "var(--teal, #20ccc8)" : "var(--line)"}`,
+                              background: selected ? "var(--accent-soft)" : "var(--surface)",
                             }}
                           >
-                            <Edit3 size={12} aria-hidden="true" />
-                            Edit
+                            <div className="row" style={{ justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+                              <span
+                                className="strong tiny"
+                                style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                              >
+                                {row.label}
+                              </span>
+                              <StatusBadge
+                                status={row.effectiveStatus}
+                                rewriting={isRewriting(row.messageId)}
+                                held={Boolean(holds[row.messageId])}
+                              />
+                            </div>
+                            <div
+                              className="tiny muted"
+                              style={{
+                                marginTop: 3,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {row.rewrittenSubject || row.originalSubject || "(no subject)"}
+                            </div>
                           </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={() => setEditing(false)}
-                          >
-                            Cancel edit
-                          </button>
-                        )}
-                        {activeRow.versions.length > 1 && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={() => setHistoryOpen(true)}
-                            title="Version history"
-                            aria-label="Version history"
-                          >
-                            <History size={12} aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
+                        );
+                      })}
                     </div>
 
-                    {activeRow.failureReason && !isReadyRow(activeRow) && (
-                      <Banner tone={activeRow.effectiveStatus === "pending" ? "info" : "warn"}>
-                        <strong>{activeRow.effectiveStatus === "failed" ? "Failed:" : "Note:"}</strong>{" "}
-                        {activeRow.failureReason}
-                      </Banner>
-                    )}
-
-                    {compareOriginal && (
-                      <div
-                        style={{
-                          padding: 12,
-                          borderRadius: 10,
-                          border: "1px solid var(--line)",
-                          background: "var(--surface-2)",
-                        }}
-                      >
-                        <div className="tiny strong muted" style={{ marginBottom: 6 }}>
-                          ORIGINAL — preserved until you approve
-                        </div>
-                        <div className="strong" style={{ fontSize: 13, marginBottom: 6 }}>
-                          {activeRow.originalSubject || "(no subject)"}
-                        </div>
-                        <div className="tiny" style={{ whiteSpace: "pre-wrap", lineHeight: 1.6 }}>
-                          {activeRow.originalBody || "(no body)"}
-                        </div>
-                      </div>
-                    )}
-
-                    <div
-                      style={{
-                        padding: 14,
-                        borderRadius: 10,
-                        border: "1px solid var(--teal, #20ccc8)",
-                        background: "var(--surface)",
-                        minHeight: 220,
-                      }}
-                    >
-                      {editing ? (
-                        <div className="stack" style={{ gap: 8 }}>
-                          <input
-                            className="input"
-                            value={editSubject}
-                            onChange={(e) => setEditSubject(e.target.value)}
-                            aria-label="Subject"
-                          />
-                          <textarea
-                            className="textarea"
-                            style={{ minHeight: 220 }}
-                            value={editBody}
-                            onChange={(e) => setEditBody(e.target.value)}
-                            aria-label="Email body"
-                          />
-                        </div>
-                      ) : hasRewriteCopy ? (
-                        <>
-                          {activeRow.subjectOptions.length > 0 && activeRow.effectiveStatus === "rewritten" && (
-                            <div
-                              className="row"
-                              style={{ gap: 4, flexWrap: "wrap", marginBottom: 10, alignItems: "center" }}
-                            >
-                              <span className="tiny muted">Subject:</span>
-                              {activeRow.subjectOptions.slice(0, 3).map((opt) => (
-                                <button
-                                  key={opt}
-                                  type="button"
-                                  className={`btn btn-sm ${
-                                    opt === activeRow.rewrittenSubject ? "btn-primary" : "btn-ghost"
-                                  }`}
-                                  style={{ padding: "2px 8px", fontSize: 11.5 }}
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void postAction("edit", {
-                                      messageId: activeRow.messageId,
-                                      subject: opt,
-                                      body: activeRow.rewrittenBody,
-                                    })
-                                  }
-                                >
-                                  {opt}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                          <div className="strong" style={{ fontSize: 14, marginBottom: 8 }}>
-                            {activeRow.rewrittenSubject || "(no subject)"}
-                          </div>
-                          <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.68, fontSize: 13.5 }}>
-                            {activeRow.rewrittenBody}
-                          </div>
-                        </>
-                      ) : (
+                    {/* Right: one focused email canvas */}
+                    {activeRow && (
+                      <div className="stack" style={{ gap: 12, minWidth: 0 }}>
                         <div
-                          className="stack"
+                          className="row"
                           style={{
-                            gap: 8,
-                            alignItems: "center",
-                            justifyContent: "center",
-                            textAlign: "center",
-                            minHeight: 190,
+                            justifyContent: "space-between",
+                            gap: 10,
+                            alignItems: "flex-start",
+                            flexWrap: "wrap",
                           }}
                         >
-                          {isRewriting(activeRow.messageId) ||
-                          activeRow.effectiveStatus === "pending" ? (
-                            <Loader2 size={20} className="spin" aria-hidden="true" />
-                          ) : (
-                            <AlertTriangle size={20} aria-hidden="true" />
-                          )}
-                          <div className="strong" style={{ fontSize: 13.5 }}>
-                            {isRewriting(activeRow.messageId)
-                              ? "Writing fresh email from verified research…"
-                              : activeRow.effectiveStatus === "pending"
-                                ? "Waiting in queue…"
-                                : activeRow.effectiveStatus === "needs_attention"
-                                  ? "Needs a human fix before rewriting"
-                                  : "No rewrite yet"}
+                          <div style={{ minWidth: 0, flex: "1 1 200px" }}>
+                            <div
+                              className="strong"
+                              style={{
+                                fontSize: 15,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={activeRow.label}
+                            >
+                              {activeRow.label}
+                            </div>
+                            <div className="tiny muted" style={{ marginTop: 2 }}>
+                              {activeRow.leadEmail || "no email address on file"}
+                            </div>
                           </div>
-                          <div className="tiny muted" style={{ maxWidth: 380 }}>
-                            {isRewriting(activeRow.messageId) || activeRow.effectiveStatus === "pending"
-                              ? "Grounded in live research and your Knowledge Base — this takes a moment."
-                              : activeRow.failureReason ||
-                                "Use Rewrite Again to write a fresh email from verified research."}
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                            {activeRow.rewriteProof && <ProofBadge proof={activeRow.rewriteProof} />}
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${compareOriginal ? "btn-primary" : "btn-ghost"}`}
+                              onClick={() => setCompareOriginal((v) => !v)}
+                              aria-pressed={compareOriginal}
+                              title="Show the original email next to the rewrite"
+                            >
+                              Compare Original
+                            </button>
+                            {!editing ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={busy}
+                                onClick={() => {
+                                  setEditSubject(activeRow.rewrittenSubject);
+                                  setEditBody(activeRow.rewrittenBody);
+                                  setEditing(true);
+                                }}
+                              >
+                                <Edit3 size={12} aria-hidden="true" />
+                                Edit
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => setEditing(false)}
+                              >
+                                Cancel edit
+                              </button>
+                            )}
+                            {activeRow.versions.length > 1 && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => setHistoryOpen(true)}
+                                title="Version history"
+                                aria-label="Version history"
+                              >
+                                <History size={12} aria-hidden="true" />
+                              </button>
+                            )}
                           </div>
                         </div>
-                      )}
-                    </div>
 
-                    <div className="stack" style={{ gap: 8 }}>
-                      {regenOpen && (
-                        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                          <input
-                            className="input"
-                            style={{ flex: 1, minWidth: 180, height: 34, fontSize: 12.5 }}
-                            placeholder="Optional tweak…"
-                            value={regenInstruction}
-                            onChange={(e) => setRegenInstruction(e.target.value)}
-                            aria-label="Optional tweak for the rewrite"
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            disabled={busy}
-                            onClick={() => void rewriteAgain()}
-                          >
-                            {busyAction === `regenerate:${activeRow.messageId}` ? (
-                              <>
-                                <Loader2 size={12} className="spin" aria-hidden="true" />
-                                Running…
-                              </>
-                            ) : (
-                              <>
-                                <Play size={12} aria-hidden="true" />
-                                Run
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      )}
-
-                      <div
-                        style={{
-                          position: "sticky",
-                          bottom: 0,
-                          background: "var(--surface)",
-                          borderTop: "1px solid var(--line)",
-                          paddingTop: 10,
-                          paddingBottom: 4,
-                          display: "flex",
-                          gap: 8,
-                          alignItems: "center",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        {editing ? (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            disabled={busy}
-                            onClick={() => void saveEdit()}
-                          >
-                            {busyAction === `edit:${activeRow.messageId}` ? "Saving…" : "Save edit"}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            disabled={busy || !isReadyRow(activeRow)}
-                            onClick={() => void approve([activeRow.messageId], "one")}
-                            title="Saves the rewrite, approves it and moves it to the Approved tab"
-                          >
-                            {busyAction === `approve:${activeRow.messageId}` ? (
-                              <>
-                                <Loader2 size={12} className="spin" aria-hidden="true" />
-                                Approving…
-                              </>
-                            ) : (
-                              <>
-                                <Check size={13} aria-hidden="true" />
-                                Approve &amp; Move
-                              </>
-                            )}
-                          </button>
+                        {holds[activeRow.messageId] && (
+                          <Banner tone="warn">
+                            <div className="stack" style={{ gap: 6 }}>
+                              <div className="strong row" style={{ gap: 6 }}>
+                                <ShieldCheck size={13} aria-hidden="true" />
+                                Gatekeeper held this email — nothing was scheduled
+                              </div>
+                              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                                {holds[activeRow.messageId].slice(0, 3).map((reason, index) => (
+                                  <li key={index} className="tiny">
+                                    {reason}
+                                  </li>
+                                ))}
+                              </ul>
+                              <div>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={busy}
+                                  onClick={() => void applyFixAndSchedule(activeRow.messageId)}
+                                >
+                                  {busyAction === `fix:${activeRow.messageId}` ? (
+                                    <>
+                                      <Loader2 size={12} className="spin" aria-hidden="true" />
+                                      Fixing &amp; scheduling…
+                                    </>
+                                  ) : (
+                                    "Apply Fix & Schedule"
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          </Banner>
                         )}
 
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={busy}
-                          onClick={() => setRegenOpen((v) => !v)}
-                          aria-expanded={regenOpen}
-                        >
-                          <Pencil size={12} aria-hidden="true" />
-                          Rewrite Again
-                        </button>
+                        {activeRow.failureReason && !isReadyRow(activeRow) && (
+                          <Banner tone={activeRow.effectiveStatus === "pending" ? "info" : "warn"}>
+                            <strong>{activeRow.effectiveStatus === "failed" ? "Failed:" : "Note:"}</strong>{" "}
+                            {activeRow.failureReason}
+                          </Banner>
+                        )}
 
-                        <div className="row" style={{ gap: 6, marginLeft: "auto" }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            disabled={busy || !hasRewriteCopy}
-                            onClick={() => void saveDraft()}
+                        {compareOriginal && (
+                          <div
+                            style={{
+                              padding: 12,
+                              borderRadius: 10,
+                              border: "1px solid var(--line)",
+                              background: "var(--surface-2)",
+                            }}
                           >
-                            {busyAction === `accept:${activeRow.messageId}` ? "Saving…" : "Save Draft"}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            disabled={busy}
-                            onClick={() => void skip()}
-                            title="Removes this card from the Studio without approving or changing the email"
+                            <div className="tiny strong muted" style={{ marginBottom: 6 }}>
+                              ORIGINAL — preserved until you approve
+                            </div>
+                            <div className="strong" style={{ fontSize: 13, marginBottom: 6 }}>
+                              {activeRow.originalSubject || "(no subject)"}
+                            </div>
+                            <div className="tiny" style={{ whiteSpace: "pre-wrap", lineHeight: 1.6 }}>
+                              {activeRow.originalBody || "(no body)"}
+                            </div>
+                          </div>
+                        )}
+
+                        <div
+                          style={{
+                            padding: 14,
+                            borderRadius: 10,
+                            border: "1px solid var(--teal, #20ccc8)",
+                            background: "var(--surface)",
+                            minHeight: 220,
+                          }}
+                        >
+                          {editing ? (
+                            <div className="stack" style={{ gap: 8 }}>
+                              <input
+                                className="input"
+                                value={editSubject}
+                                onChange={(e) => setEditSubject(e.target.value)}
+                                aria-label="Subject"
+                              />
+                              <textarea
+                                className="textarea"
+                                style={{ minHeight: 220 }}
+                                value={editBody}
+                                onChange={(e) => setEditBody(e.target.value)}
+                                aria-label="Email body"
+                              />
+                            </div>
+                          ) : hasRewriteCopy ? (
+                            <>
+                              {activeRow.subjectOptions.length > 0 && activeRow.effectiveStatus === "rewritten" && (
+                                <div
+                                  className="row"
+                                  style={{ gap: 4, flexWrap: "wrap", marginBottom: 10, alignItems: "center" }}
+                                >
+                                  <span className="tiny muted">Subject:</span>
+                                  {activeRow.subjectOptions.slice(0, 3).map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      className={`btn btn-sm ${
+                                        opt === activeRow.rewrittenSubject ? "btn-primary" : "btn-ghost"
+                                      }`}
+                                      style={{ padding: "2px 8px", fontSize: 11.5 }}
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void postAction("edit", {
+                                          messageId: activeRow.messageId,
+                                          subject: opt,
+                                          body: activeRow.rewrittenBody,
+                                        })
+                                      }
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              <div className="strong" style={{ fontSize: 14, marginBottom: 8 }}>
+                                {activeRow.rewrittenSubject || "(no subject)"}
+                              </div>
+                              <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.68, fontSize: 13.5 }}>
+                                {activeRow.rewrittenBody}
+                              </div>
+                            </>
+                          ) : (
+                            <div
+                              className="stack"
+                              style={{
+                                gap: 8,
+                                alignItems: "center",
+                                justifyContent: "center",
+                                textAlign: "center",
+                                minHeight: 190,
+                              }}
+                            >
+                              {isRewriting(activeRow.messageId) ||
+                              activeRow.effectiveStatus === "pending" ? (
+                                <Loader2 size={20} className="spin" aria-hidden="true" />
+                              ) : (
+                                <AlertTriangle size={20} aria-hidden="true" />
+                              )}
+                              <div className="strong" style={{ fontSize: 13.5 }}>
+                                {isRewriting(activeRow.messageId)
+                                  ? "Writing fresh email from verified research…"
+                                  : activeRow.effectiveStatus === "pending"
+                                    ? "Waiting in queue…"
+                                    : activeRow.effectiveStatus === "needs_attention"
+                                      ? "Needs a human fix before rewriting"
+                                      : "No rewrite yet"}
+                              </div>
+                              <div className="tiny muted" style={{ maxWidth: 380 }}>
+                                {isRewriting(activeRow.messageId) || activeRow.effectiveStatus === "pending"
+                                  ? "Grounded in live research and your Knowledge Base — this takes a moment."
+                                  : activeRow.failureReason ||
+                                    "Use Rewrite Again to write a fresh email from verified research."}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="stack" style={{ gap: 8 }}>
+                          {regenOpen && (
+                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                              <input
+                                className="input"
+                                style={{ flex: 1, minWidth: 180, height: 34, fontSize: 12.5 }}
+                                placeholder="Optional tweak…"
+                                value={regenInstruction}
+                                onChange={(e) => setRegenInstruction(e.target.value)}
+                                aria-label="Optional tweak for the rewrite"
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={busy}
+                                onClick={() => void rewriteAgain()}
+                              >
+                                {busyAction === `regenerate:${activeRow.messageId}` ? (
+                                  <>
+                                    <Loader2 size={12} className="spin" aria-hidden="true" />
+                                    Running…
+                                  </>
+                                ) : (
+                                  <>
+                                    <Play size={12} aria-hidden="true" />
+                                    Run
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+
+                          <div
+                            style={{
+                              position: "sticky",
+                              bottom: 0,
+                              background: "var(--surface)",
+                              borderTop: "1px solid var(--line)",
+                              paddingTop: 10,
+                              paddingBottom: 4,
+                              display: "flex",
+                              gap: 8,
+                              alignItems: "center",
+                              flexWrap: "wrap",
+                            }}
                           >
-                            Skip
-                          </button>
+                            {editing ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={busy}
+                                onClick={() => void saveEdit()}
+                              >
+                                {busyAction === `edit:${activeRow.messageId}` ? "Saving…" : "Save edit"}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                disabled={busy || !isReadyRow(activeRow)}
+                                onClick={() => void schedule([activeRow.messageId], "one")}
+                                title="Saves the rewrite, checks it with the Gatekeeper and schedules it in the prospect's prime window"
+                              >
+                                {busyAction === `schedule:${activeRow.messageId}` ? (
+                                  <>
+                                    <Loader2 size={12} className="spin" aria-hidden="true" />
+                                    Checking &amp; scheduling…
+                                  </>
+                                ) : (
+                                  <>
+                                    <CalendarClock size={13} aria-hidden="true" />
+                                    Schedule
+                                  </>
+                                )}
+                              </button>
+                            )}
+
+                            {!editing && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={busy || !isReadyRow(activeRow)}
+                                onClick={() => void saveToApproved([activeRow.messageId], "one")}
+                                title="Saves the rewrite and moves it to the Approved tab"
+                              >
+                                {busyAction === `approve:${activeRow.messageId}` ? (
+                                  <>
+                                    <Loader2 size={12} className="spin" aria-hidden="true" />
+                                    Saving…
+                                  </>
+                                ) : (
+                                  <>
+                                    <Check size={13} aria-hidden="true" />
+                                    Save to Approved
+                                  </>
+                                )}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              disabled={busy}
+                              onClick={() => setRegenOpen((v) => !v)}
+                              aria-expanded={regenOpen}
+                            >
+                              <Pencil size={12} aria-hidden="true" />
+                              Rewrite Again
+                            </button>
+
+                            <div className="row" style={{ gap: 6, marginLeft: "auto" }}>
+                              {!editing && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={busy || !hasRewriteCopy}
+                                  onClick={() => void saveDraft()}
+                                >
+                                  {busyAction === `accept:${activeRow.messageId}` ? "Saving…" : "Save Draft"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={busy}
+                                onClick={() => void skip()}
+                                title="Removes this card from the Studio without approving, scheduling or changing the email"
+                              >
+                                Skip
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 )}
-              </div>
+              </>
             )}
           </div>
         </section>
       )}
-
-      {/* Pre-Flight Scope & Knowledge Summary Confirmation Modal */}
-      <Modal
-        open={preflightOpen}
-        onClose={() => setPreflightOpen(false)}
-        title="Rewrite emails with AI"
-        large
-      >
-        <div className="stack" style={{ gap: 12 }}>
-          <div>
-            <div className="label" style={{ marginBottom: 6 }}>
-              Choose which emails to rewrite
-            </div>
-            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-              {(
-                [
-                  ["all", "All emails (recommended default)"],
-                  ["selected", `Only selected (${preflightSelectedIds.length})`],
-                  ["unapproved", "Only not yet approved"],
-                ] as [RewriteScope, string][]
-              ).map(([val, txt]) => (
-                <button
-                  key={val}
-                  type="button"
-                  disabled={val === "selected" && preflightSelectedIds.length === 0}
-                  className={`btn btn-sm ${preflightScope === val ? "btn-primary" : ""}`}
-                  onClick={() => {
-                    setPreflightScope(val);
-                    void loadPreflight(val, preflightSelectedIds);
-                  }}
-                >
-                  {txt}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {preflightLoading && !preflight ? (
-            <div className="row" style={{ gap: 8 }}>
-              <Loader2 size={15} className="spin" />
-              <span className="tiny">Checking Knowledge Base &amp; emails in scope…</span>
-            </div>
-          ) : preflight ? (
-            <>
-              <Banner tone={preflight.inScopeEmails > 0 ? "info" : "warn"}>
-                <strong>
-                  {preflight.inScopeEmails} email{preflight.inScopeEmails === 1 ? "" : "s"}
-                </strong>{" "}
-                across <strong>{preflight.uniqueLeadsCount}</strong> unique lead
-                {preflight.uniqueLeadsCount === 1 ? "" : "s"} will be analysed, rewritten, and self-checked. Nothing
-                is sent automatically, and originals are preserved until you accept.
-              </Banner>
-
-              <div>
-                <div className="label" style={{ marginBottom: 6 }}>
-                  Knowledge Base sections used (source of truth)
-                </div>
-                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                  {preflight.sectionsUsed.map((sec) => (
-                    <Badge key={sec.key} tone={sec.present ? "ok" : "warn"}>
-                      {sec.present ? (
-                        <CheckCircle2 size={11} style={{ marginRight: 4 }} />
-                      ) : (
-                        <AlertTriangle size={11} style={{ marginRight: 4 }} />
-                      )}
-                      {sec.label}
-                    </Badge>
-                  ))}
-                </div>
-              </div>
-
-              {preflight.gaps.length > 0 && (
-                <Banner tone="warn">
-                  <div className="stack" style={{ gap: 4 }}>
-                    <div className="strong">
-                      {preflight.gaps.length} Knowledge Base gap{preflight.gaps.length === 1 ? "" : "s"} found (AI
-                      will not guess missing facts):
-                    </div>
-                    <ul style={{ margin: 0, paddingLeft: 18 }}>
-                      {preflight.gaps.map((g) => (
-                        <li key={g.key} className="tiny">
-                          <strong>{g.label}</strong> — {g.promptToFill}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                </Banner>
-              )}
-            </>
-          ) : null}
-
-          <div>
-            <div className="label" style={{ marginBottom: 6 }}>
-              Optional guidance for this run
-            </div>
-            <input
-              className="input"
-              placeholder="e.g. Keep under 75 words, lean into proof points when available"
-              value={startInstruction}
-              onChange={(e) => setStartInstruction(e.target.value)}
-            />
-          </div>
-
-          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn btn-sm" onClick={() => setPreflightOpen(false)}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={busyAction === "start" || !preflight || preflight.inScopeEmails === 0}
-              onClick={() => void startRewrite()}
-            >
-              <Pencil size={13} />
-              {busyAction === "start"
-                ? "Starting background job…"
-                : `Confirm & rewrite ${preflight?.inScopeEmails ?? 0} email(s)`}
-            </button>
-          </div>
-        </div>
-      </Modal>
 
       {/* Version History Modal */}
       <Modal
@@ -1379,8 +1539,16 @@ export function EmailRewriteWorkspace({
   );
 }
 
-/** One crisp badge per queue row: Pending, Rewriting…, Ready, Failed. */
-function StatusBadge({ status, rewriting }: { status: RewriteItemStatus; rewriting: boolean }) {
+/** One crisp badge per queue row: Pending, Rewriting…, Ready, Failed, Held. */
+function StatusBadge({
+  status,
+  rewriting,
+  held,
+}: {
+  status: RewriteItemStatus;
+  rewriting: boolean;
+  held?: boolean;
+}) {
   if (rewriting) {
     return (
       <span className="badge" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -1389,7 +1557,7 @@ function StatusBadge({ status, rewriting }: { status: RewriteItemStatus; rewriti
       </span>
     );
   }
-  if (status === "rewritten") return <Badge tone="ok">Ready</Badge>;
+  if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Held" : "Ready"}</Badge>;
   if (status === "accepted") return <Badge tone="info">Saved</Badge>;
   if (status === "failed" || status === "rejected") return <Badge tone="bad">Failed</Badge>;
   if (status === "needs_attention") return <Badge tone="warn">Needs fix</Badge>;

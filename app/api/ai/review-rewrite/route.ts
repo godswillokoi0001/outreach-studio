@@ -4,6 +4,7 @@ import type { RewriteScope } from "@/lib/email-rewrite";
 import {
   getRewriteJobAndWorkspace,
   getRewritePreflightAndWorkspace,
+  getRewriteWorkspaceCount,
   runEmailRewriteJobPipeline,
   startEmailRewriteJob,
 } from "@/lib/email-rewrite-server";
@@ -16,6 +17,15 @@ export async function GET(req: NextRequest) {
   try {
     const user = await verifyRequest(req);
     const params = req.nextUrl.searchParams;
+
+    // Badge count for /review's direct Studio button: one workspace read.
+    if (params.get("count") === "1") {
+      const counts = await getRewriteWorkspaceCount(user.ownerId);
+      return NextResponse.json(counts, {
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
+      });
+    }
+
     const isPreflight = params.get("preflight") === "1";
 
     if (isPreflight) {

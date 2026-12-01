@@ -16,6 +16,7 @@ import {
   Sparkles,
   Trash2,
   Undo2,
+  Wand2,
   X,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
@@ -41,6 +42,7 @@ import { ReviewChatPanel } from "@/components/ReviewChatPanel";
 import type { ApprovedRewriteMessage, RewriteScope } from "@/lib/email-rewrite";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedGet, authedPost, errorMessage } from "@/lib/client";
+import { invalidateDataCache } from "@/lib/db-client";
 import type { ComposedEmail } from "@/lib/compose";
 import {
   hasSendableEmail,
@@ -182,10 +184,13 @@ export default function ReviewPage() {
     setLoading(true);
     setError(null);
     try {
+      // An explicit reload always reads the database. Studio approvals and
+      // schedules are written server-side, so the browser cache still holds the
+      // pre-write snapshot and would silently revert the row.
       const [c, l, m, settings] = await Promise.all([
         listCampaigns(user.uid),
         listLeads(user.uid),
-        listMessages(user.uid),
+        listMessages(user.uid, { force: true }),
         getSettings(user.uid),
       ]);
       setCampaigns(c);
@@ -270,12 +275,50 @@ export default function ReviewPage() {
     [campaigns, messages, reload, researchMessageId, review, toast, user.uid],
   );
 
+  // Direct Studio entry: how many drafts are already sitting in the queue.
+  const [studioCount, setStudioCount] = useState(0);
+  const refreshStudioCount = useCallback(async () => {
+    try {
+      const res = await authedGet<{ count: number }>("/api/ai/review-rewrite?count=1");
+      setStudioCount(res.count ?? 0);
+    } catch {
+      /* the badge is cosmetic: never surface a read error here */
+    }
+  }, [setStudioCount]);
+
+  // One badge read on mount; later updates come from the Studio itself.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await authedGet<{ count: number }>("/api/ai/review-rewrite?count=1");
+        if (active) setStudioCount(res.count ?? 0);
+      } catch {
+        /* the badge is cosmetic */
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const closeDrawer = useCallback(() => {
     setDrawerMode(null);
     setReview(null);
     setSubjectIdeas([]);
     setOpenEmailId(null);
-  }, [setOpenEmailId]);
+    // The queue itself is saved server-side; only the one-shot trigger is spent,
+    // so reopening the Studio never re-runs a batch the user already queued.
+    setRewriteTrigger(null);
+    void refreshStudioCount();
+  }, [setOpenEmailId, refreshStudioCount]);
+
+  const openStudio = useCallback(() => {
+    setReview(null);
+    setError(null);
+    setRewriteTrigger(null);
+    setDrawerMode("rewrite");
+  }, []);
 
   useEffect(() => {
     if (!drawerMode) return;
@@ -554,12 +597,21 @@ export default function ReviewPage() {
             ...m,
             subject: next.subject,
             body: next.body,
-            status: "approved" as const,
+            status: (next.status === "scheduled" ? "scheduled" : "approved") as Message["status"],
             approved_at: next.approved_at,
+            ...(next.status === "scheduled"
+              ? {
+                  scheduled_for: next.scheduled_for ?? m.scheduled_for,
+                  schedule_timezone: next.schedule_timezone ?? m.schedule_timezone,
+                }
+              : {}),
           };
         }),
       );
       setSelectedIds((prev) => prev.filter((id) => !approvedById.has(id)));
+      // Server-side writes never touch the browser read cache, so drop it before
+      // the confirming refetch — otherwise the tab snaps back to Awaiting approval.
+      invalidateDataCache("messages");
 
       const leadIds = new Set(
         messages.filter((m) => approvedById.has(m.id)).map((m) => m.lead_id),
@@ -570,8 +622,9 @@ export default function ReviewPage() {
         ),
       );
     }
-    if (updated.length === 1) closeDrawer();
+    // The Studio stays open and advances to the next email.
     await reload();
+    void refreshStudioCount();
   };
 
   /**
@@ -1360,11 +1413,6 @@ export default function ReviewPage() {
               disabled: researchBatch !== null,
             },
             {
-              label: `Rewrite next ${QUICK_REWRITE_BATCH}`,
-              onSelect: () => launchRewrite(nextBatchIds),
-              disabled: nextBatchIds.length === 0 || busy !== null,
-            },
-            {
               label: `Rewrite selected (${Math.min(selectedIds.length, MAX_REWRITE_BATCH)})`,
               onSelect: () => launchRewrite(selectedIds),
               disabled: selectedIds.length === 0 || busy !== null,
@@ -1394,7 +1442,18 @@ export default function ReviewPage() {
                 ]
               : []),
           ]}
-        />
+        >
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={openStudio}
+            title="Open the AI Rewrite Studio queue — drafts already written are waiting there"
+          >
+            <Wand2 size={13} aria-hidden="true" />
+            AI Rewrite Studio
+            {studioCount > 0 ? ` (${studioCount})` : ""}
+          </button>
+        </PageActionBar>
       </div>
 
       <div className="stack">
@@ -1879,8 +1938,10 @@ export default function ReviewPage() {
                 <EmailRewriteWorkspace
                   selectedIds={selectedIds}
                   preflightTrigger={rewriteTrigger}
+                  nextBatchIds={nextBatchIds}
                   onAcceptedChanges={reload}
                   onApprovedMessages={syncApprovedRewrites}
+                  onQueueCountChange={setStudioCount}
                 />
               </>
             ) : review ? (

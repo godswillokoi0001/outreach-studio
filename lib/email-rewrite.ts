@@ -176,6 +176,9 @@ export interface ApprovedRewriteMessage {
   body: string;
   status: string;
   approved_at: string | null;
+  /** Present when the Studio also scheduled the row through the Gatekeeper. */
+  scheduled_for?: string | null;
+  schedule_timezone?: string | null;
 }
 
 export interface EmailRewriteWorkspaceState {

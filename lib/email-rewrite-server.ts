@@ -42,6 +42,8 @@ import {
   type LiveResearchConfirmation,
 } from "./research";
 import { validateEmailQuality } from "./compose";
+import { inspectGatekeeperBatch } from "./gatekeeper/server";
+import { scheduleEmailsForBestWindows } from "./scheduler-server";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
 import {
   receiptReasons,
@@ -77,6 +79,10 @@ export interface RewriteOwnerSnapshot {
 export interface UpdatedMessageRow {
   id: string;
   status: Message["status"];
+  /** Read back with the write, so the UI shows exactly what the database kept. */
+  subject?: string | null;
+  body?: string | null;
+  approved_at?: string | null;
 }
 
 export interface EmailRewriteStoreAdapter {
@@ -333,13 +339,24 @@ async function updateMessageInSupabase(
     } as never)
     .eq("id", messageId)
     .eq("owner_id", ownerId)
-    .select("id, status");
+    .select("id, status, subject, body, approved_at");
   if (error) {
     throw new Error(`Could not update message ${messageId}: ${error.message}`);
   }
-  const row = Array.isArray(data) ? (data[0] as { id?: unknown; status?: unknown } | undefined) : undefined;
+  const row = Array.isArray(data)
+    ? (data[0] as
+        | { id?: unknown; status?: unknown; subject?: unknown; body?: unknown; approved_at?: unknown }
+        | undefined)
+    : undefined;
   if (!row?.id) return null;
-  return { id: String(row.id), status: (row.status as Message["status"]) ?? "draft" };
+  return {
+    id: String(row.id),
+    status: (row.status as Message["status"]) ?? "draft",
+    subject: row.subject === null || row.subject === undefined ? null : String(row.subject),
+    body: row.body === null || row.body === undefined ? null : String(row.body),
+    approved_at:
+      row.approved_at === null || row.approved_at === undefined ? null : String(row.approved_at),
+  };
 }
 
 function getStore(): EmailRewriteStoreAdapter {
@@ -1855,6 +1872,11 @@ export async function approveRewrittenMessages(input: {
   ownerId: string;
   messageIds?: string[];
   edits?: Array<{ messageId: string; subject?: string; body?: string }>;
+  /**
+   * Keep the approved cards in the Studio workspace. Only the Gatekeeper-schedule
+   * path uses this: held emails must stay visible with their one-click fix.
+   */
+  keepWorkspaceItems?: boolean;
 }): Promise<RewriteApprovalResult> {
   const store = getStore();
   const [snap, wsRaw] = await Promise.all([
@@ -1951,10 +1973,17 @@ export async function approveRewrittenMessages(input: {
 
     approvedIds.push(row.id);
     if (item?.rewriteProof) await persistRewriteProof(input.ownerId, id, item.rewriteProof);
-    updatedMessages.push({ id: row.id, subject, body, status: "approved", approved_at: nowIso });
+    updatedMessages.push({
+      id: row.id,
+      // Exactly what the database returned, never what we hoped it stored.
+      subject: row.subject ?? subject,
+      body: row.body ?? body,
+      status: "approved",
+      approved_at: row.approved_at ?? nowIso,
+    });
     // Approved emails leave the Studio immediately: the user must never keep
     // looking at a card that is already in the Approved tab.
-    delete nextItems[id];
+    if (!input.keepWorkspaceItems) delete nextItems[id];
   }
 
   const nextWorkspace: EmailRewriteWorkspaceState = {
@@ -2185,6 +2214,335 @@ export async function applyRewriteItemAction(input: {
   workspace.updatedAt = nowIso;
   await store.saveWorkspace(input.ownerId, workspace);
   return { workspace, updatedCount };
+}
+
+/**
+ * Put explicit emails into the Studio queue without rewriting them yet.
+ *
+ * The Studio then drives them one at a time. A finished draft is never reset to
+ * `pending`, so reopening an existing queue cannot throw away or re-buy work.
+ */
+export interface StudioEnqueueResult {
+  workspace: EmailRewriteWorkspaceState;
+  /** Only the ids that genuinely need a rewrite now. */
+  targetIds: string[];
+}
+
+export async function enqueueRewriteItems(input: {
+  ownerId: string;
+  messageIds: string[];
+}): Promise<StudioEnqueueResult> {
+  const ids = Array.from(
+    new Set((input.messageIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean)),
+  );
+  if (ids.length === 0) {
+    const err = new Error("Select at least one email to rewrite.") as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+
+  const store = getStore();
+  const snap = await store.loadOwnerSnapshot(input.ownerId);
+  const kb = extractKnowledgeForRewrite(snap);
+  const workspace = (await store.loadWorkspace(input.ownerId)) ?? defaultEmptyWorkspace(input.ownerId);
+  const nextItems = { ...workspace.itemsByMessageId };
+  const nowIso = new Date().toISOString();
+  const targetIds: string[] = [];
+
+  for (const msgId of ids) {
+    const msg = snap.messages.find((m) => m.id === msgId);
+    if (!msg) continue;
+    // Sent/scheduled rows can never be pulled back into a rewrite queue.
+    if (NON_APPROVABLE_STATUSES.has(msg.status) || msg.sent_at) continue;
+    const lead = snap.leads.find((l) => l.id === msg.lead_id);
+    const prev = nextItems[msgId];
+    if (prev && (prev.status === "rewritten" || prev.status === "accepted")) {
+      // Reopening the queue shows the finished draft instead of rewriting it again.
+      continue;
+    }
+    nextItems[msgId] = prev
+      ? { ...prev, status: "pending", statusReason: undefined, updatedAt: nowIso }
+      : {
+          messageId: msg.id,
+          leadId: msg.lead_id,
+          campaignId: msg.campaign_id,
+          business: lead?.business ?? lead?.email ?? "Prospect",
+          leadEmail: lead?.email ?? null,
+          kind: msg.kind,
+          step: msg.step,
+          originalSubject: msg.subject ?? "",
+          originalBody: msg.body ?? "",
+          rewrittenSubject: msg.subject ?? "",
+          rewrittenBody: msg.body ?? "",
+          subjectOptions: [],
+          status: "pending",
+          analysis: null,
+          check: null,
+          versions: [
+            {
+              versionId: "v_orig",
+              createdAt: msg.created_at || nowIso,
+              source: "original",
+              subject: msg.subject ?? "",
+              body: msg.body ?? "",
+              status: "pending",
+            },
+          ],
+          kbGapsNoted: kb.gaps.map((g) => g.label),
+          updatedAt: nowIso,
+        };
+    targetIds.push(msgId);
+  }
+
+  const nextWorkspace: EmailRewriteWorkspaceState = {
+    ...workspace,
+    lastScope: "selected",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: kb.sectionsUsed,
+    kbGaps: kb.gaps,
+    itemsByMessageId: nextItems,
+    updatedAt: nowIso,
+  };
+  await store.saveWorkspace(input.ownerId, nextWorkspace);
+  return { workspace: nextWorkspace, targetIds };
+}
+
+export interface StudioScheduledMessage extends ApprovedRewriteMessage {
+  scheduled_for?: string | null;
+  schedule_timezone?: string | null;
+}
+
+export interface StudioScheduleResult {
+  ok: boolean;
+  workspace: EmailRewriteWorkspaceState;
+  approvedIds: string[];
+  approvedCount: number;
+  scheduledIds: string[];
+  scheduled: Array<{
+    id: string;
+    scheduledFor: string | null;
+    timeZone: string | null;
+    reason: string | null;
+  }>;
+  /** Gatekeeper said no: saved + approved, deliberately NOT scheduled. */
+  held: Array<{ id: string; reasons: string[] }>;
+  /** Approved but not inspected yet (time budget): schedule again to finish. */
+  uncheckedIds: string[];
+  skipped: RewriteSkip[];
+  skippedIds: string[];
+  updatedMessages: StudioScheduledMessage[];
+  info: string;
+}
+
+interface StudioScheduleDeps {
+  inspect: (input: {
+    ownerId: string;
+    messageIds: string[];
+  }) => Promise<{ passed: string[]; held: Array<{ id: string; reasons: string[] }> }>;
+  schedule: (input: { ownerId: string; messageIds: string[] }) => Promise<{ scheduled: number; info: string }>;
+  readScheduled: (
+    ownerId: string,
+    ids: string[],
+  ) => Promise<
+    Array<{ id: string; scheduled_for: string | null; schedule_timezone: string | null; schedule_reason: string | null }>
+  >;
+}
+
+let studioScheduleDeps: StudioScheduleDeps | null = null;
+
+export function __configureStudioScheduleDepsForTests(deps: StudioScheduleDeps | null): void {
+  studioScheduleDeps = deps;
+}
+
+/** At most 4 per inspection chunk: fast enough for any free provider tier. */
+const GATEKEEPER_CHUNK_SIZE = 4;
+/** Leaves room inside the route's 60s budget to persist what passed. */
+const GATEKEEPER_TIME_BUDGET_MS = 40_000;
+
+function defaultStudioScheduleDeps(): StudioScheduleDeps {
+  return {
+    inspect: async ({ ownerId, messageIds }) => {
+      const result = await inspectGatekeeperBatch({ ownerId, messageIds, intent: "schedule" });
+      return {
+        passed: result.passed.map((entry) => entry.messageId),
+        held: result.held.map((entry) => ({
+          id: entry.messageId,
+          reasons:
+            entry.report.reasons.length > 0
+              ? entry.report.reasons
+              : ["The Gatekeeper held this email."],
+        })),
+      };
+    },
+    schedule: async ({ ownerId, messageIds }) => {
+      const plan = await scheduleEmailsForBestWindows(ownerId, {
+        messageIds,
+        statuses: ["approved"],
+      });
+      return { scheduled: plan.scheduled, info: plan.info };
+    },
+    readScheduled: async (ownerId, ids) => {
+      if (!supabaseServer || ids.length === 0) return [];
+      const { data } = await supabaseServer
+        .from("messages")
+        .select("id, scheduled_for, schedule_timezone, schedule_reason")
+        .eq("owner_id", ownerId)
+        .in("id", ids);
+      return ((data ?? []) as Record<string, unknown>[]).map((row) => ({
+        id: String(row.id ?? ""),
+        scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
+        schedule_timezone: row.schedule_timezone ? String(row.schedule_timezone) : null,
+        schedule_reason: row.schedule_reason ? String(row.schedule_reason) : null,
+      }));
+    },
+  };
+}
+
+/**
+ * Studio's Schedule action: save the rewrite, Gatekeeper-check it, and only then
+ * put it in the prospect's prime window via the shared scheduler plan.
+ *
+ * Approval and scheduling are separate writes on purpose: a held email ends up
+ * `approved` (never `scheduled`) and stays in the Studio with its reason.
+ */
+export async function scheduleStudioRewrites(input: {
+  ownerId: string;
+  messageIds: string[];
+}): Promise<StudioScheduleResult> {
+  const ids = Array.from(
+    new Set((input.messageIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean)),
+  );
+  if (ids.length === 0) {
+    const err = new Error("Select at least one rewritten email to schedule.") as Error & {
+      status?: number;
+    };
+    err.status = 400;
+    throw err;
+  }
+
+  const approval = await approveRewrittenMessages({
+    ownerId: input.ownerId,
+    messageIds: ids,
+    keepWorkspaceItems: true,
+  });
+
+  const deps = studioScheduleDeps ?? defaultStudioScheduleDeps();
+  const deadline = Date.now() + GATEKEEPER_TIME_BUDGET_MS;
+  const passedIds: string[] = [];
+  const held: Array<{ id: string; reasons: string[] }> = [];
+  const uncheckedIds: string[] = [];
+
+  for (let index = 0; index < approval.approvedIds.length; index += GATEKEEPER_CHUNK_SIZE) {
+    const chunk = approval.approvedIds.slice(index, index + GATEKEEPER_CHUNK_SIZE);
+    if (Date.now() > deadline) {
+      uncheckedIds.push(...chunk);
+      continue;
+    }
+    const inspected = await deps.inspect({ ownerId: input.ownerId, messageIds: chunk });
+    passedIds.push(...inspected.passed);
+    held.push(...inspected.held);
+  }
+
+  let planInfo = "";
+  if (passedIds.length > 0) {
+    const plan = await deps.schedule({ ownerId: input.ownerId, messageIds: passedIds });
+    planInfo = plan.info;
+  }
+
+  const scheduledRows = await deps.readScheduled(input.ownerId, passedIds);
+  const scheduledById = new Map(scheduledRows.map((row) => [row.id, row] as const));
+  const scheduledIds = passedIds.filter((id) => !supabaseServer || scheduledById.has(id));
+
+  // Scheduled cards leave the Studio; held ones stay, with the exact reason.
+  const nextItems = { ...approval.workspace.itemsByMessageId };
+  for (const id of scheduledIds) delete nextItems[id];
+  const nowIso = new Date().toISOString();
+  for (const entry of held) {
+    const item = nextItems[entry.id];
+    if (!item) continue;
+    nextItems[entry.id] = {
+      ...item,
+      status: "rewritten",
+      statusReason: entry.reasons[0] ?? "Held by the Gatekeeper.",
+      updatedAt: nowIso,
+    };
+  }
+  for (const id of uncheckedIds) {
+    const item = nextItems[id];
+    if (!item) continue;
+    nextItems[id] = {
+      ...item,
+      status: "rewritten",
+      statusReason: "Approved, but not checked yet — schedule again to finish.",
+      updatedAt: nowIso,
+    };
+  }
+
+  const workspace: EmailRewriteWorkspaceState = {
+    ...approval.workspace,
+    itemsByMessageId: nextItems,
+    updatedAt: nowIso,
+  };
+  await getStore().saveWorkspace(input.ownerId, workspace);
+
+  const updatedMessages: StudioScheduledMessage[] = approval.updatedMessages.map((row) => {
+    const scheduledRow = scheduledById.get(row.id);
+    if (!scheduledIds.includes(row.id)) return row;
+    return {
+      ...row,
+      status: "scheduled",
+      scheduled_for: scheduledRow?.scheduled_for ?? null,
+      schedule_timezone: scheduledRow?.schedule_timezone ?? null,
+    };
+  });
+
+  const scheduled: StudioScheduleResult["scheduled"] = scheduledIds.map((id) => {
+    const row = scheduledById.get(id);
+    return {
+      id,
+      scheduledFor: row?.scheduled_for ?? null,
+      timeZone: row?.schedule_timezone ?? null,
+      reason: row?.schedule_reason ?? null,
+    };
+  });
+
+  const infoParts: string[] = [];
+  if (scheduledIds.length > 0) {
+    infoParts.push(`${scheduledIds.length} scheduled`);
+  }
+  if (held.length > 0) infoParts.push(`${held.length} held by the Gatekeeper`);
+  if (uncheckedIds.length > 0) infoParts.push(`${uncheckedIds.length} left to check`);
+
+  return {
+    ok: scheduledIds.length > 0,
+    workspace,
+    approvedIds: approval.approvedIds,
+    approvedCount: approval.approvedCount,
+    scheduledIds,
+    scheduled,
+    held,
+    uncheckedIds,
+    skipped: approval.skipped,
+    skippedIds: approval.skippedIds,
+    updatedMessages,
+    info: infoParts.length > 0 ? infoParts.join(" · ") : planInfo || "Nothing was scheduled.",
+  };
+}
+
+/** Badge count for the direct Studio entry: one row read, no full snapshot. */
+export async function getRewriteWorkspaceCount(ownerId: string): Promise<{
+  count: number;
+  pending: number;
+  rewritten: number;
+}> {
+  const workspace = await getStore().loadWorkspace(ownerId);
+  const items = Object.values(workspace?.itemsByMessageId ?? {});
+  return {
+    count: items.length,
+    pending: items.filter((item) => item.status === "pending").length,
+    rewritten: items.filter((item) => item.status === "rewritten" || item.status === "accepted").length,
+  };
 }
 
 export async function getRewriteJobAndWorkspace(input: {

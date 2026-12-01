@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
-import { applyRewriteItemAction } from "@/lib/email-rewrite-server";
+import {
+  applyRewriteItemAction,
+  enqueueRewriteItems,
+  scheduleStudioRewrites,
+} from "@/lib/email-rewrite-server";
 import { verifyRequest } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
@@ -16,6 +20,8 @@ export async function POST(req: NextRequest) {
         | "approve"
         | "approve_all"
         | "edit"
+        | "enqueue"
+        | "schedule"
         | "reject"
         | "regenerate"
         | "restore_version"
@@ -34,6 +40,8 @@ export async function POST(req: NextRequest) {
       "approve",
       "approve_all",
       "edit",
+      "enqueue",
+      "schedule",
       "reject",
       "regenerate",
       "restore_version",
@@ -51,6 +59,30 @@ export async function POST(req: NextRequest) {
         { error: "Select at least one rewritten email to approve.", code: "protocol_unscoped" },
         { status: 400 },
       );
+    }
+
+    // One Studio entry point for "load these emails" (no rewrite yet) and
+    // "save + Gatekeeper + schedule them". Both reject an empty id list.
+    if (body.action === "enqueue" || body.action === "schedule") {
+      if (!messageIds || messageIds.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              body.action === "enqueue"
+                ? "Select at least one email to load into the Studio."
+                : "Select at least one rewritten email to schedule.",
+            code: "protocol_unscoped",
+          },
+          { status: 400 },
+        );
+      }
+      const result =
+        body.action === "enqueue"
+          ? await enqueueRewriteItems({ ownerId: user.ownerId, messageIds })
+          : await scheduleStudioRewrites({ ownerId: user.ownerId, messageIds });
+      return NextResponse.json(result, {
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
+      });
     }
 
     const res = await applyRewriteItemAction({

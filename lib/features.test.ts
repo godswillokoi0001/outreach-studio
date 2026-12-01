@@ -10572,9 +10572,8 @@ test("Studio prospect labels never show scraped placeholders", async () => {
 });
 
 test("Studio Approve & Move and Approve All Ready save approved copy and clear the queue", async () => {
-  const { __configureEmailRewriteStoreForTests, approveRewrittenMessages } = await import(
-    "./email-rewrite-server"
-  );
+  const { __configureEmailRewriteStoreForTests, approveRewrittenMessages, getRewriteJobAndWorkspace } =
+    await import("./email-rewrite-server");
   type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
   type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
 
@@ -10715,7 +10714,328 @@ test("Studio Approve & Move and Approve All Ready save approved copy and clear t
     assert.equal(messagesDb.get("m3")?.status, "approved");
     assert.equal(messagesDb.get("m3")?.body, approvedBody);
     assert.deepEqual(Object.keys(all.workspace.itemsByMessageId), []);
+
+    // Exactly the rows /review's Approved tab filters on: status approved, linked
+    // to a lead that has a sendable address.
+    const approvedRows = Array.from(messagesDb.values()).filter((row) => row.status === "approved");
+    assert.deepEqual(approvedRows.map((row) => row.id).sort(), ["m1", "m2", "m3"]);
+    for (const row of approvedRows) assert.equal(row.lead_id, "lead_studio");
+
+    // A later Studio read re-derives the queue but can never revert them.
+    const reloaded = await getRewriteJobAndWorkspace({ ownerId });
+    assert.deepEqual(Object.keys(reloaded.workspace.itemsByMessageId), []);
+    assert.equal(messagesDb.get("m1")?.status, "approved");
   } finally {
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("Studio opens directly and reopening the queue never re-buys a finished draft", async () => {
+  const {
+    __configureEmailRewriteStoreForTests,
+    enqueueRewriteItems,
+    getRewriteWorkspaceCount,
+  } = await import("./email-rewrite-server");
+  const { buildEmptyUserBusinessProfile } = await import("./global-knowledge/user-context");
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+
+  const nowIso = new Date().toISOString();
+  const ownerId = "owner_studio_direct";
+  const workspace: EmailRewriteWorkspaceState = {
+    ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: {},
+    updatedAt: nowIso,
+  };
+  const message = (id: string) => ({
+    id,
+    ownerId,
+    lead_id: "lead_direct",
+    campaign_id: null,
+    step: 1,
+    kind: "initial",
+    subject: "old subject",
+    body: "Old body.",
+    status: "pending_approval",
+    sent_at: null,
+    approved_at: null,
+    created_at: nowIso,
+    updated_at: nowIso,
+  });
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: [message("s1"), message("s2")],
+        leads: [
+          {
+            id: "lead_direct",
+            ownerId,
+            business: "Bright Dental",
+            contact_name: "Maya",
+            contact_name_verified: true,
+            email: "maya@brightdental.com",
+            website: "",
+            status: "new",
+            research: null,
+          },
+        ],
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {
+          profile: buildEmptyUserBusinessProfile(ownerId),
+          notes: [],
+          sources: [],
+          masterKnowledge: "",
+          variables: {},
+        },
+        onboarding: null,
+        structuredKb: null,
+        settings: {
+          sender_name: "Alex",
+          sender_company: "Apex Web",
+          sender_role: "",
+          include_opt_out_footer: false,
+        },
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async () => workspace,
+    saveWorkspace: async (_owner, state) => {
+      workspace.itemsByMessageId = state.itemsByMessageId;
+    },
+    updateMessageFields: async () => null,
+  });
+
+  try {
+    // Empty Studio: nothing is invented, so the calm batch starters show.
+    const empty = await getRewriteWorkspaceCount(ownerId);
+    assert.equal(empty.count, 0);
+
+    const first = await enqueueRewriteItems({ ownerId, messageIds: ["s1", "s2"] });
+    assert.deepEqual(first.targetIds, ["s1", "s2"]);
+    assert.equal(first.workspace.itemsByMessageId["s1"].status, "pending");
+    assert.equal(first.workspace.itemsByMessageId["s2"].status, "pending");
+
+    // A finished draft is never reset to pending, and never rewritten again.
+    workspace.itemsByMessageId["s1"] = {
+      ...workspace.itemsByMessageId["s1"],
+      status: "rewritten",
+      rewrittenSubject: "quick booking note",
+      rewrittenBody: "Hi Maya,\n\nA finished draft.",
+    };
+    const reopened = await enqueueRewriteItems({ ownerId, messageIds: ["s1", "s2"] });
+    assert.deepEqual(reopened.targetIds, ["s2"]);
+    assert.equal(reopened.workspace.itemsByMessageId["s1"].status, "rewritten");
+    assert.equal(
+      reopened.workspace.itemsByMessageId["s1"].rewrittenBody,
+      "Hi Maya,\n\nA finished draft.",
+    );
+
+    await assert.rejects(
+      () => enqueueRewriteItems({ ownerId, messageIds: [] }),
+      /at least one email/i,
+    );
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("rewrite opens AI Rewrite Studio directly with no separate scope modal", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+
+  const studio = readFileSync(resolve(process.cwd(), "components/EmailRewriteWorkspace.tsx"), "utf8");
+  const review = readFileSync(resolve(process.cwd(), "app/review/page.tsx"), "utf8");
+
+  assert.ok(!studio.includes("Rewrite emails with AI"), "the old modal title must be gone");
+  assert.ok(!studio.includes("preflightOpen"), "the studio must not open a preflight modal");
+  assert.ok(!review.includes("Rewrite emails with AI"));
+  assert.ok(studio.includes("AI Rewrite Studio"));
+  assert.ok(studio.includes('action: "enqueue"'), "review's Rewrite loads straight into the queue");
+  assert.ok(review.includes("AI Rewrite Studio"), "review has a direct Studio entry point");
+});
+test("Studio Schedule saves, Gatekeeper-checks, schedules passers and holds failures aside", async () => {
+  const {
+    __configureEmailRewriteStoreForTests,
+    __configureStudioScheduleDepsForTests,
+    scheduleStudioRewrites,
+  } = await import("./email-rewrite-server");
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+
+  const nowIso = new Date().toISOString();
+  const ownerId = "owner_studio_schedule";
+  const rewrittenBody = [
+    "Hi Maya,",
+    "",
+    "Bright Dental's new-patient page is genuinely clear, and the care for Austin families comes through in the copy.",
+    "",
+    "The booking page doesn't fit a phone screen, so patients have to pinch and zoom before they can pick a time.",
+    "",
+    "I build booking flows for clinics, and I can send a quick mockup of that page on a phone - mind if I send it over?",
+    "",
+    "Alex · Apex Web",
+  ].join("\n");
+
+  const messagesDb = new Map<string, Record<string, unknown>>();
+  for (const id of ["m1", "m2", "m3"]) {
+    messagesDb.set(id, {
+      id,
+      ownerId,
+      lead_id: "lead_sched",
+      campaign_id: null,
+      step: 1,
+      kind: "initial",
+      subject: "old subject",
+      body: "Old body.",
+      status: "pending_approval",
+      sent_at: null,
+      approved_at: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+  }
+
+  const item = (messageId: string) => ({
+    messageId,
+    leadId: "lead_sched",
+    campaignId: null,
+    business: "Bright Dental",
+    leadEmail: "maya@brightdental.com",
+    kind: "initial" as const,
+    step: 1,
+    originalSubject: "old subject",
+    originalBody: "Old body.",
+    rewrittenSubject: "quick booking note",
+    rewrittenBody,
+    subjectOptions: ["quick booking note"],
+    status: "rewritten" as const,
+    analysis: null,
+    check: null,
+    versions: [],
+    kbGapsNoted: [],
+    updatedAt: nowIso,
+  });
+
+  const workspace: EmailRewriteWorkspaceState = {
+    ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: { m1: item("m1"), m2: item("m2"), m3: item("m3") },
+    updatedAt: nowIso,
+  };
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(messagesDb.values()),
+        leads: [
+          {
+            id: "lead_sched",
+            ownerId,
+            business: "Bright Dental",
+            contact_name: "Maya",
+            contact_name_verified: true,
+            email: "maya@brightdental.com",
+            website: "",
+            status: "new",
+            research: null,
+          },
+        ],
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {
+          sender_name: "Alex",
+          sender_company: "Apex Web",
+          sender_role: "",
+          include_opt_out_footer: false,
+        },
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async () => workspace,
+    saveWorkspace: async (_owner, state) => {
+      workspace.itemsByMessageId = state.itemsByMessageId;
+    },
+    updateMessageFields: async (_owner, messageId, patch) => {
+      const row = messagesDb.get(messageId);
+      if (!row) return null;
+      Object.assign(row, patch);
+      return {
+        id: messageId,
+        status: (row.status as never) ?? "draft",
+        subject: row.subject as string,
+        body: row.body as string,
+        approved_at: row.approved_at as string | null,
+      };
+    },
+  });
+
+  const scheduledCalls: string[] = [];
+  __configureStudioScheduleDepsForTests({
+    inspect: async ({ messageIds }) => ({
+      passed: messageIds.filter((id) => id !== "m3"),
+      held: messageIds.includes("m3")
+        ? [{ id: "m3", reasons: ["Opens with a site flaw instead of appreciation."] }]
+        : [],
+    }),
+    schedule: async ({ messageIds }) => {
+      scheduledCalls.push(...messageIds);
+      return { scheduled: messageIds.length, info: "" };
+    },
+    readScheduled: async (_owner, ids) =>
+      ids.map((id) => ({
+        id,
+        scheduled_for: "2026-12-02T14:30:00.000Z",
+        schedule_timezone: "America/Chicago",
+        schedule_reason: "Tue prime window",
+      })),
+  });
+
+  try {
+    const res = await scheduleStudioRewrites({ ownerId, messageIds: ["m1", "m2", "m3"] });
+
+    // Passing emails are saved + scheduled; the held one never reaches the scheduler.
+    assert.deepEqual(res.scheduledIds, ["m1", "m2"]);
+    assert.deepEqual(scheduledCalls, ["m1", "m2"]);
+    assert.deepEqual(res.held.map((entry) => entry.id), ["m3"]);
+    assert.equal(messagesDb.get("m1")?.status, "approved");
+    assert.equal(messagesDb.get("m3")?.status, "approved");
+
+    // Scheduled cards leave the Studio; the held one stays with its exact reason.
+    assert.equal(res.workspace.itemsByMessageId["m1"], undefined);
+    assert.equal(res.workspace.itemsByMessageId["m2"], undefined);
+    assert.equal(
+      res.workspace.itemsByMessageId["m3"].statusReason,
+      "Opens with a site flaw instead of appreciation.",
+    );
+
+    const scheduledMessage = res.updatedMessages.find((m) => m.id === "m1");
+    assert.equal(scheduledMessage?.status, "scheduled");
+    assert.equal(scheduledMessage?.scheduled_for, "2026-12-02T14:30:00.000Z");
+    const heldMessage = res.updatedMessages.find((m) => m.id === "m3");
+    assert.equal(heldMessage?.status, "approved");
+
+    await assert.rejects(
+      () => scheduleStudioRewrites({ ownerId, messageIds: [] }),
+      /at least one rewritten email/i,
+    );
+  } finally {
+    __configureStudioScheduleDepsForTests(null);
     __configureEmailRewriteStoreForTests(null);
   }
 });
