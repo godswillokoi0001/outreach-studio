@@ -30,17 +30,8 @@ import {
 import { randomId } from "./crypto";
 import { bestSendTimeInsight, evaluateSendTiming } from "./send-timing";
 import { buildFollowupBoard } from "./followups";
-import {
-  clampReqStr,
-  clampStr,
-  computeAnalyticsMetrics,
-  computeDashboardStats,
-  defaultCampaignConfig,
-  findFollowupCandidatesFromData,
-  getLocalSendParts,
-  sanitizeId,
-  stripUnresolvedPlaceholders,
-} from "./outreach-utils";
+import { sanitizeId, stripUnresolvedPlaceholders, clampReqStr, clampStr, computeAnalyticsMetrics, computeDashboardStats, defaultCampaignConfig, findFollowupCandidatesFromData, getLocalSendParts } from "./outreach-utils";
+import { classifySendFailure, mergeDiagnosisIntoGatekeeperReport } from "./send-failure";
 import { authedPost } from "./client";
 import {
   EMPTY_GROWTH_PROFILE,
@@ -1620,18 +1611,25 @@ export async function markMessageSending(uid: string, id: string, rfcMessageId: 
 
 export async function markMessageFailed(uid: string, id: string, error: string): Promise<void> {
   const path = `users/${uid}/messages/${id}`;
-  // Never a silent failure: a row that is marked failed always carries the
-  // readable reason in BOTH the legacy `error` column and `last_send_error`,
-  // and the attempt counter moves. `status = 'failed'` with an empty reason and
-  // zero attempts is what made four live rows impossible to diagnose.
-  const reason = clampStr(error, 1000) || "Send failed with no error detail returned.";
+  // Never a silent failure: every failed row carries a classified reason,
+  // recommended action, and incremented attempt counter, and clears any stale schedule.
+  const rawError = clampStr(error, 1000) || "Send failed with no error detail returned.";
   try {
     const current = await getDoc(doc(db, "users", uid, "messages", id)).catch(() => null);
-    const attempts = Number((current?.data() as { send_attempts?: number } | undefined)?.send_attempts ?? 0);
+    const currentData = (current?.data() ?? {}) as {
+      send_attempts?: number;
+      to_email?: string | null;
+      gatekeeper_report?: unknown;
+    };
+    const attempts = Number(currentData.send_attempts ?? 0);
+    const diagnosis = classifySendFailure(rawError, { email: currentData.to_email ?? null });
     await updateDoc(doc(db, "users", uid, "messages", id), {
       status: "failed",
-      error: reason,
-      last_send_error: reason,
+      scheduled_for: null,
+      processing_started_at: null,
+      error: diagnosis.failureReason,
+      last_send_error: diagnosis.failureReason,
+      gatekeeper_report: mergeDiagnosisIntoGatekeeperReport(currentData.gatekeeper_report, diagnosis),
       send_attempts: Number.isFinite(attempts) ? attempts + 1 : 1,
       updatedAt: serverTimestamp(),
     });

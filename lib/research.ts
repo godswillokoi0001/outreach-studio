@@ -7,6 +7,7 @@ import {
   verifyOrRecoverRealEmail,
   type VerifyLeadLike,
 } from "./email-verification/verifyAndRecover";
+import { getLeadBouncedEmails } from "./send-failure";
 import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./micro-research";
 import { supabaseServer } from "./supabase-server";
 import { isFetchableUrl } from "./outreach-utils";
@@ -493,10 +494,13 @@ export async function ensureFreshResearchForDraft(
       ownerId,
       lead: lead as unknown as VerifyLeadLike,
       currentEmail: lead.email,
+      excludedEmails: getLeadBouncedEmails(lead),
       timeoutMs: 7_000,
       skipWebSearch: true,
     }).catch(() => null);
-    if (verification?.ok && verification.email) lead = { ...lead, email: verification.email };
+    if (verification?.ok && verification.email) {
+      lead = { ...lead, email: verification.email, email_norm: verification.email, email_verified: true };
+    }
   }
 
   const cacheKey = `${ownerId}:${lead.id}`;

@@ -763,26 +763,27 @@ Return ONLY valid JSON with a "candidates" array and short "notes".`;
   const recoveryTargets = finalCandidates
     .filter(
       (candidate) =>
-        candidate.contact.email &&
-        candidate.contact.email_status === "Unverified" &&
-        !isJunkAddress(candidate.contact.email) &&
+        candidate.contact.email_status === "Unverified" ||
+        !candidate.contact.email ||
+        isJunkAddress(candidate.contact.email) ||
         isGuessedAddress(candidate.contact.email),
     )
-    .slice(0, 5);
+    .slice(0, 6);
   if (recoveryTargets.length > 0) {
     await Promise.all(
       recoveryTargets.map(async (candidate) => {
+        const emailMissingOrJunk = !candidate.contact.email || isJunkAddress(candidate.contact.email);
         const result = await verifyOrRecoverRealEmail({
           lead: {
             business: candidate.business,
             website: candidate.website,
             location: candidate.location,
-            email: candidate.contact.email,
-            email_source: "pattern_guess",
+            email: emailMissingOrJunk ? "" : candidate.contact.email,
+            email_source: isGuessedAddress(candidate.contact.email) ? "pattern_guess" : "discovered",
             contact_name: candidate.contact.decision_maker ?? null,
             role: candidate.contact.role ?? null,
           },
-          currentEmail: candidate.contact.email,
+          currentEmail: emailMissingOrJunk ? null : candidate.contact.email,
           persist: false,
           timeoutMs: 5_000,
           skipWebSearch: true,

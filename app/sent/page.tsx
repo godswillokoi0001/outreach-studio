@@ -3,7 +3,7 @@
 import { BrandLoader } from "@/components/BrandLoader";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RotateCcw, Trash2 } from "lucide-react";
+import { Loader2, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
@@ -11,6 +11,9 @@ import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { isVerifiedSent } from "@/lib/send-counts";
+import { readFailureDiagnosisFromMessage } from "@/lib/send-failure";
+import { runFixAndRerunFailed } from "@/lib/fix-and-rerun-client";
+import { startGoogleConnection } from "@/lib/workspace";
 import {
   clearOpenEvents,
   listLeads,
@@ -31,10 +34,11 @@ interface SentRow extends Message {
 const PAGE_SIZE = 20;
 
 export default function SentPage() {
-  const { user } = useAuth();
+  const { user, reconnectWorkspace } = useAuth();
   const confirmDialog = useConfirm();
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
+  const [fixProgress, setFixProgress] = useState<string | null>(null);
   const [tab, setTab] = useState("sent");
   const [page, setPage] = useState(1);
   const [open, setOpen] = useState<SentRow | null>(null);
@@ -88,16 +92,23 @@ export default function SentPage() {
 
   const rows: SentRow[] = useMemo(() => {
     const leadMap = new Map(leads.map((l) => [l.id, l]));
-    // Only a Gmail-confirmed send is "Sent". Failed, held, stale and bounced
-    // rows used to inflate this list (8 shown against 2 in Gmail).
+    // Only a Gmail-confirmed send counts as "sent". Failed, bounced, cancelled,
+    // and in-flight rows stay visible under their respective tabs.
     return messages
-      .filter((m) => isVerifiedSent(m))
+      .filter(
+        (m) =>
+          isVerifiedSent(m) ||
+          m.status === "failed" ||
+          m.status === "bounced" ||
+          m.status === "cancelled" ||
+          m.status === "sending",
+      )
       .map((m) => {
         const lead = leadMap.get(m.lead_id);
         return {
           ...m,
           business: lead?.business ?? null,
-          lead_email: lead?.email ?? null,
+          lead_email: m.to_email ?? lead?.email ?? null,
         };
       });
   }, [messages, leads]);
@@ -105,7 +116,7 @@ export default function SentPage() {
   // Reconcile Gmail's bounce notices once per visit, then reload the truth.
   useEffect(() => {
     let active = true;
-    authedPost("/api/emails/sync-bounces", {}, { silent: true })
+    authedPost("/api/emails/sync-bounces", {}, { silent: true, attachWorkspace: true })
       .then(() => {
         if (active) void reload();
       })
@@ -212,11 +223,54 @@ export default function SentPage() {
 
   const counts = useMemo(() => {
     const map: Record<string, number> = {};
-    for (const r of rows) map[r.status] = (map[r.status] ?? 0) + 1;
+    for (const r of rows) {
+      const bucket = r.status === "bounced" ? "failed" : r.status;
+      map[bucket] = (map[bucket] ?? 0) + 1;
+    }
     return map;
   }, [rows]);
 
-  const filtered = useMemo(() => rows.filter((r) => r.status === tab), [rows, tab]);
+  const failedIds = useMemo(
+    () => rows.filter((r) => r.status === "failed" || r.status === "bounced").map((r) => r.id),
+    [rows],
+  );
+
+  const fixAndRerun = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    setBusy(ids.length === 1 ? `fix:${ids[0]}` : "fix_all_failed");
+    setError(null);
+    setFixProgress(
+      ids.length === 1
+        ? "Fixing email: verifying address & scheduling…"
+        : `Fixing 1 of ${ids.length}: finding valid email & scheduling…`,
+    );
+    try {
+      const outcome = await runFixAndRerunFailed({
+        messageIds: ids,
+        onProgress: (msg) => setFixProgress(msg),
+      });
+      await reload();
+      if (outcome.sentNowIds.length > 0 || outcome.scheduledIds.length > 0) {
+        toast.success("Fix & Re-run complete", outcome.summary);
+      } else {
+        toast.info("Fix & Re-run checked", outcome.summary);
+      }
+      if (open && ids.includes(open.id)) setOpen(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setFixProgress(null);
+      setBusy(null);
+    }
+  };
+
+  const filtered = useMemo(
+    () =>
+      rows.filter((r) =>
+        tab === "failed" ? r.status === "failed" || r.status === "bounced" : r.status === tab,
+      ),
+    [rows, tab],
+  );
   const paged = useMemo(
     () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
     [filtered, page],
@@ -264,6 +318,44 @@ export default function SentPage() {
         />
 
         <Card tight>
+          {tab === "failed" && (failedIds.length > 0 || fixProgress) && (
+            <div
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                padding: "12px 16px",
+                borderBottom: "1px solid var(--line)",
+                background: "var(--surface-2)",
+              }}
+            >
+              <div className="stack" style={{ gap: 2 }}>
+                <span className="strong" style={{ fontSize: 13 }}>
+                  {fixProgress ?? `${failedIds.length} failed email${failedIds.length === 1 ? "" : "s"} ready to diagnose & fix`}
+                </span>
+                <span className="tiny muted">
+                  Automatically replaces bounced/guessed addresses, repairs copy, and sends now or schedules for the next prime window.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={busy !== null || failedIds.length === 0}
+                onClick={() => void fixAndRerun(failedIds)}
+              >
+                {busy === "fix_all_failed" ? (
+                  <>
+                    <Loader2 size={12} className="spin" aria-hidden="true" />
+                    Fixing…
+                  </>
+                ) : (
+                  `Fix & Re-run All Failed (${failedIds.length})`
+                )}
+              </button>
+            </div>
+          )}
           {loading && messages.length === 0 ? (
             <div style={{ padding: 18 }}>
               <BrandLoader />
@@ -277,17 +369,45 @@ export default function SentPage() {
           ) : (
             <>
             <div className="m-feed mobile-only">
-              {paged.map((message) => (
-                <MobileFeedRow
-                  key={message.id}
-                  title={message.business ?? "Untitled prospect"}
-                  subtitle={message.subject ?? "No subject"}
-                  meta={fmtDate(message.sent_at)}
-                  status={openStats.get(message.id) ? `Opened ${openStats.get(message.id)!.count}×` : label(message.status)}
-                  statusTone={openStats.get(message.id) ? "ok" : message.status === "failed" ? "bad" : "info"}
-                  onClick={() => setOpen(message)}
-                />
-              ))}
+              {paged.map((message) => {
+                const isFailed = message.status === "failed" || message.status === "bounced";
+                const diag = isFailed ? readFailureDiagnosisFromMessage(message, message.lead_email) : null;
+                return (
+                  <div key={message.id} className="stack" style={{ gap: 6 }}>
+                    <MobileFeedRow
+                      title={message.business ?? "Untitled prospect"}
+                      subtitle={diag ? diag.failureReason : message.subject ?? "No subject"}
+                      meta={diag ? diag.recommendedAction : fmtDate(message.sent_at)}
+                      status={openStats.get(message.id) ? `Opened ${openStats.get(message.id)!.count}×` : label(message.status)}
+                      statusTone={openStats.get(message.id) ? "ok" : isFailed ? "bad" : "info"}
+                      onClick={() => setOpen(message)}
+                    />
+                    {diag && (
+                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6 }}>
+                        {diag.failureCategory === "gmail_auth" ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={busy !== null}
+                            onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                          >
+                            Reconnect Google
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={busy !== null}
+                            onClick={() => void fixAndRerun([message.id])}
+                          >
+                            {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
             <div className="table-wrap desktop-only">
               <table>
@@ -302,7 +422,10 @@ export default function SentPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {paged.map((message) => (
+                  {paged.map((message) => {
+                    const isFailed = message.status === "failed" || message.status === "bounced";
+                    const diag = isFailed ? readFailureDiagnosisFromMessage(message, message.lead_email) : null;
+                    return (
                     <tr key={message.id} className="clickable" onClick={() => setOpen(message)}>
                       <td>
                         <div className="strong">{message.business ?? "—"}</div>
@@ -316,9 +439,39 @@ export default function SentPage() {
                             ? "Your reply"
                             : "Initial"}
                       </td>
-                      <td>
+                      <td onClick={(e) => isFailed && e.stopPropagation()}>
                         <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
-                        {message.error && <div className="tiny">{message.error.slice(0, 90)}</div>}
+                        {diag ? (
+                          <div className="stack" style={{ gap: 4, marginTop: 4 }}>
+                            <div className="tiny" style={{ color: "var(--bad, #b91c1c)", fontWeight: 600 }}>
+                              {diag.failureReason}
+                            </div>
+                            <div className="tiny muted">{diag.recommendedAction}</div>
+                            {diag.failureCategory === "gmail_auth" ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                style={{ alignSelf: "flex-start" }}
+                                disabled={busy !== null}
+                                onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                              >
+                                Reconnect Google
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                style={{ alignSelf: "flex-start" }}
+                                disabled={busy !== null}
+                                onClick={() => void fixAndRerun([message.id])}
+                              >
+                                {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          message.error && <div className="tiny">{message.error.slice(0, 90)}</div>
+                        )}
                       </td>
                       <td>
                         {openStats.get(message.id) ? (
@@ -337,7 +490,8 @@ export default function SentPage() {
                       </td>
                       <td className="tiny nowrap">{fmtDate(message.sent_at)}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -370,8 +524,50 @@ export default function SentPage() {
               // The renderer escapes the body first; only p/br/strong/em/ul/li/a are emitted.
               dangerouslySetInnerHTML={{ __html: formatEmailHtml(open.body ?? "") }}
             />
-            {(open.status === "sent" || open.status === "failed") && (
-              <div className="row" style={{ marginTop: 12 }}>
+            {(open.status === "failed" || open.status === "bounced") && (() => {
+              const diag = readFailureDiagnosisFromMessage(open, open.lead_email);
+              return (
+                <div
+                  className="stack tiny"
+                  style={{
+                    gap: 6,
+                    padding: 10,
+                    marginTop: 12,
+                    borderRadius: 8,
+                    border: "1px solid rgba(185, 28, 28, 0.28)",
+                    background: "rgba(185, 28, 28, 0.05)",
+                  }}
+                >
+                  <span className="strong" style={{ color: "var(--bad, #b91c1c)" }}>
+                    {diag.failureReason}
+                  </span>
+                  <span className="muted">{diag.recommendedAction}</span>
+                </div>
+              );
+            })()}
+            {(open.status === "sent" || open.status === "failed" || open.status === "bounced") && (
+              <div className="row" style={{ marginTop: 12, gap: 8 }}>
+                {(open.status === "failed" || open.status === "bounced") && (
+                  readFailureDiagnosisFromMessage(open, open.lead_email).failureCategory === "gmail_auth" ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                    >
+                      Reconnect Google
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => void fixAndRerun([open.id])}
+                    >
+                      {busy === `fix:${open.id}` ? "Fixing…" : "Fix & Re-run"}
+                    </button>
+                  )
+                )}
                 <button
                   type="button"
                   className="btn btn-sm"

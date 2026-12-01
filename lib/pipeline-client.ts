@@ -21,7 +21,6 @@ import {
   markMessageSending,
   recordReply,
   recordSendSuccess,
-  scheduleMessages,
   updateLeadFields,
   updateMessageStatus,
   writeAuditLog,
@@ -35,7 +34,7 @@ import {
   resolveUserSendingTier,
 } from "./guardrails";
 import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData } from "./outreach-utils";
-import { planEmailSchedule } from "./scheduler-plan";
+import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import type { ComposedEmail } from "./compose";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
@@ -719,73 +718,20 @@ export async function scheduleApprovedMessages(
   uid: string,
   options: { campaignId?: string; limit?: number; ids?: string[]; now?: Date } = {},
 ): Promise<{ scheduled: number; nextAt: string | null; info: string }> {
-  const [leads, campaigns, messages, settings] = await Promise.all([
-    listLeads(uid),
-    listCampaigns(uid),
-    // An explicit schedule (often right after a server-side approval or fix) must
-    // see the database, never a five-minute-old snapshot that still says
-    // `pending_approval` and silently drops the request.
-    listMessages(uid, options.ids && options.ids.length > 0 ? { force: true } : undefined),
-    getSettings(uid),
-  ]);
-  const leadMap = new Map(leads.map((lead) => [lead.id, lead]));
-  const campaignMap = new Map(campaigns.map((campaign) => [campaign.id, campaign]));
-  const wanted = options.ids && options.ids.length ? new Set(options.ids) : null;
-
-  const targets = messages
-    .filter((m) => m.status === "approved")
-    .filter((m) => !options.campaignId || m.campaign_id === options.campaignId)
-    .filter((m) => !wanted || wanted.has(m.id))
-    .slice(0, options.limit ?? 500);
-
-  if (targets.length === 0) {
-    return { scheduled: 0, nextAt: null, info: "Nothing approved to schedule." };
-  }
-
-  // Real per-lead windows, natural 3–8 minute staggering and the daily cap with
-  // overflow rolling into the next prime day (never 30 emails at 09:00:00).
-  const quota = await getSendQuotaState(uid, settings);
-  const plan = planEmailSchedule({
-    candidates: targets.map((message) => ({
-      id: message.id,
-      lead: leadMap.get(message.lead_id) ?? null,
-      campaign: message.campaign_id ? campaignMap.get(message.campaign_id) ?? null : null,
-      kind: message.kind,
-      step: message.step,
-    })),
-    now: options.now,
-    capacity: { usedToday: quota.sendsTodayCount, dailyCap: settings.daily_limit },
+  void uid;
+  void options.now;
+  const result = await authedPost<{
+    scheduled: number;
+    nextAt: string | null;
+    info: string;
+  }>("/api/emails/schedule", {
+    campaignId: options.campaignId,
+    messageIds: options.ids,
+    limit: options.limit,
   });
-
-  const scheduled = await scheduleMessages(
-    uid,
-    plan.entries.map((entry) => ({
-      id: entry.id,
-      scheduledFor: entry.scheduledFor,
-      timeZone: entry.timeZone,
-      reason: entry.reason,
-    })),
-  );
-  const nextAt = plan.nextAt;
-
-  await writeAuditLog(uid, "messages_scheduled", "campaign", options.campaignId ?? "all", {
-    count: scheduled,
-    next_at: nextAt,
-    rolled_to_next_day: plan.rolledToNextDay,
-  });
-
-  return {
-    scheduled,
-    nextAt,
-    info:
-      scheduled === 1
-        ? "1 email queued for its local prime window."
-        : `${scheduled} emails queued for their local prime windows.${
-            plan.rolledToNextDay > 0
-              ? ` ${plan.rolledToNextDay} rolled to the next day to respect your daily cap.`
-              : ""
-          }`,
-  };
+  invalidateDataCache("messages");
+  invalidateDataCache("leads");
+  return result;
 }
 
 /**
@@ -1014,6 +960,15 @@ export async function runSyncBatch(uid: string, limit = 15): Promise<BatchResult
 
   const details: string[] = [];
   const errors: string[] = [];
+  const detectedBounces: Array<{
+    gmailId: string;
+    threadId: string | null;
+    from: string | null;
+    subject: string | null;
+    snippet: string | null;
+    body: string | null;
+    headers: Record<string, string>;
+  }> = [];
   let processed = 0;
 
   for (const item of listed.messages) {
@@ -1030,38 +985,27 @@ export async function runSyncBatch(uid: string, limit = 15): Promise<BatchResult
 
       const fromEmail = extractEmailAddress(full.headers.from);
       const receivedAt = new Date(Number(full.internalDate) || Date.now()).toISOString();
-      const bodyLower = `${full.headers.subject ?? ""}\n${full.body}\n${full.snippet}`.toLowerCase();
-      const isBounce =
-        Boolean(fromEmail && (fromEmail.includes("mailer-daemon") || fromEmail.includes("postmaster"))) ||
-        bodyLower.includes("delivery status notification") ||
-        bodyLower.includes("address not found");
 
-      if (isBounce) {
-        const bouncedLead = leads.find(
-          (l) => l.email_norm && bodyLower.includes(l.email_norm.toLowerCase()),
-        );
-        if (bouncedLead) {
-          await recordReply(uid, {
-            lead_id: bouncedLead.id,
-            thread_id: full.threadId,
-            gmail_id: full.id,
-            from_email: fromEmail,
-            subject: full.headers.subject ?? "(bounce)",
-            snippet: full.snippet,
-            body: full.body,
-            received_at: receivedAt,
-            classification: "bounce",
-            summary: "Delivery bounce detected for prospect email address.",
-            recommended_action: "Verify or remove bounced email address.",
-            draft_reply: "",
-          });
-          await updateLeadFields(uid, bouncedLead.id, { status: "bounced" });
-          if (bouncedLead.email_norm) {
-            await addSuppression(uid, bouncedLead.email_norm, "Hard bounce detected in Gmail");
-          }
-          processed += 1;
-          details.push(`Bounce logged for ${bouncedLead.email_norm}`);
-        }
+      // Never record automated bounce / NDR notices as prospect replies.
+      if (
+        isBounceOrDaemonMessage({
+          from: full.headers.from ?? fromEmail,
+          subject: full.headers.subject,
+          snippet: full.snippet,
+          body: full.body,
+          headers: full.headers,
+        })
+      ) {
+        detectedBounces.push({
+          gmailId: full.id,
+          threadId: full.threadId ?? null,
+          from: full.headers.from ?? fromEmail,
+          subject: full.headers.subject ?? null,
+          snippet: full.snippet ?? null,
+          body: full.body ?? null,
+          headers: full.headers,
+        });
+        seenGmailIds.add(full.id);
         continue;
       }
 
@@ -1134,12 +1078,33 @@ export async function runSyncBatch(uid: string, limit = 15): Promise<BatchResult
     }
   }
 
+  // Reconcile any detected bounce notices straight to `failed` and purge any
+  // legacy false bounce rows from `replies` / Conversations.
+  let bounceProcessed = 0;
+  try {
+    const bounceRes = await authedPost<{ bounced?: number; purgedReplies?: number }>(
+      "/api/emails/sync-bounces",
+      { detectedBounces },
+      { silent: true, requireWorkspace: true },
+    );
+    bounceProcessed = (bounceRes.bounced ?? 0) + (bounceRes.purgedReplies ?? 0);
+    if (bounceRes.bounced) {
+      details.push(`${bounceRes.bounced} bounced email(s) moved to Failed.`);
+    }
+  } catch {
+    /* non-blocking: bounce sync also runs on Sent / Conversations / worker */
+  }
+
   return {
-    processed,
+    processed: processed + bounceProcessed,
     remaining: 0,
     details,
     errors,
-    info: processed ? `Synced ${processed} new repl${processed === 1 ? "y" : "ies"}.` : "Inbox is up to date.",
+    info: processed
+      ? `Synced ${processed} new repl${processed === 1 ? "y" : "ies"}.`
+      : bounceProcessed
+        ? `Moved ${bounceProcessed} bounced notice(s) out of replies into Failed.`
+        : "Inbox is up to date.",
   };
 }
 

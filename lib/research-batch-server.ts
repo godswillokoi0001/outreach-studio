@@ -6,6 +6,7 @@ import {
   verifyOrRecoverRealEmail,
   type VerifyLeadLike,
 } from "./email-verification/verifyAndRecover";
+import { getLeadBouncedEmails } from "./send-failure";
 
 /**
  * Server side of one micro-batch of prospect research.
@@ -119,9 +120,14 @@ export async function researchBatchStep(input: {
         ownerId: input.ownerId,
         lead: lead as unknown as VerifyLeadLike,
         currentEmail: lead.email,
+        excludedEmails: getLeadBouncedEmails(lead),
         timeoutMs: 7_000,
       }).catch(() => null);
-      if (verification?.ok && verification.email) lead.email = verification.email;
+      if (verification?.ok && verification.email) {
+        lead.email = verification.email;
+        lead.email_norm = verification.email;
+        lead.email_verified = true;
+      }
 
       const outcome = await runIndependentProspectResearch(lead, {
         ownerId: input.ownerId,

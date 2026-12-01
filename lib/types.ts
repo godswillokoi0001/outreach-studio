@@ -111,6 +111,8 @@ export interface ResearchResult {
   contact_name_verified?: boolean;
   /** Stored evidence for the verified name: { sourceUrl, quote, matchedRole, method }. */
   contact_name_evidence?: { sourceUrl: string; quote: string; matchedRole: string; method: "live_site_quote" | "work_email" | "linkedin_match" } | null;
+  /** Specific email addresses that previously bounced for this lead (only these addresses are blacklisted). */
+  bounced_emails?: string[];
 }
 
 export interface QualificationResult {

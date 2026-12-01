@@ -40,7 +40,6 @@ import {
   type ScheduledRepairContext,
   type ScheduledRepairResult,
 } from "./scheduled-repair";
-import { extractBounceEvidence } from "./recipient-check";
 import {
   verifyOrRecoverRealEmail,
   RECOVERY_NOT_FOUND_REASON,
@@ -48,6 +47,14 @@ import {
   type VerifyRecoverResult,
 } from "./email-verification/verifyAndRecover";
 import { countVerifiedSentSince } from "./send-counts";
+import { detectBounceMessage, isBounceOrDaemonMessage } from "./gmail-bounce";
+import {
+  appendLeadBouncedEmailToResearch,
+  classifySendFailure,
+  getLeadBouncedEmails,
+  mergeDiagnosisIntoGatekeeperReport,
+  type SendFailureDiagnosis,
+} from "./send-failure";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
 const STALE_LOCK_MS = 3 * 60_000;
@@ -116,7 +123,7 @@ export async function deleteGoogleConnection(ownerId: string): Promise<void> {
   if (error) console.warn("[scheduler] could not delete Google connection:", error.message);
 }
 
-async function loadGoogleAccessToken(ownerId: string): Promise<string | null> {
+export async function loadGoogleAccessToken(ownerId: string): Promise<string | null> {
   const client = requireClient();
   const { data } = await client
     .from("google_connections")
@@ -207,12 +214,19 @@ function messageFromRow(row: Row): Message {
     send_attempts: num(row.send_attempts, 0),
     last_send_error: row.last_send_error ? str(row.last_send_error) : null,
     to_email: row.to_email ? str(row.to_email) : null,
+    gatekeeper_status:
+      row.gatekeeper_status === "passed" || row.gatekeeper_status === "held" || row.gatekeeper_status === "pending"
+        ? row.gatekeeper_status
+        : null,
+    gatekeeper_score: row.gatekeeper_score === null || row.gatekeeper_score === undefined ? null : num(row.gatekeeper_score),
+    gatekeeper_report: (row.gatekeeper_report as Message["gatekeeper_report"]) ?? null,
+    gatekeeper_checked_at: iso(row.gatekeeper_checked_at),
     created_at: iso(row.created_at) ?? new Date().toISOString(),
     updated_at: iso(row.updated_at) ?? new Date().toISOString(),
   };
 }
 
-interface OwnerContext {
+export interface OwnerContext {
   ownerId: string;
   settings: Settings;
   leads: Lead[];
@@ -223,7 +237,7 @@ interface OwnerContext {
   sentToday: number;
 }
 
-async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
+export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   const client = requireClient();
   const [leadsRes, campaignsRes, messagesRes, suppressionsRes, repliesRes, remoteSettings] =
     await Promise.all([
@@ -330,7 +344,8 @@ export async function scheduleEmailsForBestWindows(
           await verifyOrRecoverRealEmail({
             ownerId,
             lead: lead as unknown as VerifyLeadLike,
-            currentEmail: lead?.email ?? null,
+            currentEmail: message.to_email ?? lead?.email ?? null,
+            excludedEmails: getLeadBouncedEmails(lead),
             timeoutMs: 6_000,
           }).catch(() => null),
         );
@@ -366,6 +381,11 @@ export async function scheduleEmailsForBestWindows(
       continue;
     }
     if (deliverability?.recovered && deliverability.email) {
+      if (lead) {
+        lead.email = deliverability.email;
+        lead.email_norm = deliverability.email;
+        lead.email_verified = true;
+      }
       console.info(
         `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
       );
@@ -629,10 +649,55 @@ export function scheduledStopReason(context: OwnerContext, message: Message): st
 /* Sending                                                             */
 /* ------------------------------------------------------------------ */
 
-interface SendOutcome {
+export interface SendOutcome {
   sent: boolean;
   retryable: boolean;
   error?: string;
+  gmailId?: string;
+  threadId?: string;
+}
+
+/**
+ * Persist a failed state with a clear plain-English reason and structured
+ * diagnosis inside `last_send_error` and `gatekeeper_report`. Never leaves a
+ * row in `sent` or `scheduled`.
+ */
+export async function markServerMessageFailed(input: {
+  ownerId: string;
+  message: Pick<Message, "id" | "send_attempts" | "gatekeeper_report">;
+  diagnosis: SendFailureDiagnosis;
+  attempts?: number;
+}): Promise<void> {
+  const client = requireClient();
+  const nextAttempt = input.attempts ?? num(input.message.send_attempts, 0) + 1;
+  const errorText = input.diagnosis.failureReason.trim() || "Send failed with no error detail returned.";
+  const nowIso = new Date().toISOString();
+  const mergedReport = mergeDiagnosisIntoGatekeeperReport(input.message.gatekeeper_report, input.diagnosis);
+
+  const patch: Record<string, unknown> = {
+    status: "failed",
+    scheduled_for: null,
+    error: errorText,
+    last_send_error: errorText,
+    send_attempts: nextAttempt,
+    processing_started_at: null,
+    gatekeeper_report: mergedReport,
+    updated_at: nowIso,
+  };
+
+  const { error } = await client
+    .from("messages")
+    .update(patch as never)
+    .eq("owner_id", input.ownerId)
+    .eq("id", input.message.id);
+  if (error && /gatekeeper_report/.test(error.message)) {
+    delete patch.gatekeeper_report;
+    await client
+      .from("messages")
+      .update(patch as never)
+      .eq("owner_id", input.ownerId)
+      .eq("id", input.message.id);
+  }
 }
 
 function publicOrigin(): string {
@@ -642,7 +707,7 @@ function publicOrigin(): string {
   return vercel ? `https://${vercel}` : configured;
 }
 
-async function sendWithGmail(input: {
+export async function sendWithGmail(input: {
   ownerId: string;
   accessToken: string;
   message: Message;
@@ -817,7 +882,7 @@ async function sendWithGmail(input: {
     at: nowIso,
   } as never);
 
-  return { sent: true, retryable: false };
+  return { sent: true, retryable: false, gmailId: sentId, threadId: threadId || undefined };
 }
 
 /* ------------------------------------------------------------------ */
@@ -905,14 +970,14 @@ export async function processScheduledBatch(
     remaining -= claimed.length;
 
     let accessToken: string | null = null;
+    let authLoadError = "";
     try {
       accessToken = await loadGoogleAccessToken(ownerId);
     } catch (error) {
-      summary.errors.push(`${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
+      authLoadError = error instanceof Error ? error.message : String(error);
+      summary.errors.push(`${ownerId}: ${authLoadError}`);
     }
 
-    // One parallel pass over the claimed rows: a guessed address needs a live
-    // site check, and doing it per row sequentially would outlive the request.
     // One parallel verify-or-recover pass over the claimed rows. A verified
     // address resolves in milliseconds (MX only); a guessed one may crawl the
     // site, so the rows share one 8s budget instead of paying it each.
@@ -926,6 +991,7 @@ export async function processScheduledBatch(
             ownerId,
             lead: lead as unknown as VerifyLeadLike,
             currentEmail: message.to_email ?? lead?.email ?? null,
+            excludedEmails: getLeadBouncedEmails(lead),
             timeoutMs: 8_000,
           }).catch(() => null),
         );
@@ -953,52 +1019,39 @@ export async function processScheduledBatch(
       }
 
       const lead = context.leads.find((row) => row.id === message.lead_id) ?? null;
-      if (!lead?.email) {
-        await client
-          .from("messages")
-          .update({
-            status: "cancelled",
-            error: "Prospect has no email address.",
-            last_send_error: "Prospect has no email address.",
-            processing_started_at: null,
-          } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-        summary.cancelled += 1;
-        continue;
-      }
-
-      // Deliverability gate immediately before dispatch: the same rule that
-      // guards scheduling also guards the send. A guessed address that cannot be
-      // confirmed on the prospect's own site never reaches Gmail.
       const deliverability = deliverabilityByMessage.get(message.id) ?? null;
-      if (deliverability?.recovered && deliverability.email) {
+      if (deliverability?.recovered && deliverability.email && lead) {
+        lead.email = deliverability.email;
+        lead.email_norm = deliverability.email;
+        lead.email_verified = true;
         console.info(
           `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
         );
       }
+
+      if (!lead?.email) {
+        const diagnosis = classifySendFailure("Prospect has no email address.", {
+          email: message.to_email ?? null,
+          bouncedEmails: getLeadBouncedEmails(lead),
+        });
+        await markServerMessageFailed({ ownerId, message, diagnosis });
+        summary.failed += 1;
+        continue;
+      }
+
+      // Deliverability gate immediately before dispatch: if recovery found no
+      // valid email anywhere online, move straight to Failed with diagnosis.
       if (deliverability && !deliverability.ok) {
-        const nowIso = new Date().toISOString();
         const reason =
           deliverability.reason === RECOVERY_NOT_FOUND_REASON
             ? "No verified email found on website or online"
             : deliverability.reason ?? RECOVERY_NOT_FOUND_REASON;
-        await client
-          .from("messages")
-          .update({
-            status: "approved",
-            scheduled_for: null,
-            schedule_timezone: null,
-            schedule_reason: null,
-            gatekeeper_status: "held",
-            gatekeeper_checked_at: nowIso,
-            last_send_error: reason,
-            processing_started_at: null,
-            updated_at: nowIso,
-          } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-        summary.skipped += 1;
+        const diagnosis = classifySendFailure(reason, {
+          email: message.to_email ?? lead.email,
+          bouncedEmails: getLeadBouncedEmails(lead),
+        });
+        await markServerMessageFailed({ ownerId, message, diagnosis });
+        summary.failed += 1;
         continue;
       }
 
@@ -1066,19 +1119,12 @@ export async function processScheduledBatch(
       }
 
       if (!accessToken) {
-        const reason = "Google is not connected for scheduled sends. Reconnect Gmail in Settings → Integrations.";
-        await client
-          .from("messages")
-          .update({
-            status: "scheduled",
-            scheduled_for: new Date(now.getTime() + 30 * 60_000).toISOString(),
-            schedule_reason: "Waiting for Gmail to be reconnected.",
-            last_send_error: reason,
-            processing_started_at: null,
-          } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-        summary.rescheduled += 1;
+        const diagnosis = classifySendFailure(
+          authLoadError || "Google is not connected for scheduled sends. Reconnect Gmail in Settings -> Integrations.",
+          { email: deliverability?.email ?? lead.email },
+        );
+        await markServerMessageFailed({ ownerId, message, diagnosis });
+        summary.failed += 1;
         continue;
       }
 
@@ -1180,18 +1226,16 @@ export async function processScheduledBatch(
             .eq("id", message.id);
           summary.rescheduled += 1;
         } else {
-          await client
-            .from("messages")
-            .update({
-              status: "failed",
-              error: errorText,
-              send_attempts: nextAttempt,
-              last_send_error: errorText,
-              processing_started_at: null,
-              updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
+          const diagnosis = classifySendFailure(errorText, {
+            email: deliverability?.email ?? lead.email,
+            bouncedEmails: getLeadBouncedEmails(lead),
+          });
+          await markServerMessageFailed({
+            ownerId,
+            message,
+            diagnosis,
+            attempts: nextAttempt,
+          });
           summary.failed += 1;
         }
       }
@@ -1303,10 +1347,36 @@ export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSumm
 /* Gmail bounce sync                                                   */
 /* ------------------------------------------------------------------ */
 
+interface GmailHeaderShape {
+  name?: string;
+  value?: string;
+}
+
 interface GmailPartShape {
   mimeType?: string;
   body?: { data?: string };
   parts?: GmailPartShape[];
+  headers?: GmailHeaderShape[];
+}
+
+export interface DetectedBounceNoticeInput {
+  gmailId?: string | null;
+  threadId?: string | null;
+  from?: string | null;
+  subject?: string | null;
+  snippet?: string | null;
+  body?: string | null;
+  headers?: Record<string, string | undefined> | null;
+}
+
+function headersMap(headers?: GmailHeaderShape[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const h of headers ?? []) {
+    const name = str(h.name).trim().toLowerCase();
+    const value = str(h.value).trim();
+    if (name && value) out[name] = value;
+  }
+  return out;
 }
 
 function decodeGmailData(data: string | undefined): string {
@@ -1320,7 +1390,9 @@ function decodeGmailData(data: string | undefined): string {
 
 function gmailPartText(part: GmailPartShape | undefined, depth = 0): string {
   if (!part || depth > 6) return "";
-  const own = /^text\/(?:plain|html)$/i.test(part.mimeType ?? "") ? decodeGmailData(part.body?.data) : "";
+  const own = /^text\/(?:plain|html|rfc822-headers)|^message\/delivery-status/i.test(part.mimeType ?? "")
+    ? decodeGmailData(part.body?.data)
+    : "";
   const children = (part.parts ?? []).map((child) => gmailPartText(child, depth + 1)).join("\n");
   return `${own}\n${children}`;
 }
@@ -1339,78 +1411,339 @@ async function gmailJson<T>(token: string, path: string): Promise<T | null> {
   }
 }
 
-/**
- * Read Gmail's recent delivery-failure notices and turn them into truth.
- *
- * A bounce is not a send. The matching message row becomes `bounced` (never
- * `sent`), the reason is stored, and the lead is marked `bounced` +
- * `do_not_contact` so no follow-up, autopilot pass or manual send can ever
- * address it again. Runs before every worker batch and when `/sent` loads.
- */
-export async function syncGmailBounces(
-  ownerId: string,
-): Promise<{ checked: number; bounced: number }> {
-  const token = await loadGoogleAccessToken(ownerId).catch(() => null);
-  if (!token) return { checked: 0, bounced: 0 };
-
-  const query = 'from:mailer-daemon OR subject:"Delivery Status Notification" newer_than:7d';
-  const list = await gmailJson<{ messages?: { id: string }[] }>(
-    token,
-    `/messages?q=${encodeURIComponent(query)}&maxResults=25`,
-  );
-  const ids = (list?.messages ?? []).map((row) => str(row.id)).filter(Boolean).slice(0, 25);
-  if (ids.length === 0) return { checked: 0, bounced: 0 };
-
-  const context = await loadOwnerContext(ownerId);
+async function recordBounceOnLeadAndMessage(input: {
+  ownerId: string;
+  context: OwnerContext;
+  threadId?: string | null;
+  bouncedRecipients: string[];
+  reason: string;
+  fallbackLeadId?: string | null;
+}): Promise<number> {
   const client = requireClient();
-  let bounced = 0;
+  const { ownerId, context } = input;
+  const normalizedAddrs = Array.from(
+    new Set(input.bouncedRecipients.map((a) => a.trim().toLowerCase()).filter(Boolean)),
+  );
 
-  for (const id of ids) {
-    const full = await gmailJson<{ snippet?: string; payload?: GmailPartShape }>(
-      token,
-      `/messages/${encodeURIComponent(id)}?format=full`,
+  // Locate matching outbound messages by thread_id OR bounced email address OR fallback lead_id.
+  const matchedMessages: Message[] = [];
+  const seenMsgIds = new Set<string>();
+  const addMessage = (m: Message | undefined) => {
+    if (!m || seenMsgIds.has(m.id)) return;
+    seenMsgIds.add(m.id);
+    matchedMessages.push(m);
+  };
+
+  if (input.threadId) {
+    const byThread = context.messages
+      .filter(
+        (row) =>
+          row.thread_id === input.threadId &&
+          row.kind !== "reply" &&
+          (row.status === "sent" || row.status === "bounced" || row.status === "sending"),
+      )
+      .sort((a, b) => (b.sent_at ?? b.updated_at).localeCompare(a.sent_at ?? a.updated_at))[0];
+    addMessage(byThread);
+  }
+
+  for (const addr of normalizedAddrs) {
+    const matchingLeads = context.leads.filter(
+      (row) => (row.email_norm || row.email || "").toLowerCase() === addr,
     );
-    if (!full) continue;
-    const text = `${full.snippet ?? ""}\n${gmailPartText(full.payload)}`;
-    const evidence = extractBounceEvidence(text);
-    if (!evidence.isBounce) continue;
+    for (const lead of matchingLeads) {
+      const msg = context.messages
+        .filter(
+          (row) =>
+            row.lead_id === lead.id &&
+            row.kind !== "reply" &&
+            (row.status === "sent" || row.status === "bounced" || row.status === "sending"),
+        )
+        .sort((a, b) => (b.sent_at ?? b.updated_at).localeCompare(a.sent_at ?? a.updated_at))[0];
+      addMessage(msg);
+    }
+    const byToEmail = context.messages
+      .filter(
+        (row) =>
+          (row.to_email ?? "").toLowerCase() === addr &&
+          row.kind !== "reply" &&
+          (row.status === "sent" || row.status === "bounced" || row.status === "sending"),
+      )
+      .sort((a, b) => (b.sent_at ?? b.updated_at).localeCompare(a.sent_at ?? a.updated_at))[0];
+    addMessage(byToEmail);
+  }
 
-    for (const address of evidence.recipients) {
-      const lead = context.leads.find(
-        (row) => (row.email_norm || row.email || "").toLowerCase() === address,
+  if (matchedMessages.length === 0 && input.fallbackLeadId) {
+    const byLead = context.messages
+      .filter(
+        (row) =>
+          row.lead_id === input.fallbackLeadId &&
+          row.kind !== "reply" &&
+          (row.status === "sent" || row.status === "bounced" || row.status === "sending"),
+      )
+      .sort((a, b) => (b.sent_at ?? b.updated_at).localeCompare(a.sent_at ?? a.updated_at))[0];
+    addMessage(byLead);
+  }
+
+  let updatedCount = 0;
+  const nowIso = new Date().toISOString();
+
+  // 1. Move matching outbound message(s) immediately to `failed` with diagnosis.
+  for (const msg of matchedMessages) {
+    const lead = context.leads.find((row) => row.id === msg.lead_id) ?? null;
+    const addr =
+      normalizedAddrs[0] ||
+      (msg.to_email || lead?.email_norm || lead?.email || "").toLowerCase() ||
+      undefined;
+    const diagnosis = classifySendFailure(input.reason, {
+      email: addr,
+      bouncedEmail: addr,
+      bouncedEmails: normalizedAddrs.length ? normalizedAddrs : addr ? [addr] : undefined,
+      isBounce: true,
+    });
+    await markServerMessageFailed({
+      ownerId,
+      message: msg,
+      diagnosis,
+      attempts: Math.max(1, num(msg.send_attempts, 0)),
+    });
+    msg.status = "failed";
+    msg.scheduled_for = null;
+    updatedCount += 1;
+  }
+
+  // 2. Blacklist ONLY the bounced address(es), preserving website/research so
+  //    email recovery can still find a different real address for this prospect.
+  const affectedLeadIds = new Set<string>();
+  for (const msg of matchedMessages) if (msg.lead_id) affectedLeadIds.add(msg.lead_id);
+  if (input.fallbackLeadId) affectedLeadIds.add(input.fallbackLeadId);
+  for (const addr of normalizedAddrs) {
+    for (const lead of context.leads) {
+      if ((lead.email_norm || lead.email || "").toLowerCase() === addr) {
+        affectedLeadIds.add(lead.id);
+      }
+    }
+    try {
+      const supId = `sup_${addr.replace(/[^a-z0-9_-]/g, "_").slice(0, 96)}`;
+      await client.from("suppressions").upsert(
+        {
+          id: supId,
+          owner_id: ownerId,
+          email: addr,
+          reason: input.reason,
+          updated_at: nowIso,
+        } as never,
+        { onConflict: "id" },
       );
-      if (!lead) continue;
-      const sent = context.messages
-        .filter((row) => row.lead_id === lead.id && row.status === "sent" && row.gmail_id)
-        .sort((a, b) => (b.sent_at ?? "").localeCompare(a.sent_at ?? ""))[0];
-      if (!sent) continue;
-
-      const nowIso = new Date().toISOString();
-      await client
-        .from("messages")
-        .update({
-          status: "bounced",
-          error: evidence.reason,
-          last_send_error: evidence.reason,
-          processing_started_at: null,
-          updated_at: nowIso,
-        } as never)
-        .eq("owner_id", ownerId)
-        .eq("id", sent.id);
-
-      await client
-        .from("leads")
-        .update({
-          status: "bounced",
-          do_not_contact: true,
-          updated_at: nowIso,
-        } as never)
-        .eq("owner_id", ownerId)
-        .eq("id", lead.id);
-
-      bounced += 1;
+      context.suppressions.add(addr);
+    } catch {
+      /* non-blocking */
     }
   }
 
-  return { checked: ids.length, bounced };
+  for (const leadId of affectedLeadIds) {
+    const lead = context.leads.find((row) => row.id === leadId);
+    if (!lead) continue;
+    const leadEmail = (lead.email_norm || lead.email || "").toLowerCase();
+    const addressesForLead = normalizedAddrs.length > 0 ? normalizedAddrs : leadEmail ? [leadEmail] : [];
+    const nextResearch = appendLeadBouncedEmailToResearch(lead, addressesForLead);
+    const currentEmailBounced = Boolean(leadEmail && addressesForLead.includes(leadEmail));
+    const leadPatch: Record<string, unknown> = {
+      research: nextResearch,
+      updated_at: nowIso,
+    };
+    if (currentEmailBounced) {
+      leadPatch.email_verified = false;
+      if (lead.status === "sent" || lead.status === "replied" || lead.status === "followup_pending") {
+        leadPatch.status = "bounced";
+      }
+    } else if (lead.status === "replied") {
+      leadPatch.status = "email_generated";
+    }
+    // Never mark the entire organization do_not_contact for a single bounced email.
+    if (lead.do_not_contact && lead.status === "bounced") {
+      leadPatch.do_not_contact = false;
+    }
+
+    await client
+      .from("leads")
+      .update(leadPatch as never)
+      .eq("owner_id", ownerId)
+      .eq("id", lead.id);
+    lead.research = nextResearch;
+    if (currentEmailBounced && typeof leadPatch.status === "string") {
+      lead.status = leadPatch.status as Lead["status"];
+    }
+  }
+
+  return updatedCount;
+}
+
+/**
+ * Purge any existing false bounce rows stored in `public.replies`, revert false
+ * `'replied'` status on those leads, and move matching outbound messages straight
+ * to `status = 'failed'` with structured diagnosis.
+ */
+export async function purgeBounceReplies(
+  ownerId: string,
+  contextOverride?: OwnerContext,
+): Promise<{ purgedReplies: number; updatedMessages: number }> {
+  const client = requireClient();
+  const { data: replyRows, error } = await client
+    .from("replies")
+    .select("id, lead_id, thread_id, gmail_id, from_email, subject, snippet, body, classification")
+    .eq("owner_id", ownerId)
+    .limit(1000);
+  if (error || !replyRows || replyRows.length === 0) {
+    return { purgedReplies: 0, updatedMessages: 0 };
+  }
+
+  const falseRows = (replyRows as Row[]).filter((row) => {
+    if (str(row.classification).toLowerCase() === "bounce") return true;
+    return isBounceOrDaemonMessage({
+      from: str(row.from_email),
+      subject: str(row.subject),
+      snippet: str(row.snippet),
+      body: str(row.body),
+    });
+  });
+
+  if (falseRows.length === 0) return { purgedReplies: 0, updatedMessages: 0 };
+
+  const context = contextOverride ?? (await loadOwnerContext(ownerId));
+  let updatedMessages = 0;
+
+  for (const row of falseRows) {
+    const detected = detectBounceMessage({
+      from: str(row.from_email),
+      subject: str(row.subject),
+      snippet: str(row.snippet),
+      body: str(row.body),
+    });
+    const reason = detected.reason || "Invalid email address (bounced: Address not found)";
+    updatedMessages += await recordBounceOnLeadAndMessage({
+      ownerId,
+      context,
+      threadId: row.thread_id ? str(row.thread_id) : null,
+      bouncedRecipients: detected.bouncedRecipients,
+      reason,
+      fallbackLeadId: row.lead_id ? str(row.lead_id) : null,
+    });
+
+    const gmailId = str(row.gmail_id) || str(row.id);
+    if (gmailId) {
+      await client
+        .from("audit_logs")
+        .insert({
+          id: randomId("aud"),
+          owner_id: ownerId,
+          action: "reply_deleted",
+          entity: "reply",
+          entity_id: gmailId,
+          detail: { reason: "Purged delivery bounce from replies" },
+        } as never);
+    }
+  }
+
+  const idsToDelete = falseRows.map((row) => str(row.id)).filter(Boolean);
+  if (idsToDelete.length > 0) {
+    await client
+      .from("replies")
+      .delete()
+      .eq("owner_id", ownerId)
+      .in("id", idsToDelete);
+  }
+
+  return { purgedReplies: idsToDelete.length, updatedMessages };
+}
+
+/**
+ * Read Gmail's recent delivery-failure notices, reconcile any bounce payloads
+ * forwarded from inbox sync, and purge any false bounce rows in `replies`.
+ *
+ * A bounce is never a reply and never stays in `sent`: matching outbound
+ * messages move straight to `failed` with structured diagnosis, and only the
+ * specific bounced address is blacklisted so recovery can find a real email.
+ */
+export async function syncGmailBounces(
+  ownerId: string,
+  options: { gmailToken?: string | null; detectedBounces?: DetectedBounceNoticeInput[] } = {},
+): Promise<{ checked: number; bounced: number; purgedReplies: number }> {
+  const token = options.gmailToken || (await loadGoogleAccessToken(ownerId).catch(() => null));
+  const extraNotices = Array.isArray(options.detectedBounces) ? options.detectedBounces : [];
+  const context = await loadOwnerContext(ownerId);
+
+  let checked = 0;
+  let bounced = 0;
+
+  // 1. Reconcile any bounce notices passed straight from inbox reply sync.
+  for (const notice of extraNotices) {
+    const detected = detectBounceMessage(notice);
+    if (!detected.isBounce) continue;
+    checked += 1;
+    bounced += await recordBounceOnLeadAndMessage({
+      ownerId,
+      context,
+      threadId: notice.threadId ?? null,
+      bouncedRecipients: detected.bouncedRecipients,
+      reason: detected.reason,
+    });
+    if (notice.gmailId) {
+      await requireClient().from("audit_logs").insert({
+        id: randomId("aud"),
+        owner_id: ownerId,
+        action: "reply_deleted",
+        entity: "reply",
+        entity_id: notice.gmailId,
+        detail: { reason: "Blocked delivery bounce from replies" },
+      } as never);
+    }
+  }
+
+  // 2. Scan Gmail directly for recent NDR / Mail Delivery Subsystem notices.
+  if (token) {
+    const query =
+      'from:mailer-daemon OR subject:"Delivery Status Notification" OR from:postmaster OR subject:Undeliverable OR subject:"Mail delivery failed" OR subject:"Undelivered Mail Returned" newer_than:14d';
+    const list = await gmailJson<{ messages?: { id: string; threadId?: string }[] }>(
+      token,
+      `/messages?q=${encodeURIComponent(query)}&maxResults=25`,
+    );
+    const ids = (list?.messages ?? []).map((row) => str(row.id)).filter(Boolean).slice(0, 25);
+    checked += ids.length;
+
+    for (const id of ids) {
+      const full = await gmailJson<{
+        threadId?: string;
+        snippet?: string;
+        payload?: GmailPartShape;
+      }>(token, `/messages/${encodeURIComponent(id)}?format=full`);
+      if (!full) continue;
+      const headers = headersMap(full.payload?.headers);
+      const bodyText = gmailPartText(full.payload);
+      const detected = detectBounceMessage({
+        from: headers.from,
+        subject: headers.subject,
+        snippet: full.snippet ?? "",
+        body: bodyText,
+        headers,
+      });
+      if (!detected.isBounce) continue;
+
+      bounced += await recordBounceOnLeadAndMessage({
+        ownerId,
+        context,
+        threadId: full.threadId ?? null,
+        bouncedRecipients: detected.bouncedRecipients,
+        reason: detected.reason,
+      });
+    }
+  }
+
+  // 3. One-time / ongoing cleanup: remove any false bounce entries already in `replies`.
+  const purged = await purgeBounceReplies(ownerId, context);
+
+  return {
+    checked,
+    bounced: bounced + purged.updatedMessages,
+    purgedReplies: purged.purgedReplies,
+  };
 }

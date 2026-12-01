@@ -84,6 +84,8 @@ export async function authedPost<T>(
   /** `silent` is for pollers: failures are shown inline, never as a toast. */
   options?: {
     requireWorkspace?: boolean;
+    /** Attach X-Google-Token when available without throwing if disconnected. */
+    attachWorkspace?: boolean;
     retryTransient?: boolean;
     silent?: boolean;
     /** Per-request deadline owned by the caller (Studio queue items). */
@@ -116,6 +118,12 @@ export async function authedPost<T>(
       );
     }
     headers["X-Google-Token"] = workspaceToken;
+  } else if (options?.attachWorkspace) {
+    const ready = await ensureWorkspaceToken().catch(() => false);
+    const workspaceToken = ready ? readWorkspaceToken() : null;
+    if (workspaceToken) {
+      headers["X-Google-Token"] = workspaceToken;
+    }
   }
 
   // Server-side LLMGateway already performs multi-key failover. Keep client retries

@@ -25,6 +25,7 @@ import {
   updateReplyHandled,
 } from "@/lib/store";
 import { createRfcMessageId } from "@/lib/outreach-utils";
+import { isBounceOrDaemonMessage } from "@/lib/gmail-bounce";
 import { clearReplyDraft, loadReplyDrafts, saveReplyDraft } from "@/lib/reply-drafts";
 import { fmtDate } from "@/lib/format";
 import type { Lead, Message, Reply } from "@/lib/types";
@@ -195,17 +196,40 @@ export default function ConversationsPage() {
     };
   }, [user.uid, applyStoredDrafts]);
 
+  // Purge any legacy false bounce rows from Conversations and move them to Failed.
+  useEffect(() => {
+    let active = true;
+    authedPost<{ purgedReplies?: number }>("/api/emails/sync-bounces", {}, { silent: true, attachWorkspace: true })
+      .then((res) => {
+        if (active && (res?.purgedReplies ?? 0) > 0) void reload();
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [user.uid, reload]);
+
   const rows: ReplyRow[] = useMemo(() => {
     const leadMap = new Map(leads.map((l) => [l.id, l]));
-    return replies.map((r) => {
-      const lead = r.lead_id ? leadMap.get(r.lead_id) : undefined;
-      return {
-        ...r,
-        business: lead?.business ?? null,
-        industry: lead?.industry ?? null,
-        campaign_id: lead?.campaign_id ?? null,
-      };
-    });
+    return replies
+      .filter((r) => {
+        if (String(r.classification ?? "").toLowerCase() === "bounce") return false;
+        return !isBounceOrDaemonMessage({
+          from: r.from_email,
+          subject: r.subject,
+          snippet: r.snippet,
+          body: r.body,
+        });
+      })
+      .map((r) => {
+        const lead = r.lead_id ? leadMap.get(r.lead_id) : undefined;
+        return {
+          ...r,
+          business: lead?.business ?? null,
+          industry: lead?.industry ?? null,
+          campaign_id: lead?.campaign_id ?? null,
+        };
+      });
   }, [replies, leads]);
 
   /**

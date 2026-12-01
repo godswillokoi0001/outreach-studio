@@ -16,6 +16,17 @@ import { clientIpFromHeaders, hashSenderIp } from "@/lib/tracking-guard";
 import { gateScheduledSend } from "@/lib/gatekeeper/inspect";
 import { sanitizeRecipientEmail } from "@/lib/scheduled-repair";
 import {
+  verifyOrRecoverRealEmail,
+  RECOVERY_NOT_FOUND_REASON,
+  type VerifyLeadLike,
+} from "@/lib/email-verification/verifyAndRecover";
+import {
+  classifySendFailure,
+  getLeadBouncedEmails,
+  mergeDiagnosisIntoGatekeeperReport,
+  type SendFailureDiagnosis,
+} from "@/lib/send-failure";
+import {
   buildOutgoingEmailHtml,
   buildOutgoingEmailText,
   normalizeEmailTemplate,
@@ -45,6 +56,42 @@ interface GmailMessagePayload {
 
 function isInsufficientScopeError(errMsg: string): boolean {
   return /insufficient authentication scopes/i.test(errMsg);
+}
+
+async function persistGmailSendFailure(input: {
+  ownerId: string;
+  messageId?: string;
+  existingReport?: unknown;
+  diagnosis: SendFailureDiagnosis;
+}): Promise<void> {
+  if (!supabaseServer || !input.messageId) return;
+  const nowIso = new Date().toISOString();
+  const patch: Record<string, unknown> = {
+    status: "failed",
+    scheduled_for: null,
+    processing_started_at: null,
+    error: input.diagnosis.failureReason,
+    last_send_error: input.diagnosis.failureReason,
+    gatekeeper_report: mergeDiagnosisIntoGatekeeperReport(input.existingReport, input.diagnosis),
+    updated_at: nowIso,
+  };
+  try {
+    const { error } = await supabaseServer
+      .from("messages")
+      .update(patch as never)
+      .eq("owner_id", input.ownerId)
+      .eq("id", input.messageId);
+    if (error && /gatekeeper_report/.test(error.message)) {
+      delete patch.gatekeeper_report;
+      await supabaseServer
+        .from("messages")
+        .update(patch as never)
+        .eq("owner_id", input.ownerId)
+        .eq("id", input.messageId);
+    }
+  } catch {
+    /* non-blocking */
+  }
 }
 
 async function gmailFetch<T>(token: string, path: string, init?: RequestInit): Promise<T> {
@@ -176,6 +223,8 @@ export async function POST(req: NextRequest) {
       let isColdTouch = true;
       let linkedKind: "initial" | "followup" | "reply" = "initial";
       let gateLead: Parameters<typeof gateScheduledSend>[0]["lead"] = null;
+      let existingGatekeeperReport: unknown = null;
+      let resolvedRecipientInput = body.email.to;
       if (supabaseServer && (tracking?.leadId || tracking?.messageId)) {
         let leadRow: Partial<Lead> | null = null;
         let campRow: Partial<Campaign> | null = null;
@@ -184,13 +233,21 @@ export async function POST(req: NextRequest) {
         if (tracking.messageId) {
           const { data: msgData } = await supabaseServer
             .from("messages")
-            .select("lead_id, campaign_id, kind")
+            .select("lead_id, campaign_id, kind, to_email, gatekeeper_report")
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId)
             .maybeSingle();
-          const msgObj = msgData as { lead_id?: string; campaign_id?: string; kind?: string } | null;
+          const msgObj = msgData as {
+            lead_id?: string;
+            campaign_id?: string;
+            kind?: string;
+            to_email?: string | null;
+            gatekeeper_report?: unknown;
+          } | null;
           if (msgObj?.kind) msgKind = msgObj.kind;
           if (msgKind === "followup" || msgKind === "reply") linkedKind = msgKind;
+          existingGatekeeperReport = msgObj?.gatekeeper_report ?? null;
+          if (msgObj?.to_email && !resolvedRecipientInput) resolvedRecipientInput = msgObj.to_email;
           const targetLeadId = tracking.leadId ?? msgObj?.lead_id;
           if (targetLeadId) {
             const { data: lData } = await supabaseServer
@@ -222,12 +279,56 @@ export async function POST(req: NextRequest) {
         }
 
         isColdTouch = msgKind !== "reply";
-        gateLead = (leadRow ?? null) as Parameters<typeof gateScheduledSend>[0]["lead"];
         const { data: supRows } = await supabaseServer
           .from("suppressions")
           .select("email")
           .eq("owner_id", user.ownerId);
         const supList = ((supRows ?? []) as { email: string }[]).map((r) => r.email);
+
+        // Always-on pre-dispatch verification: replace invalid, guessed, or
+        // bounced addresses seamlessly right before Gmail dispatch.
+        if (leadRow && isColdTouch) {
+          const bouncedList = getLeadBouncedEmails(leadRow);
+          const verification = await verifyOrRecoverRealEmail({
+            ownerId: user.ownerId,
+            lead: leadRow as unknown as VerifyLeadLike,
+            currentEmail: resolvedRecipientInput || leadRow.email || null,
+            excludedEmails: bouncedList,
+            timeoutMs: 8_000,
+          }).catch(() => null);
+
+          if (verification?.ok && verification.email) {
+            resolvedRecipientInput = verification.email;
+            leadRow = {
+              ...leadRow,
+              email: verification.email,
+              email_norm: verification.email,
+              email_verified: true,
+              ...(leadRow.status === "bounced" ? { status: "approved", do_not_contact: false } : {}),
+            };
+          } else if (verification && !verification.ok) {
+            const reason =
+              verification.reason === RECOVERY_NOT_FOUND_REASON
+                ? "No verified email found on website or online"
+                : verification.reason ?? RECOVERY_NOT_FOUND_REASON;
+            const diagnosis = classifySendFailure(reason, {
+              email: resolvedRecipientInput || leadRow.email,
+              bouncedEmails: bouncedList,
+            });
+            await persistGmailSendFailure({
+              ownerId: user.ownerId,
+              messageId: tracking?.messageId,
+              existingReport: existingGatekeeperReport,
+              diagnosis,
+            });
+            return NextResponse.json(
+              { error: diagnosis.failureReason, code: "INVALID_EMAIL", diagnosis },
+              { status: 400 },
+            );
+          }
+        }
+
+        gateLead = (leadRow ?? null) as Parameters<typeof gateScheduledSend>[0]["lead"];
 
         if (leadRow && isColdTouch) {
           const gate = evaluateLeadSendEligibility({
@@ -237,8 +338,18 @@ export async function POST(req: NextRequest) {
             suppressedEmails: supList,
           });
           if (!gate.eligible) {
+            const diagnosis = classifySendFailure(
+              gate.reason || "Prospect failed qualification or deliverability gate.",
+              { email: resolvedRecipientInput || leadRow.email },
+            );
+            await persistGmailSendFailure({
+              ownerId: user.ownerId,
+              messageId: tracking?.messageId,
+              existingReport: existingGatekeeperReport,
+              diagnosis,
+            });
             return NextResponse.json(
-              { error: gate.reason || "Prospect failed qualification or deliverability gate.", code: gate.code },
+              { error: gate.reason || "Prospect failed qualification or deliverability gate.", code: gate.code, diagnosis },
               { status: 400 },
             );
           }
@@ -383,10 +494,21 @@ export async function POST(req: NextRequest) {
       // A stored address can carry angle brackets, a newline or a trailing
       // period from a spreadsheet import. Gmail rejects that as a 400, so the
       // one dispatch route trims it before building the message.
-      const recipient = sanitizeRecipientEmail(body.email.to);
+      const recipient = sanitizeRecipientEmail(resolvedRecipientInput);
       if (!recipient) {
+        const diagnosis = classifySendFailure("The recipient email address is missing or not valid.", {
+          email: resolvedRecipientInput,
+        });
+        if (isColdTouch) {
+          await persistGmailSendFailure({
+            ownerId: user.ownerId,
+            messageId: tracking?.messageId,
+            existingReport: existingGatekeeperReport,
+            diagnosis,
+          });
+        }
         return NextResponse.json(
-          { error: "The recipient email address is missing or not valid." },
+          { error: diagnosis.failureReason, diagnosis },
           { status: 400 },
         );
       }
@@ -400,13 +522,27 @@ export async function POST(req: NextRequest) {
         openPixelUrl: pixelUrl,
         plainTextOnly: enforcePlainText,
       });
-      const sent = await gmailFetch<{ id: string; threadId: string }>(token, "/messages/send", {
-        method: "POST",
-        body: JSON.stringify({
-          raw: encodeBase64Url(raw),
-          ...(body.email.threadId ? { threadId: body.email.threadId } : {}),
-        }),
-      });
+      let sent: { id: string; threadId: string };
+      try {
+        sent = await gmailFetch<{ id: string; threadId: string }>(token, "/messages/send", {
+          method: "POST",
+          body: JSON.stringify({
+            raw: encodeBase64Url(raw),
+            ...(body.email.threadId ? { threadId: body.email.threadId } : {}),
+          }),
+        });
+      } catch (err) {
+        if (isColdTouch && tracking?.messageId) {
+          const diagnosis = classifySendFailure(err, { email: recipient });
+          await persistGmailSendFailure({
+            ownerId: user.ownerId,
+            messageId: tracking.messageId,
+            existingReport: existingGatekeeperReport,
+            diagnosis,
+          });
+        }
+        throw err;
+      }
 
       // Remember the sender's hashed IP so the tracking route can ignore an
       // immediate self-open from the same machine. Best-effort: a missing

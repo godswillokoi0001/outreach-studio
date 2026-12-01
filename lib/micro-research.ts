@@ -14,6 +14,13 @@
  */
 
 import { supabaseServer } from "./supabase-server";
+import {
+  isGuessedAddress,
+  isJunkAddress,
+  verifyOrRecoverRealEmail,
+  type VerifyLeadLike,
+} from "./email-verification/verifyAndRecover";
+import { getLeadBouncedEmails } from "./send-failure";
 import type { Lead, ResearchResult } from "./types";
 
 export type MicroResearchStatus = "verified" | "limited_public_info";
@@ -711,22 +718,57 @@ export function mergeMicroResearch(
 export async function ensureLeadMicroResearch(
   ownerId: string,
   lead: Lead,
-  options?: { forceRefresh?: boolean },
+  options?: { forceRefresh?: boolean; persist?: boolean },
 ): Promise<Lead> {
-  if (!options?.forceRefresh && !isThinResearch(lead.research) && !isStaleResearch(lead)) return lead;
+  let activeLead = lead;
+  const needsResearch =
+    Boolean(options?.forceRefresh) ||
+    isThinResearch(activeLead.research) ||
+    isStaleResearch(activeLead);
+  const emailNeedsCheck =
+    !activeLead.email ||
+    isJunkAddress(activeLead.email) ||
+    isGuessedAddress(activeLead.email, activeLead.email_source) ||
+    activeLead.status === "bounced" ||
+    getLeadBouncedEmails(activeLead).length > 0;
+
+  if (!needsResearch && !emailNeedsCheck) {
+    return activeLead;
+  }
+
+  if (options?.persist !== false && activeLead.id && (needsResearch || emailNeedsCheck)) {
+    const verification = await verifyOrRecoverRealEmail({
+      ownerId,
+      lead: activeLead as unknown as VerifyLeadLike,
+      currentEmail: activeLead.email,
+      excludedEmails: getLeadBouncedEmails(activeLead),
+      timeoutMs: 6_000,
+    }).catch(() => null);
+    if (verification?.ok && verification.email) {
+      activeLead = {
+        ...activeLead,
+        email: verification.email,
+        email_norm: verification.email,
+        email_verified: true,
+      };
+    }
+  }
+  if (!needsResearch) {
+    return activeLead;
+  }
   let outcome: MicroResearchOutcome;
   try {
     outcome = await microResearchSite({
-      business: lead.business,
-      website: lead.website,
-      email: lead.email,
+      business: activeLead.business,
+      website: activeLead.website,
+      email: activeLead.email,
     });
   } catch {
-    return lead;
+    return activeLead;
   }
-  const research = mergeMicroResearch(lead.research, outcome, lead);
+  const research = mergeMicroResearch(activeLead.research, outcome, activeLead);
   const client = supabaseServer;
-  if (client) {
+  if (client && options?.persist !== false) {
     try {
       await client
         .from("leads")
@@ -735,11 +777,11 @@ export async function ensureLeadMicroResearch(
           research_at: new Date().toISOString(),
           research_ok: outcome.status === "verified",
         } as never)
-        .eq("id", lead.id)
+        .eq("id", activeLead.id)
         .eq("owner_id", ownerId);
     } catch {
       /* mirror table or offline: the enriched record is still used for this draft */
     }
   }
-  return { ...lead, research, research_at: new Date().toISOString(), research_ok: outcome.status === "verified" };
+  return { ...activeLead, research, research_at: new Date().toISOString(), research_ok: outcome.status === "verified" };
 }

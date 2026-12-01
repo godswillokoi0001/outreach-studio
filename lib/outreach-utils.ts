@@ -370,6 +370,18 @@ export interface FollowupCandidate {
   daysSince: number;
 }
 
+import { isBounceOrDaemonMessage } from "./gmail-bounce";
+
+function isNonBounceReply(reply: Pick<Reply, "classification" | "from_email" | "subject" | "snippet" | "body">): boolean {
+  if (String(reply.classification ?? "").toLowerCase() === "bounce") return false;
+  return !isBounceOrDaemonMessage({
+    from: reply.from_email,
+    subject: reply.subject,
+    snippet: reply.snippet,
+    body: reply.body,
+  });
+}
+
 export function findFollowupCandidatesFromData(input: {
   leads: Lead[];
   campaigns: Campaign[];
@@ -381,7 +393,8 @@ export function findFollowupCandidatesFromData(input: {
   const nowMs = input.nowMs ?? Date.now();
   const limit = input.limit ?? 50;
   const campaignMap = new Map(input.campaigns.map((c) => [c.id, c]));
-  const replyLeadIds = new Set(input.replies.map((r) => r.lead_id).filter(Boolean) as string[]);
+  const realReplies = input.replies.filter(isNonBounceReply);
+  const replyLeadIds = new Set(realReplies.map((r) => r.lead_id).filter(Boolean) as string[]);
 
   const eligibleLeads = input.leads
     .filter((l) => (l.status === "sent" || l.status === "followup_pending") && Boolean(l.last_contacted_at))
@@ -448,9 +461,10 @@ export function computeDashboardStats(input: {
     failed: input.messages.filter((m) => m.status === "failed").length,
   };
 
+  const realReplies = input.replies.filter(isNonBounceReply);
   const replyByType: Record<string, number> = {};
   let positive = 0;
-  for (const r of input.replies) {
+  for (const r of realReplies) {
     replyByType[r.classification] = (replyByType[r.classification] ?? 0) + 1;
     if (POSITIVE_CLASSES.has(r.classification)) positive += 1;
   }
@@ -459,7 +473,7 @@ export function computeDashboardStats(input: {
     leads: input.leads,
     campaigns: input.campaigns,
     messages: input.messages,
-    replies: input.replies,
+    replies: realReplies,
   }).length;
 
   const sendsMap = new Map<string, number>();
@@ -479,7 +493,7 @@ export function computeDashboardStats(input: {
     const campLeads = input.leads.filter((l) => l.campaign_id === c.id);
     const campMsgs = input.messages.filter((m) => m.campaign_id === c.id);
     const campLeadIds = new Set(campLeads.map((l) => l.id));
-    const campReplies = input.replies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
+    const campReplies = realReplies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
     return {
       id: c.id,
       name: c.name,
@@ -508,7 +522,7 @@ export function computeDashboardStats(input: {
     },
     emails,
     replies: {
-      total: input.replies.length,
+      total: realReplies.length,
       positive,
       byType: replyByType,
     },
@@ -525,6 +539,7 @@ export function computeAnalyticsMetrics(input: {
   messages: Message[];
   replies: Reply[];
 }) {
+  const realReplies = input.replies.filter(isNonBounceReply);
   const funnel: Record<string, number> = {
     researched: input.leads.filter((l) => Boolean(l.research_at)).length,
     qualified: input.leads.filter((l) =>
@@ -537,7 +552,7 @@ export function computeAnalyticsMetrics(input: {
 
   const replyTypes: Record<string, number> = {};
   let positive = 0;
-  for (const r of input.replies) {
+  for (const r of realReplies) {
     replyTypes[r.classification] = (replyTypes[r.classification] ?? 0) + 1;
     if (POSITIVE_CLASSES.has(r.classification)) positive += 1;
   }
@@ -558,7 +573,7 @@ export function computeAnalyticsMetrics(input: {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([day, c]) => ({ day, c }));
 
-  const replyLeadIds = new Set(input.replies.map((r) => r.lead_id).filter(Boolean) as string[]);
+  const replyLeadIds = new Set(realReplies.map((r) => r.lead_id).filter(Boolean) as string[]);
   const sentLeadIds = new Set(
     input.messages.filter((m) => m.status === "sent").map((m) => m.lead_id),
   );
@@ -567,7 +582,7 @@ export function computeAnalyticsMetrics(input: {
     const campLeads = input.leads.filter((l) => l.campaign_id === c.id);
     const campLeadIds = new Set(campLeads.map((l) => l.id));
     const campMsgs = input.messages.filter((m) => m.campaign_id === c.id && m.status === "sent");
-    const campReplies = input.replies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
+    const campReplies = realReplies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
     return {
       id: c.id,
       name: c.name,
@@ -606,7 +621,7 @@ export function computeAnalyticsMetrics(input: {
     .sort((a, b) => b.sent - a.sent)
     .slice(0, 15);
 
-  const replyRate = delivery.sent ? Math.round((input.replies.length / delivery.sent) * 100) : 0;
+  const replyRate = delivery.sent ? Math.round((realReplies.length / delivery.sent) * 100) : 0;
 
   return {
     funnel,
@@ -619,7 +634,7 @@ export function computeAnalyticsMetrics(input: {
     totals: {
       leads: input.leads.length,
       campaigns: input.campaigns.length,
-      replies: input.replies.length,
+      replies: realReplies.length,
       replyRate,
       positive,
     },

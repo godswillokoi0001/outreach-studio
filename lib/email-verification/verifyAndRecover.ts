@@ -22,6 +22,7 @@ import { WebSearchService } from "../search/webSearch";
 import { stripHtmlToText } from "../search/siteInspector";
 import { normalizeEmailGreeting } from "../outreach-utils";
 import { normalizeEmail as normalizeEmailColumn } from "../columns";
+import { getLeadBouncedEmails } from "../send-failure";
 import { supabaseServer } from "../supabase-server";
 
 /* ------------------------------------------------------------------ */
@@ -45,6 +46,9 @@ export interface VerifyLeadLike {
   contact_name?: string | null;
   role?: string | null;
   contact_name_verified?: boolean | null;
+  research?: unknown;
+  notes?: string | null;
+  extra?: string | null;
 }
 
 export type RecoveredSource = "live_site" | "public_web_exact" | "verified_api" | "mx_verified" | "existing_verified";
@@ -53,6 +57,8 @@ export interface VerifyRecoverInput {
   ownerId?: string | null;
   lead: VerifyLeadLike | null;
   currentEmail?: string | null;
+  /** Specific dead/bounced addresses that must NEVER be returned or reused for this lead. */
+  excludedEmails?: string[];
   forceReverify?: boolean;
   /** Whole hunt budget. Sending passes 8s. */
   timeoutMs?: number;
@@ -492,14 +498,14 @@ function sourceFor(via: "live_site" | "public_web_exact" | "verified_api"): stri
   return via;
 }
 
-async function isSuppressedOrBounced(
+async function isAddressSuppressed(
   email: string,
   lead: VerifyLeadLike,
   ownerId?: string | null,
 ): Promise<boolean> {
-  if (lead.do_not_contact || String(lead.status ?? "") === "bounced") return true;
+  if (!email) return false;
   const scope = ownerId ?? lead.owner_id ?? null;
-  if (!supabaseServer || !email || !scope) return false;
+  if (!supabaseServer || !scope) return false;
   try {
     const { data } = await supabaseServer
       .from("suppressions")
@@ -532,6 +538,12 @@ async function persistRecoveredEmail(input: {
     email_verified_at: nowIso,
     updated_at: nowIso,
   };
+  // If this lead was previously marked bounced for a dead address, recovering a
+  // different verified email restores eligibility without touching website/research.
+  if (String(input.lead.status ?? "") === "bounced") {
+    leadPatch.status = "email_generated";
+    leadPatch.do_not_contact = false;
+  }
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const { error } = await client
@@ -626,28 +638,26 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
   if (!lead) {
     return { ok: false, email: null, previousEmail, recovered: false, reason: NOT_FOUND_REASON };
   }
-  if (lead.do_not_contact || String(lead.status ?? "") === "bounced") {
+  const leadStatus = String(lead.status ?? "").toLowerCase();
+  if (leadStatus === "unsubscribed" || leadStatus === "suppressed" || (lead.do_not_contact && leadStatus !== "bounced")) {
     return {
       ok: false,
       email: previousEmail || null,
       previousEmail,
       recovered: false,
-      reason: "Address bounced or was marked do not contact.",
+      reason: "Contact opted out or was marked do not contact.",
     };
   }
-  if (!previousEmail) {
-    // No address at all: go straight to recovery.
-  } else if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(previousEmail) || isJunkAddress(previousEmail)) {
-    // Invalid/junk: recover rather than send.
-  } else if (await isSuppressedOrBounced(previousEmail, lead, input.ownerId)) {
-    return {
-      ok: false,
-      email: previousEmail,
-      previousEmail,
-      recovered: false,
-      reason: "Address is on the suppression list.",
-    };
+
+  const excludedSet = new Set<string>([
+    ...getLeadBouncedEmails(lead),
+    ...(input.excludedEmails ?? []).map((e) => sanitizeAddress(e)).filter(Boolean),
+  ]);
+  const currentSuppressed = previousEmail ? await isAddressSuppressed(previousEmail, lead, input.ownerId) : false;
+  if (currentSuppressed && previousEmail) {
+    excludedSet.add(previousEmail);
   }
+  const currentIsExcluded = Boolean(previousEmail && (excludedSet.has(previousEmail) || leadStatus === "bounced"));
 
   const guessed = isGuessedAddress(previousEmail, lead.email_source);
   const verifiedAtMs = Date.parse(String(lead.email_verified_at ?? ""));
@@ -659,10 +669,11 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     String(lead.email_source ?? "").toLowerCase().includes(token),
   );
 
-  // Fast path: already verified, same address, verified in the last 14 days.
+  // Fast path: already verified, same address, not bounced/excluded, verified in the last 14 days.
   // MX only — no page crawl, which is what protects the Vercel quota.
   if (
     previousEmail &&
+    !currentIsExcluded &&
     !input.forceReverify &&
     (verifiedRecently || (lead.email_verified === true && sourceIsVerified && !guessed)) &&
     (!lead.email || sanitizeAddress(lead.email) === previousEmail)
@@ -681,9 +692,14 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     }
   }
 
-  // Step A: verify the current address cheaply.
+  // Step A: verify the current address cheaply (unless excluded/bounced/guessed/invalid).
   let currentMx: MxLookup = { ok: false, records: [] };
-  if (previousEmail && /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(previousEmail) && !isJunkAddress(previousEmail)) {
+  if (
+    previousEmail &&
+    !currentIsExcluded &&
+    /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(previousEmail) &&
+    !isJunkAddress(previousEmail)
+  ) {
     currentMx = await lookupMx(previousEmail, { skipDns: input.skipDns === true });
     if (currentMx.ok && !guessed) {
       const verdict = input.mailboxVerifier
@@ -737,7 +753,14 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     }
   }
 
-  if (evidence.length === 0) {
+  const nonExcludedEvidence = () =>
+    evidence.filter(
+      (item) =>
+        item.email !== previousEmail &&
+        !excludedSet.has(sanitizeAddress(item.email)),
+    );
+
+  if (nonExcludedEvidence().length === 0) {
     const search =
       input.searchImpl ??
       (async (query: string) => {
@@ -763,10 +786,11 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     contactName: lead.contact_name ?? null,
     role: lead.role ?? null,
     ownDomain: ownDomain || null,
-  }).filter((candidate) => candidate.email !== previousEmail);
+  }).filter((candidate) => candidate.email !== previousEmail && !excludedSet.has(candidate.email));
 
   for (const candidate of ranked) {
     if (Date.now() > deadline + 2_000) break;
+    if (await isAddressSuppressed(candidate.email, lead, input.ownerId)) continue;
     const mx = await lookupMx(candidate.email, { skipDns: input.skipDns === true });
     if (!mx.ok) continue;
     const verdict = input.mailboxVerifier

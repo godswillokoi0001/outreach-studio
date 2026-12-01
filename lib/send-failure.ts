@@ -1,0 +1,282 @@
+/**
+ * Structured send-failure diagnosis and schema-safe metadata helpers.
+ *
+ * Every failed email carries a non-null `failureCategory`, `failureReason`, and
+ * `recommendedAction`. Structured metadata is stored safely inside the
+ * existing `messages.last_send_error` (plain text) and `messages.gatekeeper_report`
+ * (existing JSONB column) — zero new DB columns required.
+ */
+
+import type { Lead, Message, ResearchResult } from "./types";
+
+export type FailureCategory =
+  | "invalid_email"
+  | "protocol_or_copy"
+  | "gmail_auth"
+  | "transient_send"
+  | "suppressed_or_replied";
+
+export interface SendFailureDiagnosis {
+  failureCategory: FailureCategory;
+  failureReason: string;
+  recommendedAction: string;
+  bouncedEmail?: string;
+  bouncedEmails?: string[];
+}
+
+export interface ClassifyFailureContext {
+  email?: string | null;
+  bouncedEmail?: string | null;
+  bouncedEmails?: string[] | null;
+  isBounce?: boolean;
+  gatekeeperReasons?: string[] | null;
+}
+
+function cleanLine(value: unknown, max = 260): string {
+  const raw = value instanceof Error ? value.message : typeof value === "string" ? value : "";
+  const text = raw.replace(/\s+/g, " ").trim();
+  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+}
+
+function normalizeEmailList(emails: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of emails) {
+    const clean = String(item ?? "")
+      .trim()
+      .replace(/^<|>$/g, "")
+      .replace(/^mailto:/i, "")
+      .toLowerCase();
+    if (!clean || !/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * Classify any send/bounce/dispatch error into a plain-English reason and
+ * concrete recommended action. Never returns null.
+ */
+export function classifySendFailure(
+  error: unknown,
+  context: ClassifyFailureContext = {},
+): SendFailureDiagnosis {
+  const rawDetail = cleanLine(error);
+  const email = String(context.bouncedEmail || context.email || "")
+    .trim()
+    .toLowerCase();
+  const bouncedEmails = normalizeEmailList([
+    ...(context.bouncedEmails ?? []),
+    context.bouncedEmail ?? undefined,
+  ]);
+  const bouncedEmail = bouncedEmails[0] || (context.isBounce && email ? email : undefined);
+
+  // 1. Replied / opted out / suppressed
+  if (
+    /\b(?:replied|already replied|opted?\s*out|unsubscribed|suppressed|suppression list|do not contact|converted)\b/i.test(
+      rawDetail,
+    )
+  ) {
+    return {
+      failureCategory: "suppressed_or_replied",
+      failureReason: "Prospect already replied or opted out.",
+      recommendedAction: "Do not resend — archive or review conversation.",
+      ...(bouncedEmail ? { bouncedEmail } : {}),
+      ...(bouncedEmails.length ? { bouncedEmails } : {}),
+    };
+  }
+
+  // 2. Gmail auth / token expired / insufficient scopes
+  if (
+    /\b(?:invalid_grant|unauthorized|unauthenticated|insufficient authentication scopes|expired|revoked|not connected|connect google|reconnect google|reconnect gmail)\b|\b40[13]\b/i.test(
+      rawDetail,
+    )
+  ) {
+    return {
+      failureCategory: "gmail_auth",
+      failureReason: "Gmail connection expired or disconnected.",
+      recommendedAction: "Reconnect Google in Integrations, then click Fix & Re-run.",
+    };
+  }
+
+  // 3. Invalid / bounced / unverified email address
+  if (
+    context.isBounce ||
+    /\b(?:bounced?|address not found|550[\s-]?5\.1\.1|user unknown|recipient address rejected|mailbox unavailable|does not exist|domain couldn['’]?t be found|no live mail servers|no valid email|no verified email|missing (?:a )?(?:valid |usable )?(?:recipient|email)|missing email|invalid (?:recipient )?email|guessed|synthetic|placeholder|not valid|could not verify current email|needs contact verification)\b/i.test(
+      rawDetail,
+    )
+  ) {
+    const labelEmail = bouncedEmail || email || "unknown address";
+    const isExplicitBounce =
+      context.isBounce || /\b(?:bounced?|address not found|550[\s-]?5\.1\.1|user unknown|recipient address rejected|mailbox unavailable|does not exist)\b/i.test(rawDetail);
+
+    const failureReason = isExplicitBounce
+      ? rawDetail && /bounced/i.test(rawDetail)
+        ? rawDetail.includes(labelEmail)
+          ? rawDetail
+          : `${rawDetail}: ${labelEmail}`
+        : `Email address bounced (Address not found): ${labelEmail}`
+      : `Incorrect or undeliverable email address (${labelEmail})`;
+
+    return {
+      failureCategory: "invalid_email",
+      failureReason,
+      recommendedAction: isExplicitBounce
+        ? "Automatically find a valid email from their website and re-send or schedule."
+        : "Find a valid email on their website/online, replace it, and resend or schedule.",
+      ...(bouncedEmail ? { bouncedEmail } : {}),
+      ...(bouncedEmails.length ? { bouncedEmails } : {}),
+    };
+  }
+
+  // 4. Protocol / Gatekeeper / copy / research / qualification
+  if (
+    (context.gatekeeperReasons && context.gatekeeperReasons.length > 0) ||
+    /\b(?:gatekeeper|protocol|greeting|sign[- ]?off|placeholder|parroted|jargon|call ask|copy|missing stored research|unscored|below_min_score|below the campaign minimum score|disqualified)\b/i.test(
+      rawDetail,
+    )
+  ) {
+    const specific =
+      context.gatekeeperReasons?.find((r) => Boolean(r && r.trim()))?.trim() ||
+      rawDetail ||
+      "Greeting or copy failed send protocol";
+    return {
+      failureCategory: "protocol_or_copy",
+      failureReason: specific,
+      recommendedAction: "Auto-repair the email copy/greeting and resend or schedule.",
+    };
+  }
+
+  // 5. Transient Gmail / network / rate limit / daily cap
+  const detail = rawDetail || "unexpected delivery error";
+  return {
+    failureCategory: "transient_send",
+    failureReason: `Temporary Gmail delivery interruption (${detail}).`,
+    recommendedAction: "Verify email & retry sending or schedule for the next slot.",
+  };
+}
+
+/** Merge structured failure metadata safely into existing `messages.gatekeeper_report` JSONB. */
+export function mergeDiagnosisIntoGatekeeperReport(
+  existingReport: unknown,
+  diagnosis: SendFailureDiagnosis,
+): Record<string, unknown> {
+  const base =
+    existingReport && typeof existingReport === "object" && !Array.isArray(existingReport)
+      ? { ...(existingReport as Record<string, unknown>) }
+      : {};
+  return {
+    ...base,
+    failureCategory: diagnosis.failureCategory,
+    failureReason: diagnosis.failureReason,
+    recommendedAction: diagnosis.recommendedAction,
+    ...(diagnosis.bouncedEmail ? { bouncedEmail: diagnosis.bouncedEmail } : {}),
+    ...(diagnosis.bouncedEmails?.length
+      ? {
+          bouncedEmails: normalizeEmailList([
+            ...((Array.isArray(base.bouncedEmails) ? base.bouncedEmails : []) as string[]),
+            ...diagnosis.bouncedEmails,
+          ]),
+        }
+      : {}),
+  };
+}
+
+/** Read or derive the structured diagnosis for any failed/bounced message row. */
+export function readFailureDiagnosisFromMessage(
+  message: Pick<Message, "status" | "error" | "last_send_error" | "gatekeeper_report" | "to_email">,
+  leadEmail?: string | null,
+): SendFailureDiagnosis {
+  const report =
+    message.gatekeeper_report && typeof message.gatekeeper_report === "object"
+      ? (message.gatekeeper_report as unknown as Record<string, unknown>)
+      : null;
+
+  const category = report?.failureCategory;
+  const reason = typeof report?.failureReason === "string" ? report.failureReason.trim() : "";
+  const action = typeof report?.recommendedAction === "string" ? report.recommendedAction.trim() : "";
+  const bouncedEmail = typeof report?.bouncedEmail === "string" ? report.bouncedEmail.trim() : undefined;
+  const bouncedEmails = Array.isArray(report?.bouncedEmails)
+    ? normalizeEmailList(report.bouncedEmails as string[])
+    : bouncedEmail
+      ? [bouncedEmail]
+      : undefined;
+
+  if (
+    (category === "invalid_email" ||
+      category === "protocol_or_copy" ||
+      category === "gmail_auth" ||
+      category === "transient_send" ||
+      category === "suppressed_or_replied") &&
+    reason &&
+    action
+  ) {
+    return {
+      failureCategory: category,
+      failureReason: reason,
+      recommendedAction: action,
+      ...(bouncedEmail ? { bouncedEmail } : {}),
+      ...(bouncedEmails?.length ? { bouncedEmails } : {}),
+    };
+  }
+
+  return classifySendFailure(message.last_send_error || message.error, {
+    email: message.to_email || leadEmail,
+    bouncedEmail,
+    bouncedEmails,
+    isBounce: message.status === "bounced",
+  });
+}
+
+/** Read previously bounced emails stored on a lead (in `research.bounced_emails` or `notes`/`extra`). */
+export function getLeadBouncedEmails(
+  lead: Pick<Lead, "research" | "notes" | "extra"> | { research?: unknown; notes?: string | null; extra?: string | null } | null | undefined,
+): string[] {
+  if (!lead) return [];
+  const found: string[] = [];
+  const research = lead.research as (ResearchResult & { bounced_emails?: unknown }) | null | undefined;
+  if (research && Array.isArray(research.bounced_emails)) {
+    found.push(...research.bounced_emails.map((v) => String(v ?? "")));
+  }
+  for (const blob of [lead.notes, lead.extra]) {
+    if (typeof blob !== "string" || !blob) continue;
+    const matches = blob.matchAll(/\[bounced:\s*([^\]]+)\]/gi);
+    for (const match of matches) {
+      if (match[1]) found.push(...match[1].split(/[\s,;]+/));
+    }
+  }
+  return normalizeEmailList(found);
+}
+
+/** Append a bounced email to `lead.research.bounced_emails` without touching `lead.website`. */
+export function appendLeadBouncedEmailToResearch(
+  lead: Pick<Lead, "research" | "business" | "industry" | "notes" | "extra"> | null | undefined,
+  bouncedEmails: string | string[],
+): ResearchResult & { bounced_emails: string[] } {
+  const list = Array.isArray(bouncedEmails) ? bouncedEmails : [bouncedEmails];
+  const merged = normalizeEmailList([...getLeadBouncedEmails(lead), ...list]);
+  const existing = lead?.research;
+  if (existing && typeof existing === "object") {
+    return {
+      ...existing,
+      bounced_emails: merged,
+    };
+  }
+  return {
+    business_name_confirmed: Boolean(lead?.business),
+    industry: lead?.industry ?? "",
+    summary: "",
+    website_status: "not_checked",
+    website_facts: [],
+    verified_facts: [],
+    findings: [],
+    inferences: [],
+    opportunities: [],
+    recommended_angle: "",
+    confidence: 0,
+    insufficient_data: true,
+    notes: "",
+    bounced_emails: merged,
+  };
+}

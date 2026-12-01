@@ -120,18 +120,41 @@ export async function GET(req: NextRequest) {
 
     if (id) assertSafeClientRecordId(id);
 
-    let scoped = supabaseServer.from(table as never).select(columns);
-    scoped = id
-      ? scoped.eq("id", id).eq("owner_id", user.ownerId)
-      : scoped.eq("owner_id", user.ownerId);
-    if (order) scoped = scoped.order(order.column, { ascending: order.ascending });
-    if (limit) scoped = scoped.limit(limit);
+    let rows: Row[] = [];
+    let activeColumns = columns;
+    let lastReadError: { message: string } | null = null;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      let scoped = supabaseServer.from(table as never).select(activeColumns);
+      scoped = id
+        ? scoped.eq("id", id).eq("owner_id", user.ownerId)
+        : scoped.eq("owner_id", user.ownerId);
+      if (order) scoped = scoped.order(order.column, { ascending: order.ascending });
+      if (limit) scoped = scoped.limit(limit);
 
-    const { data, error } = await scoped;
+      const { data, error } = await scoped;
+      if (!error) {
+        rows = (data ?? []) as Row[];
+        lastReadError = null;
+        break;
+      }
+      lastReadError = error;
+      const missing = unsupportedColumnFromError(error.message);
+      if (missing && activeColumns !== "*") {
+        const nextCols = activeColumns
+          .split(",")
+          .map((c) => c.trim())
+          .filter((c) => c && c !== missing);
+        if (nextCols.length > 0 && nextCols.join(",") !== activeColumns) {
+          activeColumns = nextCols.join(",");
+          continue;
+        }
+      }
+      break;
+    }
 
-    if (error) throw new Error(`Could not read ${table}: ${error.message}`);
+    if (lastReadError) throw new Error(`Could not read ${table}: ${lastReadError.message}`);
 
-    const rows = ((data ?? []) as Row[]).filter((row) => {
+    rows = rows.filter((row) => {
       const rowId = String(row.id ?? "");
       return (
         !rowId.startsWith("system_user_meta_") &&
@@ -199,16 +222,31 @@ export async function PATCH(req: NextRequest) {
     if (!id) throw new AuthError("An id is required.", 400);
 
     const body = (await req.json().catch(() => ({}))) as { values?: unknown };
-    const values = cleanRowValues(table, body.values);
+    let values = cleanRowValues(table, body.values);
     if (Object.keys(values).length === 0) return NextResponse.json({ ok: true });
 
-    const { error } = await supabaseServer
-      .from(table as never)
-      .update(values as never)
-      .eq("id", id)
-      .eq("owner_id", user.ownerId);
+    let lastPatchError: { message: string } | null = null;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      if (Object.keys(values).length === 0) return NextResponse.json({ ok: true });
+      const { error } = await supabaseServer
+        .from(table as never)
+        .update(values as never)
+        .eq("id", id)
+        .eq("owner_id", user.ownerId);
+      if (!error) {
+        lastPatchError = null;
+        break;
+      }
+      lastPatchError = error;
+      const missing = unsupportedColumnFromError(error.message);
+      if (missing && missing in values) {
+        values = dropUnsupportedColumn(values, missing);
+        continue;
+      }
+      break;
+    }
 
-    if (error) throw new Error(`Could not update ${table}: ${error.message}`);
+    if (lastPatchError) throw new Error(`Could not update ${table}: ${lastPatchError.message}`);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);

@@ -44,6 +44,8 @@ import {
 import { validateEmailQuality } from "./compose";
 import { inspectGatekeeperBatch, verifyTrustedCopy } from "./gatekeeper/server";
 import { scheduleEmailsForBestWindows } from "./scheduler-server";
+import { verifyOrRecoverRealEmail, type VerifyLeadLike } from "./email-verification/verifyAndRecover";
+import { getLeadBouncedEmails } from "./send-failure";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
 import {
   receiptReasons,
@@ -115,11 +117,43 @@ export interface EmailRewriteStoreAdapter {
 }
 
 let testStoreOverride: EmailRewriteStoreAdapter | null = null;
+let testVerifyOverride: typeof verifyOrRecoverRealEmail | null = null;
 const memoryWorkspaceMirror = new Map<string, EmailRewriteWorkspaceState>();
 
 export function __configureEmailRewriteStoreForTests(adapter: EmailRewriteStoreAdapter | null): void {
   testStoreOverride = adapter;
   memoryWorkspaceMirror.clear();
+}
+
+export function __configureEmailRewriteVerifyForTests(fn: typeof verifyOrRecoverRealEmail | null): void {
+  testVerifyOverride = fn;
+}
+
+async function verifyLeadEmailForRewrite(
+  ownerId: string,
+  lead: Lead,
+  currentEmail?: string | null,
+): Promise<Lead> {
+  const verifier = testVerifyOverride ?? verifyOrRecoverRealEmail;
+  const offlineTestMode = Boolean(testStoreOverride && !testVerifyOverride);
+  const res = await verifier({
+    ownerId,
+    lead: lead as unknown as VerifyLeadLike,
+    currentEmail: currentEmail ?? lead.email,
+    excludedEmails: getLeadBouncedEmails(lead),
+    timeoutMs: 6_000,
+    ...(offlineTestMode ? { skipDns: true, skipSiteFetch: true, skipWebSearch: true, persist: false } : {}),
+  }).catch(() => null);
+  if (res?.ok && res.email) {
+    return {
+      ...lead,
+      email: res.email,
+      email_norm: res.email,
+      email_verified: true,
+      ...(lead.status === "bounced" ? { status: "approved", do_not_contact: false } : {}),
+    };
+  }
+  return lead;
 }
 
 function defaultEmptyWorkspace(ownerId: string): EmailRewriteWorkspaceState {
@@ -1337,10 +1371,15 @@ export async function rewriteOneForPromotion(input: {
   instruction: string;
 }): Promise<PromotionRewriteResult> {
   const kb = extractKnowledgeForRewrite(input.snap);
+  const verifiedLead = await verifyLeadEmailForRewrite(
+    input.ownerId,
+    input.lead,
+    input.message.to_email ?? input.lead.email,
+  );
   const item = await rewriteAndSelfCheckOneMessage({
     ownerId: input.ownerId,
     message: input.message,
-    lead: input.lead,
+    lead: verifiedLead,
     snap: input.snap,
     kb,
     existingItem: input.existingItem,
@@ -1692,7 +1731,8 @@ export async function runEmailRewriteJobPipeline(input: {
           // letting the model invent website flaws.
           // Batch Re-Research & Rewrite: forced fresh so the 600 existing leads
           // are upgraded in place instead of recycling weak stored research.
-          const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead, { forceRefresh: true });
+          const verifiedLead = await verifyLeadEmailForRewrite(input.ownerId, lead, msg.to_email ?? lead.email);
+          const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, verifiedLead, { forceRefresh: true });
           leadMap.set(lead.id, enrichedLead);
           const rewrittenItem = await rewriteAndSelfCheckOneMessage({
             ownerId: input.ownerId,
@@ -1826,7 +1866,7 @@ export async function rewriteEmailsForOperator(input: {
     new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)),
   )) {
     const message = messageMap.get(messageId);
-    const lead = message ? leadMap.get(message.lead_id) : undefined;
+    let lead = message ? leadMap.get(message.lead_id) : undefined;
     if (!message || !lead) {
       items.push({
         messageId,
@@ -1835,6 +1875,8 @@ export async function rewriteEmailsForOperator(input: {
       });
       continue;
     }
+    lead = await verifyLeadEmailForRewrite(input.ownerId, lead, message.to_email ?? lead.email);
+    leadMap.set(lead.id, lead);
     const blocker = rewriteHumanBlockerReason(lead);
     if (blocker) {
       items.push({ messageId, ok: false, error: blocker });
@@ -2029,8 +2071,11 @@ export async function approveRewrittenMessages(input: {
       continue;
     }
     // Only a human blocker (missing/invalid address, suppressed contact) stops
-    // approval. Fixable copy nits were already auto-resolved by the rewrite.
-    const lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
+    // approval. Always verify/recover an invalid/guessed/bounced address first.
+    let lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
+    if (lead) {
+      lead = await verifyLeadEmailForRewrite(input.ownerId, lead, ownedMsg.to_email ?? lead.email);
+    }
     if (lead && rewriteHumanBlockerReason(lead)) {
       skip(id, "missing_email");
       continue;

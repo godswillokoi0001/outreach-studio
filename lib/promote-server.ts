@@ -34,6 +34,11 @@ import {
 } from "./search/decisionMaker";
 import { MAX_PROCESS_ATTEMPTS } from "./resilience/policy";
 import { scheduleEmailsForBestWindows } from "./scheduler-server";
+import {
+  verifyOrRecoverRealEmail,
+  type VerifyLeadLike,
+} from "./email-verification/verifyAndRecover";
+import { getLeadBouncedEmails } from "./send-failure";
 import { supabaseServer } from "./supabase-server";
 import type { Lead, Message } from "./types";
 
@@ -99,6 +104,7 @@ export interface PromoteDeps {
   }) => Promise<PromotionRewriteResult>;
   findDecisionMaker: typeof findAndVerifyDecisionMaker;
   ensureResearch: (ownerId: string, lead: Lead) => Promise<Lead>;
+  verifyEmail: typeof verifyOrRecoverRealEmail;
   schedule: (ownerId: string, messageIds: string[]) => Promise<{ scheduled: number; info: string }>;
   readScheduled: (
     ownerId: string,
@@ -119,6 +125,7 @@ function defaultDeps(): PromoteDeps {
     rewrite: rewriteOneForPromotion,
     findDecisionMaker: findAndVerifyDecisionMaker,
     ensureResearch: (ownerId, lead) => ensureLeadMicroResearch(ownerId, lead, { forceRefresh: true }),
+    verifyEmail: verifyOrRecoverRealEmail,
     schedule: async (ownerId, messageIds) => {
       const plan = await scheduleEmailsForBestWindows(ownerId, { messageIds, statuses: ["approved"] });
       return { scheduled: plan.scheduled, info: plan.info };
@@ -326,7 +333,30 @@ export async function resolveAndPromote(input: {
       continue;
     }
 
-    const baseLead = leadById.get(message.lead_id);
+    let baseLead = leadById.get(message.lead_id);
+    if (baseLead) {
+      const offlineTestMode = Boolean(testDeps && !testDeps.verifyEmail);
+      const verification = await deps
+        .verifyEmail({
+          ownerId: input.ownerId,
+          lead: baseLead as unknown as VerifyLeadLike,
+          currentEmail: message.to_email ?? baseLead.email,
+          excludedEmails: getLeadBouncedEmails(baseLead),
+          timeoutMs: 6_000,
+          ...(offlineTestMode ? { skipDns: true, skipSiteFetch: true, skipWebSearch: true, persist: false } : {}),
+        })
+        .catch(() => null);
+      if (verification?.ok && verification.email) {
+        baseLead = {
+          ...baseLead,
+          email: verification.email,
+          email_norm: verification.email,
+          email_verified: true,
+          ...(baseLead.status === "bounced" ? { status: "approved", do_not_contact: false } : {}),
+        };
+        leadById.set(baseLead.id, baseLead);
+      }
+    }
     const blocker = humanBlockerFor(baseLead);
     if (blocker) {
       hold(item, blocker);

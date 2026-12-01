@@ -21,6 +21,7 @@
 import { classifyEmailType } from "./search/emailClassify";
 import { verifyEmailDeliverability } from "./search/emailVerify";
 import { isPlaceholderOrSyntheticEmail } from "./search/contactGate";
+import { detectBounceMessage } from "./gmail-bounce";
 
 export const GUESSED_UNCONFIRMED_REASON =
   "Email address was guessed and could not be confirmed on their website";
@@ -271,11 +272,6 @@ export async function verifyRecipientDeliverable(
 /* Gmail bounce evidence                                               */
 /* ------------------------------------------------------------------ */
 
-const BOUNCE_PATTERN =
-  /address not found|550[\s-]?5\.1\.1|recipient address rejected|user unknown|mailbox unavailable|delivery status notification|undeliverable|mail delivery (?:failed|subsystem)/i;
-
-const EMAIL_PATTERN = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
-
 export interface BounceEvidence {
   isBounce: boolean;
   recipients: string[];
@@ -284,22 +280,13 @@ export interface BounceEvidence {
 
 /**
  * Pull the bounce verdict and the rejected address out of a Gmail message.
- * `Address not found` / `550 5.1.1` notices are the ones that were being left
- * as `sent` forever.
+ * Delegates to the shared bounce detector in `lib/gmail-bounce.ts`.
  */
 export function extractBounceEvidence(text: string): BounceEvidence {
-  const body = String(text ?? "");
-  if (!BOUNCE_PATTERN.test(body)) return { isBounce: false, recipients: [], reason: "" };
-
-  const addresses = Array.from(new Set((body.match(EMAIL_PATTERN) ?? []).map((value) => value.toLowerCase())))
-    // The mailer-daemon itself is never the rejected recipient.
-    .filter((value) => !/^(?:mailer-daemon|postmaster|no-?reply|do-?not-?reply)@/.test(value));
-
-  const reason = /address not found/i.test(body)
-    ? "Address not found (bounced by recipient server)"
-    : /550[\s-]?5\.1\.1/i.test(body)
-      ? "550 5.1.1 — recipient address rejected (bounced by recipient server)"
-      : "Delivery failed (bounced by recipient server)";
-
-  return { isBounce: true, recipients: addresses.slice(0, 12), reason };
+  const detected = detectBounceMessage({ body: String(text ?? "") });
+  return {
+    isBounce: detected.isBounce,
+    recipients: detected.bouncedRecipients,
+    reason: detected.reason,
+  };
 }
