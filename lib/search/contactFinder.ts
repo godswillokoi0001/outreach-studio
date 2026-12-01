@@ -1,6 +1,7 @@
 import { normalizeWebsite } from "@/lib/columns";
 import { listAdminSearchKeys } from "@/lib/llm/store";
 import { isFetchableUrl } from "@/lib/outreach-utils";
+import { sanitizeContactName, sanitizeContactNameKeepingTitle } from "@/lib/contact-name";
 import { verifyEmailDeliverability, type EmailInboxType } from "./emailVerify";
 import {
   getCachedSearchEnrichment,
@@ -307,12 +308,16 @@ export function extractJsonLdContacts(html: string): JsonLdExtractedData {
 
     const typeVal = String(rec["@type"] ?? "").toLowerCase();
     if (typeVal.includes("person") && typeof rec.name === "string" && rec.name.trim()) {
-      const name = rec.name.trim().slice(0, 80);
+      // Structured data often glues nav or org text onto a person: keep the
+      // clean human part or drop the candidate entirely.
+      const name = sanitizeContactNameKeepingTitle(rec.name.trim().slice(0, 80)) || null;
       const role = typeof rec.jobTitle === "string" && rec.jobTitle.trim() ? rec.jobTitle.trim().slice(0, 80) : "Team Member";
-      const key = name.toLowerCase();
-      if (!personSet.has(key)) {
-        personSet.add(key);
-        out.decisionMakers.push({ name, role });
+      if (name) {
+        const key = name.toLowerCase();
+        if (!personSet.has(key)) {
+          personSet.add(key);
+          out.decisionMakers.push({ name, role });
+        }
       }
     }
 
@@ -322,8 +327,8 @@ export function extractJsonLdContacts(html: string): JsonLdExtractedData {
       const items = Array.isArray(val) ? val : [val];
       for (const item of items) {
         if (typeof item === "string" && item.trim()) {
-          const clean = item.trim().slice(0, 80);
-          if (!personSet.has(clean.toLowerCase())) {
+          const clean = sanitizeContactName(item.trim().slice(0, 80)).name;
+          if (clean && !personSet.has(clean.toLowerCase())) {
             personSet.add(clean.toLowerCase());
             out.decisionMakers.push({ name: clean, role: field === "founder" || field === "founders" ? "Founder" : "Leadership" });
           }
@@ -357,19 +362,24 @@ export function extractVisibleDecisionMakers(text: string): DecisionMakerLead[] 
   const roleRe = "(?:Founder|Co-Founder|Owner|CEO|Chief Executive|Managing Director|Director|Practice Manager|Lead Dentist|Lead Pastor|Pastor|Dr\\.|Partner|Principal)";
   const nameRe = "(?:Dr\\.\\s+)?[A-Z][a-z]{1,18}\\s+[A-Z][a-z]{1,18}(?:\\s+[A-Z][a-z]{1,15})?";
 
-  const isPlausibleName = (rawName: string): boolean => {
-    const tokens = rawName.replace(/^Dr\.\s+/i, "").trim().split(/\s+/);
-    if (tokens.length < 2) return false;
-    return tokens.every((t) => !NON_NAME_STOPWORDS.has(t));
+  // A visible-staff block sits in the site navigation, so the regex happily
+  // captures "Lewis Directions Adams". Keep only a clean first+last name and
+  // reject anything touched by nav text, departments or the org's own name.
+  const cleanName = (rawName: string): string | null => {
+    const clean = sanitizeContactNameKeepingTitle(rawName);
+    if (!clean) return null;
+    const tokens = clean.replace(/^(?:dr|mr|mrs|ms|prof|rev|reverend|pastor|father|sister|brother|deacon|elder)\.?\s+/i, "").split(/\s+/);
+    if (tokens.length < 2) return null;
+    return tokens.every((t) => !NON_NAME_STOPWORDS.has(t)) ? clean : null;
   };
 
   // Pattern A: "Dr. Sarah Chen, DDS / Founder" or "John Miller - Owner"
   const patA = new RegExp(`(${nameRe})\\s*(?:,|–|-|\\|)\\s*(${roleRe}[^\\n.;,]{0,30})`, "g");
   let m: RegExpExecArray | null;
   while ((m = patA.exec(text)) !== null) {
-    const name = (m[1] ?? "").trim();
+    const name = cleanName((m[1] ?? "").trim());
     const role = (m[2] ?? "").trim().slice(0, 60);
-    if (isPlausibleName(name) && !seen.has(name.toLowerCase())) {
+    if (name && !seen.has(name.toLowerCase())) {
       seen.add(name.toLowerCase());
       out.push({ name, role });
       if (out.length >= 4) return out;
@@ -380,8 +390,8 @@ export function extractVisibleDecisionMakers(text: string): DecisionMakerLead[] 
   const patB = new RegExp(`(${roleRe})\\s*(?::|–|-)\\s*(${nameRe})`, "g");
   while ((m = patB.exec(text)) !== null) {
     const role = (m[1] ?? "").trim().slice(0, 60);
-    const name = (m[2] ?? "").trim();
-    if (isPlausibleName(name) && !seen.has(name.toLowerCase())) {
+    const name = cleanName((m[2] ?? "").trim());
+    if (name && !seen.has(name.toLowerCase())) {
       seen.add(name.toLowerCase());
       out.push({ name, role });
       if (out.length >= 4) return out;

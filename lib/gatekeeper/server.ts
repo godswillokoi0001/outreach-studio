@@ -47,6 +47,7 @@ function mapLeadRow(row: Record<string, unknown>): GatekeeperLead {
     website: row.website ? String(row.website) : null,
     email: row.email ? String(row.email) : null,
     contact_name: row.contact_name ? String(row.contact_name) : null,
+    role: row.role ? String(row.role) : null,
     contact_name_verified:
       typeof row.contact_name_verified === "boolean" ? row.contact_name_verified : undefined,
     contact_name_evidence:

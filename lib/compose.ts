@@ -5,6 +5,8 @@ import { checkSendingTierDeliverability } from "./guardrails";
 import { LLMGateway } from "./llm/gateway";
 import { ensureFreshResearchForDraft, strongestVerifiedIssue } from "./research";
 import { cleanEmailText, normalizeEmailGreeting } from "./outreach-utils";
+import { auditCopy, hasSenderContext, offersPreview } from "./copy-quality";
+import { describeGreetingProblem, evaluateGreetingName } from "./contact-name";
 import { applyCanonicalSignOff, splitSenderName, type SenderIdentity } from "./signoff";
 import type { CampaignConfig, Lead, Message, ResearchResult, Settings } from "./types";
 
@@ -389,17 +391,74 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     }
   }
 
-  if (SELF_INTRO_RE.test(body)) {
+  // A free-preview offer needs one plain line of who is writing, so that single
+  // sentence is allowed; every other self-introduction still fails.
+  const previewOffer = offersPreview(body);
+  const briefSenderLine =
+    previewOffer &&
+    hasSenderContext(body) &&
+    /(?:\bi'?m\s+a[n]?\s+[\w\s&/-]{2,40}(?:designer|developer|frontend|front-end)|\bi\s+(?:build|design|develop|make|create)\s+(?:[\w-]+\s+){0,2}(?:websites?|sites?|homepages?|mockups?))/i.test(
+      body,
+    ) &&
+    !/\b(?:i help|we help|we specialize|who helps|that helps|get found|grow your|portfolio)\b/i.test(body);
+  if (SELF_INTRO_RE.test(body) && !briefSenderLine) {
     issues.push(
       "PRIORITY #0 FAIL 3: remove the sender self-introduction/resume line (\"I'm a…\", \"I help … build/grow\", \"we specialize in…\"); lead with their result instead.",
     );
   }
 
-  if (DISGUISED_SELF_INTRO_RE.test(body)) {
+  if (DISGUISED_SELF_INTRO_RE.test(body) && !briefSenderLine) {
     issues.push(
       "PRIORITY #0 FAIL 3: remove the disguised resume line (\"I design/build/create … for …\"); the email is about their outcome, not your services.",
     );
   }
+
+  // Greeting hygiene: a scraped 3+ word name, nav text or the org's own name is
+  // never a person, so the draft cannot ship with it.
+  const greetingName = /^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\s+([^,\n!]{1,40})[,!]/i.exec(body)?.[1] ?? "";
+  const greetingVerdict = evaluateGreetingName({
+    greetingName,
+    contactName: input.leadContactName ?? null,
+    companyName: input.leadBusiness ?? null,
+    verified: input.contact_name_verified,
+  });
+  if (!greetingVerdict.ok) {
+    issues.push(
+      `${describeGreetingProblem(greetingVerdict, greetingName)} Use "${greetingVerdict.suggested}" instead.`,
+    );
+  }
+
+  // Copy that repeats their site, uses technical jargon, jumps without a bridge,
+  // or offers a preview before saying who is writing.
+  // An approved appreciation hook (and any website fact that repeats it) is the
+  // personalization the writer is supposed to use, not parroted site copy.
+  const approvedHooks = new Set(
+    (input.research?.appreciation_hooks ?? []).map((hook) => String(hook ?? "").trim().toLowerCase()),
+  );
+  const siteText = [
+    input.research?.summary ?? "",
+    ...(input.research?.website_facts ?? []).filter((fact) => !approvedHooks.has(String(fact ?? "").trim().toLowerCase())),
+    ...(input.research?.verified_site_issues ?? []).flatMap((issue) => [issue.issue ?? "", issue.proof ?? ""]),
+  ]
+    .filter(Boolean)
+    .join(" \n ");
+  const copyAudit = auditCopy(body, siteText);
+  if (copyAudit.parroted.parroted) {
+    issues.push(
+      `Sentence 1 repeats ${Math.round(copyAudit.parroted.overlap * 100)}% of the wording from their own website. React to what you saw in your own warm voice — never swap our/we for your/you and call it a hook.`,
+    );
+  }
+  if (copyAudit.jargon.length > 0) {
+    issues.push(
+      `Replace technical jargon (${copyAudit.jargon.map((hit) => hit.label).join(", ")}) with plain everyday English, e.g. ${copyAudit.jargon[0].plain}.`,
+    );
+  }
+  if (copyAudit.bridgeMissing) {
+    issues.push(
+      'Paragraph 2 drops in with no bridge from paragraph 1. Connect it ("Because of that…", "The only catch when I checked…") before raising the problem.',
+    );
+  }
+
 
   if (SCRIPTED_AI_BOILERPLATE_RE.test(body)) {
     issues.push(
@@ -551,11 +610,14 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
 - FIRST PASS MUST BE SEND-READY. PRIORITY #0 sits at the top and bottom of this prompt: it wins over every older template. Follow this exact 4-beat flow:
   1) BEAT 1: Greeting with the verified first name/title (or "Hi there," only when no name exists) followed immediately by 1–2 sentences of genuine, specific appreciation of their work drawn from appreciation_hooks. It is ALWAYS the first thing after the greeting. It must pass the COFFEE-SHOP TEST: a sentence you could say out loud, face to face, to that founder/partner/pastor without sounding scripted, flattering or creepy. Never scripted boilerplate like "I really appreciated seeing how..." or "It is clear your church serves a vital role."
   2) BEAT 2: Bridge into ONE verified issue in a fresh sentence written for THIS prospect and THIS industry — never a fixed transition formula. Read their real work and write the bridge that fits them (contrast their strong real-world work with what a first-time phone visitor actually hits; name the friction point straight; or say it peer to peer). Frame it only as the real-world result they lose today, never technical jargon. The flaw NEVER appears before the appreciation.
-  3) BEAT 3: ZERO self-introduction (never "I'm a...", "I help...", "we specialize in...", and never a disguised resume like "I design websites for churches..."). Beat 3 is 100% about the practical outcome in their world, with You/Your at least 2:1 over I/My.
+  3) BEAT 3: No resume or services pitch (never "I help...", "we specialize in...", and no disguised resume like "I design websites for churches..."). If you offer a free preview, ONE short plain clause saying what you do ("I build church websites") is allowed so the offer feels earned; otherwise Beat 3 is 100% about the practical outcome in their world, with You/Your at least 2:1 over I/My.
   4) BEAT 4: One short low-friction hand-raiser question grounded in the user's Master Knowledge (e.g. a quick free look). No forced calls.
 - Never open with a bug report, "I wanted to reach out", "I came across your website", "I saw your listing", or generic praise like "Love your brand".
 - NEVER open with, or quote, a scraped page title: no "Your page on ...", "Your article on ...", "Your website shows ...", no raw <title> text containing "|", "-" or "—", and no legal/policy page (privacy, cookies, GDPR, terms, compliance). Say what the organisation actually does for real people, in your own plain words.
 - ZERO marketing/UX jargon. Banned: "above-the-fold", "high-value visitors", "showcases deep expertise", "turning interest into enquiries", "conversion", "CTA", "hero section", "user journey". Say "the top of your homepage", "people ready to book", "the button that starts an enquiry".
+- ZERO technical jargon. Never write "unencrypted HTTP", "SSL certificate", "HTTPS protocol", "your online presence", or "When visitors land...". Say what a real person sees: a browser "Not Secure" warning, a first-time family on their phone.
+- NEVER copy their website's own sentences. The first sentence is YOUR warm first-person reaction to what you saw, never a lightly reworded line of their homepage copy with our/we swapped for your/you.
+- Paragraph 2 must bridge back to paragraph 1 ("Because of that…", "The only catch when I checked…"); never drop a cold, disconnected sentence in.
 - Banned stock bridges: "That's why it stood out ...", "Which is why it stood out ...", "One thing that stood out ...", "What stood out ...". Every email uses its own bridge wording.
 - The Touch 1 CTA is a written reply only ("Mind if I send a quick mockup over?", "Open to seeing a fast homepage concept?"). Never ask for "a brief chat", "a quick call", a meeting or "15 minutes" in Touch 1.
 - Pick the strongest, most visually obvious, currently-true finding from the research JSON (navigation/dropdown gaps, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.

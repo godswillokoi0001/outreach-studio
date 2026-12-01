@@ -142,6 +142,9 @@ import { normalizeSearchProviderId } from "./llm/types";
 import { readFileSync } from "node:fs";
 import { composeInitialServer, validateEmailQuality } from "./compose";
 import { isUsableContactName, normalizeEmailGreeting } from "./outreach-utils";
+import { evaluateGreetingName, sanitizeContactName } from "./contact-name";
+import { decodeOutboundMime, formatOutboundEmailMime, hasRawMarkdownLink } from "./email-mime";
+import { hasConversationalBridge, replaceJargon } from "./copy-quality";
 import { hasSendableEmail, MAX_REWRITE_BATCH, prospectDisplayName } from "./review-queue";
 import {
   buildReviewChatPrompt,
@@ -5035,7 +5038,8 @@ test("placeholder stripping can never leave an empty greeting in a draft", () =>
   assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor", false).startsWith("Hi Pastor,"), true);
   // An unverified name must never reach the greeting, even with a pastoral role.
   assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hi Pastor,"), true);
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", true).startsWith("Hi Dana,"), true);
+  // Verified: title + single first name is the only named greeting allowed.
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", true).startsWith("Hi Pastor Dana,"), true);
   assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, false), "Hi Dana,\n\nBody.");
 
   assert.equal(isUsableContactName("jbw2xmu5GVR"), false);
@@ -10050,4 +10054,240 @@ test("The operator autosave skips empty or unready conversations and stops on 40
   assert.equal(isFatalAutosaveError(Object.assign(new Error("bad payload"), { status: 400 })), true);
   assert.equal(isFatalAutosaveError(Object.assign(new Error("gateway"), { status: 503 })), false);
   assert.equal(isFatalAutosaveError(new Error("network")), false);
+});
+
+test("Scraped names are sanitised at extraction, in the composer and by the Gatekeeper", () => {
+  const polluted = "Pastor Lewis Directions Adams";
+  assert.equal(sanitizeContactName("Lewis Directions Adams", { companyName: "Adams Church" }).name, "Lewis");
+  assert.equal(sanitizeContactName("Directions", {}).name, null);
+
+  const verdict = evaluateGreetingName({
+    greetingName: polluted,
+    contactName: "Lewis Adams",
+    companyName: "Adams Church",
+    role: "Lead Pastor",
+    verified: true,
+  });
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.suggested, "Hi Pastor Lewis,");
+
+  // Company-name overlap alone is enough, even at two words or fewer.
+  const overlap = evaluateGreetingName({
+    greetingName: "Lewis Adams",
+    contactName: "Lewis Adams",
+    companyName: "Adams Church",
+    role: "Lead Pastor",
+    verified: true,
+  });
+  assert.equal(overlap.ok, false);
+  assert.equal(overlap.problem, "polluted_name_mixed_with_org");
+
+  assert.equal(
+    evaluateGreetingName({ greetingName: "Pastor Lewis", companyName: "Adams Church", role: "Lead Pastor" }).ok,
+    true,
+  );
+  assert.equal(evaluateGreetingName({ greetingName: "John David Smith", companyName: null }).ok, false);
+
+  const repaired = normalizeEmailGreeting(
+    "Hi Pastor Lewis Directions Adams,\n\nBody copy here.\n\nBest,\nAda",
+    "Lewis Adams",
+    "Lead Pastor",
+    true,
+  );
+  assert.match(repaired, /^Hi Pastor Lewis,/);
+  assert.doesNotMatch(repaired, /Directions/);
+});
+
+test("Gatekeeper hard-fails the live polluted greeting and offers the verified 1-click fix", () => {
+  const lead = {
+    id: "lead-adams",
+    business: "Adams Church",
+    website: "https://adamschurch.org",
+    email: "office@adamschurch.org",
+    role: "Lead Pastor",
+    contact_name: "Lewis Adams",
+    contact_name_verified: true,
+    contact_name_evidence: {
+      sourceUrl: "https://adamschurch.org/about",
+      quote: "Pastor Lewis Adams",
+      matchedRole: "Lead Pastor",
+      method: "live_site_quote" as const,
+    },
+    status: "new",
+    research: {
+      summary: "A congregation in Adams county centred on worship and family ministry.",
+      appreciation_hooks: ["Sunday worship and a family ministry that welcomes newcomers"],
+      verified_site_issues: [
+        {
+          category: "security",
+          severity: "major" as const,
+          issue: "No HTTPS",
+          proof: "Chrome shows a Not Secure warning on the homepage.",
+        },
+      ],
+    },
+  };
+
+  const body = [
+    "Hi Pastor Lewis Directions Adams,",
+    "",
+    "I loved how warmly your people talk about Sunday worship and the families who come.",
+    "",
+    "Because of that, it's a shame their first screen still shows a Not Secure warning in Chrome before anyone reads a word.",
+    "",
+    "I build church websites, so I'd be glad to sketch a calmer first screen. Mind if I send a quick free homepage mockup over?",
+    "",
+    "Best,",
+    "Ada",
+  ].join("\n");
+
+  const result = inspectEmailDeterministically({
+    message: {
+      id: "m-adams",
+      lead_id: lead.id,
+      subject: "A quick idea for Adams Church",
+      body,
+      kind: "initial",
+      status: "approved",
+    },
+    lead,
+    senderName: "Ada",
+    senderCompany: "Knowrevo",
+  });
+
+  assert.equal(result.passed, false);
+  const hygiene = result.checks.find((check) => check.id === "greeting_hygiene");
+  assert.equal(hygiene?.passed, false);
+  assert.match(hygiene?.reason ?? "", /more than 2 name words|Directions|organisation/);
+  assert.ok(result.fix, "the Gatekeeper must offer a deterministic fix");
+  assert.match(result.fix!.body, /^Hi Pastor Lewis,/);
+  assert.doesNotMatch(result.fix!.body, /Directions/);
+
+  // The fixed copy must genuinely pass, otherwise applying it would loop.
+  const recheck = inspectEmailDeterministically({
+    message: { id: "m-adams", lead_id: lead.id, subject: result.fix!.subject, body: result.fix!.body, kind: "initial", status: "approved" },
+    lead,
+    senderName: "Ada",
+    senderCompany: "Knowrevo",
+  });
+  assert.equal(recheck.passed, true);
+  assert.equal(recheck.fix, null);
+});
+
+test("Gatekeeper and the writer gate reject parroted site copy, jargon and a jarring jump", () => {
+  const siteLine = "It is always our desire for worship to be acceptable to the Lord and welcoming to every family.";
+  const lead = {
+    id: "lead-worship",
+    business: "Grace Worship Center",
+    website: "https://graceworship.org",
+    email: "hello@graceworship.org",
+    contact_name: "",
+    status: "new",
+    research: {
+      summary: siteLine,
+      appreciation_hooks: [siteLine],
+      verified_site_issues: [
+        {
+          category: "security",
+          severity: "major" as const,
+          issue: "No HTTPS",
+          proof: "The homepage loads over http and Chrome shows Not Secure.",
+        },
+      ],
+    },
+  };
+
+  const body = [
+    "Hi there,",
+    "",
+    "It is always your desire for worship to be acceptable to the Lord and welcoming to every family.",
+    "",
+    "When visitors land, the site loads over unencrypted HTTP, which turns people away.",
+    "",
+    "Your online presence could welcome more seekers. Mind if I send a quick free homepage mockup?",
+    "",
+    "Best,",
+    "Ada",
+  ].join("\n");
+
+  const result = inspectEmailDeterministically({
+    message: {
+      id: "m-worship",
+      lead_id: lead.id,
+      subject: "A thought for Grace Worship",
+      body,
+      kind: "initial",
+      status: "approved",
+    },
+    lead,
+    senderName: "Ada",
+  });
+
+  assert.equal(result.passed, false);
+  for (const id of ["parroted_copy", "plain_english", "smooth_flow"] as const) {
+    assert.equal(result.checks.find((check) => check.id === id)?.passed, false, `${id} must fail`);
+  }
+
+  const quality = validateEmailQuality({
+    subject: "A thought for Grace Worship",
+    body,
+    kind: "initial",
+    leadBusiness: "Grace Worship Center",
+    leadContactName: "",
+    research: lead.research as never,
+  });
+  assert.equal(quality.passed, false);
+  assert.ok(quality.issues.some((issue) => /repeats .*wording from their own website/i.test(issue)));
+  assert.ok(quality.issues.some((issue) => /jargon/i.test(issue)));
+});
+
+test("formatOutboundEmailMime sends a real anchor, never literal Markdown brackets", () => {
+  const body = [
+    "Hi Dana,",
+    "",
+    "I loved [The School of Prophets](https://theschoolofprophets.site) and what it stands for.",
+    "",
+    "Best,",
+    "Ada",
+  ].join("\n");
+
+  const raw = formatOutboundEmailMime({
+    to: "dana@example.com",
+    from: "ada@knowrevo.site",
+    fromName: "Ada",
+    subject: "A thought",
+    body,
+    rfcMessageId: "<m1@knowrevo.site>",
+  });
+
+  assert.match(raw, /Content-Type: multipart\/alternative; boundary="/);
+  assert.match(raw, /Content-Type: text\/plain; charset="UTF-8"/);
+  assert.match(raw, /Content-Type: text\/html; charset="UTF-8"/);
+
+  const { html, text } = decodeOutboundMime(raw);
+  assert.match(html, /<a href="https:\/\/theschoolofprophets\.site"[^>]*>The School of Prophets<\/a>/);
+  assert.equal(hasRawMarkdownLink(html), false);
+  assert.equal(/\[The School of Prophets\]\(/.test(html), false);
+  assert.equal(/\]\(http/.test(text), false);
+  assert.match(text, /The School of Prophets: https:\/\/theschoolofprophets\.site/);
+
+  // The URL appears once (the href), never printed beside the visible label.
+  assert.equal(html.split("theschoolofprophets.site").length - 1, 1);
+  assert.equal(html.includes("The School of Prophets https"), false);
+});
+
+test("Plain-English rules and the conversational bridge are shared by writer and Gatekeeper", () => {
+  const jargon = replaceJargon("When visitors land, the site loads over unencrypted HTTP.");
+  assert.equal(/unencrypted HTTP/i.test(jargon.text), false);
+  assert.equal(/When visitors land/i.test(jargon.text), false);
+  assert.ok(jargon.replaced.length >= 2);
+
+  assert.equal(
+    hasConversationalBridge("Hi there,\n\nStrong worship and family work.\n\nWhen visitors land, it breaks.\n\nBest,\nAda"),
+    false,
+  );
+  assert.equal(
+    hasConversationalBridge("Hi there,\n\nStrong worship and family work.\n\nBecause of that, it breaks on a phone.\n\nBest,\nAda"),
+    true,
+  );
 });

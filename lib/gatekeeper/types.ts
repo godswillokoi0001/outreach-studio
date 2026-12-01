@@ -3,6 +3,12 @@
 export type GatekeeperCheckId =
   | "contact_safety"
   | "name_title_verified"
+  | "greeting_hygiene"
+  | "parroted_copy"
+  | "plain_english"
+  | "smooth_flow"
+  | "sender_context"
+  | "link_format"
   | "first_line_quality"
   | "proof_confirmed"
   | "hygiene_and_format"
@@ -46,6 +52,7 @@ export interface GatekeeperLead {
   website?: string | null;
   email?: string | null;
   contact_name?: string | null;
+  role?: string | null;
   contact_name_verified?: boolean;
   contact_name_evidence?: {
     sourceUrl: string;
@@ -55,7 +62,10 @@ export interface GatekeeperLead {
   } | null;
   status?: string | null;
   research?: {
+    summary?: string;
+    website_facts?: string[];
     appreciation_hooks?: string[];
+    personalized_hook_candidates?: string[];
     verified_site_issues?: {
       category?: string;
       severity?: "major" | "minor";

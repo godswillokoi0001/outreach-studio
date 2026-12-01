@@ -6,6 +6,7 @@ import { LLMGateway } from "./llm/gateway";
 import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./micro-research";
 import { supabaseServer } from "./supabase-server";
 import { isFetchableUrl } from "./outreach-utils";
+import { sanitizeContactName, sanitizeContactNameKeepingTitle } from "./contact-name";
 import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
 import { checkBrokenImagesParallel, inspectVisualAndStructuralMess } from "./search/visualAudit";
 import type {
@@ -1044,20 +1045,28 @@ const ROLE_WORDS =
 /** Real founder/owner/pastor name verified from page copy — never invented. */
 export function extractDecisionMaker(
   pages: { url: string; html: string }[],
+  companyName?: string | null,
 ): { name: string; role: string } | null {
+  // The regex can only see capitalised words, so "Pastor Lewis Directions Adams"
+  // (a nav link and the church's own name glued to a person) matches it. Every
+  // candidate is truncated to the clean human part before it is accepted.
+  const cleanName = (raw: string): string | null =>
+    sanitizeContactNameKeepingTitle(raw, { companyName }) || null;
   const roleFirst = new RegExp(`(?:${ROLE_WORDS})\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z'’-]+){0,2})`);
   const nameFirst = new RegExp(`([A-Z][a-z]+(?:\\s+[A-Z][a-z'’-]+){1,2})\\s*[,|–—-]\\s*(?:${ROLE_WORDS})`);
   for (const page of pages) {
     const text = stripHtml(page.html).slice(0, 60_000);
     for (const match of text.matchAll(new RegExp(roleFirst.source, "g"))) {
-      const name = (match[1] ?? "").trim();
-      const role = (match[0] ?? "").replace(name, "").replace(/[,\s]+$/, "").trim();
-      if (name.split(/\s+/).length >= 2 && /^[A-Z]/.test(name)) return { name, role };
+      const name = cleanName((match[1] ?? "").trim());
+      if (!name) continue;
+      const role = (match[0] ?? "").replace(match[1] ?? "", "").replace(/[,\s]+$/, "").trim();
+      if (/^[A-Z]/.test(name)) return { name, role };
     }
     for (const match of text.matchAll(new RegExp(nameFirst.source, "g"))) {
-      const name = (match[1] ?? "").trim();
+      const name = cleanName((match[1] ?? "").trim());
+      if (!name) continue;
       const role = (match[2] ?? "").trim();
-      if (name.split(/\s+/).length >= 2) return { name, role };
+      return { name, role };
     }
   }
   return null;
@@ -1131,7 +1140,7 @@ export async function runIndependentProspectResearch(
       });
     }
   }
-  let decisionMaker = extractDecisionMaker(pages);
+  let decisionMaker = extractDecisionMaker(pages, lead.business);
   if (decisionMaker) {
     provenance.push({
       field: "decision_maker",
@@ -1175,8 +1184,9 @@ export async function runIndependentProspectResearch(
         }
         if (!decisionMaker) {
           const match = new RegExp(`(?:${ROLE_WORDS})\\s+([A-Z][a-z]+(?:\\s+[A-Z][a-z'’-]+){0,2})`).exec(snippet);
-          if (match?.[1] && snippet.toLowerCase().includes(match[1].toLowerCase())) {
-            decisionMaker = { name: match[1], role: match[0].replace(match[1], "").trim() };
+          const searchedName = match?.[1] ? sanitizeContactName(match[1], { companyName: lead.business }).name : null;
+          if (searchedName && match?.[1] && snippet.toLowerCase().includes(match[1].toLowerCase())) {
+            decisionMaker = { name: searchedName, role: match[0].replace(match[1], "").trim() };
             provenance.push({
               field: "decision_maker",
               value: `${match[1]} — ${decisionMaker.role}`,

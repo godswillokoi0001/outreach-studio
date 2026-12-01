@@ -11,6 +11,7 @@ import { verifyRequest } from "@/lib/server-auth";
 import { buildOpenPixelUrl, buildRawEmail, encodeBase64Url, type RawEmailInput } from "@/lib/outreach-utils";
 import { getSupabaseSettingsServer, supabaseServer } from "@/lib/supabase-server";
 import { clientIpFromHeaders, hashSenderIp } from "@/lib/tracking-guard";
+import { gateScheduledSend } from "@/lib/gatekeeper/inspect";
 import {
   buildOutgoingEmailHtml,
   buildOutgoingEmailText,
@@ -170,6 +171,8 @@ export async function POST(req: NextRequest) {
 
       // 2. Hard Qualification, Kill-Switch & Suppression Firewall when linked to a campaign/lead
       let isColdTouch = true;
+      let linkedKind: "initial" | "followup" | "reply" = "initial";
+      let gateLead: Parameters<typeof gateScheduledSend>[0]["lead"] = null;
       if (supabaseServer && (tracking?.leadId || tracking?.messageId)) {
         let leadRow: Partial<Lead> | null = null;
         let campRow: Partial<Campaign> | null = null;
@@ -184,6 +187,7 @@ export async function POST(req: NextRequest) {
             .maybeSingle();
           const msgObj = msgData as { lead_id?: string; campaign_id?: string; kind?: string } | null;
           if (msgObj?.kind) msgKind = msgObj.kind;
+          if (msgKind === "followup" || msgKind === "reply") linkedKind = msgKind;
           const targetLeadId = tracking.leadId ?? msgObj?.lead_id;
           if (targetLeadId) {
             const { data: lData } = await supabaseServer
@@ -215,6 +219,7 @@ export async function POST(req: NextRequest) {
         }
 
         isColdTouch = msgKind !== "reply";
+        gateLead = (leadRow ?? null) as Parameters<typeof gateScheduledSend>[0]["lead"];
         const { data: supRows } = await supabaseServer
           .from("suppressions")
           .select("email")
@@ -295,6 +300,36 @@ export async function POST(req: NextRequest) {
         senderRole,
         senderCompany,
       };
+
+      // Phase 4: an old `gatekeeper_status = 'passed'` is never trusted. Layer 1
+      // runs fresh here, on the exact copy about to leave, so a polluted greeting,
+      // parroted copy, jargon or a broken link can never reach Gmail.
+      if (tracking?.messageId && gateLead && linkedKind !== "reply") {
+        const gate = gateScheduledSend({
+          message: {
+            id: tracking.messageId,
+            lead_id: gateLead.id ?? tracking.leadId ?? "",
+            subject: body.email.subject ?? "",
+            body: body.email.body ?? "",
+            kind: linkedKind,
+            status: "approved",
+          },
+          lead: gateLead,
+          senderName,
+          senderCompany,
+          allowCallAsk: false,
+        });
+        if (!gate.allowed) {
+          return NextResponse.json(
+            {
+              error: `Held by the Gatekeeper before sending: ${gate.reason ?? "this email needs a fix"}`,
+              code: "GATEKEEPER_HELD",
+              report: gate.report,
+            },
+            { status: 400 },
+          );
+        }
+      }
 
       const raw = buildRawEmail({
         ...body.email,

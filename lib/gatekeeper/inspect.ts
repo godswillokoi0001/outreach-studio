@@ -6,6 +6,10 @@
  */
 
 import { applyCanonicalSignOff, splitSenderName, stripDuplicateSignOff } from "../signoff";
+import { describeGreetingProblem, evaluateGreetingName } from "../contact-name";
+import { auditCopy, replaceJargon } from "../copy-quality";
+import { formatEmailHtml } from "../email-format";
+import { hasRawMarkdownLink } from "../email-mime";
 import type {
   GatekeeperCheck,
   GatekeeperDeterministicResult,
@@ -207,6 +211,42 @@ function countValedictions(body: string): number {
   return matches?.length ?? 0;
 }
 
+/** The prospect's own scraped words, used to catch parroted copy. */
+function gatekeeperSiteText(lead: GatekeeperLead | null): string {
+  const research = lead?.research;
+  if (!research) return "";
+  // Appreciation hooks are the vetted, approved personalization the writer is
+  // told to use, so they are not part of the "did you copy their site" corpus.
+  // A website fact that merely repeats an approved hook is excluded too.
+  const hooks = new Set((research.appreciation_hooks ?? []).map((hook) => String(hook ?? "").trim().toLowerCase()));
+  return [
+    research.summary ?? "",
+    ...(research.website_facts ?? []).filter((fact) => !hooks.has(String(fact ?? "").trim().toLowerCase())),
+    ...(research.verified_site_issues ?? []).flatMap((issue) => [issue.issue ?? "", issue.proof ?? ""]),
+  ]
+    .filter(Boolean)
+    .join(" \n ");
+}
+
+const MARKDOWN_LINK_RE = /\[([^\]\n]{1,160})\]\(([^)\s]+)\)/g;
+
+/**
+ * Every link must be a real web address that renders as a clickable label — and
+ * none may reach the inbox as literal `[Label](url)` Markdown.
+ */
+function linkFormatProblem(subject: string, body: string): string | null {
+  for (const match of `${subject}\n${body}`.matchAll(MARKDOWN_LINK_RE)) {
+    const url = match[2] ?? "";
+    if (!/^(?:https?:\/\/|mailto:|tel:)/i.test(url)) {
+      return `The link "${match[1] ?? ""}" does not point at a real https:// address.`;
+    }
+  }
+  if (hasRawMarkdownLink(formatEmailHtml(body))) {
+    return "A link would reach the inbox as raw Markdown brackets instead of a clickable hyperlink.";
+  }
+  return null;
+}
+
 function rawUrlDuplicates(body: string): boolean {
   const text = normalizeEmailText(body);
   const paired = /([A-Za-z][\w &]{2,24})\s*\((https?:\/\/[^\s)]+)\)/g;
@@ -346,6 +386,79 @@ export function inspectEmailDeterministically(
     fixNotes.push("swapped the unverified greeting for a safe “Hi there,”");
   }
 
+  /* 2b. Greeting hygiene: scraped names never pass ------------------- */
+  const greetingVerdict = evaluateGreetingName({
+    greetingName,
+    contactName: lead?.contact_name ?? null,
+    companyName: lead?.business ?? null,
+    role: lead?.role ?? null,
+    verified: nameVerified,
+  });
+  if (greetingName && !greetingVerdict.ok) {
+    checks.push({
+      id: "greeting_hygiene",
+      label: "Polluted greeting",
+      passed: false,
+      reason: `${describeGreetingProblem(greetingVerdict, greetingName)} Use "${greetingVerdict.suggested}" instead.`,
+      layer: "deterministic",
+    });
+    fixNotes.push(`replaced the polluted greeting with “${greetingVerdict.suggested}”`);
+  } else {
+    checks.push({ id: "greeting_hygiene", label: "Clean greeting", passed: true, layer: "deterministic" });
+  }
+
+  /* 2c. Parroted copy, jargon, flow and sender context ---------------- */
+  const copyAudit = auditCopy(body, gatekeeperSiteText(lead));
+  if (copyAudit.parroted.parroted) {
+    checks.push({
+      id: "parroted_copy",
+      label: "Repeats their website",
+      passed: false,
+      reason: `The first line reuses ${Math.round(copyAudit.parroted.overlap * 100)}% of the wording from their own site (${copyAudit.parroted.matched
+        .slice(0, 4)
+        .join(", ")}). React to what you saw in your own words instead.`,
+      layer: "deterministic",
+    });
+    needsCopyRewrite = true;
+  } else {
+    checks.push({ id: "parroted_copy", label: "Own voice", passed: true, layer: "deterministic" });
+  }
+
+  if (copyAudit.jargon.length > 0) {
+    checks.push({
+      id: "plain_english",
+      label: "Technical jargon",
+      passed: false,
+      reason: `Replace ${copyAudit.jargon.map((hit) => hit.label).join(", ")} with plain English — say ${copyAudit.jargon[0].plain} instead.`,
+      layer: "deterministic",
+    });
+    fixNotes.push("replaced technical jargon with plain English");
+  } else {
+    checks.push({ id: "plain_english", label: "Plain English", passed: true, layer: "deterministic" });
+  }
+
+  if (copyAudit.bridgeMissing) {
+    checks.push({
+      id: "smooth_flow",
+      label: "Abrupt second paragraph",
+      passed: false,
+      reason:
+        'Paragraph 2 jumps in with no connection to the first. Bridge it back ("Because of that…", "The only catch when I checked…") before raising the problem.',
+      layer: "deterministic",
+    });
+    needsCopyRewrite = true;
+  } else {
+    checks.push({ id: "smooth_flow", label: "Smooth flow", passed: true, layer: "deterministic" });
+  }
+
+  const linkProblem = linkFormatProblem(subject, body);
+  if (linkProblem) {
+    checks.push({ id: "link_format", label: "Broken link", passed: false, reason: linkProblem, layer: "deterministic" });
+    needsCopyRewrite = true;
+  } else {
+    checks.push({ id: "link_format", label: "Links render", passed: true, layer: "deterministic" });
+  }
+
   /* 3. First line quality -------------------------------------------- */
   const opening = normalizeEmailText(firstSentences(body, 2));
   const openingHit = BANNED_OPENINGS.find((entry) => entry.pattern.test(opening));
@@ -483,7 +596,23 @@ export function buildDeterministicFix(
     Boolean(evidence?.quote?.trim()) &&
     !isDirectoryOrPlaceholderUrl(evidence?.sourceUrl) &&
     (!leadDomain || hostOf(evidence?.sourceUrl) === leadDomain);
-  if (greeting?.name && !/^(there|team|all|friends)$/i.test(greeting.name) && !evidenceOk) {
+
+  // A polluted greeting (scraped nav text, org name, 3+ words) is replaced with
+  // the verified safe greeting whether or not the name itself is verified.
+  const greetingVerdict = evaluateGreetingName({
+    greetingName: greeting?.name ?? null,
+    contactName: input.lead?.contact_name ?? null,
+    companyName: input.lead?.business ?? null,
+    role: input.lead?.role ?? null,
+    verified: evidenceOk,
+  });
+  if (greeting?.name && !greetingVerdict.ok) {
+    body = body.replace(
+      /^\s*(hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,
+      greetingVerdict.suggested,
+    );
+    changes.push(`replaced the polluted greeting with “${greetingVerdict.suggested}”`);
+  } else if (greeting?.name && !/^(there|team|all|friends)$/i.test(greeting.name) && !evidenceOk) {
     body = body.replace(
       /^\s*(hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,
       (_match, salutation: string) => `${salutation} there,`,
@@ -522,6 +651,13 @@ export function buildDeterministicFix(
     .replace(/\b(undefined|null|n\/a)\b/gi, "")
     .trim();
   if (body !== beforePlaceholders) changes.push("removed the unresolved placeholders");
+
+  // Plain English instead of jargon the prospect would never say.
+  const jargonFix = replaceJargon(body);
+  if (jargonFix.replaced.length > 0) {
+    body = jargonFix.text;
+    changes.push(`replaced ${Array.from(new Set(jargonFix.replaced)).join(", ")} with plain English`);
+  }
 
   // Clean a label + raw URL pair into one readable link.
   const beforeUrl = body;

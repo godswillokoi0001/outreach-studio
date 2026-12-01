@@ -1,5 +1,6 @@
 import { b64url } from "./crypto";
-import { escapeEmailHtml, formatEmailText, wrapEmailHtml } from "./email-format";
+import { formatOutboundEmailMime } from "./email-mime";
+import { evaluateGreetingName, safeGreeting, sanitizeContactName } from "./contact-name";
 import type {
   AuditLog,
   Campaign,
@@ -56,10 +57,16 @@ export function isUsableContactName(raw?: string | null): boolean {
   return /[a-z]/i.test(value);
 }
 
-/** First name to greet with, or null when the record has no usable name. */
+/**
+ * First name to greet with, or null when the record has no usable name.
+ * Titles are skipped and any nav/org pollution truncates the name first, so
+ * "Pastor Lewis Directions Adams" greets as "Lewis", never "Pastor" or "Adams".
+ */
 export function contactFirstName(raw?: string | null): string | null {
   if (!isUsableContactName(raw)) return null;
-  const first = (raw ?? "").trim().split(/\s+/)[0].replace(/[^A-Za-z'\u2019-]/g, "");
+  const clean = sanitizeContactName(raw).name;
+  if (!clean) return null;
+  const first = clean.split(/\s+/)[0].replace(/[^A-Za-z'\u2019-]/g, "");
   if (first.length < 2) return null;
   return first[0].toUpperCase() + first.slice(1);
 }
@@ -90,24 +97,31 @@ export function normalizeEmailGreeting(
   const namePart = (commaAt >= 0 ? restTrimmed.slice(0, commaAt) : restTrimmed).trim();
   const trailing = commaAt >= 0 ? restTrimmed.slice(commaAt + 1).trim() : "";
 
-  // A usable name already sits in the greeting: leave the line untouched.
-  if (namePart && isUsableContactName(namePart)) return body;
   // "Hi there," / "Hello again," style greetings are already clean.
   if (/^(?:there|again|all)$/i.test(namePart)) return body;
   if (!namePart && !restTrimmed) return body;
   if (!namePart && /\.$/.test(restTrimmed)) return body;
 
-  // If the name is not 100% verified, never use it in the greeting.
-  if (contact_name_verified === false) {
-    const isPastor = /\b(?:pastor|pastoral|reverend|rev\.?|minister|deacon|elder|father)\b/i.test(role ?? "");
-    const greeting = isPastor ? "Hi Pastor" : "Hi there";
-    lines[idx] = `${indent}${trailing ? `${greeting}, ${trailing}` : `${greeting},`}`;
-    return lines.join("\n");
+  // Any greeting name must survive the shared human-name rules. Scraped nav
+  // text ("> 2 words"), a blacklisted word or the church's own name means the
+  // whole line is rewritten to the verified safe greeting.
+  const verdict = evaluateGreetingName({
+    greetingName: namePart,
+    contactName,
+    role,
+    verified: contact_name_verified,
+  });
+  // A short, clean, human name already in the greeting is left alone (the
+  // Gatekeeper still checks whether it was verified). Pollution always wins.
+  if (namePart && verdict.ok && isUsableContactName(namePart) && contactFirstName(namePart)) {
+    return body;
   }
 
-  const first = contactFirstName(contactName);
-  const isPastor = /\b(?:pastor|pastoral|reverend|rev\.?|minister|deacon|elder|father)\b/i.test(role ?? "");
-  const greeting = first ? `Hi ${first}` : isPastor ? "Hi Pastor" : "Hi there";
+  const greeting = safeGreeting({
+    contactName,
+    role,
+    verified: contact_name_verified === true,
+  }).replace(/,$/, "");
   lines[idx] = `${indent}${trailing ? `${greeting}, ${trailing}` : `${greeting},`}`;
   return lines.join("\n");
 }
@@ -207,20 +221,7 @@ export function validateEmail(subject: string, body: string): string | null {
   return null;
 }
 
-function wrapBase64(value: string): string {
-  return value.replace(/(.{76})/g, "$1\r\n");
-}
 
-function bytesToBinary(bytes: Uint8Array): string {
-  let out = "";
-  for (const b of bytes) out += String.fromCharCode(b);
-  return out;
-}
-
-function encodeSubject(subject: string): string {
-  if (/^[\x20-\x7E]*$/.test(subject)) return subject;
-  return `=?UTF-8?B?${btoa(bytesToBinary(new TextEncoder().encode(subject)))}?=`;
-}
 
 export interface RawEmailInput {
   to: string;
@@ -252,54 +253,16 @@ export function buildOpenPixelUrl(
   return `${base}/api/track/open?${query.toString()}`;
 }
 
+/**
+ * Build the outbound RFC 2822 message.
+ *
+ * The MIME assembly (and the guarantee that no literal `[Label](url)` can reach
+ * an inbox) lives in `formatOutboundEmailMime`, shared by every sender. Every
+ * message carries BOTH a text/plain and a text/html part: a plain-only cold
+ * email used to render the fallback instead of the clean hyperlink.
+ */
 export function buildRawEmail(input: RawEmailInput): string {
-  const body = input.body;
-  const headers: string[] = [
-    `From: ${input.fromName ? `${input.fromName} ` : ""}<${input.from}>`,
-    `To: ${input.to}`,
-    `Subject: ${encodeSubject(input.subject)}`,
-    `Date: ${new Date().toUTCString().replace("GMT", "+0000")}`,
-    `Message-ID: ${input.rfcMessageId}`,
-    `MIME-Version: 1.0`,
-    `X-Outreach-Message-Id: ${input.rfcMessageId.replace(/[<>]/g, "")}`,
-  ];
-  if (input.inReplyTo) headers.push(`In-Reply-To: ${input.inReplyTo}`);
-
-  // Every outbound message carries BOTH parts. A text/plain-only message used
-  // to be sent for cold Gmail outreach, which meant some clients rendered the
-  // plain fallback ("LinkedIn: https://…") instead of the clean HTML anchor.
-  // `plainTextOnly` is kept for compatibility but no longer drops text/html.
-  const pixel = input.openPixelUrl
-    ? `<img src="${escapeEmailHtml(input.openPixelUrl)}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;" />`
-    : "";
-
-  // Every email goes out as HTML with a text/plain alternative — replies too,
-  // where tracking is off and there is no pixel. Sending plain text only is
-  // what made paragraphs and lists collapse in some mail clients.
-  const boundary = `os_alt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  const html = input.htmlBody
-    ? input.htmlBody.replace(/<\/body>/i, `${pixel}</body>`)
-    : wrapEmailHtml(body, pixel);
-  const plainText = input.plainBody ?? formatEmailText(body);
-  headers.push(`Content-Type: multipart/alternative; boundary="${boundary}"`);
-
-  const textPart = [
-    `--${boundary}`,
-    `Content-Type: text/plain; charset="UTF-8"`,
-    `Content-Transfer-Encoding: base64`,
-    "",
-    wrapBase64(btoa(bytesToBinary(new TextEncoder().encode(plainText)))),
-  ].join("\r\n");
-
-  const htmlPart = [
-    `--${boundary}`,
-    `Content-Type: text/html; charset="UTF-8"`,
-    `Content-Transfer-Encoding: base64`,
-    "",
-    wrapBase64(btoa(bytesToBinary(new TextEncoder().encode(html)))),
-  ].join("\r\n");
-
-  return `${headers.join("\r\n")}\r\n\r\n${textPart}\r\n${htmlPart}\r\n--${boundary}--`;
+  return formatOutboundEmailMime(input);
 }
 
 export function encodeBase64Url(value: string): string {

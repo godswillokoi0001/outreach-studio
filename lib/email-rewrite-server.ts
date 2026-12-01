@@ -933,6 +933,10 @@ async function rewriteAndSelfCheckOneMessage(input: {
       ? "Change only what the instruction names and keep the rest of the draft intact."
       : "No draft is supplied on purpose: pick a different verified detail and a fresh angle. Never paraphrase an earlier email, and never reuse the blocked subject or opening words."
   } No marketing/UX jargon ("above-the-fold", "high-value visitors", "conversion", "CTA") and none of the stock crutches "stood out", "showcases deep expertise", "turning interest into enquiries", "worth a brief chat" - the ask is written only ("Mind if I send a quick mockup over?"), never a call or meeting.
+4c. PLAIN ENGLISH ONLY: never "unencrypted HTTP", "SSL certificate", "HTTPS protocol" or "your online presence" - say a browser "Not Secure" warning. Never open a paragraph with "When visitors land...".
+4d. NEVER copy or lightly rewrite a sentence from their site (swapping our/we for your/you is still their sentence). Sentence 1 is your own warm first-person reaction to what you saw.
+4e. Every paragraph must connect to the one before it ("Because of that...", "The only catch when I checked..."). No cold, disconnected sentences. If you offer a free preview, add ONE short plain clause saying what you do ("I build church websites") so the ask feels earned.
+4f. A greeting may only be "Hi there,", "Hi Pastor,", a verified first name ("Hi Lewis,") or title + first name ("Hi Pastor Lewis,"). Never three or more words, never navigation text like "Directions", never the church/company name.
 5. If MAJOR findings exist, lead with the strongest MAJOR one after the appreciation; only use a MINOR note when there is no major flaw.
 6. Write ONE sign-off; never repeat the sender's name in the body. No placeholders ([Name], {{...}}) and no clichés ("hope this email finds you well", "game-changer", "synergy", "delve").
 7. End with ${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""}${snap.settings.include_opt_out_footer === true ? ` and one brief ${compliance.frameworkName} opt-out line` : " and no generic unsubscribe footer"}.
