@@ -21,6 +21,20 @@ import {
 } from "./criteria";
 import { GEO_COUNTRIES, citiesIn, geoLabel, geoSummary, statesIn } from "./geo";
 import {
+  AUTOPILOT_MAX_ATTEMPTS,
+  AUTOPILOT_MAX_REPAIRS,
+  autopilotGoalLabel,
+  coolingDownUntilIso,
+  defaultMissionTitle,
+  describeMissionProgress,
+  describeMissionStatus,
+  isAutopilotGoal,
+  isRateLimitFailure,
+  missionIsActive,
+  nextRetryIso,
+  pushActivity,
+} from "./autopilot/plan";
+import {
   computeProfileFingerprint,
   EMPTY_GROWTH_PROFILE,
   evaluateProfileCompleteness,
@@ -9806,4 +9820,75 @@ test("Gatekeeper's semantic prompt stays inside the 2,200-token provider budget"
   );
   assert.match(prompt.system, /Gatekeeper/);
   assert.match(prompt.user, /VERIFIED APPRECIATION HOOKS/);
+});
+
+test("Autopilot mission titles and goals stay plain-English and bounded", () => {
+  assert.equal(defaultMissionTitle("full_to_approved", 150), "Research, Rewrite, Gatekeeper & Approve — 150 emails");
+  assert.equal(defaultMissionTitle("research_and_rewrite", 1), "Research, Rewrite & Gatekeeper — 1 email");
+  assert.equal(defaultMissionTitle("full_to_scheduled", 12), "Research, Rewrite, Gatekeeper & Schedule — 12 emails");
+  assert.equal(autopilotGoalLabel("research_only"), "Research only");
+  assert.ok(isAutopilotGoal("full_to_scheduled"));
+  assert.equal(isAutopilotGoal("send_everything"), false);
+});
+
+test("Autopilot retries back off per attempt and only three tries are allowed", () => {
+  const now = Date.parse("2026-12-09T10:00:00.000Z");
+  assert.equal(nextRetryIso(1, now), "2026-12-09T10:00:30.000Z");
+  assert.equal(nextRetryIso(2, now), "2026-12-09T10:01:00.000Z");
+  assert.equal(AUTOPILOT_MAX_ATTEMPTS, 3);
+  assert.equal(AUTOPILOT_MAX_REPAIRS, 2);
+});
+
+test("Autopilot naps 60s–10m when free providers are cooling down", () => {
+  const now = Date.parse("2026-12-09T10:00:00.000Z");
+  assert.equal(coolingDownUntilIso(null, now), "2026-12-09T10:01:00.000Z");
+  assert.equal(coolingDownUntilIso(120_000, now), "2026-12-09T10:02:00.000Z");
+  assert.equal(coolingDownUntilIso(60 * 60_000, now), "2026-12-09T10:10:00.000Z");
+});
+
+test("Rate-limit failures are recognised as provider capacity, not email faults", () => {
+  assert.ok(isRateLimitFailure(new Error("429 Too Many Requests — all providers cooling down")));
+  assert.ok(isRateLimitFailure(new Error("RESOURCE_EXHAUSTED: quota exceeded")));
+  assert.ok(isRateLimitFailure(new LLMGatewayError("rate limited", { status: 429 })));
+  assert.equal(isRateLimitFailure(new Error("Lead is suppressed")), false);
+});
+
+test("Mission activity feed is newest-first and capped at 50 entries", () => {
+  let feed: ReturnType<typeof pushActivity> = [];
+  for (let index = 0; index < 60; index += 1) {
+    feed = pushActivity(feed, { at: new Date(2026, 0, 1, 0, index).toISOString(), text: `step ${index}` });
+  }
+  assert.equal(feed.length, 50);
+  assert.equal(feed[0].text, "step 59");
+});
+
+test("Mission status lines keep the user oriented while it naps", () => {
+  const now = Date.parse("2026-12-09T10:00:00.000Z");
+  const mission = {
+    id: "m1",
+    owner_id: "o1",
+    title: "Research, Rewrite & Gatekeeper — 10 emails",
+    goal: "full_to_approved" as const,
+    status: "cooling_down" as const,
+    config: {},
+    total_items: 10,
+    completed_items: 4,
+    auto_repaired_items: 2,
+    held_items: 1,
+    failed_items: 0,
+    paused_until: "2026-12-09T10:02:00.000Z",
+    last_activity_log: null,
+    activity_feed: [],
+    started_at: "2026-12-09T09:50:00.000Z",
+    finished_at: null,
+    updated_at: "2026-12-09T09:59:00.000Z",
+  };
+  assert.equal(describeMissionStatus(mission, now), "Free AI providers cooling down — auto-resuming in ~2 min");
+  assert.equal(
+    describeMissionProgress(mission),
+    "4 of 10 done · 2 auto-repaired · 1 held",
+  );
+  assert.equal(describeMissionStatus({ ...mission, status: "completed" }, now), "Finished — 4 of 10 done · 2 auto-repaired · 1 held");
+  assert.equal(missionIsActive("cooling_down"), true);
+  assert.equal(missionIsActive("paused"), false);
 });

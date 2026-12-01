@@ -13,6 +13,7 @@ import {
   Pencil,
   Save,
   Send,
+  Sparkles,
   Trash2,
   Undo2,
   X,
@@ -32,10 +33,13 @@ import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
 import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
+import { AutopilotMissionStrip } from "@/components/AutopilotMissionStrip";
+import type { AutopilotGoal, AutopilotMission } from "@/lib/autopilot/types";
+import { missionIsActive } from "@/lib/autopilot/plan";
 import { ReviewChatPanel } from "@/components/ReviewChatPanel";
 import type { ApprovedRewriteMessage, RewriteScope } from "@/lib/email-rewrite";
 import { useConfirm, useToast } from "@/components/Feedback";
-import { authedPost, errorMessage } from "@/lib/client";
+import { authedGet, authedPost, errorMessage } from "@/lib/client";
 import type { ComposedEmail } from "@/lib/compose";
 import {
   hasSendableEmail,
@@ -135,6 +139,9 @@ export default function ReviewPage() {
   const [subjectBusy, setSubjectBusy] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [autopilotMission, setAutopilotMission] = useState<AutopilotMission | null>(null);
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const autopilotTick = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [sendOpen, setSendOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -1144,6 +1151,87 @@ export default function ReviewPage() {
     }
   };
 
+  const refreshAutopilot = useCallback(async () => {
+    try {
+      const res = await authedGet<{ missions: AutopilotMission[] }>("/api/autopilot/missions");
+      setAutopilotMission(res.missions[0] ?? null);
+    } catch {
+      // The strip is a convenience; a failed poll leaves the last known truth.
+    }
+  }, []);
+
+  useEffect(() => {
+    // Deferred one tick so the initial read never sets state inside the effect.
+    const boot = window.setTimeout(() => void refreshAutopilot(), 0);
+    return () => window.clearTimeout(boot);
+  }, [refreshAutopilot]);
+
+  const autopilotActive = autopilotMission ? missionIsActive(autopilotMission.status) : false;
+  const autopilotMissionId = autopilotMission?.id ?? null;
+
+  // Browser driver: nudge the mission while this page is open. The cron driver
+  // keeps the same mission moving when the tab is closed.
+  useEffect(() => {
+    if (!autopilotActive || !autopilotMissionId) return undefined;
+    const missionId = autopilotMissionId;
+    const timer = window.setInterval(() => {
+      if (autopilotTick.current) return;
+      autopilotTick.current = true;
+      void (async () => {
+        try {
+          await authedPost("/api/autopilot/tick", { missionId, maxItems: 2 });
+          await refreshAutopilot();
+        } catch {
+          // A single tick failing never stops the mission.
+        } finally {
+          autopilotTick.current = false;
+        }
+      })();
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [autopilotActive, autopilotMissionId, refreshAutopilot]);
+
+  const startAutopilot = async (goal: AutopilotGoal) => {
+    if (autopilotBusy) return;
+    setAutopilotBusy(true);
+    setError(null);
+    try {
+      const res = await authedPost<{ mission: AutopilotMission; itemCount: number; message: string }>(
+        "/api/autopilot/missions",
+        {
+          goal,
+          sourceStatus: "pending_approval",
+          campaignId: campaign || undefined,
+          messageIds: selectedIds.length > 0 ? selectedIds : undefined,
+        },
+      );
+      setAutopilotMission(res.mission);
+      setNotice(res.message);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
+  const controlAutopilot = async (action: "pause" | "resume" | "stop") => {
+    const mission = autopilotMission;
+    if (!mission || autopilotBusy) return;
+    setAutopilotBusy(true);
+    try {
+      const res = await authedPost<{ mission: AutopilotMission }>(
+        `/api/autopilot/missions/${mission.id}`,
+        { action },
+      );
+      setAutopilotMission(res.mission);
+      if (action === "stop") setNotice("Mission stopped. Everything finished so far is saved.");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
   const allOnPageSelected = paged.length > 0 && paged.every((m) => selectedIds.includes(m.id));
 
   return (
@@ -1171,38 +1259,58 @@ export default function ReviewPage() {
           }
           secondary={
             <ActionSplitButton
-              label="Research"
-              icon={<Lightbulb size={13} aria-hidden="true" />}
-              disabled={researchBatch !== null}
-              busy={researchBatch !== null}
-              onClick={() => void startBatchResearch("next", RESEARCH_BATCH_NEXT)}
-              title={`Research the next ${RESEARCH_BATCH_NEXT} unresearched or stale leads in safe 3-lead steps`}
+              label="Autopilot"
+              icon={<Sparkles size={13} aria-hidden="true" />}
+              disabled={autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status))}
+              busy={autopilotBusy}
+              onClick={() => void startAutopilot("full_to_approved")}
+              title="Research, rewrite, self-repair and approve every waiting email — then keep going while you sleep"
               variant="default"
               options={[
                 {
-                  label: `Research next ${RESEARCH_BATCH_NEXT}`,
-                  onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
+                  label: "Research, rewrite & approve all waiting",
+                  onSelect: () => void startAutopilot("full_to_approved"),
                 },
                 {
-                  label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
-                  onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT_LARGE),
+                  label: "Research, rewrite & schedule all waiting",
+                  onSelect: () => void startAutopilot("full_to_scheduled"),
                 },
-                ...(selectedLeadIds.length > 0
-                  ? [
-                      {
-                        label: `Research selected (${selectedLeadIds.length})`,
-                        onSelect: () => void startBatchResearch("selected"),
-                      },
-                    ]
-                  : []),
                 {
-                  label: `Research all in campaign (${researchPool.length})`,
-                  onSelect: () => void startBatchResearch("campaign"),
+                  label: "Research & rewrite only (keep in review)",
+                  onSelect: () => void startAutopilot("research_and_rewrite"),
+                },
+                {
+                  label: "Research only",
+                  onSelect: () => void startAutopilot("research_only"),
                 },
               ]}
             />
           }
           more={[
+            {
+              label: `Research next ${RESEARCH_BATCH_NEXT}`,
+              onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
+              disabled: researchBatch !== null,
+            },
+            {
+              label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
+              onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT_LARGE),
+              disabled: researchBatch !== null,
+            },
+            ...(selectedLeadIds.length > 0
+              ? [
+                  {
+                    label: `Research selected (${selectedLeadIds.length})`,
+                    onSelect: () => void startBatchResearch("selected"),
+                    disabled: researchBatch !== null,
+                  },
+                ]
+              : []),
+            {
+              label: `Research all in campaign (${researchPool.length})`,
+              onSelect: () => void startBatchResearch("campaign"),
+              disabled: researchBatch !== null,
+            },
             {
               label: `Rewrite next ${QUICK_REWRITE_BATCH}`,
               onSelect: () => launchRewrite(nextBatchIds),
@@ -1244,6 +1352,14 @@ export default function ReviewPage() {
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
+
+        {autopilotMission && (
+          <AutopilotMissionStrip
+            mission={autopilotMission}
+            busy={autopilotBusy}
+            onControl={(action) => void controlAutopilot(action)}
+          />
+        )}
 
         {researchBatch && (
           <div className="stack" style={{ gap: 6 }} role="status" aria-live="polite">

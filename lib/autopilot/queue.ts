@@ -1,0 +1,428 @@
+/**
+ * Durable Autopilot queue: mission rows, item rows, and the atomic claim.
+ *
+ * The tables ship in `20261209000000_autopilot_missions.sql`. Until that runs,
+ * every function here degrades to a clear "migration needed" answer instead of
+ * crashing the page.
+ */
+
+import { supabaseServer } from "../supabase-server";
+import {
+  AUTOPILOT_ACTIVITY_LIMIT,
+  defaultMissionTitle,
+  pushActivity,
+} from "./plan";
+import type {
+  AutopilotGoal,
+  AutopilotItemStatus,
+  AutopilotMission,
+  AutopilotMissionConfig,
+  AutopilotMissionItem,
+  AutopilotStep,
+} from "./types";
+
+const MIGRATION_MISSING = /autopilot_missions|autopilot_mission_items|claim_autopilot_items|schema cache|does not exist/i;
+const CANDIDATE_STATUSES = ["pending_approval", "approved", "draft", "failed"];
+
+export class AutopilotMigrationMissingError extends Error {
+  constructor() {
+    super(
+      "Autopilot needs its database tables. Run supabase/migrations/20261209000000_autopilot_missions.sql, then start the mission again.",
+    );
+  }
+}
+
+function requireClient() {
+  if (!supabaseServer) throw new Error("The workspace database is not configured.");
+  return supabaseServer;
+}
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function num(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function mapMission(row: Record<string, unknown>): AutopilotMission {
+  return {
+    id: str(row.id),
+    owner_id: str(row.owner_id),
+    title: str(row.title),
+    goal: (str(row.goal) || "research_and_rewrite") as AutopilotGoal,
+    status: (str(row.status) || "running") as AutopilotMission["status"],
+    config: (row.config && typeof row.config === "object" ? row.config : {}) as AutopilotMissionConfig,
+    total_items: num(row.total_items),
+    completed_items: num(row.completed_items),
+    auto_repaired_items: num(row.auto_repaired_items),
+    held_items: num(row.held_items),
+    failed_items: num(row.failed_items),
+    paused_until: row.paused_until ? String(row.paused_until) : null,
+    last_activity_log: row.last_activity_log ? String(row.last_activity_log) : null,
+    activity_feed: Array.isArray(row.activity_feed)
+      ? (row.activity_feed as AutopilotMission["activity_feed"]).slice(0, AUTOPILOT_ACTIVITY_LIMIT)
+      : [],
+    started_at: str(row.started_at),
+    finished_at: row.finished_at ? String(row.finished_at) : null,
+    updated_at: str(row.updated_at),
+  };
+}
+
+function mapItem(row: Record<string, unknown>): AutopilotMissionItem {
+  return {
+    id: str(row.id),
+    mission_id: str(row.mission_id),
+    owner_id: str(row.owner_id),
+    lead_id: row.lead_id ? String(row.lead_id) : null,
+    message_id: row.message_id ? String(row.message_id) : null,
+    status: (str(row.status) || "queued") as AutopilotItemStatus,
+    current_step: row.current_step ? (str(row.current_step) as AutopilotStep) : null,
+    attempts: num(row.attempts),
+    repair_attempts: num(row.repair_attempts),
+    next_retry_at: row.next_retry_at ? String(row.next_retry_at) : null,
+    processing_started_at: row.processing_started_at ? String(row.processing_started_at) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    outcome_summary: row.outcome_summary ? String(row.outcome_summary) : null,
+    updated_at: str(row.updated_at),
+  };
+}
+
+/** Create a mission and its durable item queue in one call. */
+export async function createAutopilotMission(input: {
+  ownerId: string;
+  goal: AutopilotGoal;
+  campaignId?: string | null;
+  sourceStatus?: string;
+  messageIds?: string[];
+  title?: string;
+}): Promise<{ mission: AutopilotMission; itemCount: number }> {
+  const client = requireClient();
+  const requestedStatus = (input.sourceStatus ?? "pending_approval").trim();
+  const explicit = Array.from(
+    new Set((input.messageIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean)),
+  );
+
+  const { data: messageRows, error: messageError } = await client
+    .from("messages")
+    .select("id, lead_id, status, campaign_id")
+    .eq("owner_id", input.ownerId);
+  if (messageError) {
+    if (MIGRATION_MISSING.test(messageError.message)) throw new AutopilotMigrationMissingError();
+    throw new Error(`Could not read the emails: ${messageError.message}`);
+  }
+
+  const candidates = ((messageRows ?? []) as Record<string, unknown>[])
+    .filter((row) => !["sent", "sending", "scheduled", "cancelled"].includes(str(row.status)))
+    .filter((row) => (requestedStatus === "all" ? CANDIDATE_STATUSES.includes(str(row.status)) : str(row.status) === requestedStatus))
+    .filter((row) => !input.campaignId || str(row.campaign_id) === input.campaignId)
+    .filter((row) => (explicit.length > 0 ? explicit.includes(str(row.id)) : true));
+
+  const ids = candidates.map((row) => str(row.id)).filter(Boolean);
+  if (ids.length === 0) {
+    throw new Error(
+      explicit.length > 0
+        ? "None of those emails can be worked on (they may already be sent or scheduled)."
+        : "No emails matched that request. Try Awaiting Approval or pick a campaign with drafted emails.",
+    );
+  }
+
+  const title = input.title?.trim() || defaultMissionTitle(input.goal, ids.length);
+  const config: AutopilotMissionConfig = {
+    campaignId: input.campaignId ?? null,
+    sourceStatus: requestedStatus,
+    autoRepairAttempts: 2,
+  };
+
+  const { data: missionRow, error: missionError } = await client
+    .from("autopilot_missions")
+    .insert({
+      owner_id: input.ownerId,
+      title,
+      goal: input.goal,
+      status: "running",
+      config,
+      total_items: ids.length,
+      last_activity_log: `Mission started — ${ids.length} email${ids.length === 1 ? "" : "s"} queued.`,
+      activity_feed: [
+        { at: new Date().toISOString(), text: `Mission started for ${ids.length} email${ids.length === 1 ? "" : "s"}.`, tone: "ok" },
+      ],
+    } as never)
+    .select("*")
+    .single();
+  if (missionError || !missionRow) {
+    if (MIGRATION_MISSING.test(missionError?.message ?? "")) throw new AutopilotMigrationMissingError();
+    throw new Error(`Could not start the mission: ${missionError?.message ?? "no row returned"}`);
+  }
+  const mission = mapMission(missionRow as Record<string, unknown>);
+
+  const leadByMessage = new Map<string, string | null>();
+  for (const row of candidates) leadByMessage.set(str(row.id), row.lead_id ? str(row.lead_id) : null);
+
+  const items = ids.map((id) => ({
+    mission_id: mission.id,
+    owner_id: input.ownerId,
+    lead_id: leadByMessage.get(id) ?? null,
+    message_id: id,
+    status: "queued",
+    updated_at: new Date().toISOString(),
+  }));
+
+  for (let index = 0; index < items.length; index += 200) {
+    const chunk = items.slice(index, index + 200);
+    const { error } = await client.from("autopilot_mission_items").insert(chunk as never);
+    if (error) {
+      // The mission must not look healthy while its queue is missing.
+      await client
+        .from("autopilot_missions")
+        .update({ status: "stopped", finished_at: new Date().toISOString(), last_activity_log: "Could not queue the emails." } as never)
+        .eq("id", mission.id)
+        .eq("owner_id", input.ownerId);
+      throw new Error(`Could not queue the mission items: ${error.message}`);
+    }
+  }
+
+  return { mission, itemCount: ids.length };
+}
+
+export async function listAutopilotMissions(ownerId: string, limit = 5): Promise<AutopilotMission[]> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from("autopilot_missions")
+    .select("*")
+    .eq("owner_id", ownerId)
+    .order("started_at", { ascending: false })
+    .limit(Math.max(1, Math.min(limit, 20)));
+  if (error) {
+    if (MIGRATION_MISSING.test(error.message)) return [];
+    throw new Error(`Could not read missions: ${error.message}`);
+  }
+  return ((data ?? []) as Record<string, unknown>[]).map(mapMission);
+}
+
+export async function getAutopilotMission(
+  ownerId: string,
+  missionId: string,
+): Promise<AutopilotMission | null> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from("autopilot_missions")
+    .select("*")
+    .eq("owner_id", ownerId)
+    .eq("id", missionId)
+    .maybeSingle();
+  if (error) {
+    if (MIGRATION_MISSING.test(error.message)) return null;
+    throw new Error(`Could not read the mission: ${error.message}`);
+  }
+  return data ? mapMission(data as Record<string, unknown>) : null;
+}
+
+/** The newest mission that is still moving (used by the review strip). */
+export async function getActiveAutopilotMission(ownerId: string): Promise<AutopilotMission | null> {
+  const missions = await listAutopilotMissions(ownerId, 5);
+  return missions.find((mission) => mission.status === "running" || mission.status === "cooling_down") ?? missions[0] ?? null;
+}
+
+/** Pause, resume or stop. Stopping is immediate and keeps finished work. */
+export async function controlAutopilotMission(input: {
+  ownerId: string;
+  missionId: string;
+  action: "pause" | "resume" | "stop";
+}): Promise<AutopilotMission> {
+  const client = requireClient();
+  const nowIso = new Date().toISOString();
+  const patch =
+    input.action === "pause"
+      ? { status: "paused", last_activity_log: "Paused. Your finished emails stay exactly as they are.", updated_at: nowIso }
+      : input.action === "resume"
+        ? { status: "running", paused_until: null, last_activity_log: "Back to work — picking up where it left off.", updated_at: nowIso }
+        : {
+            status: "stopped",
+            finished_at: nowIso,
+            paused_until: null,
+            last_activity_log: "Stopped. Everything finished so far is saved.",
+            updated_at: nowIso,
+          };
+
+  const { data, error } = await client
+    .from("autopilot_missions")
+    .update(patch as never)
+    .eq("owner_id", input.ownerId)
+    .eq("id", input.missionId)
+    .select("*")
+    .single();
+  if (error || !data) {
+    if (MIGRATION_MISSING.test(error?.message ?? "")) throw new AutopilotMigrationMissingError();
+    throw new Error(`Could not update the mission: ${error?.message ?? "no row returned"}`);
+  }
+  if (input.action === "stop") {
+    // Release in-flight rows so a resume never double-processes them.
+    await client
+      .from("autopilot_mission_items")
+      .update({ status: "skipped", processing_started_at: null, updated_at: nowIso } as never)
+      .eq("mission_id", input.missionId)
+      .eq("owner_id", input.ownerId)
+      .eq("status", "processing");
+  }
+  return mapMission(data as Record<string, unknown>);
+}
+
+export async function claimAutopilotItems(
+  missionId: string,
+  limit = 2,
+): Promise<AutopilotMissionItem[]> {
+  const client = requireClient();
+  const rpc = client.rpc as unknown as (
+    name: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ data: unknown; error: { message: string } | null }>;
+  const { data, error } = await rpc("claim_autopilot_items", {
+    p_mission_id: missionId,
+    p_limit: Math.max(1, Math.min(Math.round(limit), 3)),
+    p_now: new Date().toISOString(),
+  });
+  if (error) {
+    if (MIGRATION_MISSING.test(error.message)) throw new AutopilotMigrationMissingError();
+    throw new Error(`Could not claim mission items: ${error.message}`);
+  }
+  return ((data ?? []) as Record<string, unknown>[]).map(mapItem);
+}
+
+export async function updateMission(
+  ownerId: string,
+  mission: AutopilotMission,
+  patch: {
+    status?: AutopilotMission["status"];
+    pausedUntil?: string | null;
+    finishedAt?: string | null;
+    lastActivity?: string;
+    activity?: { text: string; tone?: "ok" | "warn" | "bad" };
+    increment?: Partial<
+      Pick<
+        AutopilotMission,
+        "completed_items" | "auto_repaired_items" | "held_items" | "failed_items"
+      >
+    >;
+  },
+): Promise<AutopilotMission | null> {
+  const client = requireClient();
+  const nowIso = new Date().toISOString();
+  const next = {
+    ...mission,
+    completed_items: mission.completed_items + (patch.increment?.completed_items ?? 0),
+    auto_repaired_items: mission.auto_repaired_items + (patch.increment?.auto_repaired_items ?? 0),
+    held_items: mission.held_items + (patch.increment?.held_items ?? 0),
+    failed_items: mission.failed_items + (patch.increment?.failed_items ?? 0),
+  };
+  const activityFeed = patch.activity
+    ? pushActivity(mission.activity_feed, { at: nowIso, text: patch.activity.text, tone: patch.activity.tone })
+    : mission.activity_feed;
+
+  const { data, error } = await client
+    .from("autopilot_missions")
+    .update({
+      status: patch.status ?? mission.status,
+      paused_until: patch.pausedUntil === undefined ? mission.paused_until : patch.pausedUntil,
+      finished_at: patch.finishedAt === undefined ? mission.finished_at : patch.finishedAt,
+      completed_items: next.completed_items,
+      auto_repaired_items: next.auto_repaired_items,
+      held_items: next.held_items,
+      failed_items: next.failed_items,
+      last_activity_log: patch.lastActivity ?? patch.activity?.text ?? mission.last_activity_log,
+      activity_feed: activityFeed,
+      updated_at: nowIso,
+    } as never)
+    .eq("owner_id", ownerId)
+    .eq("id", mission.id)
+    .select("*")
+    .single();
+  if (error || !data) return null;
+  return mapMission(data as Record<string, unknown>);
+}
+
+export async function updateMissionItem(
+  ownerId: string,
+  itemId: string,
+  patch: {
+    status?: AutopilotItemStatus;
+    step?: AutopilotStep | null;
+    attempts?: number;
+    repairAttempts?: number;
+    nextRetryAt?: string | null;
+    processingStartedAt?: string | null;
+    lastError?: string | null;
+    outcome?: string | null;
+  },
+): Promise<void> {
+  const client = requireClient();
+  await client
+    .from("autopilot_mission_items")
+    .update({
+      ...(patch.status ? { status: patch.status } : {}),
+      ...(patch.step !== undefined ? { current_step: patch.step } : {}),
+      ...(patch.attempts !== undefined ? { attempts: patch.attempts } : {}),
+      ...(patch.repairAttempts !== undefined ? { repair_attempts: patch.repairAttempts } : {}),
+      ...(patch.nextRetryAt !== undefined ? { next_retry_at: patch.nextRetryAt } : {}),
+      ...(patch.processingStartedAt !== undefined ? { processing_started_at: patch.processingStartedAt } : {}),
+      ...(patch.lastError !== undefined ? { last_error: patch.lastError } : {}),
+      ...(patch.outcome !== undefined ? { outcome_summary: patch.outcome } : {}),
+      updated_at: new Date().toISOString(),
+    } as never)
+    .eq("owner_id", ownerId)
+    .eq("id", itemId);
+}
+
+/** Every mission the cron driver may work on, newest first. */
+export async function listRunnableMissions(limit = 5): Promise<AutopilotMission[]> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from("autopilot_missions")
+    .select("*")
+    .in("status", ["running", "cooling_down"])
+    .order("updated_at", { ascending: true })
+    .limit(Math.max(1, Math.min(limit, 20)));
+  if (error) {
+    if (MIGRATION_MISSING.test(error.message)) return [];
+    throw new Error(`Could not read missions: ${error.message}`);
+  }
+  return ((data ?? []) as Record<string, unknown>[]).map(mapMission);
+}
+
+export async function getAutopilotMissionById(missionId: string): Promise<AutopilotMission | null> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from("autopilot_missions")
+    .select("*")
+    .eq("id", missionId)
+    .maybeSingle();
+  if (error || !data) return null;
+  return mapMission(data as Record<string, unknown>);
+}
+
+/** Put a claimed item back in line (rate limits, crashes, tick budget). */
+export async function requeueAutopilotItem(
+  ownerId: string,
+  itemId: string,
+  options: { nextRetryAt?: string | null; error?: string | null } = {},
+): Promise<void> {
+  await updateMissionItem(ownerId, itemId, {
+    status: "queued",
+    processingStartedAt: null,
+    nextRetryAt: options.nextRetryAt === undefined ? null : options.nextRetryAt,
+    lastError: options.error === undefined ? null : options.error,
+    step: null,
+  });
+}
+
+/** Remaining work for one mission (queued + processing), used for completion. */
+export async function countRemainingItems(missionId: string): Promise<number> {
+  const client = requireClient();
+  const { count } = await client
+    .from("autopilot_mission_items")
+    .select("id", { count: "exact", head: true })
+    .eq("mission_id", missionId)
+    .in("status", ["queued", "processing"]);
+  return count ?? 0;
+}

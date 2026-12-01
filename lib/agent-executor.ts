@@ -1,7 +1,7 @@
 "use client";
 
 import { MUTATING_TOOLS, sanitizeRoute, type AppRoute } from "./agent-meta";
-import { authedPost, errorMessage } from "./client";
+import { authedGet, authedPost, errorMessage } from "./client";
 import type { ComposedEmail } from "./compose";
 import {
   addKnowledgeSource,
@@ -1133,6 +1133,82 @@ export async function executeAgentTool(
               state: "working",
             }),
           },
+        };
+      }
+
+      case "start_autopilot_mission": {
+        const goal = asStr(args.goal, "full_to_approved");
+        const allowed = ["research_only", "research_and_rewrite", "full_to_approved", "full_to_scheduled"];
+        if (!allowed.includes(goal)) {
+          return { ok: false, summary: "Pick a goal: research only, research & rewrite, approve, or schedule.", data: {} };
+        }
+        const requestedStatus = asStr(args.status, "awaiting_approval").toLowerCase();
+        const sourceStatus =
+          requestedStatus === "approved" || requestedStatus === "all" ? requestedStatus : "pending_approval";
+        const emailIds = Array.isArray(args.email_ids)
+          ? (args.email_ids as unknown[]).map((value) => asStr(value)).filter(Boolean)
+          : [];
+        const res = await authedPost<{
+          mission: { id: string; title: string; total_items: number; status: string };
+          itemCount: number;
+          message: string;
+        }>("/api/autopilot/missions", {
+          goal,
+          sourceStatus,
+          campaignId: asStr(args.campaign_id) || undefined,
+          messageIds: emailIds.length > 0 ? emailIds : undefined,
+        });
+        return {
+          ok: true,
+          summary: res.message || `Started ${res.mission.title}.`,
+          data: { mission: res.mission, itemCount: res.itemCount },
+        };
+      }
+
+      case "get_autopilot_status": {
+        const res = await authedGet<{
+          missions: {
+            id: string;
+            title: string;
+            status: string;
+            total_items: number;
+            completed_items: number;
+            auto_repaired_items: number;
+            held_items: number;
+            failed_items: number;
+            last_activity_log: string | null;
+          }[];
+        }>("/api/autopilot/missions");
+        const mission = res.missions[0];
+        if (!mission) {
+          return { ok: true, summary: "No Autopilot mission yet — start one and it will run in the background.", data: {} };
+        }
+        return {
+          ok: true,
+          summary: `${mission.title}: ${mission.completed_items}/${mission.total_items} done · ${mission.auto_repaired_items} auto-repaired · ${mission.held_items} held. ${mission.last_activity_log ?? ""}`.trim(),
+          data: { mission },
+        };
+      }
+
+      case "control_autopilot_mission": {
+        const action = asStr(args.action).toLowerCase();
+        if (!["pause", "resume", "stop"].includes(action)) {
+          return { ok: false, summary: "Choose pause, resume or stop.", data: {} };
+        }
+        let missionId = asStr(args.mission_id);
+        if (!missionId) {
+          const res = await authedGet<{ missions: { id: string }[] }>("/api/autopilot/missions");
+          missionId = res.missions[0]?.id ?? "";
+        }
+        if (!missionId) return { ok: false, summary: "There is no mission to control yet.", data: {} };
+        const res = await authedPost<{ mission: { status: string; last_activity_log: string | null } }>(
+          `/api/autopilot/missions/${missionId}`,
+          { action },
+        );
+        return {
+          ok: true,
+          summary: res.mission.last_activity_log ?? `Mission ${action}d.`,
+          data: { mission: res.mission },
         };
       }
 

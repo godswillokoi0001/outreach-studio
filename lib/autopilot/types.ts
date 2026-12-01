@@ -1,0 +1,89 @@
+/** Autopilot mission contract shared by the queue, worker, API and UI. */
+
+export type AutopilotGoal =
+  | "research_only"
+  | "research_and_rewrite"
+  | "full_to_approved"
+  | "full_to_scheduled";
+
+export type AutopilotMissionStatus =
+  | "running"
+  | "cooling_down"
+  | "paused"
+  | "completed"
+  | "stopped";
+
+export type AutopilotItemStatus =
+  | "queued"
+  | "processing"
+  | "completed"
+  | "held"
+  | "failed"
+  | "skipped";
+
+export type AutopilotStep =
+  | "research"
+  | "rewrite"
+  | "gatekeeper"
+  | "auto_repair"
+  | "promote";
+
+export interface AutopilotMissionConfig {
+  campaignId?: string | null;
+  sourceStatus?: string;
+  messageIds?: string[];
+  /** Extra rewrite attempts after a Gatekeeper failure (default 2). */
+  autoRepairAttempts?: number;
+}
+
+export interface AutopilotMission {
+  id: string;
+  owner_id: string;
+  title: string;
+  goal: AutopilotGoal;
+  status: AutopilotMissionStatus;
+  config: AutopilotMissionConfig;
+  total_items: number;
+  completed_items: number;
+  auto_repaired_items: number;
+  held_items: number;
+  failed_items: number;
+  paused_until: string | null;
+  last_activity_log: string | null;
+  activity_feed: { at: string; text: string; tone?: "ok" | "warn" | "bad" }[];
+  started_at: string;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export interface AutopilotMissionItem {
+  id: string;
+  mission_id: string;
+  owner_id: string;
+  lead_id: string | null;
+  message_id: string | null;
+  status: AutopilotItemStatus;
+  current_step: AutopilotStep | null;
+  attempts: number;
+  repair_attempts: number;
+  next_retry_at: string | null;
+  processing_started_at: string | null;
+  last_error: string | null;
+  outcome_summary: string | null;
+  updated_at: string;
+}
+
+export interface AutopilotTickResult {
+  ok: boolean;
+  /** Mission ids touched in this tick. */
+  missions: string[];
+  processed: number;
+  completed: number;
+  held: number;
+  failed: number;
+  autoRepaired: number;
+  coolingDown: boolean;
+  message: string;
+  /** True when the migrations have not been applied yet. */
+  migrationMissing?: boolean;
+}

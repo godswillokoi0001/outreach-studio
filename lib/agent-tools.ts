@@ -26,8 +26,8 @@ export {
  * `compactAgentTools()` keeps names, types, enums and `required` (everything a
  * valid call needs) and drops the prose: one short line per tool, no parameter
  * descriptions. Same catalogue, roughly half the tokens, and at the default
- * 60-character description cap the whole catalogue stays under the 2,800-token
- * Operator budget that Cloudflare/Groq free tiers can actually accept.
+ * 40-character description cap the whole catalogue (now 44 tools) stays under
+ * the 2,800-token Operator budget that Cloudflare/Groq free tiers accept.
  */
 function stripDescriptions(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stripDescriptions);
@@ -46,7 +46,7 @@ function firstSentence(value: string): string {
   return end > 0 ? text.slice(0, end + 1) : text;
 }
 
-export function compactAgentTools(maxDescriptionChars = 60): FunctionDeclaration[] {
+export function compactAgentTools(maxDescriptionChars = 40): FunctionDeclaration[] {
   return AGENT_TOOLS.map((tool) => ({
     name: tool.name,
     description: firstSentence(tool.description ?? "").slice(0, maxDescriptionChars),
@@ -473,6 +473,50 @@ export const AGENT_TOOLS: FunctionDeclaration[] = [
         },
         instruction: { type: Type.STRING, description: "Optional rewrite instruction from the user." },
       },
+    },
+  },
+  {
+    name: "start_autopilot_mission",
+    description:
+      "Start a durable Autopilot mission that researches, rewrites, self-repairs with the Gatekeeper, and promotes emails in the background — it keeps running after the tab closes. Use this when the user says to go through a batch end to end or wants to walk away/sleep.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        goal: {
+          type: Type.STRING,
+          enum: ["research_only", "research_and_rewrite", "full_to_approved", "full_to_scheduled"],
+          description:
+            "How far to take each email. full_to_approved for 'move passing ones to Approved'; full_to_scheduled to also schedule them.",
+        },
+        campaign_id: { type: Type.STRING, description: "Optional campaign filter." },
+        email_ids: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Exact message IDs for a smaller, explicitly named mission.",
+        },
+      },
+      required: ["goal"],
+    },
+  },
+  {
+    name: "get_autopilot_status",
+    description: "Read the latest Autopilot mission: progress, auto-repairs, held emails and the current status line.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        detail: { type: Type.STRING, description: "Optional note on what to focus on." },
+      },
+    },
+  },
+  {
+    name: "control_autopilot_mission",
+    description: "Pause, resume or stop the user's Autopilot mission. Stops keep every finished email.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: { type: Type.STRING, enum: ["pause", "resume", "stop"] },
+      },
+      required: ["action"],
     },
   },
   {

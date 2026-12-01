@@ -881,3 +881,38 @@ a.prospect-contact-value:hover { color: var(--accent); text-decoration: underlin
 @media (pointer: coarse) {
   .provider-card { min-height: 44px; }
 }
+
+/* ── Autopilot mission strip ──────────────────────────────────────────────── */
+.autopilot-strip {
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 12px);
+  background: var(--surface);
+  padding: 12px 14px;
+  display: grid;
+  gap: 8px;
+}
+.autopilot-strip-run { border-color: #cfe0d8; background: linear-gradient(180deg, #f4faf6, var(--surface)); }
+.autopilot-strip-warn { border-color: #f0dcbe; background: linear-gradient(180deg, #fdf7ee, var(--surface)); }
+.autopilot-strip-ok { border-color: #cbe4d7; }
+.autopilot-strip-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.autopilot-strip-title { display: flex; gap: 9px; align-items: flex-start; min-width: 0; }
+.autopilot-strip-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border-radius: 8px;
+  background: var(--surface-2); color: var(--ink-2); flex: 0 0 auto;
+}
+.autopilot-strip-run .autopilot-strip-icon { background: var(--ok-soft); color: var(--ok); }
+.autopilot-strip-warn .autopilot-strip-icon { background: var(--warn-soft); color: var(--warn); }
+.autopilot-strip-name { font-size: 13px; font-weight: 600; color: var(--ink); margin: 0; }
+.autopilot-strip-sub { font-size: 11.5px; color: var(--muted); margin: 1px 0 0; }
+.autopilot-strip-actions { display: flex; gap: 4px; }
+.autopilot-strip-status { font-size: 12.5px; color: var(--ink-2); margin: 0; }
+.autopilot-progress { height: 5px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+.autopilot-progress-fill { display: block; height: 100%; background: var(--ok); transition: width 400ms ease; }
+.autopilot-strip-warn .autopilot-progress-fill { background: var(--warn); }
+.autopilot-feed { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
+.autopilot-feed li { font-size: 11.5px; color: var(--muted); padding-left: 12px; position: relative; }
+.autopilot-feed li::before { content: "·"; position: absolute; left: 2px; }
+.autopilot-feed-warn { color: var(--warn); }
+.autopilot-feed-bad { color: var(--bad); }
+.autopilot-strip-foot { font-size: 11.5px; color: var(--warn); margin: 0; }

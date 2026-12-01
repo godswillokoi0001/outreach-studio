@@ -199,6 +199,8 @@ export const MUTATING_TOOLS = new Set<string>([
   "run_compose_batch",
   "run_followups_batch",
   "bulk_research_and_rewrite_emails",
+  "start_autopilot_mission",
+  "control_autopilot_mission",
   "bulk_update_email_status",
   "bulk_add_leads_to_campaign",
   "edit_or_regenerate_message",
