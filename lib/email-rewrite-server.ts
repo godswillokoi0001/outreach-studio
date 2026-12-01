@@ -99,6 +99,7 @@ export interface EmailRewriteStoreAdapter {
       rationale?: string | null;
       status?: Message["status"];
       approved_at?: string | null;
+      gatekeeper_status?: Message["gatekeeper_status"];
       rewrite_proof_receipt?: RewriteProofReceipt | null;
     },
   ) => Promise<UpdatedMessageRow | null>;
@@ -349,6 +350,7 @@ async function updateMessageInSupabase(
     rationale?: string | null;
     status?: Message["status"];
     approved_at?: string | null;
+    gatekeeper_status?: Message["gatekeeper_status"];
     rewrite_proof_receipt?: RewriteProofReceipt | null;
   },
 ): Promise<UpdatedMessageRow | null> {
@@ -364,6 +366,7 @@ async function updateMessageInSupabase(
       ...(patch.rationale !== undefined ? { rationale: patch.rationale } : {}),
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.approved_at !== undefined ? { approved_at: patch.approved_at } : {}),
+      ...(patch.gatekeeper_status !== undefined ? { gatekeeper_status: patch.gatekeeper_status } : {}),
       updated_at: new Date().toISOString(),
     } as never)
     .eq("id", messageId)
@@ -386,6 +389,11 @@ async function updateMessageInSupabase(
     approved_at:
       row.approved_at === null || row.approved_at === undefined ? null : String(row.approved_at),
   };
+}
+
+/** Shared store for the resolve-and-promote engine (same test override too). */
+export function getRewriteStore(): EmailRewriteStoreAdapter {
+  return getStore();
 }
 
 function getStore(): EmailRewriteStoreAdapter {
@@ -1303,6 +1311,46 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     kbGapsNoted: kb.gaps.map((g) => g.label),
     rewriteProof,
     updatedAt: new Date().toISOString(),
+  };
+}
+
+export interface PromotionRewriteResult {
+  subject: string;
+  body: string;
+  passed: boolean;
+  issues: string[];
+}
+
+/**
+ * One protocol-guided rewrite for the autonomous promotion engine.
+ *
+ * The instruction is built from the exact failed protocol reasons, and the
+ * underlying gateway rotates to the next healthy provider on a retry, so a
+ * weak model cannot repeat the same mistake four times.
+ */
+export async function rewriteOneForPromotion(input: {
+  ownerId: string;
+  message: Message;
+  lead: Lead;
+  snap: RewriteOwnerSnapshot;
+  existingItem?: EmailRewriteItem;
+  instruction: string;
+}): Promise<PromotionRewriteResult> {
+  const kb = extractKnowledgeForRewrite(input.snap);
+  const item = await rewriteAndSelfCheckOneMessage({
+    ownerId: input.ownerId,
+    message: input.message,
+    lead: input.lead,
+    snap: input.snap,
+    kb,
+    existingItem: input.existingItem,
+    instruction: input.instruction,
+  });
+  return {
+    subject: item.rewrittenSubject,
+    body: item.rewrittenBody,
+    passed: item.check?.passed === true,
+    issues: item.check?.issues ?? [],
   };
 }
 

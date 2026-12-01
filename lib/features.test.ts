@@ -11946,3 +11946,442 @@ test("Studio manual remove (single and bulk) clears only the working queue and n
   assert.ok(studio.includes("alreadyFinalizedIds"), "finalized rows are pruned from the queue state");
   assert.ok(studio.includes("already scheduled or sent"), "the prune toast never reads as an error wall");
 });
+
+/* ------------------------------------------------------------------ */
+/* Decision-maker discovery & autonomous fix-until-pass promotion      */
+/* ------------------------------------------------------------------ */
+
+test("Decision-maker greeting: verified pastor, founder, and safe church fallbacks", async () => {
+  const { extractLeaderCandidates, findAndVerifyDecisionMaker, resolveAppropriateGreeting } =
+    await import("./search/decisionMaker");
+
+  // Verified clergy get "Pastor + first name", never the church or nav words.
+  assert.equal(
+    resolveAppropriateGreeting({
+      contactName: "Lewis",
+      contactTitle: "Senior Pastor",
+      verified: true,
+      business: "Adams Presbyterian Church",
+      email: "lewis@adamschurch.org",
+    }),
+    "Hi Pastor Lewis,",
+  );
+  // A verified non-church decision maker gets a plain first-name greeting.
+  assert.equal(
+    resolveAppropriateGreeting({
+      contactName: "Sarah",
+      contactTitle: "Founder",
+      verified: true,
+      business: "Acme Dental",
+      email: "sarah@acmedental.com",
+    }),
+    "Hi Sarah,",
+  );
+  // No verified name: a pastoral inbox still gets a respectful, accurate line.
+  assert.equal(
+    resolveAppropriateGreeting({
+      contactName: null,
+      verified: false,
+      business: "Grace Church",
+      email: "pastor@gracechurch.org",
+    }),
+    "Hi Pastor,",
+  );
+  // A generic church inbox never gets a fake pastor title or a fake name.
+  assert.equal(
+    resolveAppropriateGreeting({
+      contactName: null,
+      verified: false,
+      business: "Grace Church",
+      email: "office@gracechurch.org",
+    }),
+    "Hi there,",
+  );
+  // Polluted scraped text is cut to the one clean human word.
+  assert.equal(
+    resolveAppropriateGreeting({
+      contactName: "Lewis Directions Adams",
+      contactTitle: "Pastor",
+      verified: true,
+      business: "Adams Presbyterian Church",
+      email: "lewis@adamschurch.org",
+    }),
+    "Hi Pastor Lewis,",
+  );
+
+  // "Pastor Lewis Directions Adams" on a staff page must yield "Lewis".
+  const candidates = extractLeaderCandidates(
+    "<h2>Senior Pastor Lewis Directions Adams</h2>",
+    "https://adamschurch.org/staff",
+    "Adams Presbyterian Church",
+  );
+  assert.equal(candidates[0]?.name, "Lewis");
+  assert.doesNotMatch(candidates[0]?.name ?? "", /Directions|Adams/);
+
+  // Pass A: a leadership subpage on the prospect's own domain is enough.
+  const fetched: string[] = [];
+  const found = await findAndVerifyDecisionMaker({
+    business: "Adams Presbyterian Church",
+    website: "https://adamschurch.org",
+    fetchImpl: async (raw) => {
+      const url = String(raw);
+      fetched.push(url);
+      if (url.includes("sitemap")) return new Response("", { status: 404 });
+      if (url.endsWith("/staff")) {
+        return new Response("<html><body><h2>Rev. Mark Smith, Lead Pastor</h2></body></html>", {
+          status: 200,
+        });
+      }
+      return new Response("<html><body><h1>Adams Presbyterian Church</h1></body></html>", {
+        status: 200,
+      });
+    },
+  });
+  assert.equal(found.name, "Mark Smith");
+  assert.equal(found.title, "Lead Pastor");
+  assert.equal(found.verified, true);
+  assert.equal(found.method, "own_domain");
+  assert.match(found.evidence?.sourceUrl ?? "", /\/staff$/);
+  assert.ok(fetched.some((url) => url.endsWith("/staff")), "the leadership page was crawled");
+});
+
+type PromotionFixtureInput = {
+  ownerId: string;
+  statuses: Record<string, Message["status"]>;
+  leads: Record<string, { email: string; contactName?: string; role?: string; verified?: boolean }>;
+  bodies: Record<string, string>;
+  subjects?: Record<string, string>;
+};
+
+async function promotionFixture(input: PromotionFixtureInput) {
+  const { __configureEmailRewriteStoreForTests } = await import("./email-rewrite-server");
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type EmailRewriteItem = import("./email-rewrite").EmailRewriteItem;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+  type Lead = import("./types").Lead;
+  type Message = import("./types").Message;
+
+  const now = new Date().toISOString();
+  const rows = new Map<string, Message>();
+  for (const [id, status] of Object.entries(input.statuses)) {
+    rows.set(id, {
+      id,
+      ownerId: input.ownerId,
+      lead_id: `lead_${id}`,
+      campaign_id: null,
+      step: 1,
+      kind: "initial",
+      subject: input.subjects?.[id] ?? `subject ${id}`,
+      body: input.bodies[id] ?? `Hi there,\n\nBody ${id}.`,
+      angle: null,
+      rationale: null,
+      service: null,
+      status,
+      gmail_id: null,
+      thread_id: null,
+      rfc_message_id: null,
+      sent_at: null,
+      error: null,
+      approved_at: null,
+      created_at: now,
+      updated_at: now,
+    } as unknown as Message);
+  }
+
+  const leads: Lead[] = Object.entries(input.leads).map(([id, lead]) => ({
+    id: `lead_${id}`,
+    ownerId: input.ownerId,
+    business: "Adams Presbyterian Church",
+    contact_name: lead.contactName ?? null,
+    role: lead.role ?? null,
+    contact_name_verified: lead.verified === true,
+    email: lead.email,
+    website: "https://adamschurch.org",
+    status: "new",
+    location: "Pittsburgh, PA",
+    industry: "Church",
+    research: {
+      business_name_confirmed: true,
+      industry: "Church",
+      summary: "Runs a weekly community meal for the neighbourhood.",
+      website_status: "reachable",
+      website_facts: ["Live site reachable."],
+      verified_facts: [],
+      findings: [],
+      inferences: [],
+      opportunities: [],
+      recommended_angle: "",
+      confidence: 70,
+      insufficient_data: false,
+      notes: "",
+      appreciation_hooks: ["They run a weekly community meal for the neighbourhood."],
+      verified_site_issues: [],
+    },
+  })) as unknown as Lead[];
+
+  const makeItem = (id: string): EmailRewriteItem =>
+    ({
+      messageId: id,
+      leadId: `lead_${id}`,
+      business: "Adams Presbyterian Church",
+      leadEmail: input.leads[id]?.email ?? null,
+      kind: "initial",
+      step: 1,
+      originalSubject: `subject ${id}`,
+      originalBody: input.bodies[id],
+      rewrittenSubject: input.subjects?.[id] ?? `subject ${id}`,
+      rewrittenBody: input.bodies[id],
+      subjectOptions: [],
+      status: "rewritten",
+      analysis: null,
+      check: { passed: true, attempts: 1, issues: [] },
+      versions: [],
+      kbGapsNoted: [],
+      updatedAt: now,
+    }) as unknown as EmailRewriteItem;
+
+  const workspace = {
+    ownerId: input.ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: Object.fromEntries(Object.keys(input.statuses).map((id) => [id, makeItem(id)])),
+    updatedAt: now,
+  } as unknown as EmailRewriteWorkspaceState;
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(rows.values()),
+        leads,
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: { variables: { USER_NAME: "Sarah Lee" } },
+        onboarding: null,
+        structuredKb: null,
+        settings: { sender_name: "Sarah Lee" },
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async () => workspace,
+    saveWorkspace: async (_owner, state) => {
+      workspace.itemsByMessageId = state.itemsByMessageId;
+    },
+    updateMessageFields: async (_owner, messageId, patch) => {
+      const row = rows.get(messageId);
+      if (!row) return null;
+      if (row.status === "sent" || row.status === "scheduled" || row.sent_at) return null;
+      Object.assign(row, patch);
+      return {
+        id: messageId,
+        status: row.status,
+        subject: row.subject,
+        body: row.body,
+        approved_at: row.approved_at,
+      };
+    },
+  });
+
+  return { rows, leads, workspace, __configureEmailRewriteStoreForTests };
+}
+
+test("resolve-and-promote: both targets fix greeting, sign-off and a parroted opener automatically", async () => {
+  const { __configurePromoteDepsForTests, resolveAndPromote } = await import("./promote-server");
+  const { countClosingSalutations } = await import("./outreach-rules");
+
+  const cleanBody = (greeting: string) => `${greeting}
+
+The way the church runs a weekly community meal for the neighbourhood is quietly impressive.
+
+It gives families a place to belong without asking for anything back.
+
+Would you be open to a quick written note about how you keep it running?`;
+  const parrotedBody = `Hi Pastor Lewis,
+
+You are a church family that has served this neighbourhood for decades.
+
+It is a real gift to the community.
+
+Would you be open to a quick written note?`;
+
+  const ownerId = "owner_promote_approved";
+  const fixture = await promotionFixture({
+    ownerId,
+    statuses: { e1: "pending_approval", e2: "pending_approval", e3: "pending_approval" },
+    leads: {
+      e1: { email: "e1@adamschurch.org", contactName: "Lewis", role: "Senior Pastor", verified: true },
+      e2: { email: "e2@adamschurch.org", contactName: "Lewis", role: "Senior Pastor", verified: true },
+      e3: { email: "e3@adamschurch.org", contactName: "Lewis", role: "Senior Pastor", verified: true },
+    },
+    bodies: {
+      e1: cleanBody("Hi Pastor Lewis,"),
+      // Polluted greeting + stacked sign-offs: repaired deterministically before
+      // the protocol ever judges it.
+      e2: `Hi Pastor Lewis Directions Adams,\n\nThe way the church runs a weekly community meal for the neighbourhood is quietly impressive.\n\nIt gives families a place to belong without asking for anything back.\n\nWould you be open to a quick written note about how you keep it running?\n\nBlessings,\n\nBest,\nSarah Lee`,
+      e3: parrotedBody,
+    },
+    subjects: { e1: "community meal", e2: "community meal", e3: "community meal" },
+  });
+
+  let rewriteCalls = 0;
+  __configurePromoteDepsForTests({
+    findDecisionMaker: async () => ({
+      name: null,
+      title: null,
+      verified: false,
+      evidence: null,
+      sourceUrl: "",
+      method: "none",
+      pagesChecked: [],
+    }),
+    ensureResearch: async (_owner, lead) => lead,
+    rewrite: async () => {
+      rewriteCalls += 1;
+      return {
+        subject: "community meal",
+        body: rewriteCalls === 1 ? parrotedBody : cleanBody("Hi Pastor Lewis,"),
+        passed: true,
+        issues: [],
+      };
+    },
+  });
+
+  try {
+    const first = await resolveAndPromote({
+      ownerId,
+      targetStatus: "approved",
+      attempt: 1,
+      items: [
+        { messageId: "e1", subject: "community meal", body: cleanBody("Hi Pastor Lewis,") },
+        {
+          messageId: "e2",
+          subject: "community meal",
+          body: `Hi Pastor Lewis Directions Adams,\n\nThe way the church runs a weekly community meal for the neighbourhood is quietly impressive.\n\nIt gives families a place to belong without asking for anything back.\n\nWould you be open to a quick written note about how you keep it running?\n\nBlessings,\n\nBest,\nSarah Lee`,
+        },
+        { messageId: "e3", subject: "community meal", body: parrotedBody },
+      ],
+    });
+
+    // e1 and e2 pass on the first pass; e3 asks for its next automatic pass.
+    assert.deepEqual(first.promotedIds.slice().sort(), ["e1", "e2"]);
+    assert.equal(first.needsAnotherPass.length, 1);
+    assert.equal(first.needsAnotherPass[0]?.id, "e3");
+    assert.equal(first.needsAnotherPass[0]?.nextAttempt, 2);
+    assert.ok((first.needsAnotherPass[0]?.remainingReasons.length ?? 0) > 0);
+
+    assert.equal(fixture.rows.get("e1")?.status, "approved");
+    assert.equal(fixture.rows.get("e2")?.status, "approved");
+    assert.equal(fixture.rows.get("e3")?.status, "pending_approval", "a failing draft is never approved");
+    assert.equal(fixture.rows.get("e1")?.gatekeeper_status, "passed");
+    assert.ok(fixture.rows.get("e2")?.approved_at);
+
+    const e2Body = String(fixture.rows.get("e2")?.body ?? "");
+    assert.ok(e2Body.startsWith("Hi Pastor Lewis,\n"), e2Body.slice(0, 40));
+    assert.doesNotMatch(e2Body, /Directions/);
+    assert.equal(countClosingSalutations(e2Body), 1, "exactly one sign-off survives");
+
+    // Pass 2 handles only the remaining email and promotes it with no click.
+    const second = await resolveAndPromote({
+      ownerId,
+      targetStatus: "approved",
+      attempt: 2,
+      items: first.needsAnotherPass.map((entry) => ({
+        messageId: entry.id,
+        subject: entry.subject,
+        body: entry.body,
+      })),
+    });
+    assert.deepEqual(second.promotedIds, ["e3"]);
+    assert.deepEqual(second.needsAnotherPass, []);
+    assert.equal(fixture.rows.get("e3")?.status, "approved");
+    assert.equal(rewriteCalls, 2);
+    assert.deepEqual(Object.keys(fixture.workspace.itemsByMessageId), [], "promoted cards leave Studio");
+  } finally {
+    __configurePromoteDepsForTests(null);
+    fixture.__configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("resolve-and-promote schedules verified emails and parks a missing address without looping", async () => {
+  const { __configurePromoteDepsForTests, resolveAndPromote } = await import("./promote-server");
+
+  const cleanBody = `Hi Pastor Lewis,
+
+The way the church runs a weekly community meal for the neighbourhood is quietly impressive.
+
+It gives families a place to belong without asking for anything back.
+
+Would you be open to a quick written note about how you keep it running?`;
+
+  const ownerId = "owner_promote_scheduled";
+  const fixture = await promotionFixture({
+    ownerId,
+    statuses: { s1: "pending_approval", bad: "pending_approval" },
+    leads: {
+      s1: { email: "s1@adamschurch.org", contactName: "Lewis", role: "Senior Pastor", verified: true },
+      bad: { email: "", contactName: "Lewis", role: "Senior Pastor", verified: true },
+    },
+    bodies: { s1: cleanBody, bad: cleanBody },
+  });
+
+  let rewriteCalls = 0;
+  __configurePromoteDepsForTests({
+    findDecisionMaker: async () => ({
+      name: null,
+      title: null,
+      verified: false,
+      evidence: null,
+      sourceUrl: "",
+      method: "none",
+      pagesChecked: [],
+    }),
+    ensureResearch: async (_owner, lead) => lead,
+    rewrite: async () => {
+      rewriteCalls += 1;
+      return { subject: "community meal", body: cleanBody, passed: true, issues: [] };
+    },
+    schedule: async (_owner, ids) => {
+      for (const id of ids) {
+        const row = fixture.rows.get(id);
+        if (row) row.status = "scheduled";
+      }
+      return { scheduled: ids.length, info: "1 email queued for its local prime window." };
+    },
+    readScheduled: async (_owner, ids) =>
+      ids.map((id) => ({
+        id,
+        scheduled_for: "2026-12-02T14:30:00.000Z",
+        schedule_timezone: "America/Chicago",
+        schedule_reason: "Tue prime window",
+      })),
+  });
+
+  try {
+    const res = await resolveAndPromote({
+      ownerId,
+      targetStatus: "scheduled",
+      attempt: 1,
+      items: [
+        { messageId: "s1", subject: "community meal", body: cleanBody },
+        { messageId: "bad", subject: "community meal", body: cleanBody },
+      ],
+    });
+
+    assert.deepEqual(res.promotedIds, ["s1"]);
+    assert.equal(res.promoted[0]?.status, "scheduled");
+    assert.equal(res.promoted[0]?.scheduledFor, "2026-12-02T14:30:00.000Z");
+    assert.equal(fixture.rows.get("s1")?.status, "scheduled");
+
+    assert.deepEqual(res.heldItems.map((entry) => entry.id), ["bad"]);
+    assert.equal(res.heldItems[0]?.reason, "Missing recipient email address");
+    assert.deepEqual(res.needsAnotherPass, [], "a human blocker never loops through rewrites");
+    assert.equal(rewriteCalls, 0);
+    assert.equal(res.workspace.itemsByMessageId.bad?.statusReason, "Missing recipient email address");
+  } finally {
+    __configurePromoteDepsForTests(null);
+    fixture.__configureEmailRewriteStoreForTests(null);
+  }
+});

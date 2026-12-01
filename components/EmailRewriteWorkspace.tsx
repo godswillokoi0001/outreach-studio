@@ -74,6 +74,33 @@ interface ActionResponse {
   message?: string;
 }
 
+interface PromoteApiResponse {
+  ok: boolean;
+  targetStatus: "approved" | "scheduled";
+  promotedIds: string[];
+  promoted: Array<{
+    id: string;
+    status: "approved" | "scheduled";
+    subject: string;
+    body: string;
+    approvedAt: string | null;
+    scheduledFor?: string | null;
+    timeZone?: string | null;
+  }>;
+  alreadyFinalizedIds: string[];
+  needsAnotherPass: Array<{
+    id: string;
+    nextAttempt: number;
+    remainingReasons: string[];
+    retryDelayMs: number;
+    subject: string;
+    body: string;
+  }>;
+  heldItems: Array<{ id: string; reason: string; subject?: string; body?: string }>;
+  workspace: EmailRewriteWorkspaceState;
+  message: string;
+}
+
 interface StudioRow extends EmailRewriteItem {
   label: string;
   effectiveStatus: RewriteItemStatus;
@@ -81,25 +108,6 @@ interface StudioRow extends EmailRewriteItem {
 }
 
 const BATCH_SIZES = [10, 25] as const;
-
-function approvalErrorMessage(skipped: Array<{ id: string; reason: string }>): string {
-  if (skipped.length > 0 && skipped.every((s) => s.reason === "already_sent_or_scheduled")) {
-    return "Those emails are already sent or scheduled, so they were left untouched. Nothing was saved.";
-  }
-  if (skipped.some((s) => s.reason === "missing_email")) {
-    return "Those emails have a missing, invalid or suppressed address. Fix the contact, then try again.";
-  }
-  if (skipped.some((s) => s.reason === "missing_copy")) {
-    return "Some rewrites had no subject or body to save. Rewrite them again, then retry.";
-  }
-  if (skipped.some((s) => s.reason === "failed_protocol")) {
-    return "Some rewrites did not pass the send protocol (greeting, research proof, copy or sign-off). Rewrite them again.";
-  }
-  if (skipped.length > 0) {
-    return "Those emails changed on the server before they could be saved. Refresh and try again.";
-  }
-  return "No rewritten email could be saved. Refresh and try again.";
-}
 
 function scheduleLabelFor(entry: { scheduledFor: string | null; timeZone: string | null }): string {
   if (!entry.scheduledFor) return "scheduled";
@@ -148,6 +156,16 @@ export function EmailRewriteWorkspace({
   );
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Calm live progress for the autonomous fix-until-pass loop. */
+  const [promotion, setPromotion] = useState<{
+    remaining: number;
+    pass: number;
+    maxAttempts: number;
+    moved: number;
+    target: "approved" | "scheduled";
+  } | null>(null);
+  /** One specific human blocker per email that could not be saved. */
+  const [promoteHolds, setPromoteHolds] = useState<Record<string, string>>({});
   // Self-healing status. While a transient hiccup is being retried the editor
   // keeps the visible draft and shows this calm line instead of an error.
   const [healing, setHealing] = useState<AutoHealingStatus | null>(null);
@@ -160,6 +178,9 @@ export function EmailRewriteWorkspace({
    */
   const activeRunIdRef = useRef(0);
   const stopRequestedRef = useRef(false);
+  /** The promotion loop is ref-driven too: rows moving to Approved must not cancel it. */
+  const activePromoteRunIdRef = useRef(0);
+  const promoteStopRef = useRef(false);
 
   const cancelHealing = useCallback(() => {
     healingAbortRef.current?.abort();
@@ -189,6 +210,8 @@ export function EmailRewriteWorkspace({
     () => () => {
       stopRequestedRef.current = true;
       activeRunIdRef.current += 1;
+      promoteStopRef.current = true;
+      activePromoteRunIdRef.current += 1;
     },
     [],
   );
@@ -482,124 +505,220 @@ export function EmailRewriteWorkspace({
     setActiveMessageId(remaining[0]?.messageId ?? null);
   };
 
-  /** Save to Approved (single or all ready). */
-  const saveToApproved = async (ids: string[], kind: "one" | "all") => {
-    if (ids.length === 0) return;
-    const current = activeRow;
-    setBusyAction(kind === "all" ? "approve_all" : `approve:${ids[0]}`);
+  /**
+   * The one promotion loop: 3 items per request to
+   * /api/emails/resolve-and-promote, then automatically retries only the items
+   * the server could not yet fix. Strictly ref-driven, so rows moving to
+   * Approved never cancel the remaining self-healing passes.
+   */
+  const promote = async (
+    ids: string[],
+    target: "approved" | "scheduled",
+    overrides?: Record<string, { subject?: string; body?: string }>,
+  ) => {
+    const unique = Array.from(new Set(ids.filter(Boolean)));
+    if (unique.length === 0) return;
+    const maxAttempts = 4;
+    const runId = activePromoteRunIdRef.current + 1;
+    activePromoteRunIdRef.current = runId;
+    promoteStopRef.current = false;
+    const busyKey =
+      unique.length === 1
+        ? target === "approved"
+          ? `approve:${unique[0]}`
+          : `schedule:${unique[0]}`
+        : target === "approved"
+          ? "approve_all"
+          : "schedule_all";
+    setBusyAction(busyKey);
     setError(null);
-    try {
-      const res = await postAction(
-        kind === "all" ? "approve_all" : "approve",
-        kind === "all"
-          ? { messageIds: ids }
-          : {
-              messageId: ids[0],
-              subject: editing ? editSubject : current?.rewrittenSubject,
-              body: editing ? editBody : current?.rewrittenBody,
-            },
-      );
-      const count = res.approvedCount ?? 0;
-      const pruned = res.alreadyFinalizedIds ?? [];
-      // Already-sent/scheduled rows are not a failure: they were pruned from
-      // Studio by the server, and the unsent rest of the batch still saved.
-      if (count === 0 && pruned.length === 0) {
-        throw new Error(approvalErrorMessage(res.skipped ?? []));
+    setEditing(false);
+    setPromoteHolds({});
+    setPromotion({ remaining: unique.length, pass: 1, maxAttempts, moved: 0, target });
+
+    const rowById = new Map(rows.map((row) => [row.messageId, row] as const));
+    let remaining = unique.map((id) => ({
+      messageId: id,
+      subject: overrides?.[id]?.subject ?? rowById.get(id)?.rewrittenSubject,
+      body: overrides?.[id]?.body ?? rowById.get(id)?.rewrittenBody,
+    }));
+    let pass = 1;
+    let moved = 0;
+    let pruned = 0;
+    const held: Array<{ id: string; reason: string }> = [];
+    let stopped = false;
+
+    while (remaining.length > 0) {
+      if (promoteStopRef.current || activePromoteRunIdRef.current !== runId) {
+        stopped = true;
+        break;
       }
-      setEditing(false);
-      advanceAfter(res.workspace, [...(res.approvedIds ?? ids), ...pruned]);
-      if ((res.updatedMessages?.length ?? 0) > 0) {
-        await onApprovedMessages?.(res.updatedMessages ?? []);
-      }
-      if (count === 0) {
-        toast.info(
-          `Removed ${pruned.length} email${pruned.length === 1 ? "" : "s"} from Studio (already scheduled or sent).`,
+      setPromotion({ remaining: remaining.length, pass, maxAttempts, moved, target });
+      const nextPass: typeof remaining = [];
+      let needsNextPass = false;
+
+      for (let index = 0; index < remaining.length; index += 3) {
+        if (promoteStopRef.current || activePromoteRunIdRef.current !== runId) {
+          stopped = true;
+          break;
+        }
+        const chunk = remaining.slice(index, index + 3);
+        let res: PromoteApiResponse;
+        try {
+          res = await authedPost<PromoteApiResponse>(
+            "/api/emails/resolve-and-promote",
+            { items: chunk, targetStatus: target, attempt: pass, maxAttempts },
+            { retryTransient: false },
+          );
+        } catch (err) {
+          setError(errorMessage(err));
+          stopped = true;
+          break;
+        }
+        if (activePromoteRunIdRef.current !== runId) return;
+
+        if (res.workspace) setWorkspace(res.workspace);
+        moved += res.promotedIds.length;
+        pruned += res.alreadyFinalizedIds.length;
+        if (res.promoted.length > 0) {
+          await onApprovedMessages?.(
+            res.promoted.map((entry) => ({
+              id: entry.id,
+              subject: entry.subject,
+              body: entry.body,
+              status: entry.status,
+              approved_at: entry.approvedAt,
+              scheduled_for: entry.scheduledFor ?? null,
+              schedule_timezone: entry.timeZone ?? null,
+            })),
+          );
+        }
+        for (const entry of res.heldItems) {
+          held.push({ id: entry.id, reason: entry.reason });
+          setPromoteHolds((prev) => ({ ...prev, [entry.id]: entry.reason }));
+        }
+        if (res.needsAnotherPass.length > 0) {
+          needsNextPass = true;
+          nextPass.push(
+            ...res.needsAnotherPass.map((entry) => ({
+              messageId: entry.id,
+              subject: entry.subject,
+              body: entry.body,
+            })),
+          );
+        }
+
+        const cleared = [
+          ...res.promotedIds,
+          ...res.alreadyFinalizedIds,
+          ...res.heldItems.map((entry) => entry.id),
+        ];
+        if (cleared.length > 0) {
+          setSelectedQueueIds((prev) => prev.filter((id) => !cleared.includes(id)));
+          advanceAfter(res.workspace, cleared);
+        }
+
+        const delayMs = res.needsAnotherPass.reduce(
+          (max, entry) => Math.max(max, entry.retryDelayMs || 0),
+          0,
         );
-        return;
+        if (delayMs > 0 && res.needsAnotherPass.length > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
       }
+
+      if (stopped) break;
+      if (!needsNextPass) break;
+      remaining = nextPass;
+      pass += 1;
+    }
+
+    if (activePromoteRunIdRef.current !== runId) return;
+    setPromotion(null);
+    setBusyAction(null);
+    const destination = target === "scheduled" ? "Scheduled" : "Approved";
+    if (stopped) {
+      toast.info("Stopped", `${moved} moved to ${destination}. The rest stay in Studio.`);
+      return;
+    }
+    const prunedNote = pruned > 0 ? ` · ${pruned} already finalized removed` : "";
+    if (held.length > 0) {
       toast.success(
-        kind === "all"
-          ? `Saved ${count} email${count === 1 ? "" : "s"} to Approved`
-          : "Saved to Approved",
-        pruned.length > 0
-          ? `Removed ${pruned.length} already-scheduled/sent email${pruned.length === 1 ? "" : "s"} from Studio.`
-          : "It stays in the Approved tab until you schedule or send it.",
+        `✓ ${moved} email${moved === 1 ? "" : "s"} verified & moved to ${destination} · ${held.length} held (${held[0].reason})${prunedNote}`,
       );
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusyAction(null);
+    } else if (moved > 0) {
+      toast.success(
+        `✓ All ${moved} email${moved === 1 ? "" : "s"} verified and moved to ${destination}${prunedNote}`,
+      );
+    } else if (pruned > 0) {
+      toast.info(`Removed ${pruned} already finalized email${pruned === 1 ? "" : "s"} from Studio.`);
+    } else {
+      toast.info("Nothing to save", "Those emails are no longer in the Studio.");
     }
   };
 
-  /** Save + Gatekeeper + schedule in one press (single or all ready). */
-  const schedule = async (
-    ids: string[],
-    kind: "one" | "all",
-    trustedHashes?: Record<string, string>,
-  ) => {
+  const stopPromotion = useCallback(() => {
+    promoteStopRef.current = true;
+    activePromoteRunIdRef.current += 1;
+    setPromotion(null);
+    setBusyAction(null);
+  }, []);
+
+  /** Save to Approved (single or all ready) — auto-fixes until it passes. */
+  const saveToApproved = async (ids: string[], kind: "one" | "all") => {
+    void kind;
+    await promote(
+      ids,
+      "approved",
+      editing && activeRow && ids.length === 1
+        ? { [activeRow.messageId]: { subject: editSubject, body: editBody } }
+        : undefined,
+    );
+  };
+
+  /** Schedule (single or all ready) — auto-fixes until it passes, then schedules. */
+  const schedule = async (ids: string[], kind: "one" | "all") => {
+    void kind;
+    await promote(
+      ids,
+      "scheduled",
+      editing && activeRow && ids.length === 1
+        ? { [activeRow.messageId]: { subject: editSubject, body: editBody } }
+        : undefined,
+    );
+  };
+
+  /** Apply-Fix path: the copy is already verified, so schedule it by its hash. */
+  const scheduleVerified = async (ids: string[], trustedHashes: Record<string, string>) => {
     if (ids.length === 0) return;
-    setBusyAction(kind === "all" ? "schedule_all" : `schedule:${ids[0]}`);
+    setBusyAction(ids.length === 1 ? `schedule:${ids[0]}` : "schedule_all");
     setError(null);
     try {
-      const res = await postAction(
-        "schedule",
-        trustedHashes && Object.keys(trustedHashes).length > 0
-          ? { messageIds: ids, trustedHashes }
-          : { messageIds: ids },
-      );
+      const res = await postAction("schedule", { messageIds: ids, trustedHashes });
+      if (res.workspace) setWorkspace(res.workspace);
       const scheduled = res.scheduledIds?.length ?? 0;
       const held = res.held ?? [];
-      const pruned = res.alreadyFinalizedIds ?? [];
-      if (
-        scheduled === 0 &&
-        held.length === 0 &&
-        (res.uncheckedIds?.length ?? 0) === 0 &&
-        pruned.length === 0
-      ) {
-        throw new Error(approvalErrorMessage(res.skipped ?? []));
-      }
-      setEditing(false);
-      setHolds((prev) => {
-        const next = { ...prev };
-        for (const id of res.scheduledIds ?? []) delete next[id];
-        for (const entry of held) next[entry.id] = entry.reasons;
-        for (const id of res.uncheckedIds ?? []) {
-          next[id] = ["Approved, but not checked yet — press Schedule again to finish."];
-        }
-        return next;
-      });
-      if (res.workspace) setWorkspace(res.workspace);
-      advanceAfter(res.workspace, [...(res.scheduledIds ?? []), ...pruned]);
-      if ((res.updatedMessages?.length ?? 0) > 0) {
-        await onApprovedMessages?.(res.updatedMessages ?? []);
-      }
-      const first = res.scheduled?.[0];
       if (scheduled > 0) {
+        advanceAfter(res.workspace, res.scheduledIds ?? []);
+        if ((res.updatedMessages?.length ?? 0) > 0) {
+          await onApprovedMessages?.(res.updatedMessages ?? []);
+        }
+        const first = res.scheduled?.[0];
         toast.success(
-          kind === "all"
-            ? `Scheduled ${scheduled} email${scheduled === 1 ? "" : "s"}`
-            : `Scheduled for ${first ? scheduleLabelFor(first) : "the next prime window"}`,
-          held.length > 0
-            ? `${held.length} held by the Gatekeeper — fix ${held.length === 1 ? "it" : "them"} right here.`
-            : pruned.length > 0
-              ? `Removed ${pruned.length} already-scheduled/sent email${pruned.length === 1 ? "" : "s"} from Studio.`
-              : "It will send in the prospect's local prime window.",
+          scheduled === 1 && first
+            ? `Scheduled for ${scheduleLabelFor(first)}`
+            : `Scheduled ${scheduled} email${scheduled === 1 ? "" : "s"}`,
+          "It will send in the prospect's local prime window.",
         );
       } else if (held.length > 0) {
-        toast.info(
-          "Gatekeeper held it",
-          held[0]?.reasons[0] ?? "Nothing was scheduled. Use Apply Fix & Schedule.",
-        );
-      } else if (pruned.length > 0) {
-        toast.info(
-          `Removed ${pruned.length} email${pruned.length === 1 ? "" : "s"} from Studio (already scheduled or sent).`,
-        );
+        setHolds((prev) => {
+          const next = { ...prev };
+          for (const entry of held) next[entry.id] = entry.reasons;
+          return next;
+        });
+        toast.info("Still held", held[0]?.reasons[0] ?? "The copy still needs a real fix.");
       } else {
-        toast.info(
-          "Saved, not checked yet",
-          "Press Schedule again to finish the Gatekeeper check on these.",
-        );
+        toast.info("Saved, not scheduled", "Press Schedule again to finish.");
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -634,7 +753,7 @@ export function EmailRewriteWorkspace({
       // The copy is already verified: schedule it by hash instead of asking a
       // second LLM pass to judge it again (that was the fix → hold loop).
       setBusyAction(null);
-      await schedule(ready, "one", res.verifiedHashes);
+      await scheduleVerified(ready, res.verifiedHashes ?? {});
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -832,6 +951,24 @@ export function EmailRewriteWorkspace({
         </div>
       )}
 
+      {promotion && (
+        <div style={{ marginBottom: 12 }}>
+          <Banner tone="info">
+            <div className="row" style={{ gap: 10, justifyContent: "space-between", width: "100%" }}>
+              <span className="row" style={{ gap: 8 }}>
+                <Loader2 size={14} className="spin" />
+                Auto-fixing &amp; verifying {promotion.remaining} remaining email
+                {promotion.remaining === 1 ? "" : "s"} (Pass {promotion.pass} of {promotion.maxAttempts}) ·{" "}
+                {promotion.moved} already moved to {promotion.target === "scheduled" ? "Scheduled" : "Approved"}
+              </span>
+              <button type="button" className="btn btn-sm" onClick={stopPromotion}>
+                Stop
+              </button>
+            </div>
+          </Banner>
+        </div>
+      )}
+
       {error && (
         <div style={{ marginBottom: 12 }}>
           <Banner tone="bad">{error}</Banner>
@@ -870,13 +1007,13 @@ export function EmailRewriteWorkspace({
                 </div>
               </div>
               <div className="row" style={{ gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
-                {queueRunning ? (
+                {queueRunning || promotion ? (
                   <button
                     type="button"
                     className="btn btn-sm"
                     style={{ height: 36 }}
-                    onClick={stopQueue}
-                    title="Stop after the email being written right now"
+                    onClick={() => (queueRunning ? stopQueue() : stopPromotion())}
+                    title="Stop after the email being processed right now"
                   >
                     <Square size={12} aria-hidden="true" />
                     Stop
@@ -1351,6 +1488,12 @@ export function EmailRewriteWorkspace({
                             )}
                           </div>
                         </div>
+
+                        {promoteHolds[activeRow.messageId] && (
+                          <Banner tone="warn">
+                            <strong>Not saved:</strong> {promoteHolds[activeRow.messageId]}
+                          </Banner>
+                        )}
 
                         {holds[activeRow.messageId] && (
                           <Banner tone="warn">
