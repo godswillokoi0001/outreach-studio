@@ -42,7 +42,7 @@ import {
   type LiveResearchConfirmation,
 } from "./research";
 import { validateEmailQuality } from "./compose";
-import { inspectGatekeeperBatch } from "./gatekeeper/server";
+import { inspectGatekeeperBatch, verifyTrustedCopy } from "./gatekeeper/server";
 import { scheduleEmailsForBestWindows } from "./scheduler-server";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
 import {
@@ -1877,6 +1877,12 @@ export async function approveRewrittenMessages(input: {
    * path uses this: held emails must stay visible with their one-click fix.
    */
   keepWorkspaceItems?: boolean;
+  /**
+   * Ids whose copy was already repaired and verified in the database. Their
+   * saved row wins over the Studio's staged rewrite, so an Apply Fix is never
+   * overwritten by the stale pre-fix text (the old fix → hold loop).
+   */
+  preferSavedCopy?: string[];
 }): Promise<RewriteApprovalResult> {
   const store = getStore();
   const [snap, wsRaw] = await Promise.all([
@@ -1886,6 +1892,7 @@ export async function approveRewrittenMessages(input: {
   const workspace = wsRaw ?? defaultEmptyWorkspace(input.ownerId);
   const nowIso = new Date().toISOString();
   const editsById = new Map((input.edits ?? []).map((e) => [e.messageId, e] as const));
+  const preferSavedCopy = new Set(input.preferSavedCopy ?? []);
 
   const explicitIds = (input.messageIds ?? []).map((id) => id.trim()).filter(Boolean);
   if (input.messageIds !== undefined && explicitIds.length === 0) {
@@ -1927,11 +1934,18 @@ export async function approveRewrittenMessages(input: {
       continue;
     }
 
+    const savedFirst = preferSavedCopy.has(id);
     let subject = stripUnresolvedPlaceholders(
-      (edit?.subject ?? item?.rewrittenSubject ?? ownedMsg.subject ?? "").trim(),
+      (savedFirst
+        ? ownedMsg.subject ?? ""
+        : edit?.subject ?? item?.rewrittenSubject ?? ownedMsg.subject ?? ""
+      ).trim(),
     );
     let body = stripUnresolvedPlaceholders(
-      (edit?.body ?? item?.rewrittenBody ?? ownedMsg.body ?? "").trim(),
+      (savedFirst
+        ? ownedMsg.body ?? ""
+        : edit?.body ?? item?.rewrittenBody ?? ownedMsg.body ?? ""
+      ).trim(),
     );
     if (!subject || !body) {
       skip(id, "missing_copy");
@@ -2340,6 +2354,11 @@ interface StudioScheduleDeps {
     ownerId: string;
     messageIds: string[];
   }) => Promise<{ passed: string[]; held: Array<{ id: string; reasons: string[] }> }>;
+  /** Already-verified copy: Layer 1 + hash, never a second LLM verdict. */
+  verifyTrusted?: (input: {
+    ownerId: string;
+    hashes: Record<string, string>;
+  }) => Promise<{ passed: string[]; held: Array<{ id: string; reasons: string[] }> }>;
   schedule: (input: { ownerId: string; messageIds: string[] }) => Promise<{ scheduled: number; info: string }>;
   readScheduled: (
     ownerId: string,
@@ -2375,6 +2394,10 @@ function defaultStudioScheduleDeps(): StudioScheduleDeps {
         })),
       };
     },
+    verifyTrusted: async ({ ownerId, hashes }) => {
+      const result = await verifyTrustedCopy({ ownerId, hashes });
+      return { passed: result.passed, held: result.held };
+    },
     schedule: async ({ ownerId, messageIds }) => {
       const plan = await scheduleEmailsForBestWindows(ownerId, {
         messageIds,
@@ -2409,6 +2432,8 @@ function defaultStudioScheduleDeps(): StudioScheduleDeps {
 export async function scheduleStudioRewrites(input: {
   ownerId: string;
   messageIds: string[];
+  /** sha256 of copy that `apply-fix` already verified, so it is not re-judged. */
+  trustedHashes?: Record<string, string>;
 }): Promise<StudioScheduleResult> {
   const ids = Array.from(
     new Set((input.messageIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean)),
@@ -2421,10 +2446,12 @@ export async function scheduleStudioRewrites(input: {
     throw err;
   }
 
+  const repairedIds = Object.keys(input.trustedHashes ?? {});
   const approval = await approveRewrittenMessages({
     ownerId: input.ownerId,
     messageIds: ids,
     keepWorkspaceItems: true,
+    preferSavedCopy: repairedIds,
   });
 
   const deps = studioScheduleDeps ?? defaultStudioScheduleDeps();
@@ -2433,8 +2460,47 @@ export async function scheduleStudioRewrites(input: {
   const held: Array<{ id: string; reasons: string[] }> = [];
   const uncheckedIds: string[] = [];
 
-  for (let index = 0; index < approval.approvedIds.length; index += GATEKEEPER_CHUNK_SIZE) {
-    const chunk = approval.approvedIds.slice(index, index + GATEKEEPER_CHUNK_SIZE);
+  // A repaired email is already verified: re-run only Layer 1 + its stored hash
+  // so a passing fix can never be held again by a fresh subjective roll.
+  const trustedHashes = input.trustedHashes ?? {};
+  const trustedIds = Object.keys(trustedHashes).filter((id) => approval.approvedIds.includes(id));
+  if (trustedIds.length > 0 && deps.verifyTrusted) {
+    const subset: Record<string, string> = {};
+    for (const id of trustedIds) subset[id] = trustedHashes[id];
+    const verified = await deps.verifyTrusted({ ownerId: input.ownerId, hashes: subset });
+    passedIds.push(...verified.passed.filter((id) => approval.approvedIds.includes(id)));
+    held.push(...verified.held);
+  }
+
+  // A draft the protocol refused never reaches approval, but it must not vanish
+  // from the batch either: inspect it so it comes back held with a verified fix.
+  if (approval.skippedIds.length > 0) {
+    const inspected = await deps.inspect({
+      ownerId: input.ownerId,
+      messageIds: approval.skippedIds,
+    });
+    held.push(...inspected.held);
+    for (const id of inspected.passed) {
+      const skip = approval.skipped.find((entry) => entry.id === id);
+      held.push({
+        id,
+        reasons: [
+          skip?.reason === "failed_protocol"
+            ? "The protocol needs a cleaner draft before this can be approved."
+            : "This one could not be approved yet.",
+        ],
+      });
+    }
+  }
+
+  // Anything not already verified (including a repaired email whose copy was
+  // edited afterwards) goes through the normal inspection.
+  const needsInspection = approval.approvedIds.filter(
+    (id) => !passedIds.includes(id) && !held.some((entry) => entry.id === id),
+  );
+
+  for (let index = 0; index < needsInspection.length; index += GATEKEEPER_CHUNK_SIZE) {
+    const chunk = needsInspection.slice(index, index + GATEKEEPER_CHUNK_SIZE);
     if (Date.now() > deadline) {
       uncheckedIds.push(...chunk);
       continue;

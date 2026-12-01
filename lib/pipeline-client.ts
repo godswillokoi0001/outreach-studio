@@ -722,7 +722,10 @@ export async function scheduleApprovedMessages(
   const [leads, campaigns, messages, settings] = await Promise.all([
     listLeads(uid),
     listCampaigns(uid),
-    listMessages(uid),
+    // An explicit schedule (often right after a server-side approval or fix) must
+    // see the database, never a five-minute-old snapshot that still says
+    // `pending_approval` and silently drops the request.
+    listMessages(uid, options.ids && options.ids.length > 0 ? { force: true } : undefined),
     getSettings(uid),
   ]);
   const leadMap = new Map(leads.map((lead) => [lead.id, lead]));

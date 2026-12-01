@@ -10,11 +10,16 @@ import { supabaseServer } from "../supabase-server";
 import { getSupabaseSettingsServer } from "../supabase-server";
 import { confirmLeadResearchLive, ensureFreshResearchForDraft } from "../research";
 import { researchIsStale } from "../research-batch";
-import { enforceSingleCanonicalSignOff } from "../outreach-rules";
 import { receiptReasons, runProtocol, type ProtocolLead } from "../protocol/pipeline";
-import { splitSenderName } from "../signoff";
 import { inspectEmailDeterministically } from "./inspect";
-import { auditEmailSemantics, type GatekeeperSemanticInput } from "./semantic";
+import { contentHash } from "./hash";
+import {
+  generateVerifiedGatekeeperFix,
+  sanitizeGatekeeperCopy,
+  verifyGatekeeperCopy,
+  type GatekeeperAudit,
+} from "./repair";
+import { auditEmailSemantics } from "./semantic";
 import type {
   GatekeeperCheck,
   GatekeeperFix,
@@ -62,7 +67,78 @@ function mapLeadRow(row: Record<string, unknown>): GatekeeperLead {
   };
 }
 
+export interface GatekeeperStore {
+  loadMessages: (ownerId: string, ids: string[]) => Promise<Record<string, unknown>[]>;
+  loadLeads: (ownerId: string, ids: string[]) => Promise<Record<string, unknown>[]>;
+  loadSettings: (ownerId: string) => Promise<{ sender_name: string; sender_company: string }>;
+  updateMessage: (
+    ownerId: string,
+    id: string,
+    patch: Record<string, unknown>,
+  ) => Promise<Record<string, unknown> | null>;
+  loadKnowledge?: (ownerId: string) => Promise<{ masterKnowledge: string; samples: string }>;
+}
+
+let storeOverride: GatekeeperStore | null = null;
+let auditOverride: GatekeeperAudit | null = null;
+
+/** Test seams: exactly the IO the Gatekeeper performs, nothing else. */
+export function __configureGatekeeperStoreForTests(store: GatekeeperStore | null): void {
+  storeOverride = store;
+}
+
+export function __configureGatekeeperAuditForTests(audit: GatekeeperAudit | null): void {
+  auditOverride = audit;
+}
+
+const runAudit: GatekeeperAudit = (input) => (auditOverride ?? auditEmailSemantics)(input);
+
+function gatekeeperStore(): GatekeeperStore {
+  if (storeOverride) return storeOverride;
+  return {
+    loadMessages: async (ownerId, ids) => {
+      if (!supabaseServer) throw new Error("The workspace database is not configured.");
+      const { data, error } = await supabaseServer
+        .from("messages")
+        .select("*")
+        .eq("owner_id", ownerId)
+        .in("id", ids);
+      if (error) throw new Error(`Could not read the selected emails: ${error.message}`);
+      return (data ?? []) as Record<string, unknown>[];
+    },
+    loadLeads: async (ownerId, ids) => {
+      if (!supabaseServer || ids.length === 0) return [];
+      const { data } = await supabaseServer
+        .from("leads")
+        .select("*")
+        .eq("owner_id", ownerId)
+        .in("id", ids);
+      return (data ?? []) as Record<string, unknown>[];
+    },
+    loadSettings: async (ownerId) => {
+      const settings = await getSupabaseSettingsServer(ownerId);
+      return {
+        sender_name: settings?.sender_name || "",
+        sender_company: settings?.sender_company || "",
+      };
+    },
+    updateMessage: async (ownerId, id, patch) => {
+      if (!supabaseServer) return null;
+      const { data, error } = await supabaseServer
+        .from("messages")
+        .update(patch as never)
+        .eq("owner_id", ownerId)
+        .eq("id", id)
+        .select("id, status, subject, body, scheduled_for")
+        .maybeSingle();
+      if (error) return null;
+      return (data as Record<string, unknown> | null) ?? null;
+    },
+  };
+}
+
 async function loadKnowledgeDigest(ownerId: string): Promise<{ masterKnowledge: string; samples: string }> {
+  if (storeOverride?.loadKnowledge) return storeOverride.loadKnowledge(ownerId);
   if (!supabaseServer) return { masterKnowledge: "", samples: "" };
   try {
     const { data } = await supabaseServer
@@ -95,18 +171,17 @@ async function persistReport(
   status: "passed" | "held",
   report: GatekeeperReport,
 ): Promise<void> {
-  if (!supabaseServer) return;
+  if (!storeOverride && !supabaseServer) return;
   try {
-    await supabaseServer
-      .from("messages")
-      .update({
-        gatekeeper_status: status,
-        gatekeeper_score: report.score,
-        gatekeeper_report: report,
-        gatekeeper_checked_at: report.checkedAt,
-      } as never)
-      .eq("owner_id", ownerId)
-      .eq("id", messageId);
+    await gatekeeperStore().updateMessage(ownerId, messageId, {
+      gatekeeper_status: status,
+      gatekeeper_score: report.score,
+      gatekeeper_report: report,
+      gatekeeper_checked_at: report.checkedAt,
+      ...(status === "passed" && report.verifiedContentHash
+        ? { gatekeeper_verified_hash: report.verifiedContentHash }
+        : {}),
+    });
   } catch {
     // Pre-migration databases still work: the report is returned to the UI and
     // the held email is simply not persisted across a reload.
@@ -118,20 +193,26 @@ function scoreChecks(checks: GatekeeperCheck[]): number {
   return Math.max(0, Math.min(100, 100 - failed * 18));
 }
 
-/** Repair a suggestion so it can never introduce a fresh deterministic fault. */
+/** $0-clean a suggestion so it can never introduce a fresh deterministic fault. */
 function sanitizeSuggested(
   input: { subject: string; body: string },
+  lead: GatekeeperLead | null,
   senderName: string,
   senderCompany: string,
 ): GatekeeperFix | null {
-  const sender = splitSenderName(senderName);
-  let body = input.body.trim();
-  if (sender.full) {
-    body = enforceSingleCanonicalSignOff(body, sender.full, { company: senderCompany });
-  }
-  const subject = input.subject.trim() || "A quick thought";
-  if (body.length < 40) return null;
-  return { subject, body, summary: "Rewrote the copy from your verified research and Master Knowledge" };
+  const cleaned = sanitizeGatekeeperCopy({
+    subject: input.subject,
+    body: input.body,
+    lead,
+    senderName,
+    senderCompany,
+  });
+  if (!cleaned) return null;
+  return {
+    subject: cleaned.subject,
+    body: cleaned.body,
+    summary: "Rewrote the copy from your verified research and Master Knowledge",
+  };
 }
 
 async function checkOne(input: {
@@ -217,9 +298,10 @@ async function checkOne(input: {
 
   let fix: GatekeeperFix | null = deterministic.fix;
 
-  // A suggested fix is only ever shown when it passes Layer 1 itself. A copy
-  // rewrite gets up to two judged attempts; nothing is offered on trust.
-  const judgeEmail = (feedback?: string[]): GatekeeperSemanticInput => ({
+  // A suggested fix is only ever shown when it passes Layer 1 AND the
+  // deterministic protocol itself. A copy rewrite gets up to three reasoned
+  // attempts inside the repair loop; nothing is offered on trust.
+  const semanticFields = {
     subject: message.subject ?? "",
     body: message.body ?? "",
     business: lead?.business ?? "",
@@ -232,11 +314,10 @@ async function checkOne(input: {
     })),
     masterKnowledge: input.knowledge.masterKnowledge,
     samples: input.knowledge.samples,
-    ...(feedback && feedback.length > 0 ? { feedback } : {}),
-  });
+  };
 
-  const passesLayerOne = (candidate: GatekeeperFix): boolean =>
-    inspectEmailDeterministically({
+  const passesVerification = (candidate: GatekeeperFix): boolean =>
+    verifyGatekeeperCopy({
       message: { ...message, subject: candidate.subject, body: candidate.body },
       lead,
       senderName,
@@ -244,34 +325,23 @@ async function checkOne(input: {
       allowCallAsk: input.allowCallAsk,
     }).passed;
 
-  const generateVerifiedFix = async (seed: string[]): Promise<GatekeeperFix | null> => {
-    let feedback = seed.slice(0, 4);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const semantic = await auditEmailSemantics({
-        ownerId,
-        email: judgeEmail(feedback),
-      });
-      if (!semantic.suggested) return null;
-      const candidate = sanitizeSuggested(semantic.suggested, senderName, senderCompany);
-      if (!candidate) return null;
-      if (passesLayerOne(candidate)) return candidate;
-      const recheck = inspectEmailDeterministically({
-        message: { ...message, subject: candidate.subject, body: candidate.body },
-        lead,
-        senderName,
-        senderCompany,
-        allowCallAsk: input.allowCallAsk,
-      });
-      feedback = recheck.checks
-        .filter((check) => !check.passed && check.reason)
-        .map((check) => check.reason as string)
-        .slice(0, 4);
-    }
-    return null;
-  };
+  const generateVerifiedFix = async (seed: string[]): Promise<GatekeeperFix | null> =>
+    generateVerifiedGatekeeperFix({
+      ownerId,
+      message,
+      lead,
+      senderName,
+      senderCompany,
+      allowCallAsk: input.allowCallAsk,
+      knowledge: input.knowledge,
+      failedReasons: seed,
+      previousBody: message.body ?? "",
+      attempts: 3,
+      audit: runAudit,
+    });
 
   if (deterministic.passed) {
-    const semantic = await auditEmailSemantics({ ownerId, email: judgeEmail() });
+    const semantic = await runAudit({ ownerId, email: semanticFields });
     if (!semantic.passed) {
       checks.push({
         id: "semantic_quality",
@@ -283,9 +353,9 @@ async function checkOne(input: {
       reasons.push(...semantic.reasons);
       if (!fix) {
         const candidate = semantic.suggested
-          ? sanitizeSuggested(semantic.suggested, senderName, senderCompany)
+          ? sanitizeSuggested(semantic.suggested, lead, senderName, senderCompany)
           : null;
-        fix = candidate && passesLayerOne(candidate) ? candidate : await generateVerifiedFix(semantic.reasons);
+        fix = candidate && passesVerification(candidate) ? candidate : await generateVerifiedFix(semantic.reasons);
       }
     }
   } else {
@@ -342,6 +412,21 @@ async function checkOne(input: {
         }
       : {}),
     verifiedProofUrl: deterministic.verifiedProofUrl,
+    ...(passed
+      ? {
+          // The copy that just passed, pinned. Scheduling this exact text later
+          // re-runs Layer 1 + this hash instead of a fresh subjective verdict.
+          verifiedContentHash: contentHash(message.subject ?? "", message.body ?? ""),
+          verifiedAt: new Date().toISOString(),
+        }
+      : fix
+        ? {
+            // A held email's suggestion is verified too, so applying it can be
+            // trusted without asking a second provider to re-judge the copy.
+            verifiedContentHash: contentHash(fix.subject, fix.body),
+            verifiedAt: new Date().toISOString(),
+          }
+        : {}),
   };
   return { messageId: message.id, report, status: passed ? "passed" : "held" };
 }
@@ -352,38 +437,37 @@ export async function inspectGatekeeperBatch(input: {
   messageIds: string[];
   intent: GatekeeperIntent;
 }): Promise<GatekeeperBatchResult> {
-  if (!supabaseServer) throw new Error("The workspace database is not configured.");
+  if (!storeOverride && !supabaseServer) {
+    throw new Error("The workspace database is not configured.");
+  }
   const ids = Array.from(new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
   if (ids.length === 0) return { passed: [], held: [] };
 
-  const [{ data: messageRows, error: messageError }, settings, knowledge] = await Promise.all([
-    supabaseServer.from("messages").select("*").eq("owner_id", input.ownerId).in("id", ids),
-    getSupabaseSettingsServer(input.ownerId),
+  const store = gatekeeperStore();
+  const [messageRows, settings, knowledge] = await Promise.all([
+    store.loadMessages(input.ownerId, ids),
+    store.loadSettings(input.ownerId),
     loadKnowledgeDigest(input.ownerId),
   ]);
-  if (messageError) throw new Error(`Could not read the selected emails: ${messageError.message}`);
 
   const messages = new Map<string, GatekeeperMessageInput>();
-  for (const row of (messageRows ?? []) as Record<string, unknown>[]) {
+  for (const row of messageRows) {
     const message = mapMessageRow(row);
     if (message.id) messages.set(message.id, message);
   }
-  const leadIds = Array.from(new Set(Array.from(messages.values()).map((message) => message.lead_id).filter(Boolean)));
+  const leadIds = Array.from(
+    new Set(Array.from(messages.values()).map((message) => message.lead_id).filter(Boolean)),
+  );
   const leads = new Map<string, GatekeeperLead>();
   if (leadIds.length > 0) {
-    const { data: leadRows } = await supabaseServer
-      .from("leads")
-      .select("*")
-      .eq("owner_id", input.ownerId)
-      .in("id", leadIds);
-    for (const row of (leadRows ?? []) as Record<string, unknown>[]) {
+    for (const row of await store.loadLeads(input.ownerId, leadIds)) {
       const lead = mapLeadRow(row);
       if (lead.id) leads.set(lead.id, lead);
     }
   }
 
-  const senderName = settings?.sender_name || "";
-  const senderCompany = settings?.sender_company || "";
+  const senderName = settings.sender_name || "";
+  const senderCompany = settings.sender_company || "";
   const allowCallAsk = /book (a|some) time|call|calendar|meeting/i.test(
     `${knowledge.masterKnowledge} ${knowledge.samples}`,
   );
@@ -411,17 +495,123 @@ export async function inspectGatekeeperBatch(input: {
   return { passed, held };
 }
 
+export interface TrustedVerificationResult {
+  passed: string[];
+  /** The copy changed since it was verified, so it must be inspected in full. */
+  mismatched: string[];
+  held: { id: string; reasons: string[] }[];
+}
+
+/**
+ * Release already-verified copy without a second subjective LLM roll.
+ *
+ * Slice 3 of the loop fix: when `apply-fix` verified a copy it stored
+ * `verifiedContentHash`. Scheduling that exact saved copy re-runs Layer 1 and
+ * the deterministic protocol fresh (< 5 ms) and compares the hash — it never
+ * re-asks a different provider to invent a new nitpick. If the user edited the
+ * text the hash no longer matches, the email goes back through full inspection.
+ */
+export async function verifyTrustedCopy(input: {
+  ownerId: string;
+  hashes: Record<string, string>;
+}): Promise<TrustedVerificationResult> {
+  if (!storeOverride && !supabaseServer) {
+    throw new Error("The workspace database is not configured.");
+  }
+  const passed: string[] = [];
+  const mismatched: string[] = [];
+  const held: { id: string; reasons: string[] }[] = [];
+  const ids = Object.keys(input.hashes ?? {}).filter((id) => Boolean(input.hashes[id]));
+  if (ids.length === 0) return { passed, mismatched, held };
+
+  const store = gatekeeperStore();
+  const [rows, settings, knowledge] = await Promise.all([
+    store.loadMessages(input.ownerId, ids),
+    store.loadSettings(input.ownerId),
+    loadKnowledgeDigest(input.ownerId),
+  ]);
+  const leadIds = Array.from(new Set(rows.map((row) => String(row.lead_id ?? "")).filter(Boolean)));
+  const leadRows = leadIds.length > 0 ? await store.loadLeads(input.ownerId, leadIds) : [];
+  const leads = new Map(leadRows.map((row) => [String(row.id ?? ""), mapLeadRow(row)] as const));
+  const allowCallAsk = /book (a|some) time|call|calendar|meeting/i.test(
+    `${knowledge.masterKnowledge} ${knowledge.samples}`,
+  );
+
+  for (const id of ids) {
+    const row = rows.find((candidate) => String(candidate.id ?? "") === id);
+    if (!row) {
+      mismatched.push(id);
+      continue;
+    }
+    const message = mapMessageRow(row);
+    const currentHash = contentHash(message.subject ?? "", message.body ?? "");
+    if (currentHash !== input.hashes[id]) {
+      mismatched.push(id);
+      continue;
+    }
+    const verdict = verifyGatekeeperCopy({
+      message,
+      lead: leads.get(message.lead_id) ?? null,
+      senderName: settings.sender_name || "",
+      senderCompany: settings.sender_company || "",
+      allowCallAsk,
+    });
+    if (!verdict.passed) {
+      held.push({ id, reasons: verdict.reasons.slice(0, 4) });
+      await persistReport(input.ownerId, id, "held", {
+        checkedAt: new Date().toISOString(),
+        passed: false,
+        score: scoreChecks(verdict.checks),
+        checks: verdict.checks,
+        reasons: verdict.reasons,
+        fixable: "auto_fixable",
+      });
+      continue;
+    }
+    await persistReport(input.ownerId, id, "passed", {
+      checkedAt: new Date().toISOString(),
+      passed: true,
+      score: 100,
+      checks: verdict.checks,
+      reasons: [],
+      fixable: "auto_fixable",
+      ...(message.subject ? { suggestedSubject: message.subject } : {}),
+      ...(message.body ? { suggestedBody: message.body } : {}),
+      verifiedContentHash: currentHash,
+      verifiedAt: new Date().toISOString(),
+    });
+    passed.push(id);
+  }
+
+  return { passed, mismatched, held };
+}
+
 export interface ApplyGatekeeperFixesResult {
   /** Emails that now pass and are safe to send/schedule immediately. */
   ready: string[];
+  /** sha256 of the exact saved copy for each ready id. */
+  verifiedHashes: Record<string, string>;
   held: { id: string; reasons: string[] }[];
   failed: { id: string; error: string }[];
 }
 
 /**
- * Apply the stored (or user-edited) suggestion, re-run the whole Gatekeeper,
- * and return only the emails that genuinely pass. The caller then performs the
- * intended send/schedule through the same path as any other action.
+ * Repair a held email and release it — without ever re-judging it with a second
+ * subjective LLM pass.
+ *
+ * The old version wrote the suggestion and then called `inspectGatekeeperBatch`
+ * again, which ran a brand-new Layer 2 audit: a different provider would invent
+ * a fresh nitpick and hold the same email immediately after the fix, so clicking
+ * Fix looped forever. Now:
+ *
+ *   1. the repaired copy is saved FIRST and verified against what the database
+ *      returns (never a stale in-memory copy),
+ *   2. the saved row is judged by deterministic Layer 1 + the deterministic
+ *      protocol only, and
+ *   3. `verifiedContentHash` is stored so scheduling this exact copy trusts it.
+ *
+ * A copy that cannot pass after three verified repair attempts comes back in
+ * `held` with the plain-English blocker instead of looping.
  */
 export async function applyGatekeeperFixes(input: {
   ownerId: string;
@@ -429,79 +619,188 @@ export async function applyGatekeeperFixes(input: {
   intent: GatekeeperIntent;
   customEdits?: Record<string, { subject?: string; body?: string }>;
 }): Promise<ApplyGatekeeperFixesResult> {
-  if (!supabaseServer) throw new Error("The workspace database is not configured.");
+  if (!storeOverride && !supabaseServer) {
+    throw new Error("The workspace database is not configured.");
+  }
   const ids = Array.from(new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
   const ready: string[] = [];
+  const verifiedHashes: Record<string, string> = {};
+  const held: { id: string; reasons: string[] }[] = [];
   const failed: { id: string; error: string }[] = [];
+  if (ids.length === 0) return { ready, verifiedHashes, held, failed };
 
-  if (ids.length === 0) return { ready, held: [], failed };
+  const store = gatekeeperStore();
+  const [rows, settings, knowledge] = await Promise.all([
+    store.loadMessages(input.ownerId, ids),
+    store.loadSettings(input.ownerId),
+    loadKnowledgeDigest(input.ownerId),
+  ]);
+  const rowsById = new Map(rows.map((row) => [String(row.id ?? ""), row] as const));
+  const leadIds = Array.from(
+    new Set(
+      rows
+        .map((row) => String(row.lead_id ?? ""))
+        .filter(Boolean),
+    ),
+  );
+  const leadRows = leadIds.length > 0 ? await store.loadLeads(input.ownerId, leadIds) : [];
+  const leads = new Map(leadRows.map((row) => [String(row.id ?? ""), mapLeadRow(row)] as const));
+  const senderName = settings.sender_name || "";
+  const senderCompany = settings.sender_company || "";
+  const allowCallAsk = /book (a|some) time|call|calendar|meeting/i.test(
+    `${knowledge.masterKnowledge} ${knowledge.samples}`,
+  );
 
-  const columns = "id, subject, body, gatekeeper_report";
-  const { data } = await supabaseServer
-    .from("messages")
-    .select(columns)
-    .eq("owner_id", input.ownerId)
-    .in("id", ids);
-
-  let rows = (data ?? []) as Record<string, unknown>[];
-
-  // A card with no stored suggestion is not a dead end: rebuild it now, with
-  // the same verification, instead of telling the user to fix it by hand.
-  const missing = rows
-    .filter((row) => {
-      const id = String(row.id ?? "");
-      const report = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
-      return id && !input.customEdits?.[id] && !String(report?.suggestedBody ?? "").trim();
-    })
-    .map((row) => String(row.id ?? ""));
-  if (missing.length > 0) {
-    await inspectGatekeeperBatch({ ownerId: input.ownerId, messageIds: missing, intent: input.intent });
-    const refreshed = await supabaseServer
-      .from("messages")
-      .select(columns)
-      .eq("owner_id", input.ownerId)
-      .in("id", ids);
-    rows = (refreshed.data ?? []) as Record<string, unknown>[];
-  }
-
-  const fixable: string[] = [];
-  for (const row of rows) {
-    const id = String(row.id ?? "");
+  for (const id of ids) {
+    const row = rowsById.get(id);
+    if (!row) {
+      failed.push({ id, error: "This email no longer exists." });
+      continue;
+    }
+    const message = mapMessageRow(row);
+    const lead = leads.get(message.lead_id) ?? null;
     const report = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
+
+    // 1. Candidate copy: the user's edit, the stored verified suggestion, or a
+    //    freshly generated rewrite. The rejected text is never re-submitted.
     const edit = input.customEdits?.[id];
-    const subject = String(edit?.subject ?? report?.suggestedSubject ?? "").trim();
-    const body = String(edit?.body ?? report?.suggestedBody ?? "").trim();
-    if (!subject || !body) {
-      failed.push({
+    const seedSubject = String(edit?.subject ?? report?.suggestedSubject ?? "").trim();
+    const seedBody = String(edit?.body ?? report?.suggestedBody ?? "").trim();
+    let candidate = seedBody
+      ? sanitizeGatekeeperCopy({
+          subject: seedSubject || message.subject || "",
+          body: seedBody,
+          lead,
+          senderName,
+          senderCompany,
+        })
+      : null;
+    let fixSummary = report?.fixSummary ?? "Applied the Gatekeeper's verified fix";
+
+    let verdict = candidate
+      ? verifyGatekeeperCopy({
+          message: { ...message, subject: candidate.subject, body: candidate.body },
+          lead,
+          senderName,
+          senderCompany,
+          allowCallAsk,
+        })
+      : null;
+
+    if (!verdict || !verdict.passed) {
+      const generated = await generateVerifiedGatekeeperFix({
+        ownerId: input.ownerId,
+        message,
+        lead,
+        senderName,
+        senderCompany,
+        allowCallAsk,
+        knowledge,
+        failedReasons: verdict?.reasons ?? report?.reasons ?? ["The copy needs a full rewrite."],
+        previousBody: message.body ?? "",
+        attempts: 3,
+        audit: runAudit,
+      });
+      if (generated) {
+        candidate = { subject: generated.subject, body: generated.body };
+        fixSummary = generated.summary;
+        verdict = verifyGatekeeperCopy({
+          message: { ...message, subject: candidate.subject, body: candidate.body },
+          lead,
+          senderName,
+          senderCompany,
+          allowCallAsk,
+        });
+      }
+    }
+
+    if (!candidate || !verdict?.passed) {
+      const humanOnly = report?.fixable === "human_only_blocker";
+      const reason = verdict?.reasons[0] ?? report?.reasons[0];
+      held.push({
         id,
-        error: "We couldn't rebuild a passing version of this email. Try Auto-Fix Now again.",
+        reasons: [
+          humanOnly
+            ? "This one needs a valid recipient and live site research before it can pass. Add those in Leads, then check again."
+            : reason ?? "We couldn't build a version that passes every check. Edit the copy by hand and try again.",
+        ],
+      });
+      if (humanOnly) {
+        await persistReport(input.ownerId, id, "held", {
+          checkedAt: new Date().toISOString(),
+          passed: false,
+          score: 0,
+          checks: report?.checks ?? [],
+          reasons: [reason ?? "This email has a human-only blocker."],
+          fixable: "human_only_blocker",
+        });
+      }
+      continue;
+    }
+
+    // 2. Persist FIRST, and verify the row the database actually returns.
+    const saved = await store.updateMessage(input.ownerId, id, {
+      subject: candidate.subject,
+      body: candidate.body,
+      updated_at: new Date().toISOString(),
+    });
+    if (
+      !saved ||
+      String(saved.subject ?? "") !== candidate.subject ||
+      String(saved.body ?? "") !== candidate.body
+    ) {
+      failed.push({ id, error: "The repaired copy could not be saved, so nothing was scheduled." });
+      continue;
+    }
+
+    // 3. Judge the SAVED copy: deterministic Layer 1 + protocol, no LLM roll.
+    const savedSubject = saved.subject ? String(saved.subject) : "";
+    const savedBody = saved.body ? String(saved.body) : "";
+    const savedMessage: GatekeeperMessageInput = { ...message, subject: savedSubject, body: savedBody };
+    const finalVerdict = verifyGatekeeperCopy({
+      message: savedMessage,
+      lead,
+      senderName,
+      senderCompany,
+      allowCallAsk,
+    });
+    if (!finalVerdict.passed) {
+      held.push({ id, reasons: finalVerdict.reasons.slice(0, 4) });
+      await persistReport(input.ownerId, id, "held", {
+        checkedAt: new Date().toISOString(),
+        passed: false,
+        score: scoreChecks(finalVerdict.checks),
+        checks: finalVerdict.checks,
+        reasons: finalVerdict.reasons,
+        fixable: report?.fixable ?? "auto_fixable",
+        ...(report?.suggestedSubject && report?.suggestedBody
+          ? {
+              suggestedSubject: report.suggestedSubject,
+              suggestedBody: report.suggestedBody,
+              fixSummary: report.fixSummary,
+            }
+          : {}),
       });
       continue;
     }
-    const { error } = await supabaseServer
-      .from("messages")
-      .update({ subject, body, updated_at: new Date().toISOString() } as never)
-      .eq("owner_id", input.ownerId)
-      .eq("id", id);
-    if (error) {
-      failed.push({ id, error: error.message });
-      continue;
-    }
-    fixable.push(id);
+
+    const hash = contentHash(savedMessage.subject, savedMessage.body);
+    await persistReport(input.ownerId, id, "passed", {
+      checkedAt: new Date().toISOString(),
+      passed: true,
+      score: 100,
+      checks: finalVerdict.checks,
+      reasons: [],
+      fixable: "auto_fixable",
+      suggestedSubject: savedSubject,
+      suggestedBody: savedBody,
+      fixSummary,
+      verifiedContentHash: hash,
+      verifiedAt: new Date().toISOString(),
+    });
+    verifiedHashes[id] = hash;
+    ready.push(id);
   }
 
-  const rechecked = await inspectGatekeeperBatch({
-    ownerId: input.ownerId,
-    messageIds: fixable,
-    intent: input.intent,
-  });
-  ready.push(...rechecked.passed.map((entry) => entry.messageId));
-  return {
-    ready,
-    held: rechecked.held.map((entry) => ({
-      id: entry.messageId,
-      reasons: entry.report.reasons.slice(0, 4),
-    })),
-    failed,
-  };
+  return { ready, verifiedHashes, held, failed };
 }

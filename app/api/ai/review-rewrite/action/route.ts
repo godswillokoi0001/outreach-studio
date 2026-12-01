@@ -28,6 +28,8 @@ export async function POST(req: NextRequest) {
         | "dismiss";
       messageId?: string;
       messageIds?: unknown;
+      /** sha256 of copy that apply-fix already verified (Schedule after a fix). */
+      trustedHashes?: unknown;
       subject?: string;
       body?: string;
       instruction?: string;
@@ -76,10 +78,18 @@ export async function POST(req: NextRequest) {
           { status: 400 },
         );
       }
+      const rawHashes =
+        body.trustedHashes && typeof body.trustedHashes === "object"
+          ? (body.trustedHashes as Record<string, unknown>)
+          : {};
+      const trustedHashes: Record<string, string> = {};
+      for (const [id, hash] of Object.entries(rawHashes)) {
+        if (typeof hash === "string" && hash.trim()) trustedHashes[id] = hash.trim();
+      }
       const result =
         body.action === "enqueue"
           ? await enqueueRewriteItems({ ownerId: user.ownerId, messageIds })
-          : await scheduleStudioRewrites({ ownerId: user.ownerId, messageIds });
+          : await scheduleStudioRewrites({ ownerId: user.ownerId, messageIds, trustedHashes });
       return NextResponse.json(result, {
         headers: { "Cache-Control": "private, no-store, max-age=0" },
       });

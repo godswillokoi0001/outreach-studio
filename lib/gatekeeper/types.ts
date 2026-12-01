@@ -53,6 +53,14 @@ export interface GatekeeperReport {
   suggestedBody?: string;
   fixSummary?: string;
   verifiedProofUrl?: string | null;
+  /**
+   * sha256(subject + "\n" + body) of the copy that passed Layer 1 + Layer 2.
+   * Scheduling that exact copy re-runs Layer 1 and this hash instead of a fresh
+   * subjective LLM verdict, so a verified fix can never be re-held in a loop.
+   */
+  verifiedContentHash?: string;
+  /** When the verified hash was recorded. */
+  verifiedAt?: string;
 }
 
 export type GatekeeperStatus = "pending" | "passed" | "held";

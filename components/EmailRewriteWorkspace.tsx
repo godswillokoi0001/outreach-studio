@@ -510,12 +510,21 @@ export function EmailRewriteWorkspace({
   };
 
   /** Save + Gatekeeper + schedule in one press (single or all ready). */
-  const schedule = async (ids: string[], kind: "one" | "all") => {
+  const schedule = async (
+    ids: string[],
+    kind: "one" | "all",
+    trustedHashes?: Record<string, string>,
+  ) => {
     if (ids.length === 0) return;
     setBusyAction(kind === "all" ? "schedule_all" : `schedule:${ids[0]}`);
     setError(null);
     try {
-      const res = await postAction("schedule", { messageIds: ids });
+      const res = await postAction(
+        "schedule",
+        trustedHashes && Object.keys(trustedHashes).length > 0
+          ? { messageIds: ids, trustedHashes }
+          : { messageIds: ids },
+      );
       const scheduled = res.scheduledIds?.length ?? 0;
       const held = res.held ?? [];
       if (scheduled === 0 && held.length === 0 && (res.uncheckedIds?.length ?? 0) === 0) {
@@ -564,10 +573,12 @@ export function EmailRewriteWorkspace({
     setBusyAction(`fix:${messageId}`);
     setError(null);
     try {
-      const res = await authedPost<{ ready?: string[]; held?: Array<{ id: string; reasons: string[] }> }>(
-        "/api/gatekeeper/apply-fix",
-        { messageIds: [messageId], intent: "schedule" },
-      );
+      const res = await authedPost<{
+        ready?: string[];
+        verifiedHashes?: Record<string, string>;
+        held?: Array<{ id: string; reasons: string[] }>;
+        failed?: Array<{ id: string; error: string }>;
+      }>("/api/gatekeeper/apply-fix", { messageIds: [messageId], intent: "schedule" });
       const ready = res.ready ?? [];
       if (ready.length === 0) {
         setHolds((prev) => ({
@@ -580,8 +591,10 @@ export function EmailRewriteWorkspace({
         toast.info("Still held", "The Gatekeeper needs a real fix: check the contact and the copy.");
         return;
       }
+      // The copy is already verified: schedule it by hash instead of asking a
+      // second LLM pass to judge it again (that was the fix → hold loop).
       setBusyAction(null);
-      await schedule(ready, "one");
+      await schedule(ready, "one", res.verifiedHashes);
     } catch (err) {
       setError(errorMessage(err));
     } finally {

@@ -11039,3 +11039,357 @@ test("Studio Schedule saves, Gatekeeper-checks, schedules passers and holds fail
     __configureEmailRewriteStoreForTests(null);
   }
 });
+test("Schedule splits the batch: passing emails schedule immediately, held ones wait with a verified fix", async () => {
+  const {
+    __configureEmailRewriteStoreForTests,
+    __configureStudioScheduleDepsForTests,
+    scheduleStudioRewrites,
+  } = await import("./email-rewrite-server");
+  const {
+    __configureGatekeeperStoreForTests,
+    __configureGatekeeperAuditForTests,
+  } = await import("./gatekeeper/server");
+  const { planEmailSchedule } = await import("./scheduler-plan");
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+
+  const nowIso = new Date().toISOString();
+  const ownerId = "owner_split_batch";
+  const sender = GK_SENDER;
+
+  const cleanBody = `Hi Shane,
+
+Your food pantry serves 200 families every week, and that steady care is rare.
+
+Looking at how people reach you on a phone, the menu is unusable: the tap targets are 18px, so visitors can't find your service times.
+
+I help churches fix exactly that. Would you like me to send a quick example?
+
+Best,
+${sender}`;
+
+  const pollutedBody = `Hi Pastor Lewis Directions Adams,
+
+Your food pantry serves 200 families every week, and that steady care is rare.
+
+Looking at how people reach you on a phone, the menu is unusable: the tap targets are 18px, so visitors can't find your service times.
+
+I help churches fix exactly that. Would you like me to send a quick example?
+
+Blessings,
+${sender}
+Best,
+${sender}`;
+
+  const recitalBody = `Hi Shane,
+
+You are a worshipping community of people - from different backgrounds, in different seasons of life, but united in Christ.
+
+When first-time visitors land on the homepage, there's no clear button to call or reach out, so many people on phones likely leave before connecting.
+
+Mind if I send a quick mockup over?`;
+
+  const db = new Map<string, Record<string, unknown>>();
+  const leads = new Map<string, ReturnType<typeof gkLead>>();
+  for (const [index, body] of [cleanBody, cleanBody, cleanBody, pollutedBody, recitalBody].entries()) {
+    const messageId = `sp-${index + 1}`;
+    const leadId = `lead-sp-${index + 1}`;
+    leads.set(leadId, gkLead({ id: leadId, business: "Grace Community Church" }));
+    db.set(messageId, {
+      id: messageId,
+      ownerId,
+      lead_id: leadId,
+      campaign_id: null,
+      step: 1,
+      kind: "initial",
+      subject: "A quick idea for Grace",
+      body,
+      status: "pending_approval",
+      gatekeeper_status: null,
+      gatekeeper_report: null,
+      scheduled_for: null,
+      sent_at: null,
+      approved_at: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+  }
+
+  const item = (messageId: string, leadId: string, body: string) => ({
+    messageId,
+    leadId,
+    campaignId: null,
+    business: "Grace Community Church",
+    leadEmail: "pastor@gracechurch.org",
+    kind: "initial" as const,
+    step: 1,
+    originalSubject: "A quick idea for Grace",
+    originalBody: body,
+    rewrittenSubject: "A quick idea for Grace",
+    rewrittenBody: body,
+    subjectOptions: ["A quick idea for Grace"],
+    status: "rewritten" as const,
+    analysis: null,
+    check: null,
+    versions: [],
+    kbGapsNoted: [],
+    updatedAt: nowIso,
+  });
+
+  const workspace: EmailRewriteWorkspaceState = {
+    ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: {
+      "sp-1": item("sp-1", "lead-sp-1", cleanBody),
+      "sp-2": item("sp-2", "lead-sp-2", cleanBody),
+      "sp-3": item("sp-3", "lead-sp-3", cleanBody),
+      "sp-4": item("sp-4", "lead-sp-4", pollutedBody),
+      "sp-5": item("sp-5", "lead-sp-5", recitalBody),
+    },
+    updatedAt: nowIso,
+  };
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(db.values()),
+        leads: Array.from(leads.values()),
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {
+          sender_name: sender,
+          sender_company: "Apex Web",
+          sender_role: "",
+          include_opt_out_footer: false,
+        },
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async () => workspace,
+    saveWorkspace: async (_owner, state) => {
+      workspace.itemsByMessageId = state.itemsByMessageId;
+    },
+    updateMessageFields: async (_owner, messageId, patch) => {
+      const row = db.get(messageId);
+      if (!row) return null;
+      Object.assign(row, patch);
+      return {
+        id: messageId,
+        status: (row.status as never) ?? "pending_approval",
+        subject: String(row.subject ?? ""),
+        body: String(row.body ?? ""),
+        approved_at: (row.approved_at as string | null) ?? null,
+      };
+    },
+  });
+
+  __configureGatekeeperStoreForTests({
+    loadMessages: async (_owner, ids) => ids.map((id) => db.get(id)).filter(Boolean) as Record<string, unknown>[],
+    loadLeads: async (_owner, ids) => ids.map((id) => leads.get(id)).filter(Boolean) as unknown as Record<string, unknown>[],
+    loadSettings: async () => ({ sender_name: sender, sender_company: "Apex Web" }),
+    updateMessage: async (_owner, id, patch) => {
+      const row = db.get(id);
+      if (!row) return null;
+      Object.assign(row, patch);
+      return row;
+    },
+    loadKnowledge: async () => ({ masterKnowledge: "", samples: "" }),
+  });
+
+  let auditCalls = 0;
+  __configureGatekeeperAuditForTests(async ({ email }) => {
+    auditCalls += 1;
+    if (/worshipping community/i.test(email.body)) {
+      return {
+        passed: false,
+        reasons: ["It recites their own About page instead of reacting to it."],
+        suggested: { subject: "A calmer first screen for Grace", body: cleanBody },
+        estimatedTokens: 10,
+      };
+    }
+    if (/Directions/i.test(email.body)) {
+      return {
+        passed: false,
+        reasons: ["The greeting carries scraped navigation text."],
+        estimatedTokens: 10,
+      };
+    }
+    return { passed: true, reasons: [], estimatedTokens: 10 };
+  });
+
+  const scheduledWrites: string[] = [];
+  __configureStudioScheduleDepsForTests({
+    inspect: async ({ ownerId: owner, messageIds }) => {
+      const { inspectGatekeeperBatch } = await import("./gatekeeper/server");
+      const result = await inspectGatekeeperBatch({ ownerId: owner, messageIds, intent: "schedule" });
+      return {
+        passed: result.passed.map((entry) => entry.messageId),
+        held: result.held.map((entry) => ({
+          id: entry.messageId,
+          reasons: entry.report.reasons.length > 0 ? entry.report.reasons : ["Held by the Gatekeeper."],
+        })),
+      };
+    },
+    verifyTrusted: async ({ ownerId: owner, hashes }) => {
+      const { verifyTrustedCopy } = await import("./gatekeeper/server");
+      const result = await verifyTrustedCopy({ ownerId: owner, hashes });
+      return { passed: result.passed, held: result.held };
+    },
+    schedule: async ({ messageIds }) => {
+      // The real planner decides each window; only the write is local here.
+      const plan = planEmailSchedule({
+        candidates: messageIds.map((id) => {
+          const row = db.get(id)!;
+          return {
+            id,
+            lead: leads.get(String(row.lead_id)) as never,
+            campaign: null,
+            kind: "initial" as const,
+            step: 1,
+          };
+        }),
+        capacity: { usedToday: 0, dailyCap: 50 },
+      });
+      for (const entry of plan.entries) {
+        const row = db.get(entry.id);
+        if (!row) continue;
+        row.status = "scheduled";
+        row.scheduled_for = entry.scheduledFor;
+        row.schedule_timezone = entry.timeZone;
+        row.schedule_reason = entry.reason;
+        scheduledWrites.push(entry.id);
+      }
+      return { scheduled: plan.entries.length, info: `${plan.entries.length} queued.` };
+    },
+    readScheduled: async (_owner, ids) =>
+      ids.map((id) => {
+        const row = db.get(id) ?? {};
+        return {
+          id,
+          scheduled_for: (row.scheduled_for as string | null) ?? null,
+          schedule_timezone: (row.schedule_timezone as string | null) ?? null,
+          schedule_reason: (row.schedule_reason as string | null) ?? null,
+        };
+      }),
+  });
+
+  try {
+    const res = await scheduleStudioRewrites({
+      ownerId,
+      messageIds: ["sp-1", "sp-2", "sp-3", "sp-4", "sp-5"],
+    });
+
+    // Hard law: the three clean emails are scheduled in this very first call.
+    assert.equal(res.scheduledIds.length, 3, "three passing emails scheduled immediately");
+    assert.deepEqual([...scheduledWrites].sort(), ["sp-1", "sp-2", "sp-3"]);
+    for (const id of ["sp-1", "sp-2", "sp-3"]) {
+      const row = db.get(id)!;
+      assert.equal(row.status, "scheduled", `${id} is persisted as scheduled`);
+      assert.ok(row.scheduled_for, `${id} has a real prime-window instant`);
+      assert.equal(row.gatekeeper_status, "passed");
+    }
+
+    // Only the two bad emails are held, each with a verified, ready-to-apply fix.
+    assert.deepEqual(res.held.map((entry) => entry.id).sort(), ["sp-4", "sp-5"]);
+    for (const id of ["sp-4", "sp-5"]) {
+      const row = db.get(id)!;
+      assert.notEqual(row.status, "scheduled", `${id} is never scheduled while held`);
+      assert.equal(row.scheduled_for, null);
+      assert.equal(row.gatekeeper_status, "held");
+      const report = row.gatekeeper_report as {
+        suggestedSubject?: string;
+        suggestedBody?: string;
+        verifiedContentHash?: string;
+      };
+      assert.ok(report.suggestedBody, `${id} carries a ready-to-apply fix`);
+      assert.ok(report.suggestedSubject, `${id} carries a fixed subject`);
+      assert.match(String(report.verifiedContentHash), /^[0-9a-f]{64}$/);
+    }
+
+    // ---- Phase 2: fix those two and schedule them with zero re-holds.
+    const { applyGatekeeperFixes, verifyTrustedCopy } = await import("./gatekeeper/server");
+    const { contentHash } = await import("./gatekeeper/hash");
+    const beforeBodies = new Map(["sp-4", "sp-5"].map((id) => [id, String(db.get(id)!.body)]));
+    const auditsBeforeFix = auditCalls;
+
+    const fixed = await applyGatekeeperFixes({
+      ownerId,
+      messageIds: ["sp-4", "sp-5"],
+      intent: "schedule",
+    });
+    assert.deepEqual([...fixed.ready].sort(), ["sp-4", "sp-5"], "both held emails are released");
+    assert.equal(fixed.held.length, 0);
+    assert.equal(fixed.failed.length, 0);
+    assert.equal(
+      auditCalls,
+      auditsBeforeFix,
+      "apply-fix reused its verified suggestions instead of re-asking a model",
+    );
+
+    for (const id of ["sp-4", "sp-5"]) {
+      const row = db.get(id)!;
+      assert.notEqual(String(row.body), beforeBodies.get(id), `${id}: the saved text genuinely changed`);
+      assert.equal(row.gatekeeper_status, "passed");
+      const report = row.gatekeeper_report as { verifiedContentHash?: string };
+      assert.equal(
+        report.verifiedContentHash,
+        contentHash(String(row.subject), String(row.body)),
+        `${id}: the stored hash pins exactly the text now in the database`,
+      );
+      // The suggestion itself was verified before it was ever offered.
+      const trusted = await verifyTrustedCopy({ ownerId, hashes: { [id]: String(report.verifiedContentHash) } });
+      assert.deepEqual(trusted.passed, [id], `${id}: Layer 1 + hash pass on the first try`);
+    }
+
+    // Scheduling the repaired copy trusts the verified hash: no second LLM roll.
+    const auditsBeforeSchedule = auditCalls;
+    const second = await scheduleStudioRewrites({
+      ownerId,
+      messageIds: ["sp-4", "sp-5"],
+      trustedHashes: fixed.verifiedHashes,
+    });
+    assert.deepEqual([...second.scheduledIds].sort(), ["sp-4", "sp-5"]);
+    assert.equal(second.held.length, 0, "nothing is held a second time (no fix → hold loop)");
+    assert.equal(auditCalls, auditsBeforeSchedule, "scheduling verified copy never re-runs Layer 2");
+    for (const id of ["sp-4", "sp-5"]) {
+      const row = db.get(id)!;
+      assert.equal(row.status, "scheduled", `${id} transitions cleanly to scheduled`);
+      assert.ok(row.scheduled_for);
+      assert.equal(row.gatekeeper_status, "passed");
+    }
+  } finally {
+    __configureStudioScheduleDepsForTests(null);
+    __configureGatekeeperStoreForTests(null);
+    __configureGatekeeperAuditForTests(null);
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
+test("the checkpoint releases the passing half by itself and never re-judges a verified fix", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const checkpoint = readFileSync(resolve(process.cwd(), "components/GatekeeperCheckpoint.tsx"), "utf8");
+  const studio = readFileSync(resolve(process.cwd(), "components/EmailRewriteWorkspace.tsx"), "utf8");
+
+  // Phase 1: the split happens inside the inspection run, not on a second click.
+  assert.ok(
+    /await current\.onProceed\(passedAll\.map/.test(checkpoint),
+    "passing emails are released as soon as inspection finishes",
+  );
+  assert.ok(
+    checkpoint.includes('current.intent !== "schedule"'),
+    "scheduling auto-releases while sending still needs an explicit click",
+  );
+  assert.ok(checkpoint.includes("held aside for quick fix"), "the split result is spelled out");
+
+  // Phase 2: a repaired, verified copy is scheduled by hash, not by a new audit.
+  assert.ok(studio.includes("res.verifiedHashes"), "apply-fix's hashes reach the schedule call");
+  assert.ok(studio.includes("trustedHashes"), "the Studio schedules verified copy by hash");
+});

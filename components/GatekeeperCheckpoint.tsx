@@ -54,8 +54,17 @@ export function GatekeeperCheckpoint({
   const [held, setHeld] = useState<GatekeeperInspection[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** True once the passing half has actually been released (sent/scheduled). */
+  const [advanced, setAdvanced] = useState(false);
   const cancelled = useRef(false);
+  const runRef = useRef<GatekeeperRun | null>(null);
+  const closeRef = useRef<() => void>(() => {});
   const total = run?.ids.length ?? 0;
+
+  useEffect(() => {
+    runRef.current = run;
+    closeRef.current = onClose;
+  }, [run, onClose]);
 
   const intentLabel = run?.intent === "schedule" ? "Schedule" : "Send";
 
@@ -66,8 +75,11 @@ export function GatekeeperCheckpoint({
     setPassed([]);
     setHeld([]);
     setError(null);
+    setAdvanced(false);
     const chunks: string[][] = [];
     for (let index = 0; index < ids.length; index += CHUNK) chunks.push(ids.slice(index, index + CHUNK));
+    const passedAll: GatekeeperInspection[] = [];
+    const heldAll: GatekeeperInspection[] = [];
     try {
       for (const chunk of chunks) {
         if (cancelled.current) return;
@@ -75,10 +87,31 @@ export function GatekeeperCheckpoint({
           "/api/gatekeeper/inspect-batch",
           { messageIds: chunk, intent },
         );
-        setPassed((prev) => [...prev, ...result.passed]);
-        setHeld((prev) => [...prev, ...result.held]);
+        passedAll.push(...result.passed);
+        heldAll.push(...result.held);
+        setPassed([...passedAll]);
+        setHeld([...heldAll]);
         setDone((prev) => prev + chunk.length);
         await sleep(150);
+      }
+
+      // Split-batch law: passing emails are scheduled NOW. A sibling being held
+      // never leaves them sitting unscheduled waiting for a second click.
+      // Sending still waits for an explicit click on purpose.
+      const current = runRef.current;
+      if (cancelled.current || !current || current.repairOnly) return;
+      if (current.intent !== "schedule") return;
+      if (passedAll.length === 0) return;
+      setBusy("proceed");
+      try {
+        await current.onProceed(passedAll.map((entry) => entry.messageId));
+        if (cancelled.current) return;
+        setAdvanced(true);
+        if (heldAll.length === 0) closeRef.current();
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setBusy(null);
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -107,12 +140,13 @@ export function GatekeeperCheckpoint({
     onClose();
   };
 
-  const proceed = async (ids: string[]) => {
+  const proceed = async (ids: string[], closeWhenDone = true) => {
     if (ids.length === 0) return;
     setBusy("proceed");
     try {
       await run.onProceed(ids);
-      close();
+      setAdvanced(true);
+      if (closeWhenDone) close();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -131,37 +165,48 @@ export function GatekeeperCheckpoint({
     setError(null);
     try {
       const result = await authedPost<FixResponse>(endpoint, { messageIds: ids, intent: run.intent });
-      const ready = new Set(result.ready);
-      setHeld((prev) =>
-        prev
-          .filter((entry) => !ready.has(entry.messageId))
-          .map((entry) => {
-            const stillHeld = result.held.find((item) => item.id === entry.messageId);
-            return stillHeld
-              ? {
-                  ...entry,
-                  report: { ...entry.report, reasons: stillHeld.reasons, passed: false },
-                }
-              : entry;
-          }),
+      const settled = new Set([...result.ready, ...result.failed.map((item) => item.id)]);
+      const stillHeldAfter = held.filter((entry) => !settled.has(entry.messageId));
+      setHeld(
+        stillHeldAfter.map((entry) => {
+          const stillHeld = result.held.find((item) => item.id === entry.messageId);
+          return stillHeld
+            ? {
+                ...entry,
+                report: { ...entry.report, reasons: stillHeld.reasons, passed: false },
+              }
+            : entry;
+        }),
       );
       if (result.failed.length > 0) {
-        toast.info("Some emails still need you", result.failed.map((item) => item.error).slice(0, 2).join(" "));
+        toast.info(
+          "Some emails still need you",
+          result.failed
+            .map((item) => item.error)
+            .slice(0, 2)
+            .join(" "),
+        );
       }
       onHeld?.();
       if (result.ready.length === 0) {
-        toast.info("Still held", "The fix didn't clear every check. Try Auto-Fix Now once more.");
+        // No blind retry: the server ran its own verified repair loop, so this
+        // is a real human blocker, shown as-is.
+        const blocker = result.held[0]?.reasons[0];
+        toast.info(
+          "Still held",
+          blocker ?? "This one needs a human edit before it can pass the Gatekeeper.",
+        );
         return;
       }
       if (run.repairOnly) {
-        setHeld((prev) => prev.filter((entry) => !ready.has(entry.messageId)));
+        setHeld(stillHeldAfter);
         toast.success(
           `Fixed ${result.ready.length} email${result.ready.length === 1 ? "" : "s"}`,
           "It passed every check and stays approved, ready to send.",
         );
         return;
       }
-      await proceed(result.ready);
+      await proceed(result.ready, stillHeldAfter.length === 0);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -213,7 +258,33 @@ export function GatekeeperCheckpoint({
           </div>
         )}
 
-        {!checking && passed.length > 0 && (
+        {!checking && advanced && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="row"
+            style={{
+              gap: 10,
+              alignItems: "center",
+              flexWrap: "wrap",
+              padding: 12,
+              borderRadius: 10,
+              border: "1px solid rgba(22, 101, 52, 0.25)",
+              background: "rgba(22, 101, 52, 0.06)",
+            }}
+          >
+            <CheckCircle2 size={16} style={{ color: "var(--ok, #15803d)" }} aria-hidden="true" />
+            <span className="strong tiny">
+              {passed.length} email{passed.length === 1 ? "" : "s"}{" "}
+              {run.intent === "send" ? "sent immediately" : "scheduled immediately"}
+              {held.length > 0
+                ? ` · ${held.length} held aside for quick fix`
+                : " · nothing left behind"}
+            </span>
+          </div>
+        )}
+
+        {!checking && !advanced && passed.length > 0 && (
           <div
             className="stack"
             style={{
@@ -235,7 +306,12 @@ export function GatekeeperCheckpoint({
                 type="button"
                 className="btn btn-sm btn-primary"
                 disabled={busy !== null}
-                onClick={() => void proceed(passed.map((entry) => entry.messageId))}
+                onClick={() =>
+                  void proceed(
+                    passed.map((entry) => entry.messageId),
+                    held.length === 0,
+                  )
+                }
               >
                 {busy === "proceed" ? (
                   <>
@@ -269,7 +345,9 @@ export function GatekeeperCheckpoint({
               >
                 <Wand2 size={13} aria-hidden="true" />
                 {busy
-                  ? "Fixing…"
+                  ? run.intent === "send"
+                    ? "Fixing & sending…"
+                    : "Fixing & scheduling…"
                   : run.repairOnly
                     ? `Fix All (${fixableHeld.length})`
                     : `Fix All & ${intentLabel} (${fixableHeld.length})`}
@@ -340,7 +418,7 @@ export function GatekeeperCheckpoint({
                         {fixing ? (
                           <>
                             <Loader2 size={12} className="spin" aria-hidden="true" />
-                            Re-checking…
+                            {run.intent === "schedule" ? "Fixing & scheduling…" : "Fixing & sending…"}
                           </>
                         ) : run.repairOnly ? (
                           "Apply Fix & Allow"
