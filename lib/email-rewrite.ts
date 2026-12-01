@@ -109,6 +109,24 @@ export interface RewriteVersionEntry {
   checkIssues?: string[];
 }
 
+/**
+ * The evidence behind a rewrite, shown to the user as "Research Verified".
+ * Every field points at something that exists on the prospect's site, so the
+ * copy in the draft can be checked without opening the website.
+ */
+export interface RewriteProofReceipt {
+  verifiedAt: string;
+  /** Live page the proof was confirmed on. */
+  sourceUrl: string;
+  /** The live check that ran immediately before drafting. */
+  liveCheck: "reachable" | "unreachable" | "not_checked";
+  confirmedHook: string | null;
+  confirmedIssue: string | null;
+  issueProof: string | null;
+  issueSeverity: "major" | "minor" | null;
+  nameProofStatus: "verified" | "not_verified";
+}
+
 export interface EmailRewriteItem {
   messageId: string;
   leadId: string;
@@ -128,6 +146,8 @@ export interface EmailRewriteItem {
   check: RewriteCheckResult | null;
   versions: RewriteVersionEntry[];
   kbGapsNoted: string[];
+  /** Saved with the item (and the message) so the proof is auditable later. */
+  rewriteProof?: RewriteProofReceipt;
   acceptedAt?: string;
   rejectedAt?: string;
   updatedAt: string;

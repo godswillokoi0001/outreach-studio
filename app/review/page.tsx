@@ -11,7 +11,6 @@ import {
   Lightbulb,
   Loader2,
   Pencil,
-  RefreshCw,
   Save,
   Send,
   Trash2,
@@ -26,7 +25,8 @@ import {
   useUserTimeZone,
   type SendSplit,
 } from "@/components/SendTimingPanel";
-import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
+import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
+import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
@@ -65,7 +65,21 @@ import {
   scheduleApprovedMessages,
   sendMessageNow,
 } from "@/lib/pipeline-client";
-import { decideSendCta, scheduleLabel } from "@/lib/scheduler-plan";
+import {
+  decideSendCta,
+  describeScheduleBatch,
+  planEmailSchedule,
+  scheduleLabel,
+  selectApprovedForScheduling,
+  type ScheduleBatchMode,
+} from "@/lib/scheduler-plan";
+import {
+  buildResearchBatchPlan,
+  RESEARCH_BATCH_NEXT,
+  RESEARCH_BATCH_NEXT_LARGE,
+  researchProgressLabel,
+} from "@/lib/research-batch";
+import { runResearchBatch } from "@/lib/research-batch-client";
 import { formatInTimeZone, resolveLeadTimezone } from "@/lib/send-timing";
 import type { Campaign, Lead, Message, ReResearchResponse } from "@/lib/types";
 import { LeadResearchModal } from "@/components/LeadResearchModal";
@@ -133,19 +147,37 @@ export default function ReviewPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [emailFooter, setEmailFooter] = useState("");
   const [loading, setLoading] = useState(true);
+  const [dailyCap, setDailyCap] = useState(15);
+  const [schedulePlan, setSchedulePlan] = useState<{
+    ids: string[];
+    summary: string;
+    requested: number;
+    nextAt: string | null;
+  } | null>(null);
+  const [scheduleBusy, setScheduleBusy] = useState(false);
+  const [researchBatch, setResearchBatch] = useState<{
+    paused: boolean;
+    done: number;
+    verified: number;
+    skipped: number;
+    total: number;
+  } | null>(null);
+  const researchControl = useRef({ paused: false, stopped: false });
 
   const reload = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [c, l, m] = await Promise.all([
+      const [c, l, m, settings] = await Promise.all([
         listCampaigns(user.uid),
         listLeads(user.uid),
         listMessages(user.uid),
+        getSettings(user.uid),
       ]);
       setCampaigns(c);
       setLeads(l);
       setMessages(m);
+      setDailyCap(settings.daily_limit ?? 15);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -167,6 +199,7 @@ export default function ReviewPage() {
         setLeads(l);
         setMessages(m);
         setEmailFooter(settings.email_footer ?? "");
+        setDailyCap(settings.daily_limit ?? 15);
         setLoading(false);
       },
       (err) => {
@@ -335,6 +368,29 @@ export default function ReviewPage() {
   const approvedBatch = useMemo(
     () => inCampaign.filter((m) => m.status === "approved" && hasSendableEmail(m.lead_email)),
     [inCampaign],
+  );
+
+  const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
+  const campaignMap = useMemo(
+    () => new Map(campaigns.map((c) => [c.id, c] as const)),
+    [campaigns],
+  );
+  const researchPool = useMemo(
+    () => leads.filter((l) => !campaign || l.campaign_id === campaign),
+    [leads, campaign],
+  );
+  const selectedLeadIds = useMemo(() => {
+    const checked = new Set(selectedIds);
+    const ids = new Set<string>();
+    for (const message of messages) {
+      if (checked.has(message.id)) ids.add(message.lead_id);
+    }
+    return Array.from(ids);
+  }, [messages, selectedIds]);
+  const selectedApprovedIds = useMemo(
+    () =>
+      selectedIds.filter((id) => rows.find((message) => message.id === id)?.status === "approved"),
+    [rows, selectedIds],
   );
 
   const drawerTiming = useSendTiming({
@@ -673,6 +729,133 @@ export default function ReviewPage() {
   };
 
   /**
+   * Batch research: plan the chunked run once, then send 2–3 leads per request
+   * so a long campaign never times out. Progress is saved after every chunk.
+   */
+  const startBatchResearch = async (
+    mode: "next" | "selected" | "campaign",
+    limit?: number,
+  ) => {
+    if (researchBatch) return;
+    const pool = mode === "selected" ? leads.filter((l) => selectedLeadIds.includes(l.id)) : researchPool;
+    const plan = buildResearchBatchPlan({
+      leads: pool,
+      mode,
+      limit,
+      selectedIds: selectedLeadIds,
+    });
+    if (plan.leadIds.length === 0) {
+      toast.info(
+        "Nothing to research",
+        "Every lead in this view already has fresh, verified research.",
+      );
+      return;
+    }
+    researchControl.current = { paused: false, stopped: false };
+    setError(null);
+    setResearchBatch({
+      paused: false,
+      done: 0,
+      verified: 0,
+      skipped: plan.skipped.length,
+      total: plan.leadIds.length,
+    });
+    try {
+      const outcome = await runResearchBatch({
+        chunks: plan.chunks,
+        control: researchControl.current,
+        onProgress: (progress) =>
+          setResearchBatch({
+            paused: researchControl.current.paused,
+            done: progress.done,
+            verified: progress.verified,
+            skipped: progress.skipped + plan.skipped.length,
+            total: progress.total,
+          }),
+      });
+      await reload();
+      toast.success(
+        outcome.stopped ? "Research stopped" : "Batch research finished",
+        `${outcome.verified} verified · ${outcome.skipped + plan.skipped.length} skipped. Rewrite now uses this proof.`,
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setResearchBatch(null);
+    }
+  };
+
+  /** Build the human preview for a batch schedule before anything is written. */
+  const openScheduleBatch = (mode: ScheduleBatchMode) => {
+    const selection = selectApprovedForScheduling({
+      approved: approvedBatch.map((message) => ({ id: message.id, leadId: message.lead_id })),
+      leads: leadMap,
+      mode,
+      selectedIds,
+    });
+    if (selection.ids.length === 0) {
+      toast.info(
+        "Nothing to schedule",
+        selection.excluded.length > 0
+          ? "Every selected contact has bounced, replied, stopped or is suppressed."
+          : "Approve an email first, then schedule the batch.",
+      );
+      return;
+    }
+    const wanted = new Set(selection.ids);
+    const targets = approvedBatch.filter((message) => wanted.has(message.id));
+    const plan = planEmailSchedule({
+      candidates: targets.map((message) => ({
+        id: message.id,
+        lead: leadMap.get(message.lead_id) ?? null,
+        campaign: message.campaign_id ? campaignMap.get(message.campaign_id) ?? null : null,
+        kind: message.kind,
+        step: message.step,
+      })),
+      capacity: { usedToday: 0, dailyCap },
+    });
+    setSchedulePlan({
+      ids: selection.ids,
+      requested: targets.length,
+      nextAt: plan.nextAt,
+      summary: describeScheduleBatch({
+        plan,
+        dailyCap,
+        requested: targets.length,
+        excludedCount: selection.excluded.length,
+      }),
+    });
+  };
+
+  const confirmScheduleBatch = async () => {
+    if (!schedulePlan) return;
+    const ids = schedulePlan.ids;
+    setScheduleBusy(true);
+    setBusy("schedule-batch");
+    setError(null);
+    try {
+      const result = await scheduleApprovedMessages(user.uid, { ids, limit: ids.length });
+      setSchedulePlan(null);
+      await reload();
+      if (result.scheduled > 0) {
+        toast.success(
+          `Scheduled ${result.scheduled} email${result.scheduled === 1 ? "" : "s"}`,
+          result.nextAt
+            ? `First one goes out ${formatInTimeZone(result.nextAt, userTimeZone)} your time. They are now in the Scheduled tab.`
+            : result.info,
+        );
+      } else {
+        setNotice(result.info);
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setScheduleBusy(false);
+      setBusy(null);
+    }
+  };
+
+  /**
    * The dialog's primary action. "Send" on a mixed batch sends only the
    * in-window emails and queues the rest; off-window it schedules instead.
    */
@@ -922,60 +1105,139 @@ export default function ReviewPage() {
             timing is on your side.
           </p>
         </div>
-        <div className="row-end" style={{ gap: 8, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={selectedIds.length === 0}
-            onClick={() => launchRewrite(selectedIds)}
-            title={`Deep re-research and rewrite up to ${MAX_REWRITE_BATCH} selected emails, one at a time`}
-          >
-            <RefreshCw size={13} aria-hidden="true" />
-            Rewrite selected ({Math.min(selectedIds.length, MAX_REWRITE_BATCH)})
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={nextBatchIds.length === 0}
-            onClick={() => launchRewrite(nextBatchIds)}
-            title={`Deep re-research and rewrite the next ${QUICK_REWRITE_BATCH} emails awaiting approval, sequentially`}
-          >
-            <RefreshCw size={13} aria-hidden="true" />
-            Rewrite next {QUICK_REWRITE_BATCH}
-          </button>
-          {selectedIds.some((id) => rows.find((m) => m.id === id)?.status === "approved") && (
+        <PageActionBar
+          primary={
             <button
               type="button"
-              className="btn btn-sm"
-              disabled={busy !== null}
-              onClick={() =>
-                void revertToReview({
-                  scope: "selected",
-                  ids: selectedIds.filter((id) => rows.find((m) => m.id === id)?.status === "approved"),
-                })
-              }
-              title="Move the selected approved emails back to Awaiting approval"
+              className="btn btn-sm btn-primary"
+              disabled={counts.approved === 0 || busy !== null}
+              onClick={() => setSendOpen(true)}
+              title="Choose send now or the best local window"
             >
-              <Undo2 size={13} aria-hidden="true" />
-              Move Selected Back to Review (
-              {selectedIds.filter((id) => rows.find((m) => m.id === id)?.status === "approved").length})
+              <Send size={13} aria-hidden="true" />
+              Send ({counts.approved})
             </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            disabled={counts.approved === 0 || busy !== null}
-            onClick={() => setSendOpen(true)}
-            title="Choose send now or the best local window"
-          >
-            Send ({counts.approved})
-          </button>
-        </div>
+          }
+          secondary={
+            <ActionSplitButton
+              label="Research"
+              icon={<Lightbulb size={13} aria-hidden="true" />}
+              disabled={researchBatch !== null}
+              busy={researchBatch !== null}
+              onClick={() => void startBatchResearch("next", RESEARCH_BATCH_NEXT)}
+              title={`Research the next ${RESEARCH_BATCH_NEXT} unresearched or stale leads in safe 3-lead steps`}
+              variant="default"
+              options={[
+                {
+                  label: `Research next ${RESEARCH_BATCH_NEXT}`,
+                  onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
+                },
+                {
+                  label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
+                  onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT_LARGE),
+                },
+                ...(selectedLeadIds.length > 0
+                  ? [
+                      {
+                        label: `Research selected (${selectedLeadIds.length})`,
+                        onSelect: () => void startBatchResearch("selected"),
+                      },
+                    ]
+                  : []),
+                {
+                  label: `Research all in campaign (${researchPool.length})`,
+                  onSelect: () => void startBatchResearch("campaign"),
+                },
+              ]}
+            />
+          }
+          more={[
+            {
+              label: `Rewrite next ${QUICK_REWRITE_BATCH}`,
+              onSelect: () => launchRewrite(nextBatchIds),
+              disabled: nextBatchIds.length === 0 || busy !== null,
+            },
+            {
+              label: `Rewrite selected (${Math.min(selectedIds.length, MAX_REWRITE_BATCH)})`,
+              onSelect: () => launchRewrite(selectedIds),
+              disabled: selectedIds.length === 0 || busy !== null,
+            },
+            ...(selectedApprovedIds.length > 0
+              ? [
+                  {
+                    label: `Move selected back to review (${selectedApprovedIds.length})`,
+                    onSelect: () =>
+                      void revertToReview({ scope: "selected", ids: selectedApprovedIds }),
+                    disabled: busy !== null,
+                  },
+                ]
+              : []),
+          ]}
+        />
       </div>
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
+
+        {researchBatch && (
+          <div className="stack" style={{ gap: 6 }} role="status" aria-live="polite">
+            <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <span className="tiny strong">
+                {researchProgressLabel({
+                  verified: researchBatch.verified,
+                  skipped: researchBatch.skipped,
+                  total: researchBatch.total,
+                })}
+              </span>
+              <span className="row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    researchControl.current.paused = !researchControl.current.paused;
+                    setResearchBatch((prev) =>
+                      prev ? { ...prev, paused: researchControl.current.paused } : prev,
+                    );
+                  }}
+                >
+                  {researchBatch.paused ? "Resume" : "Pause"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => {
+                    researchControl.current.stopped = true;
+                    researchControl.current.paused = false;
+                  }}
+                >
+                  Stop
+                </button>
+              </span>
+            </div>
+            <div
+              className="progress-track"
+              role="progressbar"
+              aria-label="Batch research progress"
+              aria-valuemin={0}
+              aria-valuemax={researchBatch.total}
+              aria-valuenow={researchBatch.done}
+              data-determinate="true"
+            >
+              <span
+                style={{
+                  width: `${
+                    researchBatch.total > 0
+                      ? Math.round((researchBatch.done / researchBatch.total) * 100)
+                      : 0
+                  }%`,
+                  animation: "none",
+                  transform: "none",
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {(loading || busy !== null) && (
           <div className="progress-track" role="progressbar" aria-label="Working" aria-valuetext={loading ? "Loading emails" : "Working"}>
@@ -1023,62 +1285,85 @@ export default function ReviewPage() {
                   </option>
                 ))}
               </select>
-              <button
-                className="btn btn-sm"
-                onClick={() => void act("approve_all")}
-                disabled={!campaign || busy !== null}
-                type="button"
-                title="Approve the emails currently visible under Awaiting approval in this campaign"
-              >
-                {busy === "approve_all" ? (
-                  <>
-                    <Loader2 size={12} className="spin" aria-hidden="true" />
-                    Approving…
-                  </>
-                ) : (
-                  "Approve all visible"
-                )}
-              </button>
-              {tab === "approved" && counts.approved > 0 && (
-                <button
-                  className="btn btn-sm"
-                  onClick={() => void revertToReview({ scope: "all" })}
-                  disabled={busy !== null}
-                  type="button"
-                  title="Move every approved email in this view back to Awaiting approval"
-                >
-                  <Undo2 size={12} aria-hidden="true" />
-                  {busy === "revert"
-                    ? "Moving back…"
-                    : `Move Back to Awaiting Approval (${counts.approved})`}
-                </button>
-              )}
-              {counts.rejected > 0 && (
-                <button
-                  className="btn btn-sm btn-danger"
-                  onClick={() => void removeRejected()}
-                  disabled={busy !== null}
-                  type="button"
-                  title="Delete every rejected and failed email record"
-                >
-                  <Trash2 size={12} aria-hidden="true" />
-                  {busy === "delete_rejected" ? "Deleting…" : `Delete (${counts.rejected})`}
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                title="Clear saved filters and close any open email"
-                onClick={() => {
-                  resetTab();
-                  resetCampaign();
-                  resetPage();
-                  closeDrawer();
-                }}
-              >
-                Reset
-              </button>
-              <span className="tiny row-end">{filtered.length} emails</span>
+              <span className="tiny muted">{filtered.length} emails</span>
+              <div style={{ marginLeft: "auto", minWidth: 0 }}>
+                <PageActionBar
+                  primary={
+                    <ActionSplitButton
+                      label="Schedule Approved"
+                      icon={<CalendarClock size={13} aria-hidden="true" />}
+                      disabled={counts.approved === 0 || busy !== null}
+                      busy={scheduleBusy}
+                      onClick={() => openScheduleBatch("next10")}
+                      title="Schedule approved emails into each prospect's next prime window"
+                      options={[
+                        {
+                          label: "Schedule batch (next 10)",
+                          onSelect: () => openScheduleBatch("next10"),
+                          disabled: counts.approved === 0,
+                        },
+                        {
+                          label: "Schedule batch (next 25)",
+                          onSelect: () => openScheduleBatch("next25"),
+                          disabled: counts.approved === 0,
+                        },
+                        {
+                          label: `Schedule selected (${selectedApprovedIds.length})`,
+                          onSelect: () => openScheduleBatch("selected"),
+                          disabled: selectedApprovedIds.length === 0,
+                        },
+                        {
+                          label: `Schedule all approved (${counts.approved})`,
+                          onSelect: () => openScheduleBatch("all"),
+                          disabled: counts.approved === 0,
+                        },
+                      ]}
+                    />
+                  }
+                  secondary={
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={counts.approved === 0 || busy !== null}
+                      onClick={() => setSendOpen(true)}
+                      title="Choose send now or the best local window"
+                    >
+                      Send Ready Now ({counts.approved})
+                    </button>
+                  }
+                  more={[
+                    {
+                      label: `Move back to Awaiting Approval (${counts.approved})`,
+                      onSelect: () => void revertToReview({ scope: "all" }),
+                      disabled: counts.approved === 0 || busy !== null,
+                    },
+                    {
+                      label: `Approve all visible${campaign ? "" : " (pick a campaign first)"}`,
+                      onSelect: () => void act("approve_all"),
+                      disabled: !campaign || busy !== null,
+                    },
+                    ...(counts.rejected > 0
+                      ? [
+                          {
+                            label: `Delete rejected (${counts.rejected})`,
+                            onSelect: () => void removeRejected(),
+                            disabled: busy !== null,
+                            tone: "danger" as const,
+                          },
+                        ]
+                      : []),
+                    {
+                      label: "Reset filters",
+                      onSelect: () => {
+                        resetTab();
+                        resetCampaign();
+                        resetPage();
+                        closeDrawer();
+                      },
+                    },
+                  ]}
+                />
+              </div>
             </div>
           </div>
 
@@ -1613,6 +1898,48 @@ export default function ReviewPage() {
           </aside>
         </div>
       )}
+
+      <Modal
+        open={schedulePlan !== null}
+        onClose={() => {
+          if (!scheduleBusy) setSchedulePlan(null);
+        }}
+        title="Schedule approved emails"
+      >
+        <div className="stack" style={{ gap: 12 }}>
+          <p style={{ margin: 0 }}>{schedulePlan?.summary}</p>
+          {schedulePlan?.nextAt && (
+            <p className="tiny muted" style={{ margin: 0 }}>
+              First one leaves {formatInTimeZone(schedulePlan.nextAt, userTimeZone)} your time. Bounced,
+              replied, stopped and suppressed contacts are skipped automatically.
+            </p>
+          )}
+          <p className="tiny muted" style={{ margin: 0 }}>
+            Nothing sends yet: each email gets its own prime window and its own stagger, and any overflow
+            past the daily cap rolls onto the next prime day.
+          </p>
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setSchedulePlan(null)}
+              disabled={scheduleBusy}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void confirmScheduleBatch()}
+              disabled={scheduleBusy}
+            >
+              {scheduleBusy
+                ? `Scheduling ${schedulePlan?.ids.length ?? 0} emails…`
+                : "Confirm & Schedule"}
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       <SendConfirmModal
         open={sendOpen}

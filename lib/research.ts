@@ -313,6 +313,10 @@ export function strongestVerifiedIssue(
   const grounded = filterGroundedSiteIssues(issues);
   if (grounded.length === 0) return null;
   return [...grounded].sort((a, b) => {
+    // A MAJOR flaw always outranks a minor CTA tweak, then category priority,
+    // then the strength of the proof itself.
+    const severity = (a.severity === "minor" ? 1 : 0) - (b.severity === "minor" ? 1 : 0);
+    if (severity !== 0) return severity;
     const rank = CATEGORY_PRIORITY.indexOf(a.category) - CATEGORY_PRIORITY.indexOf(b.category);
     return rank !== 0 ? rank : b.proof.length - a.proof.length;
   })[0];
@@ -349,6 +353,89 @@ export function researchNeedsDeepRefresh(
     ),
   );
   return issues.length < 2 || !hasObviousSignal;
+}
+
+export interface LiveResearchConfirmation {
+  /** "not_checked" when the lead has no website to check. */
+  status: "reachable" | "unreachable" | "not_checked";
+  sourceUrl: string | null;
+  checkedAt: string;
+  /** Does the cited proof still appear in the live page text? null = not quoted. */
+  quoteConfirmed: boolean | null;
+}
+
+function plainPageText(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function proofKeywords(proof: string): string[] {
+  return Array.from(
+    new Set(
+      proof
+        .replace(/https?:\/\/\S+/gi, " ")
+        .replace(/[^a-z0-9\s]/gi, " ")
+        .split(/\s+/)
+        .map((word) => word.trim().toLowerCase())
+        .filter((word) => word.length >= 5),
+    ),
+  ).slice(0, 8);
+}
+
+/**
+ * The fast live check that runs immediately before drafting: is the prospect's
+ * site still reachable, and does the proof point we are about to cite still
+ * exist there? Bounded at ~4s so a slow host can never stall a rewrite.
+ */
+export async function confirmLeadResearchLive(
+  lead: Pick<Lead, "website">,
+  proof?: string | null,
+  options?: { timeoutMs?: number; fetchImpl?: typeof fetch; now?: number },
+): Promise<LiveResearchConfirmation> {
+  const checkedAt = new Date(options?.now ?? Date.now()).toISOString();
+  const sourceUrl = normalizeWebsite(lead.website ?? "") ?? null;
+  if (!sourceUrl) {
+    return { status: "not_checked", sourceUrl: null, checkedAt, quoteConfirmed: null };
+  }
+
+  const timeoutMs = Math.max(500, Math.min(options?.timeoutMs ?? 4_000, 8_000));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await (options?.fetchImpl ?? fetch)(sourceUrl, {
+      redirect: "follow",
+      signal: controller.signal,
+      headers: { "user-agent": "Mozilla/5.0 (compatible; OutreachStudio/1.0)" },
+    });
+    if (!response.ok) {
+      return { status: "unreachable", sourceUrl, checkedAt, quoteConfirmed: null };
+    }
+    const keywords = proof ? proofKeywords(proof) : [];
+    if (keywords.length === 0) {
+      return { status: "reachable", sourceUrl, checkedAt, quoteConfirmed: null };
+    }
+    const html = (await response.text()).slice(0, 300_000);
+    const text = plainPageText(html);
+    const hits = keywords.filter((word) => text.includes(word)).length;
+    return {
+      status: "reachable",
+      sourceUrl,
+      checkedAt,
+      // Half the distinctive words still on the page counts as confirmation:
+      // one phrasing change must not invalidate a real proof point.
+      quoteConfirmed: hits >= Math.max(1, Math.ceil(keywords.length / 2)),
+    };
+  } catch {
+    return { status: "unreachable", sourceUrl, checkedAt, quoteConfirmed: null };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const deepRefreshCache = new Map<string, { at: number; research: ResearchResult }>();

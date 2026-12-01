@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Bot,
   Building2,
@@ -20,15 +21,23 @@ import { BrandLoader } from "@/components/BrandLoader";
 import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
 import { Badge, Banner, Card, Empty } from "@/components/ui";
+import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
 import { NarratorControl } from "@/components/NarratorControl";
 import { useToast } from "@/components/Feedback";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import { DEFAULT_CRITERIA, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
 import { authedPost, errorMessage } from "@/lib/client";
-import { buildLiveKnowledgeDigest } from "@/lib/pipeline-client";
+import { buildLiveKnowledgeDigest, runComposeBatch } from "@/lib/pipeline-client";
 import { createLead, getSettings, listCampaigns, listLeads } from "@/lib/store";
 import { label, statusTone } from "@/lib/format";
+import {
+  buildResearchBatchPlan,
+  RESEARCH_BATCH_NEXT,
+  RESEARCH_BATCH_NEXT_LARGE,
+  researchProgressLabel,
+} from "@/lib/research-batch";
+import { runResearchBatch } from "@/lib/research-batch-client";
 import type { Campaign, Lead } from "@/lib/types";
 import { usePersistedPageState } from "@/lib/usePersistedPageState";
 import type { DiscoveryCandidate, VerificationStatus } from "@/lib/intelligence";
@@ -447,6 +456,7 @@ function ProspectCard({
 
 export default function ResearchPage() {
   const { user } = useAuth();
+  const router = useRouter();
   const toast = useToast();
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
@@ -463,6 +473,14 @@ export default function ResearchPage() {
   const [lastBrief, setLastBrief] = useState<string[]>([]);
   const [chatCandidate, setChatCandidate] = useState<Candidate | null>(null);
   const [highlightResults, setHighlightResults] = useState(false);
+  const [researchBatch, setResearchBatch] = useState<{
+    paused: boolean;
+    done: number;
+    verified: number;
+    skipped: number;
+    total: number;
+  } | null>(null);
+  const researchControl = useRef({ paused: false, stopped: false });
 
   const resultsRef = useRef<HTMLDivElement>(null);
 
@@ -630,6 +648,63 @@ export default function ResearchPage() {
     }
   };
 
+  /** Campaign-wide research in safe 3-lead steps, with a live progress strip. */
+  const startResearchBatch = async (limit?: number) => {
+    if (researchBatch || !campaignId) return;
+    const campaignLeads = leads.filter((lead) => lead.campaign_id === campaignId);
+    const plan = buildResearchBatchPlan({ leads: campaignLeads, mode: "campaign", limit });
+    if (plan.leadIds.length === 0) {
+      toast.info("Nothing to research", "Every lead in this campaign already has verified research.");
+      return;
+    }
+    researchControl.current = { paused: false, stopped: false };
+    setResearchBatch({
+      paused: false,
+      done: 0,
+      verified: 0,
+      skipped: plan.skipped.length,
+      total: plan.leadIds.length,
+    });
+    try {
+      const outcome = await runResearchBatch({
+        chunks: plan.chunks,
+        control: researchControl.current,
+        onProgress: (progress) =>
+          setResearchBatch({
+            paused: researchControl.current.paused,
+            done: progress.done,
+            verified: progress.verified,
+            skipped: progress.skipped + plan.skipped.length,
+            total: progress.total,
+          }),
+      });
+      await reload();
+      toast.success(
+        outcome.stopped ? "Research stopped" : "Batch research finished",
+        `${outcome.verified} verified · ${outcome.skipped + plan.skipped.length} skipped.`,
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setResearchBatch(null);
+    }
+  };
+
+  const runComposeFromMenu = async () => {
+    if (!campaignId || busy !== null) return;
+    setBusy("compose");
+    setError(null);
+    try {
+      const result = await runComposeBatch(user.uid, campaignId, 2);
+      await reload();
+      toast.success("Emails written", result.info);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const selectedCount = candidates.filter((c) => c.selected).length;
 
   return (
@@ -687,21 +762,103 @@ export default function ResearchPage() {
               <p className="hint" style={{ marginBottom: 10 }}>
                 Do these in order. Each run saves as it goes, so you can stop at any point and continue later.
               </p>
-              <div className="row">
-                <BatchRunner
-                  type="research"
-                  campaignId={campaignId}
-                  label="1 · Research"
-                  limit={2}
-                  variant="primary"
-                  onDone={reload}
-                />
-                <BatchRunner type="qualify" campaignId={campaignId} label="2 · Qualify" limit={3} onDone={reload} />
-                <BatchRunner type="compose" campaignId={campaignId} label="3 · Write emails" limit={2} onDone={reload} />
-                <Link className="btn btn-sm" href="/review">
-                  4 · Review and send
-                </Link>
-              </div>
+              <PageActionBar
+                primary={
+                  <ActionSplitButton
+                    label="Research"
+                    disabled={researchBatch !== null}
+                    busy={researchBatch !== null}
+                    onClick={() => void startResearchBatch(RESEARCH_BATCH_NEXT)}
+                    title={`Research the next ${RESEARCH_BATCH_NEXT} leads in safe 3-lead steps`}
+                    options={[
+                      {
+                        label: `Research next ${RESEARCH_BATCH_NEXT}`,
+                        onSelect: () => void startResearchBatch(RESEARCH_BATCH_NEXT),
+                      },
+                      {
+                        label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
+                        onSelect: () => void startResearchBatch(RESEARCH_BATCH_NEXT_LARGE),
+                      },
+                      {
+                        label: "Research all in campaign",
+                        onSelect: () => void startResearchBatch(undefined),
+                      },
+                    ]}
+                  />
+                }
+                secondary={
+                  <BatchRunner
+                    type="qualify"
+                    campaignId={campaignId}
+                    label="Qualify"
+                    limit={3}
+                    onDone={reload}
+                  />
+                }
+                more={[
+                  { label: "Write emails", onSelect: () => void runComposeFromMenu(), disabled: busy !== null },
+                  { label: "Review and send", onSelect: () => router.push("/review") },
+                  { label: "New campaign", onSelect: () => router.push("/campaigns") },
+                ]}
+              />
+              {researchBatch && (
+                <div className="stack" style={{ gap: 6, marginTop: 12 }} role="status" aria-live="polite">
+                  <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span className="tiny strong">
+                      {researchProgressLabel({
+                        verified: researchBatch.verified,
+                        skipped: researchBatch.skipped,
+                        total: researchBatch.total,
+                      })}
+                    </span>
+                    <span className="row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          researchControl.current.paused = !researchControl.current.paused;
+                          setResearchBatch((prev) =>
+                            prev ? { ...prev, paused: researchControl.current.paused } : prev,
+                          );
+                        }}
+                      >
+                        {researchBatch.paused ? "Resume" : "Pause"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => {
+                          researchControl.current.stopped = true;
+                          researchControl.current.paused = false;
+                        }}
+                      >
+                        Stop
+                      </button>
+                    </span>
+                  </div>
+                  <div
+                    className="progress-track"
+                    role="progressbar"
+                    aria-label="Batch research progress"
+                    aria-valuemin={0}
+                    aria-valuemax={researchBatch.total}
+                    aria-valuenow={researchBatch.done}
+                    data-determinate="true"
+                  >
+                    <span
+                      style={{
+                        width: `${
+                          researchBatch.total > 0
+                            ? Math.round((researchBatch.done / researchBatch.total) * 100)
+                            : 0
+                        }%`,
+                        animation: "none",
+                        transform: "none",
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
               <p className="hint" style={{ marginTop: 10 }}>
                 Research uses the stored website URL. When no website is known it stays honest and marks the record as
                 needing more information instead of inventing problems.

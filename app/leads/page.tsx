@@ -7,6 +7,7 @@ import { clearPageState, usePersistedPageState } from "@/lib/usePersistedPageSta
 import { Bot, Eye, Globe, Link2, Loader2, Phone, Plus, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Field, Modal, Pager } from "@/components/ui";
+import { PageActionBar } from "@/components/ui/PageActionBar";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
 import { isLeadMissingVerifiedContact } from "@/lib/search/contactGate";
@@ -1113,7 +1114,7 @@ export default function LeadsPage() {
             </div>
             <div className="table-wrap desktop-only">
               {checked.length > 0 && (
-                <div className="row" style={{ padding: "0 16px 12px", gap: 8 }}>
+                <div className="row" style={{ padding: "0 16px 12px", gap: 8, flexWrap: "wrap" }}>
                   <span className="tiny">
                     {checked.length} selected
                   </span>
@@ -1130,32 +1131,38 @@ export default function LeadsPage() {
                       </option>
                     ))}
                   </select>
-                  <button
-                    className="btn btn-sm btn-primary"
-                    type="button"
-                    disabled={!bulkCampaign || busy !== null}
-                    onClick={() => void moveTo(checked, bulkCampaign)}
-                  >
-                    {busy === "move" ? (
-                      <>
-                        <Loader2 size={12} className="spin" aria-hidden="true" />
-                        Adding to campaign…
-                      </>
-                    ) : (
-                      `Add to campaign (${checked.length})`
-                    )}
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => void moveTo(checked, null)}
-                  >
-                    Unassign
-                  </button>
-                  <button className="btn btn-sm btn-ghost" type="button" onClick={() => setChecked([])}>
-                    Clear
-                  </button>
+                  <div style={{ marginLeft: "auto", minWidth: 0 }}>
+                    <PageActionBar
+                      primary={
+                        <button
+                          className="btn btn-sm btn-primary"
+                          type="button"
+                          disabled={!bulkCampaign || busy !== null}
+                          onClick={() => void moveTo(checked, bulkCampaign)}
+                        >
+                          {busy === "move" ? (
+                            <>
+                              <Loader2 size={12} className="spin" aria-hidden="true" />
+                              Adding to campaign…
+                            </>
+                          ) : (
+                            `Add to campaign (${checked.length})`
+                          )}
+                        </button>
+                      }
+                      secondary={
+                        <button
+                          className="btn btn-sm"
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() => void moveTo(checked, null)}
+                        >
+                          Unassign
+                        </button>
+                      }
+                      more={[{ label: "Clear selection", onSelect: () => setChecked([]) }]}
+                    />
+                  </div>
                 </div>
               )}
               <table>

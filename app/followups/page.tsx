@@ -4,11 +4,13 @@ import { BrandLoader } from "@/components/BrandLoader";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Check, Clock, Mail, PauseCircle, Send } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { useLeadTiming } from "@/components/SendTimingPanel";
 import { BatchRunner } from "@/components/Runner";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
+import { PageActionBar } from "@/components/ui/PageActionBar";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
@@ -24,6 +26,7 @@ type TabKey = "due" | "upcoming" | "sent" | "stopped";
 
 export default function FollowupsPage() {
   const { user } = useAuth();
+  const router = useRouter();
   const toast = useToast();
   const [board, setBoard] = useState<FollowupBoard | null>(null);
   const [loading, setLoading] = useState(true);
@@ -209,60 +212,45 @@ export default function FollowupsPage() {
         </div>
 
         <Card title="The follow-up queue" sub="Prepares the next message for everyone who's due.">
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            <BatchRunner type="followup" label="Prepare due" limit={2} onDone={reload} />
-            {cta.primaryAction === "send" ? (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => void sendApproved()}
-                disabled={busy !== null || (board?.due.length ?? 0) === 0}
-              >
-                {busy === "send" ? "Sending…" : cta.primaryLabel}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={() => void scheduleApproved()}
-                disabled={busy !== null}
-              >
-                {busy === "schedule" ? "Scheduling…" : "Schedule"}
-              </button>
-            )}
-            {cta.secondaryAction === "force_send" ? (
-              <button
-                type="button"
-                className="btn btn-sm"
-                style={{ borderColor: "var(--warn, #b45309)", color: "var(--warn, #b45309)" }}
-                onClick={() => void sendApproved()}
-                disabled={busy !== null}
-              >
-                {busy === "send" ? "Sending…" : "Force send"}
-              </button>
-            ) : cta.primaryAction === "send" ? (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void scheduleApproved()}
-                disabled={busy !== null}
-              >
-                {busy === "schedule" ? "Scheduling…" : "Schedule"}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void sendApproved()}
-                disabled={busy !== null}
-              >
-                {busy === "send" ? "Sending…" : "Send now"}
-              </button>
-            )}
-            <Link className="btn btn-sm" href="/review">
-              Review
-            </Link>
-          </div>
+          <PageActionBar
+            primary={
+              cta.primaryAction === "send" ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void sendApproved()}
+                  disabled={busy !== null || (board?.due.length ?? 0) === 0}
+                >
+                  {busy === "send" ? "Sending…" : cta.primaryLabel}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void scheduleApproved()}
+                  disabled={busy !== null}
+                >
+                  {busy === "schedule" ? "Scheduling…" : "Schedule"}
+                </button>
+              )
+            }
+            secondary={<BatchRunner type="followup" label="Prepare due" limit={2} onDone={reload} />}
+            more={[
+              cta.secondaryAction === "force_send"
+                ? {
+                    label: "Force send outside the window",
+                    onSelect: () => void sendApproved(),
+                    disabled: busy !== null,
+                  }
+                : {
+                    label: cta.primaryAction === "send" ? "Schedule instead" : "Send now",
+                    onSelect: () =>
+                      void (cta.primaryAction === "send" ? scheduleApproved() : sendApproved()),
+                    disabled: busy !== null,
+                  },
+              { label: "Review emails", onSelect: () => router.push("/review") },
+            ]}
+          />
           {dueTiming.leadCount > 0 && (
             <p className="hint" style={{ marginTop: 8 }}>
               {dueTiming.headline}

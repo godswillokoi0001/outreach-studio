@@ -7381,12 +7381,25 @@ import { join } from "node:path";
 import {
   claimScheduledRows,
   decideSendCta,
+  describeScheduleBatch,
   planEmailSchedule,
   scheduleLabel,
+  scheduledWeekdays,
+  selectApprovedForScheduling,
   snapFollowupToPrimeWindow,
   splitMessagesByTiming,
   staggerGapMinutes,
 } from "./scheduler-plan";
+import {
+  buildResearchBatchPlan,
+  chunkLeadIds,
+  needsBatchResearch,
+  researchProgressLabel,
+  RESEARCH_BATCH_CHUNK_SIZE,
+} from "./research-batch";
+import { runResearchBatch } from "./research-batch-client";
+import { confirmLeadResearchLive } from "./research";
+import { buildRewriteProofReceipt } from "./email-rewrite-server";
 import { evaluateSendTiming } from "./send-timing";
 
 const CHURCH_HOUSTON = {
@@ -9368,4 +9381,215 @@ test("a 400 never aborts failover while another ready provider exists", async ()
     resetGatewayCachesForTests();
     clearRouterStateForTests();
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* Batch research, batch scheduling and verified rewrite proof         */
+/* ------------------------------------------------------------------ */
+
+test("batch research plans 3-lead chunks, skips dead contacts and prefers stale leads", () => {
+  const fresh = new Date("2026-11-30T10:00:00.000Z").toISOString();
+  const leads = Array.from({ length: 8 }, (_, index) =>
+    ({
+      id: `lead-${index}`,
+      business: `Business ${index}`,
+      status: index === 3 ? "unsubscribed" : "new",
+      research:
+        index < 2
+          ? {
+              appreciation_hooks: ["Weekly food pantry serves 200 families"],
+              verified_site_issues: [
+                {
+                  category: "layout_visual",
+                  severity: "major",
+                  issue: "Mobile menu is unusable",
+                  fix: "Rebuild the nav",
+                  evidence_type: "dom_verified",
+                  proof: "nav links overlap below 400px",
+                },
+              ],
+            }
+          : null,
+      research_at: index < 2 ? fresh : null,
+    }) as unknown as Lead,
+  );
+
+  const now = Date.parse("2026-11-30T12:00:00.000Z");
+  assert.equal(needsBatchResearch(leads[0], now), false, "fresh verified research is not re-run");
+  assert.equal(needsBatchResearch(leads[2], now), true, "unresearched leads are picked up");
+  assert.equal(needsBatchResearch(leads[3], now), false, "suppressed contacts are never researched");
+
+  const plan = buildResearchBatchPlan({ leads, mode: "next", limit: 10, now });
+  assert.deepEqual(plan.leadIds.sort(), ["lead-2", "lead-4", "lead-5", "lead-6", "lead-7"]);
+  assert.equal(plan.chunks.length, 2);
+  for (const chunk of plan.chunks) {
+    assert.ok(chunk.length > 0 && chunk.length <= RESEARCH_BATCH_CHUNK_SIZE, "2–3 leads per step");
+  }
+  assert.deepEqual(chunkLeadIds(["a", "b", "c", "d"]), [["a", "b", "c"], ["d"]]);
+
+  const campaign = buildResearchBatchPlan({ leads, mode: "campaign", now });
+  assert.equal(campaign.leadIds.includes("lead-3"), false);
+  assert.equal(campaign.skipped.length, 1);
+  assert.equal(
+    researchProgressLabel({ verified: 12, skipped: 1, total: 40 }),
+    "Researching batch: 12 / 40 verified · 1 skipped",
+  );
+});
+
+test("batch research keeps going past a dead site and stops only when asked", async () => {
+  const calls: string[][] = [];
+  const progress: number[] = [];
+  const outcome = await runResearchBatch({
+    chunks: [["a"], ["b"], ["c"]],
+    control: {},
+    wait: async () => undefined,
+    post: async (_path, body) => {
+      const ids = (body as { leadIds: string[] }).leadIds;
+      calls.push(ids);
+      if (ids[0] === "b") throw new Error("Website unreachable");
+      return { processed: ids, failed: [], verified: 1, skipped: 0, results: [] };
+    },
+    onProgress: (value) => progress.push(value.done),
+  });
+
+  assert.deepEqual(calls, [["a"], ["b"], ["c"]], "one bad site never aborts the batch");
+  assert.deepEqual(progress, [1, 2, 3]);
+  assert.equal(outcome.verified, 2);
+  assert.equal(outcome.skipped, 1);
+  assert.equal(outcome.failed[0]?.error, "Website unreachable");
+
+  const stopped = await runResearchBatch({
+    chunks: [["a"], ["b"]],
+    control: { stopped: true },
+    wait: async () => undefined,
+    post: async () => ({ processed: [], failed: [], verified: 0, skipped: 0, results: [] }),
+  });
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.processed.length, 0);
+});
+
+test("live confirmation proves the cited point is still on the site, or reports honestly", async () => {
+  const reachable = await confirmLeadResearchLive(
+    { website: "gracechurch.org" },
+    "food pantry serves 200 families every week",
+    {
+      timeoutMs: 500,
+      fetchImpl: (async () =>
+        new Response("<html><body>Our food pantry serves 200 families every week.</body></html>", {
+          status: 200,
+        })) as typeof fetch,
+    },
+  );
+  assert.equal(reachable.status, "reachable");
+  assert.equal(reachable.sourceUrl, "https://gracechurch.org");
+  assert.equal(reachable.quoteConfirmed, true);
+
+  const missingQuote = await confirmLeadResearchLive({ website: "gracechurch.org" }, "a skate park", {
+    timeoutMs: 500,
+    fetchImpl: (async () => new Response("<html>Sunday worship at 9am</html>", { status: 200 })) as typeof fetch,
+  });
+  assert.equal(missingQuote.quoteConfirmed, false);
+
+  const down = await confirmLeadResearchLive({ website: "gracechurch.org" }, "anything", {
+    timeoutMs: 500,
+    fetchImpl: (async () => {
+      throw new Error("ENOTFOUND");
+    }) as typeof fetch,
+  });
+  assert.equal(down.status, "unreachable");
+
+  const none = await confirmLeadResearchLive({ website: null }, "anything");
+  assert.equal(none.status, "not_checked");
+});
+
+test("approved batch scheduling skips stopped contacts and caps 10 / 25 / all", () => {
+  const approved = Array.from({ length: 12 }, (_, index) => ({
+    id: `msg-${index}`,
+    leadId: `lead-${index}`,
+  }));
+  const leads = new Map<string, { status: string }>();
+  for (let index = 0; index < 12; index += 1) leads.set(`lead-${index}`, { status: "new" });
+  leads.set("lead-0", { status: "bounced" });
+  leads.set("lead-1", { status: "replied" });
+
+  const next10 = selectApprovedForScheduling({ approved, leads, mode: "next10" });
+  assert.equal(next10.ids.length, 10);
+  assert.equal(next10.excluded.length, 2, "bounced and replied contacts are excluded");
+  assert.equal(next10.ids.includes("msg-0"), false);
+
+  const next25 = selectApprovedForScheduling({ approved, leads, mode: "next25" });
+  assert.equal(next25.ids.length, 10, "all remaining approved emails fit under 25");
+
+  const selected = selectApprovedForScheduling({
+    approved,
+    leads,
+    mode: "selected",
+    selectedIds: ["msg-3", "msg-4", "msg-0"],
+  });
+  assert.deepEqual(selected.ids, ["msg-3", "msg-4"]);
+});
+
+test("schedule preview names the prime days, the daily cap and the stagger", () => {
+  const now = new Date("2026-11-30T15:00:00.000Z");
+  const plan = planEmailSchedule({
+    candidates: Array.from({ length: 5 }, (_, index) => ({
+      id: `msg-${index}`,
+      lead: { ...CHURCH_HOUSTON, email: `pastor${index}@church.org` },
+      campaign: null,
+    })),
+    now,
+    capacity: { usedToday: 0, dailyCap: 20 },
+  });
+  const copy = describeScheduleBatch({ plan, dailyCap: 20, requested: 5, excludedCount: 1 });
+  assert.match(copy, /^Scheduling 5 emails across (Tue|Wed|Thu)/);
+  assert.match(copy, /\(20\/day cap\)/);
+  assert.match(copy, /staggered 3–8 min apart in each prospect's local time/);
+  assert.match(copy, /1 contact skipped/);
+  const days = scheduledWeekdays(plan.entries);
+  assert.equal(
+    Array.from(days.values()).reduce((sum, count) => sum + count, 0),
+    plan.entries.length,
+  );
+});
+
+test("rewrite proof receipt cites the strongest live proof and the verified name", () => {
+  const lead = {
+    website: "https://gracechurch.org",
+    contact_name_verified: true,
+    research: {
+      appreciation_hooks: ["Weekly food pantry serves 200 families"],
+      verified_site_issues: [
+        {
+          category: "layout_visual",
+          severity: "minor",
+          issue: "Button labels are small",
+          fix: "Increase size",
+          evidence_type: "dom_verified",
+          proof: "button font is 11px",
+        },
+        {
+          category: "performance_mobile",
+          severity: "major",
+          issue: "Mobile menu is unusable",
+          fix: "Rebuild the nav",
+          evidence_type: "lighthouse",
+          proof: "tap targets are 18px",
+        },
+      ],
+    },
+  } as unknown as Lead;
+
+  const receipt = buildRewriteProofReceipt(lead, {
+    status: "reachable",
+    sourceUrl: "https://gracechurch.org",
+    checkedAt: "2026-11-30T12:00:00.000Z",
+    quoteConfirmed: true,
+  });
+  assert.equal(receipt.confirmedIssue, "Mobile menu is unusable", "major flaws outrank minor ones");
+  assert.equal(receipt.issueSeverity, "major");
+  assert.equal(receipt.issueProof, "tap targets are 18px");
+  assert.equal(receipt.confirmedHook, "Weekly food pantry serves 200 families");
+  assert.equal(receipt.nameProofStatus, "verified");
+  assert.equal(receipt.liveCheck, "reachable");
+  assert.equal(receipt.sourceUrl, "https://gracechurch.org");
 });

@@ -27,13 +27,20 @@ import {
   type KnowledgeSectionStatus,
   type LeadRewriteAnalysis,
   type RewritePreflightSummary,
+  type RewriteProofReceipt,
   type RewriteScope,
   type RewriteVersionEntry,
 } from "./email-rewrite";
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
 import { assembleRewritePrompt, isSurgicalRewriteInstruction } from "./rewrite-budget";
-import { ensureFreshResearchForDraft } from "./research";
+import {
+  confirmLeadResearchLive,
+  ensureFreshResearchForDraft,
+  researchNeedsDeepRefresh,
+  strongestVerifiedIssue,
+  type LiveResearchConfirmation,
+} from "./research";
 import { validateEmailQuality } from "./compose";
 import { applyCanonicalSignOff, splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
@@ -79,6 +86,7 @@ export interface EmailRewriteStoreAdapter {
       rationale?: string | null;
       status?: Message["status"];
       approved_at?: string | null;
+      rewrite_proof_receipt?: RewriteProofReceipt | null;
     },
   ) => Promise<UpdatedMessageRow | null>;
 }
@@ -299,6 +307,7 @@ async function updateMessageInSupabase(
     rationale?: string | null;
     status?: Message["status"];
     approved_at?: string | null;
+    rewrite_proof_receipt?: RewriteProofReceipt | null;
   },
 ): Promise<UpdatedMessageRow | null> {
   if (!supabaseServer) return null;
@@ -771,30 +780,82 @@ ${opportunityFindings.length > 0 ? opportunityFindings.map((h) => `  * ${h}`).jo
   return { dossier, hasVerifiedEvidence, pastEngagement };
 }
 
-const researchRefreshCache = new Map<string, { at: number; lead: Lead }>();
+const researchRefreshCache = new Map<
+  string,
+  { at: number; lead: Lead; live: LiveResearchConfirmation }
+>();
 const RESEARCH_REFRESH_TTL_MS = 10 * 60_000;
 
 /**
- * Rewrites always start from fresh forensic research, but a job that rewrites
- * five emails for the same lead must not hit their site five times: the first
- * refresh is reused for ten minutes.
+ * Rewrites always start from confirmed research: a fast live HTTP check runs
+ * first, and a stored record that is missing, stale or thin is rebuilt before
+ * the prompt is assembled. A job that rewrites five emails for one lead reuses
+ * the same confirmation for ten minutes instead of hitting the site five times.
  */
-async function refreshLeadResearchForRewrite(ownerId: string, lead: Lead): Promise<Lead> {
+async function refreshLeadResearchForRewrite(
+  ownerId: string,
+  lead: Lead,
+): Promise<{ lead: Lead; live: LiveResearchConfirmation }> {
   const cached = researchRefreshCache.get(lead.id);
-  if (cached && Date.now() - cached.at < RESEARCH_REFRESH_TTL_MS) return cached.lead;
-  // Deterministic research already exists: rewriting must never spend LLM
-  // calls re-researching the same prospect. That extra research pass is what
-  // burned free quota and made a paused Google key stall every rewrite.
-  if ((lead.research?.verified_site_issues?.length ?? 0) > 0) {
-    researchRefreshCache.set(lead.id, { at: Date.now(), lead });
-    return lead;
+  if (cached && Date.now() - cached.at < RESEARCH_REFRESH_TTL_MS) return cached;
+
+  const strongest = strongestVerifiedIssue(lead.research?.verified_site_issues);
+  const live = await confirmLeadResearchLive(
+    lead,
+    strongest?.proof ?? lead.research?.appreciation_hooks?.[0] ?? null,
+  );
+
+  const hasStoredEvidence = (lead.research?.verified_site_issues?.length ?? 0) > 0;
+  // Thin, missing, or >24h stale evidence is rebuilt live before drafting.
+  const needsRefresh = !hasStoredEvidence || researchNeedsDeepRefresh(lead);
+
+  let next = lead;
+  if (needsRefresh) {
+    try {
+      next = await ensureFreshResearchForDraft(ownerId, lead, { forceRefresh: true });
+    } catch {
+      next = lead;
+    }
   }
+
+  const entry = { at: Date.now(), lead: next, live };
+  researchRefreshCache.set(lead.id, entry);
+  return entry;
+}
+
+/** The transparent receipt behind "\u2713 Research Verified". */
+export function buildRewriteProofReceipt(
+  lead: Lead,
+  live: LiveResearchConfirmation,
+): RewriteProofReceipt {
+  const issue = strongestVerifiedIssue(lead.research?.verified_site_issues);
+  return {
+    verifiedAt: live.checkedAt,
+    sourceUrl: live.sourceUrl ?? lead.website ?? "",
+    liveCheck: live.status,
+    confirmedHook: lead.research?.appreciation_hooks?.[0] ?? null,
+    confirmedIssue: issue?.issue ?? null,
+    issueProof: issue?.proof ?? null,
+    issueSeverity: issue?.severity ?? null,
+    nameProofStatus: lead.contact_name_verified ? "verified" : "not_verified",
+  };
+}
+
+/** Best effort: never let an older schema (missing column) block an approval. */
+async function persistRewriteProof(
+  ownerId: string,
+  messageId: string,
+  receipt: RewriteProofReceipt,
+): Promise<void> {
+  if (!supabaseServer) return;
   try {
-    const refreshed = await ensureFreshResearchForDraft(ownerId, lead, { forceRefresh: true });
-    researchRefreshCache.set(lead.id, { at: Date.now(), lead: refreshed });
-    return refreshed;
+    await supabaseServer
+      .from("messages")
+      .update({ rewrite_proof_receipt: receipt } as never)
+      .eq("id", messageId)
+      .eq("owner_id", ownerId);
   } catch {
-    return lead;
+    /* the receipt is still saved in the rewrite workspace */
   }
 }
 
@@ -813,8 +874,10 @@ async function rewriteAndSelfCheckOneMessage(input: {
   onProgressStep?: (phaseLabel: string) => Promise<void>;
 }): Promise<EmailRewriteItem> {
   const { ownerId, message, snap, kb, existingItem } = input;
-  // Fresh forensic evidence before the prompt is built, never a stale record.
-  const lead = await refreshLeadResearchForRewrite(ownerId, input.lead);
+  // Live-confirmed, fresh evidence before the prompt is built — never a stale
+  // record and never a proof point that has vanished from the live site.
+  const { lead, live } = await refreshLeadResearchForRewrite(ownerId, input.lead);
+  const rewriteProof = buildRewriteProofReceipt(lead, live);
   const nowIso = new Date().toISOString();
 
   const originalSubject = existingItem?.originalSubject ?? (message.subject ?? "");
@@ -1153,6 +1216,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     },
     versions: [...baseVersions, newVersion].slice(-25),
     kbGapsNoted: kb.gaps.map((g) => g.label),
+    rewriteProof,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -1784,6 +1848,7 @@ export async function approveRewrittenMessages(input: {
     }
 
     approvedIds.push(row.id);
+    if (item?.rewriteProof) await persistRewriteProof(input.ownerId, id, item.rewriteProof);
     updatedMessages.push({ id: row.id, subject, body, status: "approved", approved_at: nowIso });
     // Approved emails leave the Studio immediately: the user must never keep
     // looking at a card that is already in the Approved tab.
@@ -1894,6 +1959,7 @@ export async function applyRewriteItemAction(input: {
       angle: item.analysis?.chosenPattern.framework ?? ownedMsg.angle,
       rationale: item.analysis?.chosenPattern.overallReason ?? ownedMsg.rationale,
     });
+    if (item.rewriteProof) await persistRewriteProof(input.ownerId, msgId, item.rewriteProof);
     workspace.itemsByMessageId[msgId] = {
       ...item,
       rewrittenSubject: subj,

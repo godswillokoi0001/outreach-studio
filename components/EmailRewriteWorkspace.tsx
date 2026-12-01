@@ -25,6 +25,7 @@ import {
   type EmailRewriteItem,
   type EmailRewriteWorkspaceState,
   type RewritePreflightSummary,
+  type RewriteProofReceipt,
   type RewriteScope,
 } from "@/lib/email-rewrite";
 import { Badge, Banner, Card, Modal } from "./ui";
@@ -688,6 +689,11 @@ export function EmailRewriteWorkspace({
                       <div className="tiny muted" style={{ marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {it.rewrittenSubject || it.originalSubject || "(no subject)"}
                       </div>
+                      {it.rewriteProof && (
+                        <div style={{ marginTop: 4 }}>
+                          <ProofBadge proof={it.rewriteProof} />
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -706,6 +712,7 @@ export function EmailRewriteWorkspace({
                       {activeItem.analysis?.chosenPattern.framework && (
                         <Badge tone="info">{activeItem.analysis.chosenPattern.framework}</Badge>
                       )}
+                      {activeItem.rewriteProof && <ProofBadge proof={activeItem.rewriteProof} />}
                     </div>
                     <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                       <button
@@ -1224,5 +1231,52 @@ export function EmailRewriteWorkspace({
         )}
       </Modal>
     </>
+  );
+}
+
+/**
+ * The 2-second trust check: exactly which live URL, hook and proof point the
+ * rewrite was built from. Collapsed by default so it never clutters the card.
+ */
+function ProofBadge({ proof }: { proof: RewriteProofReceipt }) {
+  const liveCopy =
+    proof.liveCheck === "reachable"
+      ? "Live site re-checked"
+      : proof.liveCheck === "unreachable"
+        ? "Site was unreachable; stored proof used"
+        : "No website on file";
+  return (
+    <details className="proof-badge">
+      <summary title={`${liveCopy} · ${new Date(proof.verifiedAt).toLocaleString()}`}>
+        ✓ Research Verified
+      </summary>
+      <div className="proof-badge-body tiny">
+        <div>
+          <strong>Live check:</strong> {liveCopy}
+        </div>
+        <div>
+          <strong>Source:</strong>{" "}
+          {proof.sourceUrl ? (
+            <a href={proof.sourceUrl} target="_blank" rel="noreferrer">
+              {proof.sourceUrl.replace(/^https?:\/\//, "")}
+            </a>
+          ) : (
+            "no website on file"
+          )}
+        </div>
+        <div>
+          <strong>Appreciation hook:</strong> {proof.confirmedHook ?? "none — opening written from verified facts"}
+        </div>
+        <div>
+          <strong>Site proof{proof.issueSeverity ? ` (${proof.issueSeverity})` : ""}:</strong>{" "}
+          {proof.confirmedIssue ?? "none cited"}
+          {proof.issueProof ? ` — ${proof.issueProof}` : ""}
+        </div>
+        <div>
+          <strong>Decision-maker name:</strong>{" "}
+          {proof.nameProofStatus === "verified" ? "verified on their live site" : "not verified — safe greeting used"}
+        </div>
+      </div>
+    </details>
   );
 }

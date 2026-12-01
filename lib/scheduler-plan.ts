@@ -438,3 +438,110 @@ export function claimScheduledRows<T extends ClaimableRow>(
   }
   return claimed;
 }
+
+/* ------------------------------------------------------------------ */
+/* Batch scheduling on the Approved tab                                */
+/* ------------------------------------------------------------------ */
+
+export type ScheduleBatchMode = "next10" | "next25" | "selected" | "all";
+
+/** "Schedule Batch (Next 10)" / "(Next 25)"; selected and all are unbounded. */
+export const SCHEDULE_BATCH_LIMITS: Record<ScheduleBatchMode, number | null> = {
+  next10: 10,
+  next25: 25,
+  selected: null,
+  all: null,
+};
+
+const BLOCKED_LEAD_STATUSES = new Set([
+  "disqualified",
+  "unsubscribed",
+  "suppressed",
+  "bounced",
+  "replied",
+  "stopped",
+  "do_not_contact",
+]);
+
+function leadStatusOf(
+  leads: Map<string, { status?: string | null }> | Record<string, { status?: string | null }>,
+  leadId: string | null,
+): string | null {
+  if (!leadId) return null;
+  const lead =
+    leads instanceof Map
+      ? leads.get(leadId)
+      : Object.prototype.hasOwnProperty.call(leads, leadId)
+        ? leads[leadId]
+        : undefined;
+  return lead?.status ? String(lead.status) : null;
+}
+
+/**
+ * Pick the exact approved emails a batch schedule covers.
+ *
+ * Bounced, replied, stopped and suppressed contacts are excluded before the
+ * planner ever sees them, and "selected" can only ever name approved rows.
+ */
+export function selectApprovedForScheduling(input: {
+  approved: { id: string; leadId: string | null }[];
+  leads: Map<string, { status?: string | null }> | Record<string, { status?: string | null }>;
+  mode: ScheduleBatchMode;
+  selectedIds?: string[];
+  limit?: number;
+}): { ids: string[]; excluded: { id: string; reason: string }[] } {
+  const selected = new Set((input.selectedIds ?? []).filter(Boolean));
+  const excluded: { id: string; reason: string }[] = [];
+  const usable: string[] = [];
+
+  for (const message of input.approved) {
+    if (input.mode === "selected" && !selected.has(message.id)) continue;
+    const status = leadStatusOf(input.leads, message.leadId);
+    if (status && BLOCKED_LEAD_STATUSES.has(status)) {
+      excluded.push({ id: message.id, reason: `Contact is ${status.replace(/_/g, " ")}.` });
+      continue;
+    }
+    usable.push(message.id);
+  }
+
+  const modeLimit = input.limit ?? SCHEDULE_BATCH_LIMITS[input.mode];
+  return {
+    ids: modeLimit === null ? usable : usable.slice(0, Math.max(1, Math.round(modeLimit))),
+    excluded,
+  };
+}
+
+/** How many plans land on each local weekday, e.g. { Tue: 15, Wed: 15 }. */
+export function scheduledWeekdays(entries: SchedulePlanEntry[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    const day = entry.localLabel?.slice(0, 3)?.trim() || "That day";
+    counts.set(day, (counts.get(day) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/**
+ * The confirmation sentence: how many emails, across which prime days, at what
+ * cap, and how far apart. Never a raw timestamp dump.
+ */
+export function describeScheduleBatch(input: {
+  plan: SchedulePlan;
+  dailyCap: number;
+  requested: number;
+  excludedCount?: number;
+}): string {
+  const count = input.plan.entries.length;
+  const days = Array.from(scheduledWeekdays(input.plan.entries).keys());
+  const dayLabel =
+    days.length === 0
+      ? "the next prime windows"
+      : days.length === 1
+        ? days[0]
+        : `${days[0]}–${days[days.length - 1]}`;
+  const cap = Math.max(1, Math.round(input.dailyCap));
+  const skipped = input.excludedCount ?? 0;
+  const skippedCopy = skipped > 0 ? ` · ${skipped} contact${skipped === 1 ? "" : "s"} skipped` : "";
+  const asked = input.requested > 0 && input.requested !== count ? ` of ${input.requested}` : "";
+  return `Scheduling ${count}${asked} email${count === 1 ? "" : "s"} across ${dayLabel} (${cap}/day cap) · staggered 3–8 min apart in each prospect's local time${skippedCopy}`;
+}
