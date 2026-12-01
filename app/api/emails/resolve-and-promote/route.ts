@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
 import { resolveAndPromote, type PromoteItemInput, type PromoteTargetStatus } from "@/lib/promote-server";
+import { MAX_PROCESS_ATTEMPTS } from "@/lib/resilience/policy";
 import { verifyRequest } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
@@ -43,7 +44,10 @@ export async function POST(req: NextRequest) {
     }
 
     const attempt = Number.isFinite(Number(body.attempt)) ? Number(body.attempt) : 1;
-    const maxAttempts = Number.isFinite(Number(body.maxAttempts)) ? Number(body.maxAttempts) : undefined;
+    // One flat 8-attempt self-healing budget, shared with the Studio's loop.
+    const maxAttempts = Number.isFinite(Number(body.maxAttempts))
+      ? Math.min(MAX_PROCESS_ATTEMPTS, Math.max(1, Math.floor(Number(body.maxAttempts))))
+      : MAX_PROCESS_ATTEMPTS;
 
     const result = await resolveAndPromote({
       ownerId: user.ownerId,

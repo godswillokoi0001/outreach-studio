@@ -11,10 +11,13 @@
  * the queue immediately moves to the next one.
  */
 
+import { MAX_PROCESS_ATTEMPTS, computeRetryDelayMs } from "./resilience/policy";
+
 export const STUDIO_ITEM_TIMEOUT_MS = 25_000;
 export const STUDIO_ITEM_STAGGER_MS = 400;
 export const STUDIO_RETRY_DELAY_MS = 2_500;
-export const STUDIO_MAX_ITEM_ATTEMPTS = 2;
+/** Same single flat cap as every other non-sending workflow. */
+export const STUDIO_MAX_ITEM_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
 
 export interface StudioQueueItem {
   messageId: string;
@@ -45,6 +48,8 @@ export interface RunStudioQueueInput {
   onItemStart?: (messageId: string, index: number, total: number) => void;
   onItemDone?: (messageId: string, index: number, total: number) => void;
   onItemFailed?: (messageId: string, reason: string, index: number, total: number) => void;
+  /** Calm live retry status for the item in hand. */
+  onRetry?: (event: { messageId: string; attempt: number; maxAttempts: number; delayMs: number; reason: string }) => void;
   onProgress?: (progress: StudioQueueProgress) => void;
   itemTimeoutMs?: number;
   staggerMs?: number;
@@ -200,7 +205,6 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
   const sleep = input.sleep ?? defaultSleep;
   const timeoutMs = input.itemTimeoutMs ?? STUDIO_ITEM_TIMEOUT_MS;
   const staggerMs = input.staggerMs ?? STUDIO_ITEM_STAGGER_MS;
-  const retryDelayMs = input.retryDelayMs ?? STUDIO_RETRY_DELAY_MS;
   const maxAttempts = Math.max(1, input.maxAttempts ?? STUDIO_MAX_ITEM_ATTEMPTS);
 
   let done = 0;
@@ -229,7 +233,15 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
         lastError = err;
         const canRetry = attempt < maxAttempts && isTransientStudioError(err);
         if (!canRetry) break;
-        await sleep(retryDelayMs);
+        const delayMs = computeRetryDelayMs(attempt);
+        input.onRetry?.({
+          messageId,
+          attempt,
+          maxAttempts,
+          delayMs,
+          reason: studioFailureReason(err),
+        });
+        await sleep(delayMs);
       }
     }
 

@@ -32,11 +32,12 @@ import {
   resolveAppropriateGreeting,
   type DecisionMakerResult,
 } from "./search/decisionMaker";
+import { MAX_PROCESS_ATTEMPTS } from "./resilience/policy";
 import { scheduleEmailsForBestWindows } from "./scheduler-server";
 import { supabaseServer } from "./supabase-server";
 import type { Lead, Message } from "./types";
 
-export const PROMOTE_MAX_ATTEMPTS = 4;
+export const PROMOTE_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
 /** A short cooldown between self-healing passes, honoured by the client. */
 export const PROMOTE_RETRY_DELAY_MS = 1_200;
 

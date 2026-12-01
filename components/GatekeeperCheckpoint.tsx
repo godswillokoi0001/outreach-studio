@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, Loader2, Wand2 } from "lucide-react";
 import { authedPost, errorMessage } from "@/lib/client";
+import { runWithAutoRetry } from "@/lib/resilience/client-runner";
+import { isRetryableProcessError } from "@/lib/resilience/policy";
 import { gatekeeperCardLabel } from "@/lib/gatekeeper/label";
 import type { GatekeeperInspection } from "@/lib/gatekeeper/types";
 import { Badge, Banner, Modal } from "./ui";
@@ -54,6 +56,10 @@ export function GatekeeperCheckpoint({
   const [held, setHeld] = useState<GatekeeperInspection[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Calm live status while a chunk is being retried automatically. */
+  const [retry, setRetry] = useState<
+    { attempt: number; maxAttempts: number; delayMs: number; status: string; chunkLabel: string } | null
+  >(null);
   /** True once the passing half has actually been released (sent/scheduled). */
   const [advanced, setAdvanced] = useState(false);
   const cancelled = useRef(false);
@@ -83,10 +89,19 @@ export function GatekeeperCheckpoint({
     try {
       for (const chunk of chunks) {
         if (cancelled.current) return;
-        const result = await authedPost<{ passed: GatekeeperInspection[]; held: GatekeeperInspection[] }>(
-          "/api/gatekeeper/inspect-batch",
-          { messageIds: chunk, intent },
-        );
+        // A provider/scrape timeout on one chunk retries automatically (shared
+        // 8-attempt budget); Stop ends it at once and passing emails keep moving.
+        const result = await runWithAutoRetry({
+          label: "Gatekeeper inspection",
+          isRetryable: (err) => !cancelled.current && isRetryableProcessError(err),
+          onRetry: (event) => setRetry({ ...event, chunkLabel: `${chunk.length} email${chunk.length === 1 ? "" : "s"}` }),
+          execute: () =>
+            authedPost<{ passed: GatekeeperInspection[]; held: GatekeeperInspection[] }>(
+              "/api/gatekeeper/inspect-batch",
+              { messageIds: chunk, intent },
+            ),
+        });
+        setRetry(null);
         passedAll.push(...result.passed);
         heldAll.push(...result.held);
         setPassed([...passedAll]);
@@ -116,6 +131,7 @@ export function GatekeeperCheckpoint({
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      setRetry(null);
       setChecking(false);
     }
   }, []);
@@ -164,7 +180,13 @@ export function GatekeeperCheckpoint({
     setBusy(ids.join(","));
     setError(null);
     try {
-      const result = await authedPost<FixResponse>(endpoint, { messageIds: ids, intent: run.intent });
+      const result = await runWithAutoRetry({
+        label: "Gatekeeper auto-fix",
+        isRetryable: (err) => !cancelled.current && isRetryableProcessError(err),
+        onRetry: (event) => setRetry({ ...event, chunkLabel: `${ids.length} email${ids.length === 1 ? "" : "s"}` }),
+        execute: () => authedPost<FixResponse>(endpoint, { messageIds: ids, intent: run.intent }),
+      });
+      setRetry(null);
       const settled = new Set([...result.ready, ...result.failed.map((item) => item.id)]);
       const stillHeldAfter = held.filter((entry) => !settled.has(entry.messageId));
       setHeld(
@@ -210,6 +232,7 @@ export function GatekeeperCheckpoint({
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      setRetry(null);
       setBusy(null);
     }
   };
@@ -229,8 +252,9 @@ export function GatekeeperCheckpoint({
             <div className="row" style={{ gap: 8, alignItems: "center" }}>
               <Loader2 size={15} className="spin" aria-hidden="true" />
               <span className="tiny strong">
-                Gatekeeper is double-checking {done} of {total} emails (names, live site proof, first lines &amp;
-                Master Knowledge)…
+                {retry
+                  ? `Retrying ${retry.chunkLabel} (Attempt ${retry.attempt + 1} of ${retry.maxAttempts}) · switching AI provider…`
+                  : `Gatekeeper is double-checking ${done} of ${total} emails (names, live site proof, first lines & Master Knowledge)…`}
               </span>
             </div>
             <div

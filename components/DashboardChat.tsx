@@ -68,7 +68,8 @@ import {
   type AppRoute,
 } from "@/lib/agent-meta";
 import { authedPost, errorMessage } from "@/lib/client";
-import { withRetry } from "@/lib/retry";
+import { runWithAutoRetry } from "@/lib/resilience/client-runner";
+import { MAX_PROCESS_ATTEMPTS, isRetryableProcessError } from "@/lib/resilience/policy";
 import { readWorkspaceToken as getWorkspaceAccessToken } from "@/lib/workspace-token";
 import { getSettings, saveSettings } from "@/lib/store";
 import { isFatalAutosaveError, isOperatorAutosaveReady } from "@/lib/data-write";
@@ -1199,8 +1200,17 @@ export function DashboardChat({
 
       setStatusLabel(round === 0 ? "Thinking…" : "Reviewing results…");
       const summary = await buildQuickWorkspaceSummary(user.uid);
-      const rawTurn = await withRetry(
-        () =>
+      // One flat 8-attempt budget: a 429/timeout/empty reply rotates provider
+      // automatically and never dumps "click Retry" after a single blip.
+      const rawTurn = await runWithAutoRetry({
+        label: "Operator turn",
+        maxAttempts: MAX_PROCESS_ATTEMPTS,
+        isRetryable: (err) => !cancelledRef.current && isRetryableProcessError(err),
+        onRetry: ({ status, attempt, maxAttempts }) => {
+          setStatusLabel(status);
+          narrate(`Switching provider — ${status.replace(/^Attempt /, `attempt ${attempt + 1}`)} (${maxAttempts} tries max)`);
+        },
+        execute: () =>
           authedPost<AgentTurnResponse>(
             "/api/ai/chat",
             {
@@ -1217,19 +1227,9 @@ export function DashboardChat({
                 memory: buildMemoryDigest(conversationsRef.current, recent, activeIdRef.current),
               },
             },
-            { retryTransient: true },
+            { retryTransient: false },
           ),
-        {
-          attempts: 2,
-          baseDelayMs: 2_000,
-          maxDelayMs: 4_000,
-          onRetry: ({ attempt, attempts, delayMs }) => {
-            const seconds = Math.max(1, Math.round(delayMs / 1000));
-            setStatusLabel(`Switching key — retrying in ${seconds}s (${attempt}/${attempts})`);
-            narrate(`Retrying with next healthy model in ${seconds}s…`);
-          },
-        },
-      );
+      });
 
       const turn = normalizeAgentTurnResponse(rawTurn);
       // Say so when the chosen model could not answer and another one did, so a

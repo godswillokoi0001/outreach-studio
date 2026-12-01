@@ -13,6 +13,7 @@ import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/li
 import { Badge, Banner, Card, Empty, Field } from "@/components/ui";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
+import { runWithAutoRetry } from "@/lib/resilience/client-runner";
 import {
   addLeadsToCampaign,
   assignLeadsToCampaign,
@@ -295,7 +296,11 @@ export default function CampaignsPage() {
     setFailure(null);
     setNotice(null);
     try {
-      const moved = await addLeadsToCampaign(user.uid, campaignId, leadIds);
+      // A transient DB/provider blip retries automatically (shared 8 attempts).
+      const moved = await runWithAutoRetry({
+        label: "Add to campaign",
+        execute: () => addLeadsToCampaign(user.uid, campaignId, leadIds),
+      });
       setNotice(
         moved
           ? `Added ${moved} prospect${moved === 1 ? "" : "s"} to this campaign. New ones are queued, so research can run now.`

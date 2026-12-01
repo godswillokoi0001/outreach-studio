@@ -49,7 +49,6 @@ import {
   type TaskSeat,
 } from "./types";
 
-const AUTO_WALL_BUDGET_MS = 42_000;
 const MAX_TRANSIENT_COOLDOWN_MS = 120_000;
 /** A burst cooldown this short is worth waiting out silently. */
 /**
@@ -85,9 +84,6 @@ function diversifyProviders<T extends { key: { provider: string } }>(candidates:
  */
 const MAX_HOP_TIMEOUT_MS = 20_000;
 const NVIDIA_HOP_TIMEOUT_MS = 20_000;
-const SHORT_BURST_WAIT_MS = 15_000;
-/** Any cooldown at or below this is a burst, not an outage. */
-const SHORT_BURST_COOLDOWN_MAX_MS = 25_000;
 
 /** Upstream wording for a model that no longer exists. */
 const RETIRED_MODEL_RE =
@@ -263,6 +259,12 @@ export interface GatewayRequest {
   useGrounding?: boolean;
   searchQuery?: string;
   requiresVision?: boolean;
+  /**
+   * Providers that already failed this operation on an outer retry attempt.
+   * They are skipped when a healthy alternative exists, so attempt 2 is a real
+   * provider rotation instead of the same dead endpoint again.
+   */
+  avoidProviders?: string[];
 }
 
 export interface GatewayTextResult {
@@ -296,8 +298,6 @@ async function runPooledAutoFailover<T>(input: {
   requestedModel: string | null;
   fallbackUsedFromByok: boolean;
   initialHops: number;
-  /** One automatic wait + retry pass after a short burst cooldown. */
-  cooldownRetryDone?: boolean;
   parseResult: (raw: Awaited<ReturnType<typeof dispatchProviderCall>>) => T;
 }): Promise<{ parsed: T; raw: Awaited<ReturnType<typeof dispatchProviderCall>>; receipt: GatewayReceipt }> {
   const [adminSettings, storedAdminKeys] = await Promise.all([
@@ -364,27 +364,9 @@ async function runPooledAutoFailover<T>(input: {
     if (ranked.length > 0) toolsRelaxed = true;
   }
 
-  // Every healthy key is in a short burst cooldown: wait it out silently once
-  // instead of failing the user's message.
-  if (ranked.length === 0 && adminKeys.length > 0) {
-    const soonestMs = getSoonestCooldownRemainingMs(adminKeys);
-    if (soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_COOLDOWN_MAX_MS) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
-      ranked = rankWith({ requiresTools: wantsTools });
-      if (ranked.length === 0 && wantsTools) {
-        ranked = rankWith({ requiresTools: false });
-        toolsRelaxed = ranked.length > 0;
-      }
-      if (ranked.length === 0) {
-        ranked = rankWith({ requiresTools: false, widen: true });
-        if (ranked.length > 0) toolsRelaxed = true;
-      }
-      if (ranked.length === 0) {
-        ranked = rankWith({ requiresTools: false, widen: true, ignoreInputCap: true });
-        inputCapRelaxed = ranked.length > 0;
-      }
-    }
-  }
+  // No cooldown is slept through inside the request: the caller owns waiting.
+  // When every provider is cooling down the structured error below carries
+  // `retryable` + `retryAfterMs`, and the outer 8-attempt runner waits.
 
   if (ranked.length === 0) {
     // Never claim one paused key's cooldown is the pool's state: report the
@@ -453,6 +435,15 @@ async function runPooledAutoFailover<T>(input: {
   // another healthy one exists, without wasting loop iterations (that is what
   // previously let one provider eat the whole failover budget).
   ranked = diversifyProviders(ranked);
+  // Rotate away from providers a previous attempt already exhausted, but only
+  // when a healthy alternative exists — never dead-end on a rotation hint.
+  const avoidProviders = new Set(
+    (input.req.avoidProviders ?? []).map((provider) => String(provider).trim().toLowerCase()).filter(Boolean),
+  );
+  if (avoidProviders.size > 0) {
+    const rotated = ranked.filter((candidate) => !avoidProviders.has(String(candidate.key.provider).toLowerCase()));
+    if (rotated.length > 0) ranked = rotated;
+  }
   // Every ready provider is attempted; there is no artificial "four providers
   // then give up" ceiling. Only the request's real time/attempt budget stops
   // the loop, so a healthy provider is never reported "ready" while unused.
@@ -641,29 +632,10 @@ async function runPooledAutoFailover<T>(input: {
     }
   }
 
-  // Every attempt failed on a *burst* condition (429/timeout/JSON) and the
-  // soonest cooldown is short: wait once, automatically, then run the same
-  // failover pass again. The user should never have to click Retry for a
-  // 10-second rate-limit window.
-  if (!input.cooldownRetryDone && hops.length > 0) {
-    const transientOnly = hops.every(
-      (hop) =>
-        hop.status === 429 ||
-        hop.status === 504 ||
-        hop.status === 408 ||
-        /rate limit|quota|too many requests|timed out|timeout|json|parse|empty/i.test(hop.reason),
-    );
-    const soonestMs = transientOnly ? getSoonestCooldownRemainingMs(adminKeys) : null;
-    if (transientOnly && soonestMs !== null && soonestMs > 0 && soonestMs <= SHORT_BURST_WAIT_MS) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(soonestMs + 250, SHORT_BURST_WAIT_MS + 500)));
-      return runPooledAutoFailover({
-        ...input,
-        initialHops: input.initialHops + Math.max(0, attempts - 1),
-        cooldownRetryDone: true,
-        parseResult: input.parseResult,
-      });
-    }
-  }
+  // Every attempt failed inside this request's wall budget. The caller gets a
+  // structured retryable payload (`retryable` + `retryAfterMs`) and its own
+  // 8-attempt runner waits outside the serverless request instead of stalling
+  // this one for a long cooldown.
 
   const soonestCooldown = hops.length > 0 ? getSoonestCooldownRemainingMs(adminKeys) : null;
   const finalErrMsg = summarizeGatewayFailure(hops, {

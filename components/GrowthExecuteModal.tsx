@@ -19,6 +19,7 @@ import { useAuth } from "./AuthProvider";
 import { Badge, Banner, Field, Modal } from "./ui";
 import { useToast } from "./Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
+import { runWithAutoRetry } from "@/lib/resilience/client-runner";
 import type {
   ExecutedCampaignBlueprint,
   ExecutedProspect,
@@ -105,19 +106,25 @@ export function GrowthExecuteModal({
         const stage = PROGRESS_STEPS[i].key;
         setActiveStage(stage);
 
-        const res = await authedPost<{
-          runId: string;
-          summary: string;
-          blueprint?: ExecutedCampaignBlueprint;
-        }>("/api/ai/growth-execute", {
-          stage,
-          runId: currentRunId ?? undefined,
-          recommendation: recommendation ?? null,
-          overallStrategy,
-          profile,
-          knowledgeDigest,
-          settings,
-          existingEmails,
+        // A staged Growth Advisor step retries automatically on a transient
+        // provider/timeout failure instead of parking the whole plan.
+        const res = await runWithAutoRetry({
+          label: `Growth Advisor · ${stage}`,
+          execute: () =>
+            authedPost<{
+              runId: string;
+              summary: string;
+              blueprint?: ExecutedCampaignBlueprint;
+            }>("/api/ai/growth-execute", {
+              stage,
+              runId: currentRunId ?? undefined,
+              recommendation: recommendation ?? null,
+              overallStrategy,
+              profile,
+              knowledgeDigest,
+              settings,
+              existingEmails,
+            }),
         });
 
         currentRunId = res.runId || currentRunId;

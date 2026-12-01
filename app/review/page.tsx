@@ -42,6 +42,7 @@ import { ReviewChatPanel } from "@/components/ReviewChatPanel";
 import type { ApprovedRewriteMessage, RewriteScope } from "@/lib/email-rewrite";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedGet, authedPost, errorMessage } from "@/lib/client";
+import { runWithAutoRetry } from "@/lib/resilience/client-runner";
 import { invalidateDataCache } from "@/lib/db-client";
 import type { ComposedEmail } from "@/lib/compose";
 import {
@@ -828,9 +829,15 @@ export default function ReviewPage() {
     setError(null);
     setNotice(null);
     try {
-      const result = await scheduleApprovedMessages(user.uid, {
-        campaignId: campaign || undefined,
-        ids,
+      // Scheduling is a DB write (`status = 'scheduled'`), never a direct send:
+      // a transient failure retries automatically on the shared 8-attempt budget.
+      const result = await runWithAutoRetry({
+        label: "Schedule approved",
+        execute: () =>
+          scheduleApprovedMessages(user.uid, {
+            campaignId: campaign || undefined,
+            ids,
+          }),
       });
       setSendOpen(false);
       await reload();

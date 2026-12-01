@@ -9,6 +9,9 @@
  * same way.
  */
 
+import { runWithAutoRetry } from "./resilience/client-runner";
+import { MAX_PROCESS_ATTEMPTS } from "./resilience/policy";
+
 export const OPERATOR_BATCH_CHUNK_SIZE = 3;
 export const OPERATOR_BATCH_MAX_ITEMS = 50;
 /** Breath between items inside one chunk, so free-tier RPM limits survive. */
@@ -223,6 +226,8 @@ export async function runOperatorBatchChunks(input: {
   shouldStop?: () => boolean;
   shouldPause?: () => boolean;
   wait?: (ms: number) => Promise<void>;
+  /** Stop signal, so an in-flight retry wakes up the moment the user stops. */
+  signal?: AbortSignal;
 }): Promise<OperatorBatchRunResult> {
   const { plan } = input;
   const wait = input.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -269,13 +274,18 @@ export async function runOperatorBatchChunks(input: {
     const chunk = chunks[index];
     let outcome: OperatorBatchStepOutcome | null = null;
     let lastError = "";
-    for (let attempt = 0; attempt < 2 && !outcome; attempt++) {
-      try {
-        outcome = await input.transport(chunk, { index, totalChunks: chunks.length });
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        if (attempt === 0) await wait(600);
-      }
+    try {
+      // One flat 8-attempt budget for the whole chunk: a provider blip retries
+      // automatically and rotates, and only a real blocker stops this chunk.
+      outcome = await runWithAutoRetry({
+        label: "Operator batch",
+        maxAttempts: MAX_PROCESS_ATTEMPTS,
+        sleep: wait,
+        signal: input.signal,
+        execute: () => input.transport(chunk, { index, totalChunks: chunks.length }),
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
 
     if (!outcome) {

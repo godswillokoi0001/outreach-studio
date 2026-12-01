@@ -25,10 +25,13 @@ export const AUTOPILOT_GOALS: AutopilotGoal[] = [
   "full_to_scheduled",
 ];
 
-export const AUTOPILOT_MAX_ATTEMPTS = 3;
+import { MAX_PROCESS_ATTEMPTS } from "../resilience/policy";
+
+/** One flat cap for the whole app: no nested retry multipliers. */
+export const AUTOPILOT_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
 /** Consecutive fatal tick errors before the mission pauses itself. */
 export const AUTOPILOT_MAX_FATAL_ERRORS = 2;
-export const AUTOPILOT_MAX_REPAIRS = 2;
+export const AUTOPILOT_MAX_REPAIRS = MAX_PROCESS_ATTEMPTS;
 export const AUTOPILOT_ACTIVITY_LIMIT = 50;
 export const AUTOPILOT_MIN_NAP_MS = 60_000;
 export const AUTOPILOT_MAX_NAP_MS = 10 * 60_000;

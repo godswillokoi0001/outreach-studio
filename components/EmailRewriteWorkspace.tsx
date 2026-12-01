@@ -20,6 +20,7 @@ import {
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
 import { authedGet, authedPost, errorMessage } from "@/lib/client";
 import { runAutoHealingRewrite, type AutoHealingStatus } from "@/lib/resilient-rewrite";
+import { MAX_PROCESS_ATTEMPTS } from "@/lib/resilience/policy";
 import { runStudioQueue, studioProspectLabel } from "@/lib/studio-queue";
 import {
   type ApprovedRewriteMessage,
@@ -30,6 +31,7 @@ import {
   type RewriteScope,
 } from "@/lib/email-rewrite";
 import { Badge, Banner, Modal } from "./ui";
+import { ResilientProgressBanner } from "./ui/ResilientProgressBanner";
 import { MoreActionsMenu } from "./ui/PageActionBar";
 import { useToast } from "./Feedback";
 
@@ -518,7 +520,7 @@ export function EmailRewriteWorkspace({
   ) => {
     const unique = Array.from(new Set(ids.filter(Boolean)));
     if (unique.length === 0) return;
-    const maxAttempts = 4;
+    const maxAttempts = MAX_PROCESS_ATTEMPTS;
     const runId = activePromoteRunIdRef.current + 1;
     activePromoteRunIdRef.current = runId;
     promoteStopRef.current = false;
@@ -953,19 +955,13 @@ export function EmailRewriteWorkspace({
 
       {promotion && (
         <div style={{ marginBottom: 12 }}>
-          <Banner tone="info">
-            <div className="row" style={{ gap: 10, justifyContent: "space-between", width: "100%" }}>
-              <span className="row" style={{ gap: 8 }}>
-                <Loader2 size={14} className="spin" />
-                Auto-fixing &amp; verifying {promotion.remaining} remaining email
-                {promotion.remaining === 1 ? "" : "s"} (Pass {promotion.pass} of {promotion.maxAttempts}) ·{" "}
-                {promotion.moved} already moved to {promotion.target === "scheduled" ? "Scheduled" : "Approved"}
-              </span>
-              <button type="button" className="btn btn-sm" onClick={stopPromotion}>
-                Stop
-              </button>
-            </div>
-          </Banner>
+          <ResilientProgressBanner
+            verb="Auto-fixing"
+            done={promotion.moved}
+            total={promotion.moved + promotion.remaining}
+            retrying={{ attempt: promotion.pass, maxAttempts: promotion.maxAttempts }}
+            onStop={stopPromotion}
+          />
         </div>
       )}
 

@@ -8655,8 +8655,9 @@ test("auto-healing client retries a transient rewrite twice before surfacing an 
   assert.equal(value, "rewritten");
   assert.equal(calls, 3, "first try + two automatic refreshes");
   assert.equal(sleeps.length, 2);
-  assert.ok(sleeps[0] >= 2_000 && sleeps[0] < 2_600, `first backoff was ${sleeps[0]}ms`);
-  assert.ok(sleeps[1] >= 4_000 && sleeps[1] < 4_600, `second backoff was ${sleeps[1]}ms`);
+  // Escalating shared ladder: ~1.5s then ~3s, each with ±15% jitter.
+  assert.ok(sleeps[0] >= 1_275 && sleeps[0] <= 1_725, `first backoff was ${sleeps[0]}ms`);
+  assert.ok(sleeps[1] >= 2_550 && sleeps[1] <= 3_450, `second backoff was ${sleeps[1]}ms`);
 
   calls = 0;
   await assert.rejects(
@@ -8669,9 +8670,9 @@ test("auto-healing client retries a transient rewrite twice before surfacing an 
         sleep: async () => {},
       }),
     (err: unknown) =>
-      err instanceof AutoHealingError && err.attempts === 3 && err.providerSummary === "Groq: cooling down",
+      err instanceof AutoHealingError && err.attempts === 8 && err.providerSummary === "Groq: cooling down",
   );
-  assert.equal(calls, 3, "never retries past the third attempt");
+  assert.equal(calls, 8, "never retries past the shared 8-attempt cap");
 });
 
 test("AI Operator with tools and chat history routes through a ready provider", async () => {
@@ -9101,7 +9102,7 @@ test("operator bulk loop continues past one bad item without aborting the 50-ite
   );
 });
 
-test("operator bulk loop retries a failed chunk once and keeps later chunks alive", async () => {
+test("operator bulk loop retries a transient failed chunk automatically and keeps later chunks alive", async () => {
   const plan = buildOperatorBatchPlan({
     jobType: "update_status",
     itemIds: ["m1", "m2", "m3", "m4"],
@@ -9117,7 +9118,8 @@ test("operator bulk loop retries a failed chunk once and keeps later chunks aliv
       calls += 1;
       if (firstChunk) {
         firstChunk = false;
-        throw new Error("network blip");
+        // A 503 blip is transient: the chunk is retried automatically.
+        throw Object.assign(new Error("503 service unavailable"), { status: 503 });
       }
       if (chunk.includes("m2")) {
         return { processed: chunk.filter((id) => id !== "m2"), failed: [{ id: "m2", error: "Lead missing" }] };
@@ -9126,7 +9128,7 @@ test("operator bulk loop retries a failed chunk once and keeps later chunks aliv
     },
   });
 
-  assert.equal(calls, 3, "the failed chunk is retried exactly once");
+  assert.equal(calls, 3, "the transient chunk is retried automatically, then the rest run");
   assert.deepEqual(result.processed, ["m1", "m3", "m4"]);
   assert.deepEqual(result.failed.map((item) => item.id), ["m2"]);
 });
@@ -10056,8 +10058,8 @@ test("Autopilot retries back off per attempt and only three tries are allowed", 
   const now = Date.parse("2026-12-09T10:00:00.000Z");
   assert.equal(nextRetryIso(1, now), "2026-12-09T10:00:30.000Z");
   assert.equal(nextRetryIso(2, now), "2026-12-09T10:01:00.000Z");
-  assert.equal(AUTOPILOT_MAX_ATTEMPTS, 3);
-  assert.equal(AUTOPILOT_MAX_REPAIRS, 2);
+  assert.equal(AUTOPILOT_MAX_ATTEMPTS, 8);
+  assert.equal(AUTOPILOT_MAX_REPAIRS, 8);
 });
 
 test("Autopilot naps 60s–10m when free providers are cooling down", () => {
@@ -10532,16 +10534,30 @@ test("Studio queue keeps running after a failed item and survives parent re-rend
     },
   });
 
-  // m2 is attempted twice (one 2.5s retry), then items 3-5 still run.
-  assert.deepEqual(attempts, ["m1", "m2", "m2", "m3", "m4", "m5"]);
+  // m2 uses the whole shared 8-attempt budget automatically, then items 3-5
+  // still run: one bad item never kills the queue.
+  assert.deepEqual(attempts, [
+    "m1",
+    "m2",
+    "m2",
+    "m2",
+    "m2",
+    "m2",
+    "m2",
+    "m2",
+    "m2",
+    "m3",
+    "m4",
+    "m5",
+  ]);
   assert.equal(result.done, 4);
   assert.equal(result.failed, 1);
   assert.equal(result.stopped, false);
   assert.deepEqual(failed.map((f) => f.id), ["m2"]);
   assert.match(failed[0].reason, /429/);
-  assert.equal(sleeps.filter((ms) => ms === 2_500).length, 1);
+  // Seven escalating retry waits, never the old fixed 2.5s pause.
   assert.equal(sleeps.filter((ms) => ms === 400).length, 4);
-  assert.ok(renders.count >= 5);
+  assert.equal(sleeps.filter((ms) => ms === 2_500).length, 0);
 });
 
 test("Studio prospect labels never show scraped placeholders", async () => {
@@ -12384,4 +12400,252 @@ Would you be open to a quick written note about how you keep it running?`;
     __configurePromoteDepsForTests(null);
     fixture.__configureEmailRewriteStoreForTests(null);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Universal 8-attempt "run until done" resilience engine (non-sending only).
+// ---------------------------------------------------------------------------
+
+function httpError(status: number, message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = status;
+  return err;
+}
+
+test("runWithAutoRetry recovers automatically on attempts 1-7 and succeeds on attempt 8", async () => {
+  const { runWithAutoRetry } = await import("./resilience/client-runner");
+  const { MAX_PROCESS_ATTEMPTS } = await import("./resilience/policy");
+
+  const failures: unknown[] = [
+    httpError(429, "429 rate limit on every provider"),
+    httpError(504, "504 gateway timeout"),
+    new Error("Failed to fetch"),
+    new Error("Provider returned an empty completion"),
+    httpError(502, "502 bad gateway"),
+    Object.assign(new Error("needsAnotherPass: greeting needs a verified name"), { retryable: true }),
+    httpError(400, "structured JSON schema rejected by provider"),
+  ];
+  const retries: Array<{ attempt: number; maxAttempts: number; delayMs: number }> = [];
+  let calls = 0;
+
+  const value = await runWithAutoRetry({
+    label: "Rewrite",
+    random: () => 0.5,
+    sleep: async () => {},
+    onRetry: (event) => retries.push(event),
+    execute: async ({ attempt }) => {
+      calls += 1;
+      if (attempt <= failures.length) throw failures[attempt - 1];
+      return "rewritten";
+    },
+  });
+
+  assert.equal(value, "rewritten");
+  assert.equal(calls, 8, "zero manual clicks: attempt 8 succeeds");
+  assert.equal(MAX_PROCESS_ATTEMPTS, 8);
+  assert.equal(retries.length, 7);
+  assert.deepEqual(
+    retries.map((event) => event.attempt),
+    [1, 2, 3, 4, 5, 6, 7],
+  );
+  assert.ok(retries.every((event) => event.maxAttempts === 8));
+  assert.ok(retries[0].delayMs <= retries[6].delayMs, "backoff escalates");
+});
+
+test("runWithAutoRetry stops cleanly after exactly 8 failed attempts", async () => {
+  const { runWithAutoRetry } = await import("./resilience/client-runner");
+  const { ProcessExhaustedError } = await import("./resilience/policy");
+
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      runWithAutoRetry({
+        sleep: async () => {},
+        random: () => 0.5,
+        execute: async () => {
+          calls += 1;
+          throw httpError(503, "503 service unavailable");
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof ProcessExhaustedError);
+      assert.equal(err.attempts, 8);
+      return true;
+    },
+  );
+  assert.equal(calls, 8, "never more than the flat 8-attempt cap");
+});
+
+test("runWithAutoRetry halts immediately on Stop and on non-retryable blockers", async () => {
+  const { runWithAutoRetry } = await import("./resilience/client-runner");
+  const { ProcessStoppedError } = await import("./resilience/policy");
+
+  const stopped = new AbortController();
+  stopped.abort();
+  let stoppedCalls = 0;
+  await assert.rejects(
+    () =>
+      runWithAutoRetry({
+        signal: stopped.signal,
+        sleep: async () => {},
+        execute: async () => {
+          stoppedCalls += 1;
+          return "never";
+        },
+      }),
+    (err: unknown) => err instanceof ProcessStoppedError,
+  );
+  assert.equal(stoppedCalls, 0);
+
+  // Stop pressed while waiting between attempts wakes up instantly.
+  const midRun = new AbortController();
+  let midCalls = 0;
+  await assert.rejects(
+    () =>
+      runWithAutoRetry({
+        signal: midRun.signal,
+        sleep: async () => {},
+        onRetry: () => midRun.abort(),
+        execute: async () => {
+          midCalls += 1;
+          throw httpError(429, "429 rate limit");
+        },
+      }),
+    (err: unknown) => err instanceof ProcessStoppedError,
+  );
+  assert.equal(midCalls, 1, "Stop is honoured before the second attempt");
+
+  for (const blocker of [httpError(401, "401 unauthenticated"), new Error("human_only_blocker: Missing recipient email address")]) {
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        runWithAutoRetry({
+          sleep: async () => {},
+          execute: async () => {
+            calls += 1;
+            throw blocker;
+          },
+        }),
+      (err: unknown) => err === blocker,
+    );
+    assert.equal(calls, 1, `never retried: ${blocker.message}`);
+  }
+});
+
+test("runBatchUntilDone finishes a 10-item batch to 100% while items retry, and ignores re-renders", async () => {
+  const { runBatchUntilDone } = await import("./resilience/client-runner");
+
+  let clock = 0;
+  const calls = new Map<string, number>();
+  const rerenders = { count: 0 };
+  // Stands in for React state updates and tab switches while the queue runs.
+  const stopRef = { current: false };
+
+  const result = await runBatchUntilDone({
+    items: Array.from({ length: 10 }, (_, index) => `lead-${index + 1}`),
+    stopRef,
+    staggerMs: 0,
+    sleep: async (ms) => {
+      clock += ms;
+      rerenders.count += 1;
+      stopRef.current = false;
+    },
+    now: () => clock,
+    onProgress: () => {
+      rerenders.count += 1;
+    },
+    processItem: async ({ item }) => {
+      const used = (calls.get(item) ?? 0) + 1;
+      calls.set(item, used);
+      // Every item needs three automatic retries before it lands.
+      if (used < 4) throw httpError(429, "429 provider cooling down");
+    },
+  });
+
+  assert.equal(result.total, 10);
+  assert.equal(result.done, 10, "100% of the batch reaches a terminal state");
+  assert.equal(result.failed, 0);
+  assert.equal(result.held, 0);
+  assert.equal(result.stopped, false);
+  assert.equal(result.outcomes.length, 10);
+  assert.ok(result.outcomes.every((outcome) => outcome.state === "completed"));
+  assert.ok(result.outcomes.every((outcome) => outcome.attempts === 3));
+  assert.equal([...calls.values()].reduce((sum, value) => sum + value, 0), 40);
+  assert.ok(rerenders.count >= 10);
+});
+
+test("runBatchUntilDone parks a human blocker without stopping the rest, and stops on demand", async () => {
+  const { runBatchUntilDone } = await import("./resilience/client-runner");
+  let clock = 0;
+
+  const result = await runBatchUntilDone({
+    items: ["ok-1", "blocked", "ok-2"],
+    staggerMs: 0,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+    processItem: async ({ item }) => {
+      if (item === "blocked") throw new Error("human_only_blocker: opted out contact");
+    },
+  });
+  assert.equal(result.done, 2);
+  assert.equal(result.held, 1);
+  assert.equal(result.failed, 0);
+  assert.deepEqual(
+    result.outcomes.map((outcome) => outcome.state),
+    ["completed", "held_human_blocker", "completed"],
+  );
+
+  const stopRef = { current: false };
+  const stopped = await runBatchUntilDone({
+    items: ["a", "b", "c"],
+    stopRef,
+    staggerMs: 0,
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    processItem: async ({ item }) => {
+      if (item === "a") stopRef.current = true;
+    },
+  });
+  assert.equal(stopped.stopped, true);
+  assert.equal(stopped.done, 1);
+});
+
+test("every non-sending workflow shares one flat 8-attempt cap with no nested loops", async () => {
+  const { MAX_PROCESS_ATTEMPTS, classifyProcessFailure, computeRetryDelayMs } = await import(
+    "./resilience/policy"
+  );
+  const { PROMOTE_MAX_ATTEMPTS } = await import("./promote-server");
+  const { STUDIO_MAX_ITEM_ATTEMPTS } = await import("./studio-queue");
+  const { AUTO_HEALING_MAX_ATTEMPTS } = await import("./resilient-rewrite");
+  const { getBudgetProfile } = await import("./llm/budget");
+
+  assert.equal(MAX_PROCESS_ATTEMPTS, 8);
+  assert.equal(PROMOTE_MAX_ATTEMPTS, 8);
+  assert.equal(STUDIO_MAX_ITEM_ATTEMPTS, 8);
+  assert.equal(AUTO_HEALING_MAX_ATTEMPTS, 8);
+  assert.equal(AUTOPILOT_MAX_ATTEMPTS, 8);
+  assert.equal(AUTOPILOT_MAX_REPAIRS, 8);
+
+  // One serverless request never outlives the 25s platform budget.
+  assert.ok(getBudgetProfile("rewrite").wallMs <= 25_000);
+  assert.ok(getBudgetProfile("operator_chat").wallMs <= 25_000);
+  assert.ok(getBudgetProfile("research").wallMs <= 25_000);
+
+  // Classification is decisive.
+  assert.equal(classifyProcessFailure(httpError(429, "rate limit")).retryable, true);
+  assert.equal(classifyProcessFailure(httpError(401, "unauthenticated")).retryable, false);
+  assert.equal(classifyProcessFailure(new Error("Missing recipient email address")).kind, "human_blocker");
+  assert.equal(classifyProcessFailure(new Error("needsAnotherPass: proof line")).retryable, true);
+  assert.equal(classifyProcessFailure(new Error("Send Protocol fixable sign-off")).retryable, true);
+
+  // Backoff: escalating ladder, provider cooldown honoured and clamped, Stop-immediate.
+  assert.equal(computeRetryDelayMs(1, null, () => 0.5), 1_500);
+  assert.equal(computeRetryDelayMs(2, null, () => 0.5), 3_000);
+  assert.equal(computeRetryDelayMs(8, null, () => 0.5), 25_000);
+  assert.equal(computeRetryDelayMs(1, 90_000), 45_000);
+  assert.equal(computeRetryDelayMs(1, 500), 2_000);
 });

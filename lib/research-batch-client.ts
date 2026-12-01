@@ -1,5 +1,7 @@
 import { authedPost, errorMessage } from "./client";
 import { RESEARCH_BATCH_STAGGER_MS } from "./research-batch";
+import { runWithAutoRetry } from "./resilience/client-runner";
+import { MAX_PROCESS_ATTEMPTS, isRetryableProcessError } from "./resilience/policy";
 
 /**
  * Client side of batch research: sends the plan's chunks one request at a time
@@ -78,7 +80,15 @@ export async function runResearchBatch(input: {
       break;
     }
     try {
-      const result = await post("/api/research/batch-step", { leadIds: chunk });
+      // A scrape/provider timeout retries automatically; the 8-attempt budget is
+      // shared with every other workflow, and Stop ends it immediately.
+      const result = await runWithAutoRetry({
+        label: "Batch research",
+        maxAttempts: MAX_PROCESS_ATTEMPTS,
+        sleep: wait,
+        isRetryable: (err) => !input.control.stopped && isRetryableProcessError(err),
+        execute: () => post("/api/research/batch-step", { leadIds: chunk }),
+      });
       processed.push(...(result.processed ?? []));
       failed.push(...(result.failed ?? []));
       verified += result.verified ?? 0;

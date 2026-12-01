@@ -8,9 +8,12 @@
  * error with the per-provider reason.
  */
 
-export const AUTO_HEALING_MAX_ATTEMPTS = 3;
-/** Jittered backoff between attempts (2s, then 4s). */
-export const AUTO_HEALING_DELAYS_MS = [2_000, 4_000] as const;
+import { MAX_PROCESS_ATTEMPTS, computeRetryDelayMs } from "./resilience/policy";
+
+/** One flat 8-attempt budget, shared with every other non-sending workflow. */
+export const AUTO_HEALING_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
+/** Jittered escalating backoff between attempts (1.5s → 25s). */
+export const AUTO_HEALING_DELAYS_MS = [1_500, 3_000, 5_000, 8_000, 12_000, 16_000, 20_000, 25_000] as const;
 export const TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 export interface AutoHealingStatus {
@@ -131,9 +134,8 @@ export async function runAutoHealingRewrite<T>(input: {
           { status, attempts: attempt, providerSummary: errorProviderSummary(err) },
         );
       }
-      const waitMs = AUTO_HEALING_DELAYS_MS[Math.min(attempt - 1, AUTO_HEALING_DELAYS_MS.length - 1)];
       // Jitter keeps many tabs from retrying in lockstep.
-      await sleep(waitMs + Math.floor(Math.random() * 400));
+      await sleep(computeRetryDelayMs(attempt));
     }
   }
 
