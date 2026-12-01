@@ -50,6 +50,10 @@ export interface AutopilotMission {
   failed_items: number;
   paused_until: string | null;
   last_activity_log: string | null;
+  /** Last runtime failure, shown inline (never as a toast storm). */
+  last_error: string | null;
+  /** Consecutive fatal tick failures; the mission pauses at two. */
+  consecutive_failures: number;
   activity_feed: { at: string; text: string; tone?: "ok" | "warn" | "bad" }[];
   started_at: string;
   finished_at: string | null;
@@ -84,6 +88,9 @@ export interface AutopilotTickResult {
   autoRepaired: number;
   coolingDown: boolean;
   message: string;
+  /** Set when the tick crashed fatally and the mission was paused. */
+  error?: string;
+  paused?: boolean;
   /** True when the migrations have not been applied yet. */
   migrationMissing?: boolean;
 }

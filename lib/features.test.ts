@@ -22,18 +22,30 @@ import {
 import { GEO_COUNTRIES, citiesIn, geoLabel, geoSummary, statesIn } from "./geo";
 import {
   AUTOPILOT_MAX_ATTEMPTS,
+  AUTOPILOT_MAX_FATAL_ERRORS,
   AUTOPILOT_MAX_REPAIRS,
   autopilotGoalLabel,
+  autopilotPollingMode,
   coolingDownUntilIso,
   defaultMissionTitle,
   describeMissionProgress,
   describeMissionStatus,
   isAutopilotGoal,
+  isFatalTickError,
   isRateLimitFailure,
   missionIsActive,
   nextRetryIso,
   pushActivity,
 } from "./autopilot/plan";
+import { claimItemsWithClient, type AutopilotRpcClient } from "./autopilot/queue";
+import {
+  dropUnsupportedColumn,
+  isFatalAutosaveError,
+  isFatalAutosaveStatus,
+  isOperatorAutosaveReady,
+  normalizeWritePayload,
+  unsupportedColumnFromError,
+} from "./data-write";
 import {
   computeProfileFingerprint,
   EMPTY_GROWTH_PROFILE,
@@ -9878,6 +9890,8 @@ test("Mission status lines keep the user oriented while it naps", () => {
     failed_items: 0,
     paused_until: "2026-12-09T10:02:00.000Z",
     last_activity_log: null,
+    last_error: null,
+    consecutive_failures: 0,
     activity_feed: [],
     started_at: "2026-12-09T09:50:00.000Z",
     finished_at: null,
@@ -9891,4 +9905,149 @@ test("Mission status lines keep the user oriented while it naps", () => {
   assert.equal(describeMissionStatus({ ...mission, status: "completed" }, now), "Finished — 4 of 10 done · 2 auto-repaired · 1 held");
   assert.equal(missionIsActive("cooling_down"), true);
   assert.equal(missionIsActive("paused"), false);
+});
+
+test("An autopilot tick claims through the client, never a detached rpc", async () => {
+  // supabase-js implements `rpc` as `this.rest.rpc(...)`. Detaching it — the bug
+  // that crashed every tick with "reading 'rest'" — loses `this` entirely.
+  const client = {
+    rest: {
+      rpc(name: string, args: Record<string, unknown>) {
+        return {
+          data: [
+            {
+              id: "item-1",
+              mission_id: String(args.p_mission_id),
+              owner_id: "owner-1",
+              status: "processing",
+              attempts: 0,
+              repair_attempts: 0,
+            },
+          ],
+          error: null,
+          name,
+        };
+      },
+    },
+    rpc(name: string, args: Record<string, unknown>) {
+      return this.rest.rpc(name, args);
+    },
+  };
+
+  const detached = client.rpc;
+  assert.throws(() => detached("claim_autopilot_items", {}), /rest/);
+
+  const items = await claimItemsWithClient(client as unknown as AutopilotRpcClient, "mission-1", 2);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].mission_id, "mission-1");
+  assert.equal(items[0].status, "processing");
+});
+
+test("Two consecutive fatal tick errors pause the mission; a 429 never does", () => {
+  assert.equal(AUTOPILOT_MAX_FATAL_ERRORS, 2);
+  assert.equal(isFatalTickError(new TypeError("Cannot read properties of undefined (reading 'rest')")), true);
+  assert.equal(isFatalTickError(new ReferenceError("rpc is not defined")), true);
+  assert.equal(isFatalTickError(Object.assign(new Error("tick crashed"), { status: 500 })), true);
+  assert.equal(isFatalTickError(Object.assign(new Error("slow down"), { status: 429 })), false);
+  assert.equal(isFatalTickError(new Error("Missing email address")), false);
+});
+
+test("A stopped mission stops polling instead of spinning at 0 of N", () => {
+  assert.equal(autopilotPollingMode("running"), "tick");
+  assert.equal(autopilotPollingMode("cooling_down"), "countdown");
+  assert.equal(autopilotPollingMode("stopped"), "idle");
+  assert.equal(autopilotPollingMode("paused"), "idle");
+  assert.equal(autopilotPollingMode("completed"), "idle");
+  assert.equal(missionIsActive("stopped"), false);
+
+  const stopped = {
+    id: "m-stopped",
+    owner_id: "o1",
+    title: "Research, Rewrite, Gatekeeper & Schedule — 441 emails",
+    goal: "full_to_scheduled" as const,
+    status: "stopped" as const,
+    config: {},
+    total_items: 441,
+    completed_items: 0,
+    auto_repaired_items: 0,
+    held_items: 0,
+    failed_items: 0,
+    paused_until: null,
+    last_activity_log: "Stopped. Everything finished so far is saved.",
+    last_error: null,
+    consecutive_failures: 0,
+    activity_feed: [],
+    started_at: "2026-12-10T09:00:00.000Z",
+    finished_at: "2026-12-10T09:05:00.000Z",
+    updated_at: "2026-12-10T09:05:00.000Z",
+  };
+  assert.equal(describeMissionStatus(stopped), "Stopped — 0 of 441 done · 0 auto-repaired");
+});
+
+test("Operator conversation autosaves persist a valid payload without a 400", () => {
+  const messages = [{ role: "user" as const, text: "Rewrite the waiting emails" }];
+  const write = normalizeWritePayload("operator_conversations", {
+    id: "conv_1700000000000",
+    values: {
+      title: "Rewrite the waiting emails",
+      mode: "agent",
+      messages,
+      contents: [],
+      started_at: "2026-12-10T09:00:00.000Z",
+      ended_at: null,
+      duration_seconds: 42,
+      owner_id: "someone-else",
+      not_a_column: true,
+    },
+  });
+
+  assert.equal(write.table, "operator_conversations");
+  assert.equal(write.id, "conv_1700000000000");
+  assert.deepEqual(write.values.messages, messages);
+  assert.equal(write.values.duration_seconds, 42);
+  assert.equal(write.values.ended_at, null);
+  // Ownership and unknown fields are never forwarded to Postgres.
+  assert.equal("owner_id" in write.values, false);
+  assert.equal("not_a_column" in write.values, false);
+
+  assert.throws(
+    () => normalizeWritePayload("operator_conversations", { values: {} }),
+    /An id is required to save a record/,
+  );
+  assert.throws(() => normalizeWritePayload("not_a_table", { id: "1" }), /Unknown data table/);
+});
+
+test("A database missing a column heals the write instead of failing it", () => {
+  assert.equal(
+    unsupportedColumnFromError("Could not find the 'duration_seconds' column of 'operator_conversations' in the schema cache"),
+    "duration_seconds",
+  );
+  assert.equal(unsupportedColumnFromError('column "started_at" does not exist'), "started_at");
+  assert.equal(unsupportedColumnFromError("duplicate key value violates unique constraint"), null);
+  assert.equal(unsupportedColumnFromError(null), null);
+
+  const { values } = normalizeWritePayload("operator_conversations", {
+    id: "conv_2",
+    values: { title: "Kept", duration_seconds: 12 },
+  });
+  const healed = dropUnsupportedColumn(values, "duration_seconds");
+  assert.equal(healed.title, "Kept");
+  assert.equal("duration_seconds" in healed, false);
+  // Ownership columns are never dropped from a write.
+  assert.equal(dropUnsupportedColumn({ id: "x", owner_id: "o" }, "owner_id").owner_id, "o");
+});
+
+test("The operator autosave skips empty or unready conversations and stops on 400", () => {
+  assert.equal(isOperatorAutosaveReady({ userId: "u1", messages: [{ text: "hi" }] }), true);
+  assert.equal(isOperatorAutosaveReady({ userId: "u1", messages: [] }), false);
+  assert.equal(isOperatorAutosaveReady({ userId: "", messages: [{ text: "hi" }] }), false);
+  assert.equal(isOperatorAutosaveReady({ userId: "u1", messages: [{ text: "hi" }], memoryReady: false }), false);
+  assert.equal(isOperatorAutosaveReady({ userId: "u1", messages: null }), false);
+
+  assert.equal(isFatalAutosaveStatus(400), true);
+  assert.equal(isFatalAutosaveStatus(403), true);
+  assert.equal(isFatalAutosaveStatus(500), false);
+  assert.equal(isFatalAutosaveError(Object.assign(new Error("bad payload"), { status: 400 })), true);
+  assert.equal(isFatalAutosaveError(Object.assign(new Error("gateway"), { status: 503 })), false);
+  assert.equal(isFatalAutosaveError(new Error("network")), false);
 });

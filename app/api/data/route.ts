@@ -2,6 +2,17 @@ import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
 import { AuthError, verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
+import {
+  DataTableError,
+  cleanRowValues,
+  dropUnsupportedColumn,
+  normalizeWritePayload,
+  resolveColumns,
+  resolveDataTable,
+  resolveOrder,
+  unsupportedColumnFromError,
+  type DataRow,
+} from "@/lib/data-write";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -11,110 +22,16 @@ export const maxDuration = 30;
  * browser talks to this route and the route scopes every statement to the
  * owner id resolved from the verified Supabase session.
  */
-const COLUMNS: Record<string, string[]> = {
-  campaigns: [
-    "id", "owner_id", "name", "instruction", "config", "status", "sheet_source",
-    "approved_at", "created_at", "updated_at",
-  ],
-  leads: [
-    "id", "owner_id", "campaign_id", "business", "contact_name", "role", "email",
-    "email_norm", "website", "phone", "location", "industry", "notes", "extra",
-    "source", "source_ref", "sheet_row", "status", "score", "priority",
-    "score_reason", "research", "research_at", "research_ok", "manual_research",
-    "last_contacted_at", "created_at", "updated_at",
-  ],
-  messages: [
-    "id", "owner_id", "lead_id", "campaign_id", "step", "kind", "subject", "body",
-    "angle", "rationale", "service", "status", "gmail_id", "thread_id",
-    "rfc_message_id", "sent_at", "error", "approved_at", "scheduled_for",
-    "schedule_timezone", "schedule_reason", "processing_started_at", "send_attempts",
-    "last_send_error", "created_at", "updated_at",
-  ],
-  replies: [
-    "id", "owner_id", "lead_id", "thread_id", "gmail_id", "from_email", "subject",
-    "snippet", "body", "received_at", "classification", "summary",
-    "recommended_action", "draft_reply", "handled", "created_at", "updated_at",
-  ],
-  suppressions: ["id", "owner_id", "email", "reason", "created_at", "updated_at"],
-  send_logs: ["id", "owner_id", "lead_id", "message_id", "status", "at", "created_at"],
-  audit_logs: ["id", "owner_id", "action", "entity", "entity_id", "detail", "created_at"],
-  lead_events: ["id", "owner_id", "lead_id", "action", "detail", "created_at"],
-  knowledge: [
-    "id", "owner_id", "category", "title", "content", "sort", "is_master",
-    "created_at", "updated_at",
-  ],
-  knowledge_sources: ["id", "owner_id", "label", "kind", "url", "content", "created_at", "updated_at"],
-  email_opens: ["id", "owner_id", "message_id", "lead_id", "opened_at", "user_agent"],
-  operator_conversations: [
-    "id", "owner_id", "title", "mode", "model", "provider_id", "messages", "contents",
-    "started_at", "ended_at", "duration_seconds", "created_at", "updated_at",
-  ],
-};
+type Row = DataRow;
 
-const TIMESTAMP_COLUMNS = new Set([
-  "created_at", "updated_at", "approved_at", "scheduled_for", "processing_started_at", "sent_at", "research_at",
-  "last_contacted_at", "received_at", "opened_at", "at", "started_at", "ended_at",
-]);
-
-type Row = Record<string, unknown>;
-
+/** Keep the route's HTTP contract: pure validation failures are 400/403. */
 function resolveTable(name: string | null): string {
-  if (
-    name === "global_knowledge_modules" ||
-    name === "user_business_profiles" ||
-    name === "background_jobs" ||
-    name === "admin_accounts" ||
-    name === "admin_login_attempts"
-  ) {
-    throw new AuthError("Access to restricted global intelligence or system tables is denied.", 403);
+  try {
+    return resolveDataTable(name);
+  } catch (err) {
+    if (err instanceof DataTableError) throw new AuthError(err.message, err.status);
+    throw err;
   }
-  if (!name || !COLUMNS[name]) {
-    throw new AuthError(`Unknown data table: ${name ?? "(none)"}.`, 400);
-  }
-  return name;
-}
-
-/**
- * Screens that only need counters or list labels ask for a few columns instead
- * of `*`. Reading a 40 KB email body to count drafts is what pushed the project
- * into its disk IO budget, so the column list is honoured here.
- */
-function resolveColumns(table: string, raw: string | null): string {
-  if (!raw) return "*";
-  const allowed = new Set(COLUMNS[table]);
-  const requested = raw
-    .split(",")
-    .map((value) => value.trim())
-    .filter((value) => /^[a-z][a-z0-9_]*$/.test(value) && allowed.has(value));
-  if (requested.length === 0) return "*";
-  // Every row needs its id: the client turns it into the document handle.
-  if (!requested.includes("id")) requested.unshift("id");
-  return requested.join(",");
-}
-
-function resolveOrder(table: string, raw: string | null): { column: string; ascending: boolean } | null {
-  if (!raw) return null;
-  const [column, direction] = raw.split(".");
-  const allowed = new Set(COLUMNS[table]);
-  if (!column || !/^[a-z][a-z0-9_]*$/.test(column) || !allowed.has(column)) return null;
-  return { column, ascending: direction !== "desc" };
-}
-
-function cleanValues(table: string, raw: unknown): Row {
-  if (!raw || typeof raw !== "object") return {};
-  const allowed = new Set(COLUMNS[table]);
-  const out: Row = {};
-
-  for (const [key, value] of Object.entries(raw as Row)) {
-    if (key === "id" || key === "owner_id") continue;
-    if (!allowed.has(key) || value === undefined) continue;
-    if (typeof value === "string" && value.trim() === "" && TIMESTAMP_COLUMNS.has(key)) {
-      out[key] = null;
-      continue;
-    }
-    out[key] = value;
-  }
-  return out;
 }
 
 function assertSafeClientRecordId(id: string): void {
@@ -149,12 +66,24 @@ async function assertOwnership(table: string, id: string, ownerId: string): Prom
 
 async function upsertRow(table: string, id: string, ownerId: string, values: unknown): Promise<void> {
   if (!supabaseServer) throw new AuthError("Supabase is not configured on this deployment.", 503);
-  const payload: Row = { id, owner_id: ownerId, ...cleanValues(table, values) };
+  let cleaned: Row = { id, owner_id: ownerId, ...cleanRowValues(table, values) };
 
-  const { error } = await supabaseServer
-    .from(table as never)
-    .upsert(payload as never, { onConflict: "id" });
-  if (error) throw new Error(`Could not save ${table}: ${error.message}`);
+  // A database whose last migration is behind the code answers with "Could not
+  // find the 'x' column". That is our schema drift, not the user's mistake: drop
+  // the field and save the rest instead of failing the autosave with a 400.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const { error } = await supabaseServer
+      .from(table as never)
+      .upsert(cleaned as never, { onConflict: "id" });
+    if (!error) return;
+    const missing = unsupportedColumnFromError(error.message);
+    if (missing && missing in cleaned) {
+      cleaned = dropUnsupportedColumn(cleaned, missing);
+      continue;
+    }
+    throw new AuthError(`Could not save ${table}: ${error.message}`, 500);
+  }
+  throw new AuthError(`Could not save ${table}: the database layout does not match this deployment.`, 500);
 }
 
 async function deleteRow(table: string, id: string, ownerId: string): Promise<void> {
@@ -242,9 +171,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true });
     }
 
-    if (!body.id) throw new AuthError("An id is required to save a record.", 400);
-    await assertOwnership(table, body.id, user.ownerId);
-    await upsertRow(table, body.id, user.ownerId, body.values);
+    const write = normalizeWritePayload(table, body);
+    await assertOwnership(write.table, write.id, user.ownerId);
+    await upsertRow(write.table, write.id, user.ownerId, write.values);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);
@@ -262,7 +191,7 @@ export async function PATCH(req: NextRequest) {
     if (!id) throw new AuthError("An id is required.", 400);
 
     const body = (await req.json().catch(() => ({}))) as { values?: unknown };
-    const values = cleanValues(table, body.values);
+    const values = cleanRowValues(table, body.values);
     if (Object.keys(values).length === 0) return NextResponse.json({ ok: true });
 
     const { error } = await supabaseServer

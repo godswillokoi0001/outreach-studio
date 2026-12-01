@@ -206,7 +206,13 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!res.ok) {
-    throw new Error(describeApiError(parsed) ?? `Request failed (HTTP ${res.status}).`);
+    // The status travels with the error so callers can tell a payload the server
+    // will always reject (400/403) from a transient failure worth retrying.
+    const failure = new Error(describeApiError(parsed) ?? `Request failed (HTTP ${res.status}).`) as Error & {
+      status?: number;
+    };
+    failure.status = res.status;
+    throw failure;
   }
   return parsed as T;
 }

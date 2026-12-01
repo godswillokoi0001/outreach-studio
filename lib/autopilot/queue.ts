@@ -9,6 +9,7 @@
 import { supabaseServer } from "../supabase-server";
 import {
   AUTOPILOT_ACTIVITY_LIMIT,
+  AUTOPILOT_MAX_FATAL_ERRORS,
   defaultMissionTitle,
   pushActivity,
 } from "./plan";
@@ -61,6 +62,8 @@ function mapMission(row: Record<string, unknown>): AutopilotMission {
     failed_items: num(row.failed_items),
     paused_until: row.paused_until ? String(row.paused_until) : null,
     last_activity_log: row.last_activity_log ? String(row.last_activity_log) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    consecutive_failures: num(row.consecutive_failures),
     activity_feed: Array.isArray(row.activity_feed)
       ? (row.activity_feed as AutopilotMission["activity_feed"]).slice(0, AUTOPILOT_ACTIVITY_LIMIT)
       : [],
@@ -269,15 +272,28 @@ export async function controlAutopilotMission(input: {
   return mapMission(data as Record<string, unknown>);
 }
 
-export async function claimAutopilotItems(
+/** Minimal client shape the claim needs, so the binding is testable. */
+export interface AutopilotRpcClient {
+  rpc: (name: string, args: Record<string, unknown>) => Promise<{
+    data: unknown;
+    error: { message: string } | null;
+  }>;
+}
+
+/**
+ * Claim up to three queued items.
+ *
+ * `rpc` is invoked through the client, never detached into a local variable:
+ * supabase-js implements it as `this.rest.rpc(...)`, so a detached call loses
+ * `this` and throws "Cannot read properties of undefined (reading 'rest')" —
+ * which froze every mission at 0 of N. The method is bound for the same reason.
+ */
+export async function claimItemsWithClient(
+  client: AutopilotRpcClient,
   missionId: string,
   limit = 2,
 ): Promise<AutopilotMissionItem[]> {
-  const client = requireClient();
-  const rpc = client.rpc as unknown as (
-    name: string,
-    args: Record<string, unknown>,
-  ) => Promise<{ data: unknown; error: { message: string } | null }>;
+  const rpc = client.rpc.bind(client);
   const { data, error } = await rpc("claim_autopilot_items", {
     p_mission_id: missionId,
     p_limit: Math.max(1, Math.min(Math.round(limit), 3)),
@@ -288,6 +304,13 @@ export async function claimAutopilotItems(
     throw new Error(`Could not claim mission items: ${error.message}`);
   }
   return ((data ?? []) as Record<string, unknown>[]).map(mapItem);
+}
+
+export async function claimAutopilotItems(
+  missionId: string,
+  limit = 2,
+): Promise<AutopilotMissionItem[]> {
+  return claimItemsWithClient(requireClient() as unknown as AutopilotRpcClient, missionId, limit);
 }
 
 export async function updateMission(
@@ -305,6 +328,10 @@ export async function updateMission(
         "completed_items" | "auto_repaired_items" | "held_items" | "failed_items"
       >
     >;
+    /** Last runtime error, shown inline in the mission bar. */
+    lastError?: string | null;
+    /** Consecutive fatal tick failures (reset by a clean tick). */
+    consecutiveFailures?: number;
   },
 ): Promise<AutopilotMission | null> {
   const client = requireClient();
@@ -320,26 +347,86 @@ export async function updateMission(
     ? pushActivity(mission.activity_feed, { at: nowIso, text: patch.activity.text, tone: patch.activity.tone })
     : mission.activity_feed;
 
-  const { data, error } = await client
-    .from("autopilot_missions")
-    .update({
-      status: patch.status ?? mission.status,
-      paused_until: patch.pausedUntil === undefined ? mission.paused_until : patch.pausedUntil,
-      finished_at: patch.finishedAt === undefined ? mission.finished_at : patch.finishedAt,
-      completed_items: next.completed_items,
-      auto_repaired_items: next.auto_repaired_items,
-      held_items: next.held_items,
-      failed_items: next.failed_items,
-      last_activity_log: patch.lastActivity ?? patch.activity?.text ?? mission.last_activity_log,
-      activity_feed: activityFeed,
-      updated_at: nowIso,
-    } as never)
-    .eq("owner_id", ownerId)
-    .eq("id", mission.id)
-    .select("*")
-    .single();
+  const values: Record<string, unknown> = {
+    status: patch.status ?? mission.status,
+    paused_until: patch.pausedUntil === undefined ? mission.paused_until : patch.pausedUntil,
+    finished_at: patch.finishedAt === undefined ? mission.finished_at : patch.finishedAt,
+    completed_items: next.completed_items,
+    auto_repaired_items: next.auto_repaired_items,
+    held_items: next.held_items,
+    failed_items: next.failed_items,
+    last_activity_log: patch.lastActivity ?? patch.activity?.text ?? mission.last_activity_log,
+    activity_feed: activityFeed,
+    updated_at: nowIso,
+  };
+  if (patch.lastError !== undefined) values.last_error = patch.lastError;
+  if (patch.consecutiveFailures !== undefined) values.consecutive_failures = patch.consecutiveFailures;
+
+  const save = (payload: Record<string, unknown>) =>
+    client
+      .from("autopilot_missions")
+      .update(payload as never)
+      .eq("owner_id", ownerId)
+      .eq("id", mission.id)
+      .select("*")
+      .single();
+
+  let { data, error } = await save(values);
+  if (error && (patch.lastError !== undefined || patch.consecutiveFailures !== undefined)) {
+    // Databases without the failure columns still need a mission that stops, so
+    // the patch is retried with only the columns that have always existed.
+    const fallback = { ...values };
+    delete fallback.last_error;
+    delete fallback.consecutive_failures;
+    ({ data, error } = await save(fallback));
+  }
   if (error || !data) return null;
   return mapMission(data as Record<string, unknown>);
+}
+
+/**
+ * Count one fatal tick failure and pause the mission on the second in a row.
+ * The message is persisted, so the UI can explain itself after a reload.
+ */
+export async function recordAutopilotFatalError(input: {
+  ownerId: string;
+  missionId: string;
+  error: string;
+}): Promise<AutopilotMission | null> {
+  const mission = await getAutopilotMission(input.ownerId, input.missionId);
+  if (!mission) return null;
+  const failures = mission.consecutive_failures + 1;
+  const shouldPause = failures >= AUTOPILOT_MAX_FATAL_ERRORS;
+  const saved = await updateMission(input.ownerId, mission, {
+    ...(shouldPause ? { status: "paused" as const } : {}),
+    lastError: input.error,
+    consecutiveFailures: failures,
+    activity: {
+      text: shouldPause
+        ? `Paused after ${failures} failed attempts — ${input.error}`
+        : `This step failed — ${input.error}. Trying once more.`,
+      tone: "bad",
+    },
+  });
+  if (saved && shouldPause && saved.status !== "paused") {
+    // The failure columns are not in this database yet, so the streak could not
+    // be stored. The crash loop still has to stop: pause with the columns that
+    // have always existed and keep the reason in the activity feed.
+    return updateMission(input.ownerId, saved, {
+      status: "paused",
+      activity: { text: `Paused after ${failures} failed attempts — ${input.error}`, tone: "bad" },
+    });
+  }
+  return saved;
+}
+
+/** A clean tick clears the failure streak so the bar stops shouting. */
+export async function clearAutopilotFailures(
+  ownerId: string,
+  mission: AutopilotMission,
+): Promise<void> {
+  if (mission.consecutive_failures === 0 && !mission.last_error) return;
+  await updateMission(ownerId, mission, { consecutiveFailures: 0, lastError: null });
 }
 
 export async function updateMissionItem(

@@ -26,6 +26,8 @@ export const AUTOPILOT_GOALS: AutopilotGoal[] = [
 ];
 
 export const AUTOPILOT_MAX_ATTEMPTS = 3;
+/** Consecutive fatal tick errors before the mission pauses itself. */
+export const AUTOPILOT_MAX_FATAL_ERRORS = 2;
 export const AUTOPILOT_MAX_REPAIRS = 2;
 export const AUTOPILOT_ACTIVITY_LIMIT = 50;
 export const AUTOPILOT_MIN_NAP_MS = 60_000;
@@ -102,6 +104,29 @@ export function pushActivity(
 
 export function missionIsActive(status: AutopilotMissionStatus): boolean {
   return status === "running" || status === "cooling_down";
+}
+
+/**
+ * True for the failures that will never fix themselves: a runtime TypeError or
+ * ReferenceError, or a 5xx crash. Rate limits (429) and provider hiccups are
+ * deliberately excluded — those are transient and the mission naps through them.
+ */
+export function isFatalTickError(error: unknown): boolean {
+  if (error instanceof TypeError || error instanceof ReferenceError) return true;
+  const status = gatewayFacts(error).status;
+  return typeof status === "number" && status >= 500;
+}
+
+/**
+ * What the Review page should do right now: nudge the mission, show a static
+ * countdown, or stop polling entirely. A stopped/finished mission never spins.
+ */
+export type AutopilotPollingMode = "tick" | "countdown" | "idle";
+
+export function autopilotPollingMode(status: AutopilotMissionStatus): AutopilotPollingMode {
+  if (status === "running") return "tick";
+  if (status === "cooling_down") return "countdown";
+  return "idle";
 }
 
 /** "Auto-repaired 3 · Held 1 · 42 of 140 done" */

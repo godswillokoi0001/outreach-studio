@@ -71,6 +71,7 @@ import { authedPost, errorMessage } from "@/lib/client";
 import { withRetry } from "@/lib/retry";
 import { readWorkspaceToken as getWorkspaceAccessToken } from "@/lib/workspace-token";
 import { getSettings, saveSettings } from "@/lib/store";
+import { isFatalAutosaveError, isOperatorAutosaveReady } from "@/lib/data-write";
 import { buildLiveKnowledgeDigest } from "@/lib/pipeline-client";
 import { sanitizeOperatorReply, shouldSkipToolCall, toolCallSignature } from "@/lib/operator-guard";
 import { formatResponseTime, formatSessionDuration } from "@/lib/format";
@@ -601,6 +602,8 @@ export function DashboardChat({
   const conversationsRef = useRef<Conversation[]>(conversations);
   const memoryReadyRef = useRef(false);
   const memoryTimerRef = useRef<number | null>(null);
+  /** Set after a 400/403: that autosave can never succeed, so it stops retrying. */
+  const memoryWriteBlockedRef = useRef(false);
 
   useEffect(() => {
     pathnameRef.current = pathname;
@@ -744,12 +747,26 @@ export function DashboardChat({
   // on every change, lightly debounced so a streaming reply is not one write
   // per token. Nothing is written until the database memory has loaded.
   useEffect(() => {
-    if (!memoryReadyRef.current) return undefined;
+    if (memoryWriteBlockedRef.current) return undefined;
     const current = conversations.find((conversation) => conversation.id === activeIdRef.current);
     if (!current) return undefined;
+    // Nothing is saved before memory loads, before the account is known, or for
+    // a conversation that still has no messages — those empty writes were the
+    // ones looping against /api/data and filling the console with 400s.
+    if (
+      !isOperatorAutosaveReady({
+        userId: user.uid,
+        messages: current.messages,
+        memoryReady: memoryReadyRef.current,
+      })
+    ) {
+      return undefined;
+    }
     if (memoryTimerRef.current) window.clearTimeout(memoryTimerRef.current);
     memoryTimerRef.current = window.setTimeout(() => {
-      void saveOperatorMemory(user.uid, current).catch(() => undefined);
+      void saveOperatorMemory(user.uid, current).catch((err: unknown) => {
+        if (isFatalAutosaveError(err)) memoryWriteBlockedRef.current = true;
+      });
     }, 900);
     return () => {
       if (memoryTimerRef.current) window.clearTimeout(memoryTimerRef.current);
@@ -852,8 +869,10 @@ export function DashboardChat({
     if (activeIdRef.current === targetId) {
       setSessionSeconds(durationSeconds);
     }
-    if (memoryReadyRef.current) {
-      void saveOperatorMemory(user.uid, finalized).catch(() => undefined);
+    if (memoryReadyRef.current && !memoryWriteBlockedRef.current) {
+      void saveOperatorMemory(user.uid, finalized).catch((err: unknown) => {
+        if (isFatalAutosaveError(err)) memoryWriteBlockedRef.current = true;
+      });
     }
   };
 

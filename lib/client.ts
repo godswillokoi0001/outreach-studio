@@ -62,10 +62,27 @@ async function rotateAiProvider(): Promise<boolean> {
   }
 }
 
+const recentToasts = new Map<string, number>();
+const TOAST_DEDUPE_MS = 15_000;
+
+/**
+ * One toast per distinct failure per 15s. A polling loop that fails every few
+ * seconds must not stack identical dialogs over the whole screen.
+ */
+function toastOnce(title: string, message: string): void {
+  if (typeof window === "undefined") return;
+  const key = `${title}:${message}`;
+  const now = Date.now();
+  if (now - (recentToasts.get(key) ?? 0) < TOAST_DEDUPE_MS) return;
+  recentToasts.set(key, now);
+  toast({ tone: "bad", title, message });
+}
+
 export async function authedPost<T>(
   path: string,
   body?: unknown,
-  options?: { requireWorkspace?: boolean; retryTransient?: boolean },
+  /** `silent` is for pollers: failures are shown inline, never as a toast. */
+  options?: { requireWorkspace?: boolean; retryTransient?: boolean; silent?: boolean },
 ): Promise<T> {
   const sessionToken = await getAccessToken();
   if (!sessionToken) {
@@ -177,8 +194,8 @@ export async function authedPost<T>(
       error.canFallbackToPlatform = errorObj.canFallbackToPlatform;
       error.retryable = errorObj.retryable;
       error.providerSummary = errorObj.providerSummary;
-      if (!path.startsWith("/api/ai/")) {
-        toast({ tone: "bad", title: "Something went wrong", message });
+      if (!options?.silent && !path.startsWith("/api/ai/")) {
+        toastOnce("Something went wrong", message);
       }
       throw error;
     }

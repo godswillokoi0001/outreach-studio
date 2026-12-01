@@ -35,7 +35,7 @@ import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
 import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
 import { AutopilotMissionStrip } from "@/components/AutopilotMissionStrip";
 import type { AutopilotGoal, AutopilotMission } from "@/lib/autopilot/types";
-import { missionIsActive } from "@/lib/autopilot/plan";
+import { autopilotPollingMode, missionIsActive } from "@/lib/autopilot/plan";
 import { ReviewChatPanel } from "@/components/ReviewChatPanel";
 import type { ApprovedRewriteMessage, RewriteScope } from "@/lib/email-rewrite";
 import { useConfirm, useToast } from "@/components/Feedback";
@@ -141,7 +141,10 @@ export default function ReviewPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [autopilotMission, setAutopilotMission] = useState<AutopilotMission | null>(null);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [autopilotError, setAutopilotError] = useState<string | null>(null);
+  const [autopilotDismissedId, setAutopilotDismissedId] = useState<string | null>(null);
   const autopilotTick = useRef(false);
+  const autopilotFatalCount = useRef(0);
   const [error, setError] = useState<string | null>(null);
   const [sendOpen, setSendOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -1151,12 +1154,16 @@ export default function ReviewPage() {
     }
   };
 
-  const refreshAutopilot = useCallback(async () => {
+  const refreshAutopilot = useCallback(async (): Promise<AutopilotMission | null> => {
     try {
       const res = await authedGet<{ missions: AutopilotMission[] }>("/api/autopilot/missions");
-      setAutopilotMission(res.missions[0] ?? null);
+      const mission = res.missions[0] ?? null;
+      setAutopilotMission(mission);
+      if (mission?.status !== "paused") setAutopilotError(null);
+      return mission;
     } catch {
       // The strip is a convenience; a failed poll leaves the last known truth.
+      return null;
     }
   }, []);
 
@@ -1166,35 +1173,69 @@ export default function ReviewPage() {
     return () => window.clearTimeout(boot);
   }, [refreshAutopilot]);
 
-  const autopilotActive = autopilotMission ? missionIsActive(autopilotMission.status) : false;
+  const autopilotMode = autopilotMission ? autopilotPollingMode(autopilotMission.status) : "idle";
   const autopilotMissionId = autopilotMission?.id ?? null;
 
-  // Browser driver: nudge the mission while this page is open. The cron driver
-  // keeps the same mission moving when the tab is closed.
+  // Browser driver: nudge the mission while it is genuinely running. The cron
+  // driver keeps the same mission moving when the tab is closed.
+  //
+  // A stopped, paused, finished or cooling-down mission starts no timer at all,
+  // so nothing keeps loading at "0 of N" after the row is stopped in Supabase.
   useEffect(() => {
-    if (!autopilotActive || !autopilotMissionId) return undefined;
+    if (autopilotMode !== "tick" || !autopilotMissionId) return undefined;
     const missionId = autopilotMissionId;
-    const timer = window.setInterval(() => {
-      if (autopilotTick.current) return;
+    let cancelled = false;
+    const run = async () => {
+      if (cancelled || autopilotTick.current) return;
       autopilotTick.current = true;
-      void (async () => {
-        try {
-          await authedPost("/api/autopilot/tick", { missionId, maxItems: 2 });
-          await refreshAutopilot();
-        } catch {
-          // A single tick failing never stops the mission.
-        } finally {
-          autopilotTick.current = false;
+      try {
+        const result = await authedPost<{ ok?: boolean; error?: string; paused?: boolean }>(
+          "/api/autopilot/tick",
+          { missionId, maxItems: 2 },
+          { silent: true },
+        );
+        if (cancelled) return;
+        if (result?.ok === false && result.error) {
+          autopilotFatalCount.current += 1;
+          setAutopilotError(result.error);
+        } else {
+          autopilotFatalCount.current = 0;
         }
-      })();
-    }, 5_000);
+        const refreshed = await refreshAutopilot();
+        if (refreshed?.status === "paused" && refreshed.last_error) setAutopilotError(refreshed.last_error);
+      } catch (err) {
+        if (cancelled) return;
+        // Inline only — a polling tick never opens a toast.
+        autopilotFatalCount.current += 1;
+        setAutopilotError(errorMessage(err));
+        if (autopilotFatalCount.current >= 2) await refreshAutopilot();
+      } finally {
+        autopilotTick.current = false;
+      }
+    };
+    const first = window.setTimeout(() => void run(), 800);
+    const timer = window.setInterval(() => void run(), 5_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, [autopilotMode, autopilotMissionId, refreshAutopilot]);
+
+  // Independent status read. If the mission is stopped directly in Supabase the
+  // bar clears within 10s even when every tick is failing.
+  useEffect(() => {
+    if (!autopilotMissionId || autopilotMode === "idle") return undefined;
+    const timer = window.setInterval(() => void refreshAutopilot(), 10_000);
     return () => window.clearInterval(timer);
-  }, [autopilotActive, autopilotMissionId, refreshAutopilot]);
+  }, [autopilotMissionId, autopilotMode, refreshAutopilot]);
 
   const startAutopilot = async (goal: AutopilotGoal) => {
     if (autopilotBusy) return;
     setAutopilotBusy(true);
     setError(null);
+    setAutopilotError(null);
+    autopilotFatalCount.current = 0;
     try {
       const res = await authedPost<{ mission: AutopilotMission; itemCount: number; message: string }>(
         "/api/autopilot/missions",
@@ -1224,6 +1265,8 @@ export default function ReviewPage() {
         { action },
       );
       setAutopilotMission(res.mission);
+      autopilotFatalCount.current = 0;
+      if (action === "resume") setAutopilotError(null);
       if (action === "stop") setNotice("Mission stopped. Everything finished so far is saved.");
     } catch (err) {
       setError(errorMessage(err));
@@ -1353,11 +1396,13 @@ export default function ReviewPage() {
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
-        {autopilotMission && (
+        {autopilotMission && autopilotDismissedId !== autopilotMission.id && (
           <AutopilotMissionStrip
             mission={autopilotMission}
             busy={autopilotBusy}
+            error={autopilotError}
             onControl={(action) => void controlAutopilot(action)}
+            onDismiss={() => setAutopilotDismissedId(autopilotMission.id)}
           />
         )}
 
