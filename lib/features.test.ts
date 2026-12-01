@@ -11393,3 +11393,556 @@ test("the checkpoint releases the passing half by itself and never re-judges a v
   assert.ok(studio.includes("res.verifiedHashes"), "apply-fix's hashes reach the schedule call");
   assert.ok(studio.includes("trustedHashes"), "the Studio schedules verified copy by hash");
 });
+
+test("Studio mixed batch saves the unsent emails, reports the exact finalized ids and prunes only those", async () => {
+  const {
+    __configureEmailRewriteStoreForTests,
+    approveRewrittenMessages,
+    getRewriteJobAndWorkspace,
+  } = await import("./email-rewrite-server");
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type EmailRewriteItem = import("./email-rewrite").EmailRewriteItem;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+  type Message = import("./types").Message;
+
+  const ownerId = "owner_mixed_batch";
+  const now = new Date().toISOString();
+  const rows = new Map<string, Message>();
+  const makeMessage = (id: string, status: Message["status"]): Message =>
+    ({
+      id,
+      ownerId,
+      lead_id: `lead_${id}`,
+      campaign_id: "camp_1",
+      step: 1,
+      kind: "initial",
+      subject: `old subject ${id}`,
+      body: `Old body ${id}.`,
+      status,
+      sent_at: status === "sent" ? now : null,
+      approved_at: null,
+      created_at: now,
+      updated_at: now,
+    }) as unknown as Message;
+  for (const id of ["f1", "f2", "u1", "u2", "u3", "keep"]) {
+    rows.set(id, makeMessage(id, id === "f1" ? "scheduled" : id === "f2" ? "sent" : "pending_approval"));
+  }
+
+  const makeItem = (id: string): EmailRewriteItem =>
+    ({
+      messageId: id,
+      leadId: `lead_${id}`,
+      business: `Business ${id}`,
+      leadEmail: `${id}@example.com`,
+      kind: "initial",
+      step: 1,
+      originalSubject: `old subject ${id}`,
+      originalBody: `Old body ${id}.`,
+      rewrittenSubject: `Rewritten subject ${id}`,
+      rewrittenBody: `Rewritten body ${id}.`,
+      subjectOptions: [],
+      status: "rewritten",
+      analysis: null,
+      check: { passed: true, attempts: 1, issues: [] },
+      versions: [],
+      kbGapsNoted: [],
+      updatedAt: now,
+    }) as unknown as EmailRewriteItem;
+
+  const workspace = {
+    ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: {
+      f1: makeItem("f1"),
+      f2: makeItem("f2"),
+      u1: makeItem("u1"),
+      u2: makeItem("u2"),
+      u3: makeItem("u3"),
+      keep: makeItem("keep"),
+    },
+    updatedAt: now,
+  } as unknown as EmailRewriteWorkspaceState;
+  const wsDb = new Map<string, EmailRewriteWorkspaceState>([[ownerId, workspace]]);
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(rows.values()),
+        leads: ["f1", "f2", "u1", "u2", "u3", "keep", "stale"].map((id) => ({
+          id: `lead_${id}`,
+          ownerId,
+          business: `Business ${id}`,
+          contact_name: null,
+          contact_name_verified: false,
+          role: null,
+          email: `${id}@example.com`,
+          website: "https://example.com",
+          status: "new",
+          research: null,
+        })),
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {},
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async (owner) => wsDb.get(owner) ?? null,
+    saveWorkspace: async (owner, state) => {
+      wsDb.set(owner, state);
+    },
+    // The targeted status read the Studio open-prune uses in production.
+    loadMessageStatuses: async (_owner, ids) =>
+      ids
+        .map((id) => rows.get(id))
+        .filter(Boolean)
+        .map((row) => ({ id: row!.id, status: row!.status, sent_at: row!.sent_at })),
+    updateMessageFields: async (_owner, messageId, patch) => {
+      const existing = rows.get(messageId);
+      if (!existing) return null;
+      if (existing.status === "sent" || existing.status === "scheduled" || existing.sent_at) return null;
+      const next = { ...existing, ...patch } as Message;
+      rows.set(messageId, next);
+      return { id: messageId, status: next.status, subject: next.subject, body: next.body, approved_at: next.approved_at };
+    },
+  });
+
+  try {
+    const res = await approveRewrittenMessages({
+      ownerId,
+      messageIds: ["f1", "f2", "u1", "u2", "u3"],
+    });
+
+    assert.equal(res.approvedCount, 3, JSON.stringify(res.skipped));
+    assert.deepEqual(res.updatedIds.slice().sort(), ["u1", "u2", "u3"]);
+    assert.deepEqual(res.alreadyFinalizedIds.slice().sort(), ["f1", "f2"], "exactly the finalized rows");
+    assert.deepEqual(res.remainingIds, [], "nothing unsent was left behind unprocessed");
+    assert.match(res.message, /Saved 3 emails to Approved/);
+
+    for (const id of ["u1", "u2", "u3"]) assert.equal(rows.get(id)?.status, "approved");
+    assert.equal(rows.get("f1")?.status, "scheduled");
+    assert.equal(rows.get("f1")?.subject, "old subject f1", "a scheduled email is never rewritten");
+    assert.equal(rows.get("f2")?.status, "sent");
+    assert.equal(rows.get("f2")?.subject, "old subject f2", "a sent email is never rewritten");
+
+    // Only the two finalized + the three completed cards leave the Studio; the
+    // untouched, never-submitted unsent card stays exactly where it was.
+    assert.deepEqual(Object.keys(wsDb.get(ownerId)!.itemsByMessageId), ["keep"]);
+
+    // Reopening the Studio prunes a card the database finalized elsewhere.
+    rows.set("stale", makeMessage("stale", "scheduled"));
+    wsDb.get(ownerId)!.itemsByMessageId.stale = makeItem("stale");
+    const opened = await getRewriteJobAndWorkspace({ ownerId });
+    assert.equal(opened.workspace.itemsByMessageId.stale, undefined);
+    assert.ok(opened.workspace.itemsByMessageId.keep, "an unsent queued card is never pruned");
+    assert.equal(wsDb.get(ownerId)!.itemsByMessageId.stale, undefined, "the prune is persisted");
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("Studio batch of only sent/scheduled emails reports alreadyFinalizedIds and clears them from Studio", async () => {
+  const { __configureEmailRewriteStoreForTests, approveRewrittenMessages } = await import(
+    "./email-rewrite-server"
+  );
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type EmailRewriteItem = import("./email-rewrite").EmailRewriteItem;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+  type Message = import("./types").Message;
+
+  const ownerId = "owner_all_finalized";
+  const now = new Date().toISOString();
+  const statuses: Record<string, Message["status"]> = { a: "sent", b: "scheduled", c: "sending" };
+  const rows = new Map<string, Message>(
+    Object.entries(statuses).map(([id, status]) => [
+      id,
+      {
+        id,
+        ownerId,
+        lead_id: `lead_${id}`,
+        campaign_id: null,
+        step: 1,
+        kind: "initial",
+        subject: `old subject ${id}`,
+        body: `Old body ${id}.`,
+        status,
+        sent_at: status === "scheduled" ? null : now,
+        approved_at: null,
+        created_at: now,
+        updated_at: now,
+      } as unknown as Message,
+    ]),
+  );
+  const makeItem = (id: string): EmailRewriteItem =>
+    ({
+      messageId: id,
+      leadId: `lead_${id}`,
+      business: `Business ${id}`,
+      leadEmail: `${id}@example.com`,
+      kind: "initial",
+      step: 1,
+      originalSubject: `old subject ${id}`,
+      originalBody: `Old body ${id}.`,
+      rewrittenSubject: `Rewritten subject ${id}`,
+      rewrittenBody: `Rewritten body ${id}.`,
+      subjectOptions: [],
+      status: "rewritten",
+      analysis: null,
+      check: { passed: true, attempts: 1, issues: [] },
+      versions: [],
+      kbGapsNoted: [],
+      updatedAt: now,
+    }) as unknown as EmailRewriteItem;
+
+  const wsDb = new Map<string, EmailRewriteWorkspaceState>([
+    [
+      ownerId,
+      {
+        ownerId,
+        activeJobId: null,
+        lastScope: "all",
+        pausedForQuota: false,
+        pausedMessage: null,
+        kbSectionsUsed: [],
+        kbGaps: [],
+        crossLeadSummary: null,
+        itemsByMessageId: { a: makeItem("a"), b: makeItem("b"), c: makeItem("c") },
+        updatedAt: now,
+      } as unknown as EmailRewriteWorkspaceState,
+    ],
+  ]);
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(rows.values()),
+        leads: [],
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {},
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async (owner) => wsDb.get(owner) ?? null,
+    saveWorkspace: async (owner, state) => {
+      wsDb.set(owner, state);
+    },
+    updateMessageFields: async () => {
+      throw new Error("a finalized email must never be written");
+    },
+  });
+
+  try {
+    const res = await approveRewrittenMessages({ ownerId, messageIds: ["a", "b", "c"] });
+    assert.equal(res.ok, false);
+    assert.equal(res.approvedCount, 0);
+    assert.deepEqual(res.updatedIds, []);
+    assert.deepEqual(res.alreadyFinalizedIds.slice().sort(), ["a", "b", "c"]);
+    assert.deepEqual(res.remainingIds, []);
+    assert.match(res.message, /Removed 3 already-scheduled\/sent emails from Studio/);
+
+    // The cards left the Studio and the persisted workspace, with no DB write.
+    assert.deepEqual(Object.keys(wsDb.get(ownerId)!.itemsByMessageId), []);
+    for (const [id, status] of Object.entries(statuses)) {
+      assert.equal(rows.get(id)?.status, status, `${id} keeps its finalized status`);
+      assert.equal(rows.get(id)?.subject, `old subject ${id}`, `${id} keeps its original copy`);
+    }
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("Studio Schedule saves and schedules the unsent rows while pruning finalized ones without holding them", async () => {
+  const {
+    __configureEmailRewriteStoreForTests,
+    __configureStudioScheduleDepsForTests,
+    scheduleStudioRewrites,
+  } = await import("./email-rewrite-server");
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type EmailRewriteItem = import("./email-rewrite").EmailRewriteItem;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+  type Message = import("./types").Message;
+
+  const ownerId = "owner_schedule_prune";
+  const now = new Date().toISOString();
+  const rows = new Map<string, Message>();
+  for (const [id, status] of [
+    ["f1", "scheduled"],
+    ["u1", "pending_approval"],
+  ] as const) {
+    rows.set(id, {
+      id,
+      ownerId,
+      lead_id: `lead_${id}`,
+      campaign_id: null,
+      step: 1,
+      kind: "initial",
+      subject: `old subject ${id}`,
+      body: `Old body ${id}.`,
+      status,
+      sent_at: null,
+      approved_at: null,
+      created_at: now,
+      updated_at: now,
+    } as unknown as Message);
+  }
+  const makeItem = (id: string): EmailRewriteItem =>
+    ({
+      messageId: id,
+      leadId: `lead_${id}`,
+      business: `Business ${id}`,
+      leadEmail: `${id}@example.com`,
+      kind: "initial",
+      step: 1,
+      originalSubject: `old subject ${id}`,
+      originalBody: `Old body ${id}.`,
+      rewrittenSubject: `Rewritten subject ${id}`,
+      rewrittenBody: `Rewritten body ${id}.`,
+      subjectOptions: [],
+      status: "rewritten",
+      analysis: null,
+      check: { passed: true, attempts: 1, issues: [] },
+      versions: [],
+      kbGapsNoted: [],
+      updatedAt: now,
+    }) as unknown as EmailRewriteItem;
+
+  const workspace = {
+    ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: { f1: makeItem("f1"), u1: makeItem("u1") },
+    updatedAt: now,
+  } as unknown as EmailRewriteWorkspaceState;
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(rows.values()),
+        leads: ["f1", "u1"].map((id) => ({
+          id: `lead_${id}`,
+          ownerId,
+          business: `Business ${id}`,
+          contact_name: null,
+          contact_name_verified: false,
+          role: null,
+          email: `${id}@example.com`,
+          website: "https://example.com",
+          status: "new",
+          research: null,
+        })),
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {},
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async () => workspace,
+    saveWorkspace: async (_owner, state) => {
+      workspace.itemsByMessageId = state.itemsByMessageId;
+    },
+    updateMessageFields: async (_owner, messageId, patch) => {
+      const row = rows.get(messageId);
+      if (!row) return null;
+      if (row.status === "sent" || row.status === "scheduled" || row.sent_at) return null;
+      Object.assign(row, patch);
+      return {
+        id: messageId,
+        status: row.status,
+        subject: row.subject,
+        body: row.body,
+        approved_at: row.approved_at,
+      };
+    },
+  });
+
+  const inspected: string[] = [];
+  __configureStudioScheduleDepsForTests({
+    inspect: async ({ messageIds }) => {
+      inspected.push(...messageIds);
+      return { passed: messageIds, held: [] };
+    },
+    schedule: async ({ messageIds }) => {
+      for (const id of messageIds) {
+        const row = rows.get(id);
+        if (row) row.status = "scheduled";
+      }
+      return { scheduled: messageIds.length, info: "" };
+    },
+    readScheduled: async (_owner, ids) =>
+      ids.map((id) => ({
+        id,
+        scheduled_for: "2026-12-02T14:30:00.000Z",
+        schedule_timezone: "America/Chicago",
+        schedule_reason: "Tue prime window",
+      })),
+  });
+
+  try {
+    const res = await scheduleStudioRewrites({ ownerId, messageIds: ["f1", "u1"] });
+    assert.deepEqual(res.scheduledIds, ["u1"]);
+    assert.deepEqual(res.updatedIds, ["u1"]);
+    assert.deepEqual(res.alreadyFinalizedIds, ["f1"]);
+    assert.deepEqual(res.remainingIds, []);
+    assert.deepEqual(res.held, [], "an already-scheduled email is pruned, not held for review");
+    assert.ok(!inspected.includes("f1"), "a finalized email is never re-inspected");
+    assert.match(res.message, /Removed 1 already-scheduled\/sent email from Studio/);
+    assert.deepEqual(Object.keys(res.workspace.itemsByMessageId), []);
+    assert.equal(rows.get("f1")?.status, "scheduled");
+    assert.equal(rows.get("u1")?.status, "scheduled");
+  } finally {
+    __configureStudioScheduleDepsForTests(null);
+    __configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("Studio manual remove (single and bulk) clears only the working queue and never deletes emails", async () => {
+  const { __configureEmailRewriteStoreForTests, applyRewriteItemAction } = await import(
+    "./email-rewrite-server"
+  );
+  type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
+  type EmailRewriteItem = import("./email-rewrite").EmailRewriteItem;
+  type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
+  type Message = import("./types").Message;
+
+  const ownerId = "owner_manual_remove";
+  const now = new Date().toISOString();
+  const rows = new Map<string, Message>(
+    ["m1", "m2", "m3"].map((id) => [
+      id,
+      {
+        id,
+        ownerId,
+        lead_id: `lead_${id}`,
+        campaign_id: null,
+        step: 1,
+        kind: "initial",
+        subject: `original subject ${id}`,
+        body: `Original body ${id}.`,
+        status: "pending_approval",
+        sent_at: null,
+        approved_at: null,
+        created_at: now,
+        updated_at: now,
+      } as unknown as Message,
+    ]),
+  );
+  const makeItem = (id: string): EmailRewriteItem =>
+    ({
+      messageId: id,
+      leadId: `lead_${id}`,
+      business: `Business ${id}`,
+      leadEmail: `${id}@example.com`,
+      kind: "initial",
+      step: 1,
+      originalSubject: `original subject ${id}`,
+      originalBody: `Original body ${id}.`,
+      rewrittenSubject: `Rewritten subject ${id}`,
+      rewrittenBody: `Rewritten body ${id}.`,
+      subjectOptions: [],
+      status: "rewritten",
+      analysis: null,
+      check: { passed: true, attempts: 1, issues: [] },
+      versions: [],
+      kbGapsNoted: [],
+      updatedAt: now,
+    }) as unknown as EmailRewriteItem;
+
+  const workspace = {
+    ownerId,
+    activeJobId: null,
+    lastScope: "all",
+    pausedForQuota: false,
+    pausedMessage: null,
+    kbSectionsUsed: [],
+    kbGaps: [],
+    crossLeadSummary: null,
+    itemsByMessageId: { m1: makeItem("m1"), m2: makeItem("m2"), m3: makeItem("m3") },
+    updatedAt: now,
+  } as unknown as EmailRewriteWorkspaceState;
+  const wsDb = new Map<string, EmailRewriteWorkspaceState>([[ownerId, workspace]]);
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () =>
+      ({
+        messages: Array.from(rows.values()),
+        leads: [],
+        campaigns: [],
+        replies: [],
+        opens: [],
+        userContext: {},
+        onboarding: null,
+        structuredKb: null,
+        settings: {},
+      }) as unknown as RewriteOwnerSnapshot,
+    loadWorkspace: async (owner) => wsDb.get(owner) ?? null,
+    saveWorkspace: async (owner, state) => {
+      wsDb.set(owner, state);
+    },
+    updateMessageFields: async () => {
+      throw new Error("removing a Studio card must never write a message row");
+    },
+  });
+
+  try {
+    // Per-item ×.
+    const single = await applyRewriteItemAction({
+      ownerId,
+      action: "remove",
+      messageId: "m1",
+    });
+    assert.deepEqual(single.updatedIds, ["m1"]);
+    assert.equal(wsDb.get(ownerId)!.itemsByMessageId.m1, undefined, "removal is persisted");
+    assert.ok(wsDb.get(ownerId)!.itemsByMessageId.m2);
+    assert.ok(wsDb.get(ownerId)!.itemsByMessageId.m3);
+    assert.equal(rows.get("m1")?.status, "pending_approval", "the email row is untouched");
+    assert.equal(rows.get("m1")?.subject, "original subject m1");
+
+    // Bulk "Remove Selected" / "Clear Studio Queue".
+    const bulk = await applyRewriteItemAction({
+      ownerId,
+      action: "remove",
+      messageIds: ["m2", "m3"],
+    });
+    assert.deepEqual((bulk.updatedIds ?? []).slice().sort(), ["m2", "m3"]);
+    assert.deepEqual(Object.keys(wsDb.get(ownerId)!.itemsByMessageId), []);
+    for (const id of ["m2", "m3"]) {
+      assert.equal(rows.get(id)?.status, "pending_approval", `${id} still exists in messages`);
+      assert.ok(rows.get(id), `${id} was not deleted`);
+    }
+
+    // Removing an id that is no longer queued is a no-op, never an error.
+    const noop = await applyRewriteItemAction({ ownerId, action: "remove", messageIds: ["m1"] });
+    assert.equal(noop.ok, false);
+    assert.deepEqual(noop.updatedIds, []);
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
+  }
+
+  // The controls exist in the Studio itself, wired to the workspace-only action.
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const studio = readFileSync(resolve(process.cwd(), "components/EmailRewriteWorkspace.tsx"), "utf8");
+  assert.ok(studio.includes("studio-row-remove"), "every queue row has a hover/focus × control");
+  assert.ok(studio.includes("Remove Selected ("), "bulk remove sits right above the queue list");
+  assert.ok(studio.includes("Clear Studio Queue"), "the More menu can clear the working queue");
+  assert.ok(studio.includes('postAction("remove"'), "removal is persisted through the API");
+  assert.ok(studio.includes("alreadyFinalizedIds"), "finalized rows are pruned from the queue state");
+  assert.ok(studio.includes("already scheduled or sent"), "the prune toast never reads as an error wall");
+});

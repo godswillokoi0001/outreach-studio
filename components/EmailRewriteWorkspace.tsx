@@ -12,10 +12,10 @@ import {
   Loader2,
   Pencil,
   Play,
-  RotateCcw,
   ShieldCheck,
   Square,
   Wand2,
+  X,
 } from "lucide-react";
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
 import { authedGet, authedPost, errorMessage } from "@/lib/client";
@@ -30,6 +30,7 @@ import {
   type RewriteScope,
 } from "@/lib/email-rewrite";
 import { Badge, Banner, Modal } from "./ui";
+import { MoreActionsMenu } from "./ui/PageActionBar";
 import { useToast } from "./Feedback";
 
 interface EmailRewriteWorkspaceProps {
@@ -64,6 +65,13 @@ interface ActionResponse {
   held?: Array<{ id: string; reasons: string[] }>;
   uncheckedIds?: string[];
   info?: string;
+  /** Rows this call genuinely saved or scheduled. */
+  updatedIds?: string[];
+  /** Verified sent/scheduled/sending rows the server already pruned from Studio. */
+  alreadyFinalizedIds?: string[];
+  /** Unsent rows deliberately left untouched. */
+  remainingIds?: string[];
+  message?: string;
 }
 
 interface StudioRow extends EmailRewriteItem {
@@ -119,6 +127,8 @@ export function EmailRewriteWorkspace({
   const [workspace, setWorkspace] = useState<EmailRewriteWorkspaceState | null>(null);
   const [job, setJob] = useState<BackgroundJobRecord | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  /** Rows ticked for the bulk "Remove Selected" action (workspace only). */
+  const [selectedQueueIds, setSelectedQueueIds] = useState<string[]>([]);
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [insightsOpen, setInsightsOpen] = useState(false);
@@ -489,18 +499,31 @@ export function EmailRewriteWorkspace({
               body: editing ? editBody : current?.rewrittenBody,
             },
       );
-      if (!res.ok || (res.approvedCount ?? 0) === 0) {
+      const count = res.approvedCount ?? 0;
+      const pruned = res.alreadyFinalizedIds ?? [];
+      // Already-sent/scheduled rows are not a failure: they were pruned from
+      // Studio by the server, and the unsent rest of the batch still saved.
+      if (count === 0 && pruned.length === 0) {
         throw new Error(approvalErrorMessage(res.skipped ?? []));
       }
-      const count = res.approvedCount ?? 0;
       setEditing(false);
-      advanceAfter(res.workspace, res.approvedIds ?? ids);
-      await onApprovedMessages?.(res.updatedMessages ?? []);
+      advanceAfter(res.workspace, [...(res.approvedIds ?? ids), ...pruned]);
+      if ((res.updatedMessages?.length ?? 0) > 0) {
+        await onApprovedMessages?.(res.updatedMessages ?? []);
+      }
+      if (count === 0) {
+        toast.info(
+          `Removed ${pruned.length} email${pruned.length === 1 ? "" : "s"} from Studio (already scheduled or sent).`,
+        );
+        return;
+      }
       toast.success(
         kind === "all"
           ? `Saved ${count} email${count === 1 ? "" : "s"} to Approved`
           : "Saved to Approved",
-        "It stays in the Approved tab until you schedule or send it.",
+        pruned.length > 0
+          ? `Removed ${pruned.length} already-scheduled/sent email${pruned.length === 1 ? "" : "s"} from Studio.`
+          : "It stays in the Approved tab until you schedule or send it.",
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -527,7 +550,13 @@ export function EmailRewriteWorkspace({
       );
       const scheduled = res.scheduledIds?.length ?? 0;
       const held = res.held ?? [];
-      if (scheduled === 0 && held.length === 0 && (res.uncheckedIds?.length ?? 0) === 0) {
+      const pruned = res.alreadyFinalizedIds ?? [];
+      if (
+        scheduled === 0 &&
+        held.length === 0 &&
+        (res.uncheckedIds?.length ?? 0) === 0 &&
+        pruned.length === 0
+      ) {
         throw new Error(approvalErrorMessage(res.skipped ?? []));
       }
       setEditing(false);
@@ -541,7 +570,7 @@ export function EmailRewriteWorkspace({
         return next;
       });
       if (res.workspace) setWorkspace(res.workspace);
-      advanceAfter(res.workspace, res.scheduledIds ?? []);
+      advanceAfter(res.workspace, [...(res.scheduledIds ?? []), ...pruned]);
       if ((res.updatedMessages?.length ?? 0) > 0) {
         await onApprovedMessages?.(res.updatedMessages ?? []);
       }
@@ -553,12 +582,23 @@ export function EmailRewriteWorkspace({
             : `Scheduled for ${first ? scheduleLabelFor(first) : "the next prime window"}`,
           held.length > 0
             ? `${held.length} held by the Gatekeeper — fix ${held.length === 1 ? "it" : "them"} right here.`
-            : "It will send in the prospect's local prime window.",
+            : pruned.length > 0
+              ? `Removed ${pruned.length} already-scheduled/sent email${pruned.length === 1 ? "" : "s"} from Studio.`
+              : "It will send in the prospect's local prime window.",
         );
-      } else {
+      } else if (held.length > 0) {
         toast.info(
           "Gatekeeper held it",
           held[0]?.reasons[0] ?? "Nothing was scheduled. Use Apply Fix & Schedule.",
+        );
+      } else if (pruned.length > 0) {
+        toast.info(
+          `Removed ${pruned.length} email${pruned.length === 1 ? "" : "s"} from Studio (already scheduled or sent).`,
+        );
+      } else {
+        toast.info(
+          "Saved, not checked yet",
+          "Press Schedule again to finish the Gatekeeper check on these.",
         );
       }
     } catch (err) {
@@ -607,12 +647,20 @@ export function EmailRewriteWorkspace({
     setBusyAction(`accept:${activeRow.messageId}`);
     setError(null);
     try {
-      await postAction("accept", {
+      const res = await postAction("accept", {
         messageId: activeRow.messageId,
         subject: editing ? editSubject : activeRow.rewrittenSubject,
         body: editing ? editBody : activeRow.rewrittenBody,
       });
       setEditing(false);
+      const pruned = res.alreadyFinalizedIds ?? [];
+      if (pruned.length > 0) {
+        advanceAfter(res.workspace, pruned);
+        toast.info(
+          `Removed ${pruned.length} email from Studio (already scheduled or sent).`,
+        );
+        return;
+      }
       await onAcceptedChanges();
       toast.success("Saved as draft", "It stays under Awaiting approval.");
     } catch (err) {
@@ -659,6 +707,56 @@ export function EmailRewriteWorkspace({
       setBusyAction(null);
     }
   };
+
+  /**
+   * Removes cards from the Studio working queue ONLY. The server deletes the
+   * workspace entries, so the removal survives a reopen; `public.messages` (and
+   * /review) are never touched. The next email is selected for you.
+   */
+  const removeFromStudio = async (ids: string[]) => {
+    const unique = Array.from(new Set(ids.filter(Boolean)));
+    if (unique.length === 0 || busyAction !== null) return;
+    const removed = new Set(unique);
+    const ordered = rows.map((row) => row.messageId);
+    const anchorIndex = ordered.findIndex((id) => removed.has(id));
+    const nextId =
+      ordered.slice(anchorIndex + 1).find((id) => !removed.has(id)) ??
+      ordered.find((id) => !removed.has(id)) ??
+      null;
+    setBusyAction("remove");
+    setError(null);
+    try {
+      const res = await postAction("remove", { messageIds: unique });
+      setItemFailures((prev) => {
+        if (unique.every((id) => !prev[id])) return prev;
+        const next = { ...prev };
+        for (const id of unique) delete next[id];
+        return next;
+      });
+      setHolds((prev) => {
+        if (unique.every((id) => !prev[id])) return prev;
+        const next = { ...prev };
+        for (const id of unique) delete next[id];
+        return next;
+      });
+      setSelectedQueueIds((prev) => prev.filter((id) => !removed.has(id)));
+      setEditing(false);
+      setActiveMessageId(nextId);
+      const count = res.updatedIds?.length ?? unique.length;
+      if (count > 0) {
+        toast.info(
+          `Removed ${count} email${count === 1 ? "" : "s"} from Studio`,
+          "The emails themselves are untouched — remove only clears this working queue.",
+        );
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const clearStudioQueue = () => void removeFromStudio(rows.map((row) => row.messageId));
 
   const rewriteAgain = async () => {
     if (!activeRow) return;
@@ -829,19 +927,29 @@ export function EmailRewriteWorkspace({
                         )}
                       </button>
                     )}
-                    {retryTargets.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        style={{ height: 36 }}
-                        disabled={busy || activeRunning}
-                        onClick={() => void enqueueAndRun(retryTargets.map((t) => t.messageId))}
-                        title="Rewrites every pending and failed email, one at a time"
-                      >
-                        <RotateCcw size={12} aria-hidden="true" />
-                        Retry Remaining ({retryTargets.length})
-                      </button>
-                    )}
+                    {/* Quiet More menu keeps the header at three controls. */}
+                    <MoreActionsMenu
+                      items={[
+                        ...(retryTargets.length > 0
+                          ? [
+                              {
+                                label: `Retry Remaining (${retryTargets.length})`,
+                                onSelect: () =>
+                                  void enqueueAndRun(retryTargets.map((t) => t.messageId)),
+                                disabled: busy || activeRunning,
+                                title: "Rewrites every pending and failed email, one at a time",
+                              },
+                            ]
+                          : []),
+                        {
+                          label: "Clear Studio Queue",
+                          onSelect: clearStudioQueue,
+                          disabled: busy || activeRunning || rows.length === 0,
+                          title:
+                            "Removes every card from this working queue. The emails stay in Review.",
+                        },
+                      ]}
+                    />
                   </>
                 )}
               </div>
@@ -1040,6 +1148,40 @@ export function EmailRewriteWorkspace({
                   ))}
                 </div>
 
+                {selectedQueueIds.length > 0 && (
+                  <div
+                    className="row"
+                    style={{ gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}
+                  >
+                    <span className="tiny muted">{selectedQueueIds.length} selected</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 28, fontSize: 12 }}
+                      disabled={busy}
+                      onClick={() => void removeFromStudio(selectedQueueIds)}
+                      title="Removes only these cards from the Studio. The emails stay in Review."
+                    >
+                      {busyAction === "remove" ? (
+                        <>
+                          <Loader2 size={12} className="spin" aria-hidden="true" />
+                          Removing…
+                        </>
+                      ) : (
+                        <>Remove Selected ({selectedQueueIds.length})</>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 28, fontSize: 12 }}
+                      onClick={() => setSelectedQueueIds([])}
+                    >
+                      Clear selection
+                    </button>
+                  </div>
+                )}
+
                 {filteredRows.length === 0 ? (
                   <div
                     className="tiny muted"
@@ -1058,52 +1200,77 @@ export function EmailRewriteWorkspace({
                     <div className="stack" style={{ gap: 6, maxHeight: "62vh", overflowY: "auto", paddingRight: 2 }}>
                       {filteredRows.map((row) => {
                         const selected = row.messageId === activeRow?.messageId;
+                        const ticked = selectedQueueIds.includes(row.messageId);
                         return (
-                          <button
+                          <div
                             key={row.messageId}
-                            type="button"
-                            onClick={() => {
-                              setActiveMessageId(row.messageId);
-                              setEditing(false);
-                              setRegenOpen(false);
-                              setRegenInstruction("");
-                            }}
-                            aria-current={selected ? "true" : undefined}
+                            className="studio-row"
                             style={{
-                              textAlign: "left",
-                              width: "100%",
-                              padding: "9px 10px",
                               borderRadius: 10,
-                              cursor: "pointer",
                               border: `1.5px solid ${selected ? "var(--teal, #20ccc8)" : "var(--line)"}`,
                               background: selected ? "var(--accent-soft)" : "var(--surface)",
                             }}
                           >
-                            <div className="row" style={{ justifyContent: "space-between", gap: 6, minWidth: 0 }}>
-                              <span
-                                className="strong tiny"
-                                style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                              >
-                                {row.label}
-                              </span>
-                              <StatusBadge
-                                status={row.effectiveStatus}
-                                rewriting={isRewriting(row.messageId)}
-                                held={Boolean(holds[row.messageId])}
-                              />
-                            </div>
-                            <div
-                              className="tiny muted"
-                              style={{
-                                marginTop: 3,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
+                            <input
+                              type="checkbox"
+                              className="studio-row-check"
+                              checked={ticked}
+                              onChange={() =>
+                                setSelectedQueueIds((prev) =>
+                                  prev.includes(row.messageId)
+                                    ? prev.filter((id) => id !== row.messageId)
+                                    : [...prev, row.messageId],
+                                )
+                              }
+                              aria-label={`Select ${row.label} for bulk removal`}
+                            />
+                            <button
+                              type="button"
+                              className="studio-row-main"
+                              onClick={() => {
+                                setActiveMessageId(row.messageId);
+                                setEditing(false);
+                                setRegenOpen(false);
+                                setRegenInstruction("");
                               }}
+                              aria-current={selected ? "true" : undefined}
                             >
-                              {row.rewrittenSubject || row.originalSubject || "(no subject)"}
-                            </div>
-                          </button>
+                              <div className="row" style={{ justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+                                <span
+                                  className="strong tiny"
+                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                >
+                                  {row.label}
+                                </span>
+                                <StatusBadge
+                                  status={row.effectiveStatus}
+                                  rewriting={isRewriting(row.messageId)}
+                                  held={Boolean(holds[row.messageId])}
+                                />
+                              </div>
+                              <div
+                                className="tiny muted"
+                                style={{
+                                  marginTop: 3,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {row.rewrittenSubject || row.originalSubject || "(no subject)"}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              className="studio-row-remove"
+                              disabled={busy}
+                              onClick={() => void removeFromStudio([row.messageId])}
+                              aria-label={`Remove ${row.label} from Studio`}
+                              title="Remove from Studio (the email itself is not deleted)"
+                            >
+                              <X size={13} aria-hidden="true" />
+                            </button>
+                          </div>
                         );
                       })}
                     </div>
@@ -1467,6 +1634,16 @@ export function EmailRewriteWorkspace({
                                   {busyAction === `accept:${activeRow.messageId}` ? "Saving…" : "Save Draft"}
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={busy}
+                                onClick={() => void removeFromStudio([activeRow.messageId])}
+                                title="Removes this card from the Studio. The email itself is not deleted."
+                              >
+                                <X size={12} aria-hidden="true" />
+                                Remove
+                              </button>
                               <button
                                 type="button"
                                 className="btn btn-sm btn-ghost"

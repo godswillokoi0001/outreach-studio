@@ -102,6 +102,15 @@ export interface EmailRewriteStoreAdapter {
       rewrite_proof_receipt?: RewriteProofReceipt | null;
     },
   ) => Promise<UpdatedMessageRow | null>;
+  /**
+   * Owner-scoped status read for just these ids. Lets the Studio prune stale
+   * cards without loading a whole owner snapshot. Optional so older adapters
+   * (and tests) fall back to the snapshot below.
+   */
+  loadMessageStatuses?: (
+    ownerId: string,
+    messageIds: string[],
+  ) => Promise<Array<{ id: string; status: Message["status"]; sent_at?: string | null }>>;
 }
 
 let testStoreOverride: EmailRewriteStoreAdapter | null = null;
@@ -232,6 +241,26 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
     structuredKb,
     settings,
   };
+}
+
+async function loadMessageStatusesFromSupabase(
+  ownerId: string,
+  messageIds: string[],
+): Promise<Array<{ id: string; status: Message["status"]; sent_at: string | null }>> {
+  if (!supabaseServer || messageIds.length === 0) return [];
+  const { data, error } = await supabaseServer
+    .from("messages")
+    .select("id, status, sent_at")
+    .eq("owner_id", ownerId)
+    .in("id", messageIds);
+  if (error) {
+    throw new Error(`Could not read message statuses: ${error.message}`);
+  }
+  return ((data ?? []) as Record<string, unknown>[]).map((row) => ({
+    id: String(row.id ?? ""),
+    status: (row.status as Message["status"]) ?? "draft",
+    sent_at: row.sent_at ? String(row.sent_at) : null,
+  }));
 }
 
 async function loadWorkspaceFromSupabase(ownerId: string): Promise<EmailRewriteWorkspaceState | null> {
@@ -366,6 +395,7 @@ function getStore(): EmailRewriteStoreAdapter {
     loadWorkspace: loadWorkspaceFromSupabase,
     saveWorkspace: saveWorkspaceToSupabase,
     updateMessageFields: updateMessageInSupabase,
+    loadMessageStatuses: loadMessageStatusesFromSupabase,
   };
 }
 
@@ -1825,6 +1855,14 @@ export interface RewriteApprovalResult {
   /** Why each row was skipped, so the UI never invents "already sent". */
   skipped: RewriteSkip[];
   updatedMessages: ApprovedRewriteMessage[];
+  /** Rows this call genuinely saved (the Studio's removable set). */
+  updatedIds: string[];
+  /** Verified `sent`/`scheduled`/`sending` rows: untouched AND pruned from Studio. */
+  alreadyFinalizedIds: string[];
+  /** Unsent rows deliberately left exactly as they were (held, not found…). */
+  remainingIds: string[];
+  /** One accurate line, safe to show as-is. */
+  message: string;
 }
 
 export type RewriteActionResult = {
@@ -1836,7 +1874,18 @@ export type RewriteActionResult = {
   skippedIds?: string[];
   skipped?: RewriteSkip[];
   updatedMessages?: ApprovedRewriteMessage[];
+  updatedIds?: string[];
+  alreadyFinalizedIds?: string[];
+  remainingIds?: string[];
+  message?: string;
 };
+
+/** Accurate one-liner for any Studio action that pruned finalized rows. */
+function studioPruneNote(count: number): string {
+  return count > 0
+    ? ` Removed ${count} already-scheduled/sent email${count === 1 ? "" : "s"} from Studio.`
+    : "";
+}
 
 /** Rows in these states must never be pulled back into the approval queue. */
 const NON_APPROVABLE_STATUSES = new Set<Message["status"]>(["sent", "scheduled", "sending"]);
@@ -1906,6 +1955,7 @@ export async function approveRewrittenMessages(input: {
 
   const nextItems = { ...workspace.itemsByMessageId };
   const approvedIds: string[] = [];
+  const alreadyFinalizedIds: string[] = [];
   const skippedIds: string[] = [];
   const skipped: RewriteSkip[] = [];
   const updatedMessages: ApprovedRewriteMessage[] = [];
@@ -1923,7 +1973,11 @@ export async function approveRewrittenMessages(input: {
       continue;
     }
     if (NON_APPROVABLE_STATUSES.has(ownedMsg.status) || ownedMsg.sent_at) {
+      // Verified final in the database: never written, and never left behind in
+      // the Studio either — the user cannot act on it any more.
       skip(id, "already_sent_or_scheduled");
+      alreadyFinalizedIds.push(id);
+      delete nextItems[id];
       continue;
     }
     // Only a human blocker (missing/invalid address, suppressed contact) stops
@@ -2016,6 +2070,10 @@ export async function approveRewrittenMessages(input: {
     skippedIds,
     skipped,
     updatedMessages,
+    updatedIds: approvedIds,
+    alreadyFinalizedIds,
+    remainingIds: skippedIds.filter((id) => !alreadyFinalizedIds.includes(id)),
+    message: `${approvedIds.length > 0 ? `Saved ${approvedIds.length} email${approvedIds.length === 1 ? "" : "s"} to Approved.` : "No eligible rewrite was saved."}${studioPruneNote(alreadyFinalizedIds.length)}`,
   };
 }
 
@@ -2030,6 +2088,7 @@ export async function applyRewriteItemAction(input: {
     | "reject"
     | "regenerate"
     | "restore_version"
+    | "remove"
     | "dismiss";
   messageId?: string;
   messageIds?: string[];
@@ -2062,6 +2121,43 @@ export async function applyRewriteItemAction(input: {
   const workspace = wsRaw ?? defaultEmptyWorkspace(input.ownerId);
   const nowIso = new Date().toISOString();
   let updatedCount = 0;
+  const alreadyFinalizedIds: string[] = [];
+
+  // Studio-only removal: the working queue forgets these cards; no email row is
+  // ever deleted or changed, so /review and Supabase keep every message.
+  if (input.action === "remove") {
+    const ids = Array.from(
+      new Set(
+        [...(input.messageIds ?? []), input.messageId ?? ""]
+          .map((id) => String(id ?? "").trim())
+          .filter(Boolean),
+      ),
+    );
+    if (ids.length === 0) {
+      throw new Error("Select at least one email to remove from the Studio.");
+    }
+    const nextItems = { ...workspace.itemsByMessageId };
+    const removedIds = ids.filter((id) => Boolean(nextItems[id]));
+    for (const id of removedIds) delete nextItems[id];
+    const nextWs: EmailRewriteWorkspaceState = {
+      ...workspace,
+      itemsByMessageId: nextItems,
+      updatedAt: nowIso,
+    };
+    await store.saveWorkspace(input.ownerId, nextWs);
+    return {
+      workspace: nextWs,
+      updatedCount: removedIds.length,
+      ok: removedIds.length > 0,
+      updatedIds: removedIds,
+      alreadyFinalizedIds: [],
+      remainingIds: ids.filter((id) => !removedIds.includes(id)),
+      message:
+        removedIds.length > 0
+          ? `Removed ${removedIds.length} email${removedIds.length === 1 ? "" : "s"} from Studio. The emails themselves were not changed.`
+          : "Those emails were already out of the Studio.",
+    };
+  }
 
   if (input.action === "accept_all_passed") {
     const nextItems = { ...workspace.itemsByMessageId };
@@ -2070,6 +2166,11 @@ export async function applyRewriteItemAction(input: {
       // Strict owner check: verify message belongs to active ownerId snapshot
       const ownedMsg = snap.messages.find((m) => m.id === id);
       if (!ownedMsg) continue;
+      if (NON_APPROVABLE_STATUSES.has(ownedMsg.status) || ownedMsg.sent_at) {
+        delete nextItems[id];
+        alreadyFinalizedIds.push(id);
+        continue;
+      }
       const rationale = item.analysis?.chosenPattern.overallReason ?? ownedMsg.rationale;
       await store.updateMessageFields(input.ownerId, id, {
         subject: item.rewrittenSubject,
@@ -2082,7 +2183,15 @@ export async function applyRewriteItemAction(input: {
     }
     const nextWs: EmailRewriteWorkspaceState = { ...workspace, itemsByMessageId: nextItems, updatedAt: nowIso };
     await store.saveWorkspace(input.ownerId, nextWs);
-    return { workspace: nextWs, updatedCount };
+    return {
+      workspace: nextWs,
+      updatedCount,
+      ok: updatedCount > 0,
+      updatedIds: [],
+      alreadyFinalizedIds,
+      remainingIds: [],
+      message: `${updatedCount} draft${updatedCount === 1 ? "" : "s"} saved.${studioPruneNote(alreadyFinalizedIds.length)}`,
+    };
   }
 
   const msgId = (input.messageId ?? "").trim();
@@ -2095,6 +2204,22 @@ export async function applyRewriteItemAction(input: {
   }
 
   if (input.action === "accept" && item) {
+    if (NON_APPROVABLE_STATUSES.has(ownedMsg.status) || ownedMsg.sent_at) {
+      // Save Draft must never write over a row the database already finalized;
+      // the card leaves the Studio so it cannot be clicked again.
+      delete workspace.itemsByMessageId[msgId];
+      workspace.updatedAt = nowIso;
+      await store.saveWorkspace(input.ownerId, workspace);
+      return {
+        workspace,
+        updatedCount: 0,
+        ok: false,
+        updatedIds: [],
+        alreadyFinalizedIds: [msgId],
+        remainingIds: [],
+        message: "That email is already sent or scheduled, so it was left untouched and removed from Studio.",
+      };
+    }
     const lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
     const blocker = lead ? rewriteHumanBlockerReason(lead) : "Missing email address";
     if (blocker) {
@@ -2347,6 +2472,13 @@ export interface StudioScheduleResult {
   skippedIds: string[];
   updatedMessages: StudioScheduledMessage[];
   info: string;
+  /** Rows that moved on to the scheduler in this call. */
+  updatedIds: string[];
+  /** Verified `sent`/`scheduled`/`sending` rows, untouched and pruned from Studio. */
+  alreadyFinalizedIds: string[];
+  /** Unsent rows still sitting in Studio (held, unchecked, not eligible). */
+  remainingIds: string[];
+  message: string;
 }
 
 interface StudioScheduleDeps {
@@ -2472,12 +2604,17 @@ export async function scheduleStudioRewrites(input: {
     held.push(...verified.held);
   }
 
+  const alreadyFinalizedIds = approval.alreadyFinalizedIds ?? [];
+  // Already-sent rows are neither inspected nor held: they are not in the
+  // user's hands any more, so they were simply pruned from the Studio.
+  const skippedForInspection = approval.skippedIds.filter((id) => !alreadyFinalizedIds.includes(id));
+
   // A draft the protocol refused never reaches approval, but it must not vanish
   // from the batch either: inspect it so it comes back held with a verified fix.
-  if (approval.skippedIds.length > 0) {
+  if (skippedForInspection.length > 0) {
     const inspected = await deps.inspect({
       ownerId: input.ownerId,
-      messageIds: approval.skippedIds,
+      messageIds: skippedForInspection,
     });
     held.push(...inspected.held);
     for (const id of inspected.passed) {
@@ -2580,6 +2717,10 @@ export async function scheduleStudioRewrites(input: {
   if (held.length > 0) infoParts.push(`${held.length} held by the Gatekeeper`);
   if (uncheckedIds.length > 0) infoParts.push(`${uncheckedIds.length} left to check`);
 
+  const remainingIds = ids.filter(
+    (id) => !scheduledIds.includes(id) && !alreadyFinalizedIds.includes(id),
+  );
+
   return {
     ok: scheduledIds.length > 0,
     workspace,
@@ -2593,6 +2734,10 @@ export async function scheduleStudioRewrites(input: {
     skippedIds: approval.skippedIds,
     updatedMessages,
     info: infoParts.length > 0 ? infoParts.join(" · ") : planInfo || "Nothing was scheduled.",
+    updatedIds: scheduledIds,
+    alreadyFinalizedIds,
+    remainingIds,
+    message: `${scheduledIds.length > 0 ? `Scheduled ${scheduledIds.length} email${scheduledIds.length === 1 ? "" : "s"}.` : infoParts.length > 0 ? `Nothing was scheduled · ${infoParts.join(" · ")}.` : "Nothing was scheduled."}${studioPruneNote(alreadyFinalizedIds.length)}`,
   };
 }
 
@@ -2625,6 +2770,39 @@ export async function getRewriteJobAndWorkspace(input: {
   const job = rawJob ? await failStalledBackgroundJob(input.ownerId, rawJob, REWRITE_JOB_STALL_MS) : null;
   const workspace = wsRaw ?? defaultEmptyWorkspace(input.ownerId);
 
+  // Opening the Studio cross-checks every queued card against its live DB
+  // status. Rows the database finalized elsewhere (sent from /review, sended by
+  // a worker, scheduled in another tab) leave the queue; unsent rows stay put.
+  const queuedIds = Object.keys(workspace.itemsByMessageId);
+  let changed = false;
+  if (queuedIds.length > 0) {
+    const statusById = new Map<string, Message["status"]>();
+    const sentAtById = new Map<string, boolean>();
+    if (store.loadMessageStatuses) {
+      const rows = await store.loadMessageStatuses(input.ownerId, queuedIds);
+      for (const row of rows) {
+        statusById.set(row.id, row.status);
+        sentAtById.set(row.id, Boolean(row.sent_at));
+      }
+    } else {
+      const snap = await store.loadOwnerSnapshot(input.ownerId);
+      const queued = new Set(queuedIds);
+      for (const msg of snap.messages) {
+        if (!queued.has(msg.id)) continue;
+        statusById.set(msg.id, msg.status);
+        sentAtById.set(msg.id, Boolean(msg.sent_at));
+      }
+    }
+    for (const id of queuedIds) {
+      const status = statusById.get(id);
+      if (!status && !sentAtById.get(id)) continue;
+      if ((status && NON_APPROVABLE_STATUSES.has(status)) || sentAtById.get(id)) {
+        delete workspace.itemsByMessageId[id];
+        changed = true;
+      }
+    }
+  }
+
   // Clean up legacy rows: "Needs attention" used to be set for fixable copy
   // nits. On read, anything without a real human blocker becomes Rewritten so
   // the badge stops nagging; genuine blockers keep their three-word reason.
@@ -2634,7 +2812,6 @@ export async function getRewriteJobAndWorkspace(input: {
   if (attentionIds.length > 0) {
     const snap = await store.loadOwnerSnapshot(input.ownerId);
     const leadById = new Map(snap.leads.map((l) => [l.id, l] as const));
-    let changed = false;
     for (const id of attentionIds) {
       const item = workspace.itemsByMessageId[id];
       if (!item) continue;
@@ -2650,8 +2827,8 @@ export async function getRewriteJobAndWorkspace(input: {
         changed = true;
       }
     }
-    if (changed) await store.saveWorkspace(input.ownerId, workspace);
   }
+  if (changed) await store.saveWorkspace(input.ownerId, workspace);
 
   return { job, workspace };
 }

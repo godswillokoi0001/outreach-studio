@@ -25,6 +25,7 @@ export async function POST(req: NextRequest) {
         | "reject"
         | "regenerate"
         | "restore_version"
+        | "remove"
         | "dismiss";
       messageId?: string;
       messageIds?: unknown;
@@ -47,6 +48,7 @@ export async function POST(req: NextRequest) {
       "reject",
       "regenerate",
       "restore_version",
+      "remove",
       "dismiss",
     ]);
     if (!body.action || !allowed.has(body.action)) {
