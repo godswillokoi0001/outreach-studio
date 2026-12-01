@@ -18,9 +18,6 @@
   0% { transform: translateX(-100%); }
   100% { transform: translateX(250%); }
 }
-@media (prefers-reduced-motion: reduce) {
-  .progress-track > span { animation: none; width: 100%; opacity: 0.5; }
-}
 
 /* Task dock --------------------------------------------------------------- */
 .dock {
@@ -79,10 +76,6 @@
   color: #e9eeec; font-size: 11px; padding: 2px 9px; border-radius: 7px; cursor: pointer;
 }
 .dock-stop:hover { background: rgba(255, 255, 255, 0.16); }
-
-@media (prefers-reduced-motion: reduce) {
-  .dock-card { animation: none; }
-}
 
 /* ---------------------------------------------------------------------------
    Dashboard
@@ -562,11 +555,6 @@ tr.clickable:hover td { background: var(--surface-2); }
 .page-motion .page > .stack > *:nth-child(5) { animation-delay: 0.18s; }
 .page-motion .page > .stack > *:nth-child(n+6) { animation-delay: 0.22s; }
 
-@media (prefers-reduced-motion: reduce) {
-  .page-motion .page > *,
-  .page-motion .page > .stack > * { animation: none; }
-}
-
 .nav-pill {
   position: absolute; inset: 0; border-radius: 9px; z-index: 0;
   background: linear-gradient(90deg, rgba(52, 136, 109, 0.34), rgba(52, 136, 109, 0.1));
@@ -621,12 +609,6 @@ tr.clickable:hover td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 
 .setup-step { transition: transform 0.18s var(--ease), border-color 0.18s var(--ease), background 0.18s var(--ease); }
 .setup-step:hover { transform: translateY(-2px); }
-
-@media (prefers-reduced-motion: reduce) {
-  .sidebar { transition: none; }
-  .hero::before { display: none; animation: none; }
-  .card:hover, .quick-card:hover .quick-icon, tr.clickable:hover, .setup-step:hover { transform: none; }
-}
 
 @media (max-width: 640px) {
   .dock { right: 12px; left: 12px; width: auto; bottom: 12px; }

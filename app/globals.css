@@ -1724,5 +1724,8 @@ table td.truncate, table td .truncate { display: block; }
 }
 
 .spin {
+  display: inline-block;
+  flex-shrink: 0;
+  transform-origin: center;
   animation: spin 0.9s linear infinite;
 }

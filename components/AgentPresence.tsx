@@ -280,8 +280,7 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
-      el.scrollIntoView({ block: "center", inline: "nearest", behavior: reduceMotion ? "auto" : "smooth" });
+      el.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
       await sleep(options?.dwellMs ?? 240);
       if (!mounted.current || !enabledRef.current) return;
 

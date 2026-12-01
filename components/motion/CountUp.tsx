@@ -27,12 +27,8 @@ export function CountUp({
 
   useEffect(() => {
     const from = fromRef.current;
-    const reduced =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-    if (reduced || durationMs <= 0 || from === target) {
+    if (durationMs <= 0 || from === target) {
       fromRef.current = target;
       setDisplay(target);
       return;

@@ -76,6 +76,7 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
+  isolation: isolate;
   --k-primary: #001247;
   --k-accent: #05d5df;
 }
@@ -100,7 +101,6 @@
 .k-part {
   transform-box: fill-box;
   transform-origin: center;
-  will-change: transform, opacity, filter;
 }
 
 .k-anchor {
@@ -153,13 +153,6 @@
   }
   50% {
     transform: translate(8px, 30px) rotate(8deg) scale(1.14);
-    opacity: 1;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .k-part {
-    animation: none;
     opacity: 1;
   }
 }

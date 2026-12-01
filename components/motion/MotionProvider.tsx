@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 export function MotionProvider({ children }: { children: ReactNode }) {
   return (
     <MotionConfig
-      reducedMotion="user"
+      reducedMotion="never"
       transition={{ type: "spring", stiffness: 320, damping: 30, mass: 0.8 }}
     >
       {children}

@@ -537,18 +537,6 @@ html[data-theme="dark"] .theme-check {
   outline-offset: 2px;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .theme-seg-btn {
-    transition: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .theme-toggle-btn {
-    transition: none;
-  }
-}
-
 /* Phone widths: the compact header toggle keeps a full 44px hit area. */
 @media (max-width: 1023px) {
   .theme-toggle-btn {
