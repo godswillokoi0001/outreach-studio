@@ -40,11 +40,13 @@ import {
   type ScheduledRepairContext,
   type ScheduledRepairResult,
 } from "./scheduled-repair";
+import { extractBounceEvidence } from "./recipient-check";
 import {
-  extractBounceEvidence,
-  verifyRecipientDeliverable,
-  GUESSED_UNCONFIRMED_REASON,
-} from "./recipient-check";
+  verifyOrRecoverRealEmail,
+  RECOVERY_NOT_FOUND_REASON,
+  type VerifyLeadLike,
+  type VerifyRecoverResult,
+} from "./email-verification/verifyAndRecover";
 import { countVerifiedSentSince } from "./send-counts";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -204,6 +206,7 @@ function messageFromRow(row: Row): Message {
     processing_started_at: iso(row.processing_started_at),
     send_attempts: num(row.send_attempts, 0),
     last_send_error: row.last_send_error ? str(row.last_send_error) : null,
+    to_email: row.to_email ? str(row.to_email) : null,
     created_at: iso(row.created_at) ?? new Date().toISOString(),
     updated_at: iso(row.updated_at) ?? new Date().toISOString(),
   };
@@ -314,7 +317,7 @@ export async function scheduleEmailsForBestWindows(
   // Deliverability gate first: a guessed role address that its own site never
   // mentions is the exact class that bounced as "Address not found". It is held
   // before it can ever be queued, and the reason is stored on the row.
-  const deliverabilityById = new Map<string, Awaited<ReturnType<typeof verifyRecipientDeliverable>>>();
+  const deliverabilityById = new Map<string, VerifyRecoverResult | null>();
   const deliverabilityQueue = [...targets];
   await Promise.all(
     Array.from({ length: Math.min(5, deliverabilityQueue.length) }, async () => {
@@ -324,12 +327,12 @@ export async function scheduleEmailsForBestWindows(
         const lead = leadMap.get(message.lead_id) ?? null;
         deliverabilityById.set(
           message.id,
-          await verifyRecipientDeliverable({
-            email: lead?.email ?? null,
-            website: lead?.website ?? null,
-            emailSource: lead?.email_source ?? null,
-            emailVerified: lead?.email_verified ?? null,
-          }),
+          await verifyOrRecoverRealEmail({
+            ownerId,
+            lead: lead as unknown as VerifyLeadLike,
+            currentEmail: lead?.email ?? null,
+            timeoutMs: 6_000,
+          }).catch(() => null),
         );
       }
     }),
@@ -344,14 +347,14 @@ export async function scheduleEmailsForBestWindows(
   for (const message of targets) {
     const lead = leadMap.get(message.lead_id) ?? null;
     const deliverability = deliverabilityById.get(message.id);
-    if (deliverability && !deliverability.deliverable) {
+    if (deliverability && !deliverability.ok) {
       blocked.push({
         id: message.id,
         result: {
           passed: false,
           subject: message.subject ?? "",
           body: message.body ?? "",
-          reasons: [deliverability.reason ?? GUESSED_UNCONFIRMED_REASON],
+          reasons: [deliverability.reason ?? RECOVERY_NOT_FOUND_REASON],
           report: null,
           source: "deterministic",
         },
@@ -642,6 +645,8 @@ async function sendWithGmail(input: {
   approvedBody?: string;
   /** Subject that passed with the repaired body. */
   approvedSubject?: string;
+  /** Verified recipient recovered by the email engine for this dispatch. */
+  recipientEmail?: string;
 }): Promise<SendOutcome> {
   const { message, lead, settings, context } = input;
   const senderEmail = settings.sender_email?.trim() || "";
@@ -650,7 +655,7 @@ async function sendWithGmail(input: {
   }
   // A stored address can carry angle brackets, a trailing period or a newline
   // from a spreadsheet import. Clean it before it becomes a Gmail 400.
-  const recipient = sanitizeRecipientEmail(lead.email);
+  const recipient = sanitizeRecipientEmail(input.recipientEmail ?? lead.email);
   if (!recipient) {
     return {
       sent: false,
@@ -899,21 +904,21 @@ export async function processScheduledBatch(
 
     // One parallel pass over the claimed rows: a guessed address needs a live
     // site check, and doing it per row sequentially would outlive the request.
-    const deliverabilityByMessage = new Map<
-      string,
-      Awaited<ReturnType<typeof verifyRecipientDeliverable>>
-    >();
+    // One parallel verify-or-recover pass over the claimed rows. A verified
+    // address resolves in milliseconds (MX only); a guessed one may crawl the
+    // site, so the rows share one 8s budget instead of paying it each.
+    const deliverabilityByMessage = new Map<string, VerifyRecoverResult | null>();
     await Promise.all(
       claimed.map(async (message) => {
         const lead = context.leads.find((row) => row.id === message.lead_id) ?? null;
         deliverabilityByMessage.set(
           message.id,
-          await verifyRecipientDeliverable({
-            email: lead?.email ?? null,
-            website: lead?.website ?? null,
-            emailSource: lead?.email_source ?? null,
-            emailVerified: lead?.email_verified ?? null,
-          }),
+          await verifyOrRecoverRealEmail({
+            ownerId,
+            lead: lead as unknown as VerifyLeadLike,
+            currentEmail: message.to_email ?? lead?.email ?? null,
+            timeoutMs: 8_000,
+          }).catch(() => null),
         );
       }),
     );
@@ -958,9 +963,9 @@ export async function processScheduledBatch(
       // guards scheduling also guards the send. A guessed address that cannot be
       // confirmed on the prospect's own site never reaches Gmail.
       const deliverability = deliverabilityByMessage.get(message.id) ?? null;
-      if (deliverability && !deliverability.deliverable) {
+      if (deliverability && !deliverability.ok) {
         const nowIso = new Date().toISOString();
-        const reason = deliverability.reason ?? GUESSED_UNCONFIRMED_REASON;
+        const reason = deliverability.reason ?? RECOVERY_NOT_FOUND_REASON;
         await client
           .from("messages")
           .update({
@@ -1101,6 +1106,9 @@ export async function processScheduledBatch(
           context,
           approvedBody: repaired.body,
           approvedSubject: repaired.subject,
+          // The verified address the engine recovered (or confirmed) for this
+          // row, so a repaired lead goes to the real mailbox immediately.
+          recipientEmail: deliverability?.email ?? undefined,
         });
       } catch (error) {
         outcome = {

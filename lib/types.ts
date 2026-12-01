@@ -246,6 +246,8 @@ export interface Message {
   send_attempts?: number | null;
   /** Last readable send failure, kept even while retrying. */
   last_send_error?: string | null;
+  /** Verified recipient for this send (recovery re-points unsent rows). */
+  to_email?: string | null;
   /** Opaque id embedded in the tracking pixel (the message id when sent). */
   tracking_id?: string | null;
   /** First real prospect open, never a self-open or an instant scanner hit. */

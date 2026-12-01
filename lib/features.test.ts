@@ -13042,10 +13042,261 @@ test("the worker syncs bounces, gates recipients and releases 3-minute locks", a
   assert.match(source, /async function syncGmailBounces|syncGmailBounces\(ownerId\)/);
   assert.match(source, /status: "bounced"/);
   assert.match(source, /do_not_contact: true/);
-  assert.match(source, /verifyRecipientDeliverable\(/);
+  assert.match(source, /verifyOrRecoverRealEmail\(/);
   assert.match(source, /countVerifiedSentSince\(/);
   assert.match(source, /lead\.do_not_contact/);
 
   // The cap is computed from verified sends, never from the send_logs tally.
   assert.doesNotMatch(source, /logsRes/);
+});
+
+/* ------------------------------------------------------------------ */
+/* Unified email verifier + automatic real-email recovery              */
+/* ------------------------------------------------------------------ */
+
+test("email recovery extracts Cloudflare, obfuscated, JSON-LD and entity-encoded addresses", async () => {
+  const { extractPageEmails, sanitizeAddress, isJunkAddress } = await import(
+    "./email-verification/verifyAndRecover"
+  );
+
+  const encodeCf = (email: string): string => {
+    const key = 0x42;
+    let hex = key.toString(16).padStart(2, "0");
+    for (const char of email) hex += ((char.charCodeAt(0) ^ key) & 0xff).toString(16).padStart(2, "0");
+    return hex;
+  };
+
+  const html = [
+    `<a href="/cdn-cgi/l/email-protection#${encodeCf("pastor.lewis@gracechapel.org")}">Email us</a>`,
+    `<a href="mailto:office@gracechapel.org?subject=Hello">Office</a>`,
+    "<p>Reach the team: hello [at] gracechapel [dot] org</p>",
+    "<p>Youth: youth&#64;gracechapel.org</p>",
+    `<script type="application/ld+json">{"@type":"Church","email":"info@gracechapel.org"}</script>`,
+    "<p>Built with love by someone@wixpress.com and noreply@example.com</p>",
+  ].join("\n");
+
+  const found = extractPageEmails(html, "https://gracechapel.org/contact").map((row) => row.email);
+  assert.ok(found.includes("pastor.lewis@gracechapel.org"), "Cloudflare cfemail must decode");
+  assert.ok(found.includes("office@gracechapel.org"), "mailto must be read");
+  assert.ok(found.includes("hello@gracechapel.org"), "[at]/[dot] must be read");
+  assert.ok(found.includes("youth@gracechapel.org"), "&#64; must be read");
+  assert.ok(found.includes("info@gracechapel.org"), "JSON-LD email must be read");
+  assert.ok(!found.some((email) => /wixpress|example\.com|noreply/.test(email)));
+  assert.ok(found.every((email) => extractPageEmails(html, "https://gracechapel.org/").find((row) => row.email === email)?.url === "https://gracechapel.org/"));
+
+  assert.equal(sanitizeAddress("  <Mailto:Office@GraceChapel.org.>  "), "office@gracechapel.org");
+  assert.equal(isJunkAddress("postmaster@gracechapel.org"), true);
+  assert.equal(isJunkAddress("privacy@gracechapel.org"), true);
+  assert.equal(isJunkAddress("pastor@gracechapel.org"), false);
+});
+
+test("a guessed address is replaced by the real one found on the site and confirmed by MX", async () => {
+  const { verifyOrRecoverRealEmail, RECOVERY_NOT_FOUND_REASON } = await import(
+    "./email-verification/verifyAndRecover"
+  );
+
+  const result = await verifyOrRecoverRealEmail({
+    lead: {
+      id: "lead_recover",
+      business: "Grace Chapel",
+      website: "https://gracechapel.org",
+      location: "Houston, TX",
+      email: "pastor@gracechapel.org",
+      email_source: "pattern_guess",
+      contact_name: "Grace Chapel",
+      role: "Church",
+    },
+    currentEmail: "pastor@gracechapel.org",
+    persist: false,
+    skipDns: true,
+    skipWebSearch: true,
+    sitePages: {
+      "https://gracechapel.org/": "<h1>Grace Chapel</h1><nav><a href='/contact'>Contact</a></nav>",
+      "https://gracechapel.org/contact": '<p>Email the office: <a href="mailto:office@gracechapel.org">office@gracechapel.org</a></p>',
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.recovered, true);
+  assert.equal(result.email, "office@gracechapel.org");
+  assert.equal(result.previousEmail, "pastor@gracechapel.org");
+  assert.equal(result.source, "live_site");
+  assert.equal(result.evidenceUrl, "https://gracechapel.org/contact");
+  assert.match(String(result.reason), /Auto-updated recipient/);
+
+  // A site-published free mailbox is real for a church, and beats nothing else.
+  const gmail = await verifyOrRecoverRealEmail({
+    lead: {
+      business: "Grace Chapel",
+      website: "https://gracechapel.org",
+      location: "Houston, TX",
+      email: "pastor@gracechapel.org",
+      email_source: "pattern_guess",
+    },
+    currentEmail: "pastor@gracechapel.org",
+    persist: false,
+    skipDns: true,
+    skipWebSearch: true,
+    sitePages: {
+      "https://gracechapel.org/contact": "<p>gracechapelhouston@gmail.com</p>",
+    },
+  });
+  assert.equal(gmail.ok, true);
+  assert.equal(gmail.email, "gracechapelhouston@gmail.com");
+
+  // Nothing real anywhere: never invent a guess.
+  const nothing = await verifyOrRecoverRealEmail({
+    lead: {
+      business: "Grace Chapel",
+      website: "https://gracechapel.org",
+      location: "Houston, TX",
+      email: "pastor@gracechapel.org",
+      email_source: "pattern_guess",
+    },
+    currentEmail: "pastor@gracechapel.org",
+    persist: false,
+    skipDns: true,
+    skipWebSearch: true,
+    sitePages: { "https://gracechapel.org/contact": "<p>Call us at 555-0100</p>" },
+  });
+  assert.equal(nothing.ok, false);
+  assert.equal(nothing.recovered, false);
+  assert.equal(nothing.reason, RECOVERY_NOT_FOUND_REASON);
+});
+
+test("an address verified in the last 14 days takes the MX-only fast path with no crawl", async () => {
+  const { verifyOrRecoverRealEmail } = await import("./email-verification/verifyAndRecover");
+  let fetched = 0;
+
+  const result = await verifyOrRecoverRealEmail({
+    lead: {
+      id: "lead_fast",
+      business: "Grace Chapel",
+      website: "https://gracechapel.org",
+      email: "office@gracechapel.org",
+      email_verified: true,
+      email_source: "live_site",
+      email_verified_at: new Date(Date.now() - 2 * 86_400_000).toISOString(),
+    },
+    currentEmail: "office@gracechapel.org",
+    persist: false,
+    skipDns: true,
+    fetchImpl: async () => {
+      fetched += 1;
+      return "<p>office@gracechapel.org</p>";
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.fastPath, true);
+  assert.equal(result.recovered, false);
+  assert.equal(fetched, 0, "a recently verified lead must not be crawled again");
+
+  // A stale verification (older than 14 days) is re-checked with live MX.
+  const stale = await verifyOrRecoverRealEmail({
+    lead: {
+      business: "Grace Chapel",
+      website: "https://gracechapel.org",
+      email: "lewis@gracechapel.org",
+      email_verified: true,
+      email_source: "live_site",
+      email_verified_at: new Date(Date.now() - 20 * 86_400_000).toISOString(),
+    },
+    currentEmail: "lewis@gracechapel.org",
+    persist: false,
+    skipDns: true,
+    skipSiteFetch: true,
+    skipWebSearch: true,
+  });
+  assert.equal(stale.ok, true, "a live MX still confirms a direct office address");
+  assert.equal(stale.fastPath, true);
+});
+
+test("public-web recovery only accepts an exact organisation and place match", async () => {
+  const { matchesExactEntity, verifyOrRecoverRealEmail } = await import(
+    "./email-verification/verifyAndRecover"
+  );
+
+  assert.equal(
+    matchesExactEntity({
+      business: "Grace Chapel",
+      location: "Houston, TX",
+      domain: "gracechapel.org",
+      title: "Grace Chapel Houston",
+      url: "https://www.facebook.com/gracechapelhouston",
+      snippet: "Grace Chapel in Houston, TX — email pastor@gracechapel.org",
+    }),
+    true,
+  );
+  assert.equal(
+    matchesExactEntity({
+      business: "Grace Chapel",
+      location: "Houston, TX",
+      domain: "gracechapel.org",
+      title: "Grace Chapel",
+      url: "https://www.facebook.com/gracechapeldallas",
+      snippet: "Grace Chapel in Dallas, TX",
+    }),
+    false,
+  );
+  assert.equal(
+    matchesExactEntity({
+      business: "Grace Chapel",
+      location: "Houston, TX",
+      domain: "gracechapel.org",
+      title: "First Baptist Church",
+      url: "https://example.org/contact",
+      snippet: "info@firstbaptist.org",
+    }),
+    false,
+  );
+
+  // A different church's email in the results is never accepted.
+  const result = await verifyOrRecoverRealEmail({
+    lead: {
+      business: "Grace Chapel",
+      website: "https://gracechapel.org",
+      location: "Houston, TX",
+      email: "pastor@gracechapel.org",
+      email_source: "pattern_guess",
+    },
+    currentEmail: "pastor@gracechapel.org",
+    persist: false,
+    skipDns: true,
+    skipSiteFetch: true,
+    searchImpl: async () => [
+      {
+        title: "Grace Chapel Dallas",
+        url: "https://www.facebook.com/gracechapeldallas",
+        snippet: "Grace Chapel Dallas — contact pastor@gracechapeldallas.org",
+      },
+    ],
+  });
+  assert.equal(result.ok, false);
+});
+
+test("Research, scheduling and sending all call the one verify-or-recover engine", async () => {
+  const { readFileSync } = await import("node:fs");
+  const scheduler = readFileSync(new URL("./scheduler-server.ts", import.meta.url), "utf8");
+  const intelligence = readFileSync(new URL("./intelligence.ts", import.meta.url), "utf8");
+  const engine = readFileSync(
+    new URL("./email-verification/verifyAndRecover.ts", import.meta.url),
+    "utf8",
+  );
+
+  // Scheduling + sending checkpoints.
+  assert.match(scheduler, /verifyOrRecoverRealEmail\(/);
+  assert.match(scheduler, /RECOVERY_NOT_FOUND_REASON/);
+  assert.doesNotMatch(scheduler, /verifyRecipientDeliverable/);
+  assert.match(scheduler, /recipientEmail: deliverability\?\.email/);
+
+  // Research checkpoint.
+  assert.match(intelligence, /verifyOrRecoverRealEmail\(/);
+  assert.match(intelligence, /isGuessedAddress/);
+
+  // Persistence updates both tables and skips already-sent/bounced rows.
+  assert.match(engine, /to_email: input\.email/);
+  assert.match(engine, /\.not\("status", "in", "\(sent,bounced\)"\)/);
+  assert.match(engine, /email_verified: true/);
+  assert.match(engine, /email_evidence_url/);
 });

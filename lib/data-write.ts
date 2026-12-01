@@ -24,7 +24,7 @@ export const DATA_COLUMNS: Record<string, string[]> = {
   leads: [
     "id", "owner_id", "campaign_id", "business", "contact_name", "role", "email",
     "email_norm", "website", "phone", "location", "industry", "notes", "extra",
-    "email_source", "email_verified", "do_not_contact",
+    "email_source", "email_verified", "email_evidence_url", "email_verified_at", "do_not_contact",
     "source", "source_ref", "sheet_row", "status", "score", "priority",
     "score_reason", "research", "research_at", "research_ok", "manual_research",
     "last_contacted_at", "created_at", "updated_at",
@@ -34,7 +34,7 @@ export const DATA_COLUMNS: Record<string, string[]> = {
     "angle", "rationale", "service", "status", "gmail_id", "thread_id",
     "rfc_message_id", "sent_at", "error", "approved_at", "scheduled_for",
     "schedule_timezone", "schedule_reason", "processing_started_at", "send_attempts",
-    "last_send_error", "tracking_id", "opened_at", "last_opened_at", "open_count",
+    "last_send_error", "to_email", "tracking_id", "opened_at", "last_opened_at", "open_count",
     "created_at", "updated_at",
   ],
   replies: [

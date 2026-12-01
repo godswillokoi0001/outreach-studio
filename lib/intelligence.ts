@@ -5,6 +5,11 @@ import { addBusinessDaysIso, mapReplyClassMeta, type ReplyClassCode, type ReplyS
 import { LLMGateway } from "./llm/gateway";
 import { cleanEmailText } from "./outreach-utils";
 import { findDeepContactsForProspect, type DeepContactProfile } from "./search/contactFinder";
+import {
+  isGuessedAddress,
+  isJunkAddress,
+  verifyOrRecoverRealEmail,
+} from "./email-verification/verifyAndRecover";
 import { validateContactableLead } from "./search/contactGate";
 import {
   isDirectoryUrl,
@@ -751,6 +756,55 @@ Return ONLY valid JSON with a "candidates" array and short "notes".`;
       return Boolean(key) && !seenKeys.has(key);
     });
   const finalCandidates = [...enrichedCandidates, ...deterministicCandidates].slice(0, input.count);
+
+  // Research checkpoint: a guessed role address is verified (or replaced by the
+  // real address published on their own site) before it is ever saved as a
+  // prospect contact. Capped and site-only here to keep discovery fast.
+  const recoveryTargets = finalCandidates
+    .filter(
+      (candidate) =>
+        candidate.contact.email &&
+        candidate.contact.email_status === "Unverified" &&
+        !isJunkAddress(candidate.contact.email) &&
+        isGuessedAddress(candidate.contact.email),
+    )
+    .slice(0, 5);
+  if (recoveryTargets.length > 0) {
+    await Promise.all(
+      recoveryTargets.map(async (candidate) => {
+        const result = await verifyOrRecoverRealEmail({
+          lead: {
+            business: candidate.business,
+            website: candidate.website,
+            location: candidate.location,
+            email: candidate.contact.email,
+            email_source: "pattern_guess",
+            contact_name: candidate.contact.decision_maker ?? null,
+            role: candidate.contact.role ?? null,
+          },
+          currentEmail: candidate.contact.email,
+          persist: false,
+          timeoutMs: 5_000,
+          skipWebSearch: true,
+        }).catch(() => null);
+        if (result?.ok && result.email) {
+          candidate.contact.email = result.email;
+          candidate.contact.email_status = "Verified";
+          const recoveredSource = {
+            field: "email",
+            url: result.evidenceUrl ?? candidate.website ?? "",
+            confidence: "high" as const,
+            verification_status: "Verified" as const,
+          };
+          candidate.contact.sources = [recoveredSource, ...candidate.contact.sources].slice(0, 8);
+        } else if (result && !result.ok) {
+          // Never label an unproven guess as verified; scheduling and sending
+          // re-run the same engine before anything is queued or dispatched.
+          candidate.contact.email_status = "Unverified";
+        }
+      }),
+    );
+  }
 
   const inspectedCount = Math.max(topProspectSources.length, deepContacts.filter((d) => d.inspectedSite?.reachable).length);
   const funnelNote = `Inspected ${inspectedCount} business(es) -> Qualified ${finalCandidates.length} with verified contacts -> Skipped ${skippedNoContact} with no reachable contact info.`;
