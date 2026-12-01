@@ -103,12 +103,16 @@ export function repairScheduledCopy(context: ScheduledRepairContext): ScheduledR
       senderCompany: context.senderCompany ?? "",
     }) ?? { subject: originalSubject, body: originalBody };
 
-  const reasons: string[] = [];
-  const gate = gateScheduledSend(inspectionInput(context, cleaned.subject, cleaned.body));
-  if (!gate.allowed) reasons.push(gate.reason ?? "Held by the Gatekeeper before sending.");
-
   let body = cleaned.body;
   let subject = cleaned.subject;
+  const reasons: string[] = [];
+  let gate = gateScheduledSend(inspectionInput(context, subject, body));
+  if (!gate.allowed && gate.report?.suggestedBody) {
+    subject = gate.report.suggestedSubject || subject;
+    body = gate.report.suggestedBody;
+    gate = gateScheduledSend(inspectionInput(context, subject, body));
+  }
+  if (!gate.allowed) reasons.push(gate.reason ?? "Held by the Gatekeeper before sending.");
   const protocol = runProtocol({
     message: {
       id: context.message.id,

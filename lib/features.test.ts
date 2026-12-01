@@ -4031,7 +4031,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
     assert.equal(acceptAllRes.updatedCount, 2);
     assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a1"].status, "accepted");
     assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a3"].status, "rewritten");
-    assert.equal(messagesDb.get("msg_a1")?.subject, "quick mobile booking note");
+    assert.equal(messagesDb.get("msg_a1")?.subject, "Quick mobile booking note");
 
     // Version history preserves original & allows restoring it
     assert.ok(itemA1.versions.some((v) => v.source === "original" && v.body === "Original A1 Body."));
@@ -9996,7 +9996,7 @@ test("a warm, reaction-first email with sender context and a free mockup passes 
     message: {
       id: "msg-clean",
       lead_id: "lead-clean",
-      subject: "your service times on a phone",
+      subject: "Your service times on a phone",
       body: clean,
       kind: "initial",
       status: "approved",
@@ -10719,7 +10719,7 @@ test("Studio Approve & Move and Approve All Ready save approved copy and clear t
     assert.equal(one.approvedCount, 1, JSON.stringify(one.skipped));
     assert.equal(messagesDb.get("m1")?.status, "approved");
     assert.ok(messagesDb.get("m1")?.approved_at);
-    assert.equal(messagesDb.get("m1")?.subject, rewrittenSubject);
+    assert.equal(messagesDb.get("m1")?.subject, "Quick booking note");
     // The approved body is the protocol-canonical copy (one sign-off, no repeats).
     const approvedBody = String(messagesDb.get("m1")?.body ?? "");
     assert.match(approvedBody, /^Hi Maya,/);
@@ -13792,4 +13792,290 @@ test("Research and Rewriting/Promotion auto-replace guessed emails instead of fa
     __configurePromoteDepsForTests(null);
     fixture.__configureEmailRewriteStoreForTests(null);
   }
+});
+
+test("runBatchUntilDone processes 6 items 1-per-request to 100% even with a 504 HTML error page and 2 failures on item #4", async () => {
+  const { runBatchUntilDone } = await import("./resilience/client-runner");
+  const { classifyProcessFailure } = await import("./resilience/policy");
+
+  // HTML 504/502 error page messages are ALWAYS retryable, never fatal crashes.
+  const htmlErr = Object.assign(
+    new Error("The server returned an HTML page instead of JSON. Your preview session may have refreshed."),
+    { status: 502, retryable: true },
+  );
+  assert.equal(classifyProcessFailure(htmlErr).retryable, true);
+
+  let clock = 0;
+  const attemptsByItem = new Map<string, number>();
+  const requestBatches: string[][] = [];
+
+  const result = await runBatchUntilDone({
+    items: ["item-1", "item-2", "item-3", "item-4", "item-5", "item-6"],
+    staggerMs: 0,
+    maxAttemptsPerItem: 8,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    now: () => clock,
+    processItem: async ({ item }) => {
+      requestBatches.push([item]);
+      const count = (attemptsByItem.get(item) ?? 0) + 1;
+      attemptsByItem.set(item, count);
+
+      if (item === "item-2" && count === 1) {
+        throw Object.assign(new Error("Request failed (HTTP 504): <html><body>504 Gateway Timeout</body></html>"), {
+          status: 504,
+        });
+      }
+      if (item === "item-4" && count <= 2) {
+        return {
+          retry: true,
+          reason: "needsAnotherPass: polishing greeting",
+          retryAfterMs: 100,
+        };
+      }
+      return { state: "completed" };
+    },
+  });
+
+  assert.equal(result.total, 6);
+  assert.equal(result.done, 6, "all 6 items reach 100% completion with zero halfway stops");
+  assert.equal(result.failed, 0);
+  assert.equal(result.held, 0);
+  assert.equal(result.stopped, false);
+  assert.ok(requestBatches.every((batch) => batch.length === 1), "strictly 1 item per request");
+  assert.equal(attemptsByItem.get("item-2"), 2, "item-2 recovered after 504 HTML error page");
+  assert.equal(attemptsByItem.get("item-4"), 3, "item-4 succeeded on attempt 3 after 2 retries");
+});
+
+test("canceling a scheduled email moves it cleanly to approved and recovers previously cancelled rows", async () => {
+  const {
+    __configureCancelScheduleDepsForTests,
+    cancelScheduledOrCancelledMessages,
+  } = await import("./cancel-schedule-server");
+
+  const db = new Map<string, Record<string, unknown>>([
+    [
+      "sched-1",
+      {
+        id: "sched-1",
+        lead_id: "lead-s1",
+        status: "scheduled",
+        subject: "Ascension sermon archive",
+        body: "Hi Pastor John,\n\nI loved seeing your weekly sermon archive.",
+        to_email: "pastor@ascension.org",
+        approved_at: "2026-12-01T10:00:00.000Z",
+        scheduled_for: "2026-12-02T14:00:00.000Z",
+        schedule_timezone: "America/New_York",
+        schedule_reason: "Prime morning window",
+        processing_started_at: "2026-12-01T10:05:00.000Z",
+      },
+    ],
+    [
+      "legacy-cancelled",
+      {
+        id: "legacy-cancelled",
+        lead_id: "lead-c1",
+        status: "cancelled",
+        subject: "Quick question about Grace Fellowship",
+        body: "Hi there,\n\nAppreciate the neighborhood pantry.",
+        to_email: "hello@gracefellowship.org",
+        approved_at: null,
+        scheduled_for: null,
+        schedule_timezone: null,
+        schedule_reason: null,
+        processing_started_at: null,
+      },
+    ],
+  ]);
+  const updatedLeads: Array<{ leadId: string }> = [];
+
+  __configureCancelScheduleDepsForTests({
+    loadMessages: async (_ownerId, ids) =>
+      Array.from(db.values())
+        .filter((row) => !ids || ids.includes(String(row.id)))
+        .map((row) => ({
+          id: String(row.id),
+          lead_id: String(row.lead_id),
+          status: row.status as "scheduled" | "cancelled",
+          subject: (row.subject as string | null) ?? null,
+          body: (row.body as string | null) ?? null,
+          to_email: (row.to_email as string | null) ?? null,
+          approved_at: (row.approved_at as string | null) ?? null,
+          scheduled_for: (row.scheduled_for as string | null) ?? null,
+        })),
+    updateMessageToApproved: async (_ownerId, id, patch) => {
+      const row = db.get(id);
+      if (!row) return null;
+      Object.assign(row, patch);
+      return {
+        id: String(row.id),
+        lead_id: String(row.lead_id),
+        status: "approved",
+        subject: (row.subject as string | null) ?? null,
+        body: (row.body as string | null) ?? null,
+        to_email: (row.to_email as string | null) ?? null,
+        approved_at: (row.approved_at as string | null) ?? null,
+        scheduled_for: (row.scheduled_for as string | null) ?? null,
+      };
+    },
+    updateLeadToApproved: async (_ownerId, leadId) => {
+      updatedLeads.push({ leadId });
+    },
+  });
+
+  try {
+    const cancelled = await cancelScheduledOrCancelledMessages({
+      ownerId: "owner-cancel",
+      messageIds: ["sched-1"],
+    });
+    assert.deepEqual(cancelled.updatedIds, ["sched-1"]);
+    const schedRow = db.get("sched-1")!;
+    assert.equal(schedRow.status, "approved");
+    assert.equal(schedRow.scheduled_for, null);
+    assert.equal(schedRow.schedule_timezone, null);
+    assert.equal(schedRow.schedule_reason, null);
+    assert.equal(schedRow.processing_started_at, null);
+    assert.equal(schedRow.subject, "Ascension sermon archive", "subject stays intact");
+    assert.equal(schedRow.to_email, "pastor@ascension.org", "recipient stays intact");
+
+    const recovered = await cancelScheduledOrCancelledMessages({
+      ownerId: "owner-cancel",
+      recoverAllCancelled: true,
+    });
+    assert.deepEqual(recovered.updatedIds, ["legacy-cancelled"]);
+    const legRow = db.get("legacy-cancelled")!;
+    assert.equal(legRow.status, "approved");
+    assert.ok(legRow.approved_at);
+    assert.equal(legRow.subject, "Quick question about Grace Fellowship");
+    assert.ok(updatedLeads.some((entry) => entry.leadId === "lead-c1"));
+  } finally {
+    __configureCancelScheduleDepsForTests(null);
+  }
+});
+
+test("validateAndNormalizeSubject and Gatekeeper catch lowercase and AI-generated subjects and auto-fix them", async () => {
+  const { validateAndNormalizeSubject } = await import("./outreach-rules");
+  const { inspectEmailDeterministically } = await import("./gatekeeper/inspect");
+  const { repairScheduledCopy } = await import("./scheduled-repair");
+  const { generateVerifiedGatekeeperFix } = await import("./gatekeeper/repair");
+
+  const good = validateAndNormalizeSubject("Quick question about Grace Fellowship", {
+    companyName: "Grace Fellowship",
+  });
+  assert.equal(good.valid, true);
+  assert.equal(good.issueCode, null);
+
+  const lower = validateAndNormalizeSubject("quick note on Ascension", {
+    companyName: "Ascension Church",
+  });
+  assert.equal(lower.valid, false);
+  assert.equal(lower.onlyCaseFixed, true);
+  assert.equal(lower.normalizedSubject, "Quick note on Ascension");
+
+  for (const aiSubject of [
+    "quick note on ascension-pca.org",
+    "A fresh homepage concept for Andrews Presbyterian Church",
+    "A smoother navigation for Arden",
+    "Your community's 41 reviews deserve more visibility",
+  ]) {
+    const verdict = validateAndNormalizeSubject(aiSubject, {
+      companyName: "Andrews Presbyterian Church",
+    });
+    assert.equal(verdict.valid, false, `${aiSubject} must be rejected`);
+    assert.equal(verdict.soundsGenerated, true, `${aiSubject} flagged as subject_sounds_generated`);
+  }
+
+  const lead = gkLead({
+    business: "Andrews Presbyterian Church",
+    website: "https://andrewspca.org",
+    email: "office@andrewspca.org",
+    contact_name_evidence: {
+      sourceUrl: "https://andrewspca.org/about",
+      quote: "Shane Miller, Lead Pastor",
+      matchedRole: "Lead Pastor",
+      method: "live_site_quote",
+    },
+  });
+
+  // 1. Clean body + lowercase-only subject -> Gatekeeper catches and $0 fixes capitalization.
+  const lowerInspect = inspectEmailDeterministically({
+    message: gkMessage({
+      lead_id: lead.id,
+      subject: "quick note on Andrews",
+    }),
+    lead,
+    senderName: GK_SENDER,
+  });
+  assert.equal(lowerInspect.passed, false);
+  const lowerCheck = lowerInspect.checks.find((c) => c.id === "subject_quality_and_case");
+  assert.equal(lowerCheck?.passed, false);
+  assert.equal(lowerInspect.fix?.subject, "Quick note on Andrews");
+
+  // 2. Clean body + AI-generated subject -> Gatekeeper catches subject_sounds_generated & repairs deterministically.
+  const aiInspect = inspectEmailDeterministically({
+    message: gkMessage({
+      lead_id: lead.id,
+      subject: "A fresh homepage concept for Andrews Presbyterian Church",
+    }),
+    lead,
+    senderName: GK_SENDER,
+  });
+  assert.equal(aiInspect.passed, false);
+  const aiCheck = aiInspect.checks.find((c) => c.id === "subject_quality_and_case");
+  assert.equal(aiCheck?.passed, false);
+  assert.match(aiCheck?.reason ?? "", /subject_sounds_generated/);
+  assert.ok(aiInspect.fix?.subject);
+  assert.equal(
+    validateAndNormalizeSubject(aiInspect.fix!.subject, { companyName: lead.business }).valid,
+    true,
+    "repaired subject passes validateAndNormalizeSubject",
+  );
+
+  // 3. Pre-send repairScheduledCopy auto-fixes AI-generated and domain-slug subjects into clean human Sentence Case.
+  const preSendFixed = repairScheduledCopy({
+    message: gkMessage({
+      id: "sched-fix-1",
+      lead_id: lead.id,
+      subject: "quick note on ascension-pca.org",
+    }),
+    lead,
+    senderName: GK_SENDER,
+  });
+  assert.equal(preSendFixed.passed, true);
+  assert.equal(
+    validateAndNormalizeSubject(preSendFixed.subject, { companyName: lead.business }).valid,
+    true,
+  );
+  assert.doesNotMatch(preSendFixed.subject, /ascension-pca\.org/i);
+
+  // 4. generateVerifiedGatekeeperFix repairs even if semantic audit returns a generated/lowercase subject.
+  const aiFixed = await generateVerifiedGatekeeperFix({
+    ownerId: "owner-subj",
+    message: gkMessage({
+      lead_id: lead.id,
+      subject: "A smoother navigation for Arden",
+      body: "Hi Shane,\n\nI came across your website and it stood out.\n\nBest,\nGodswill Okoi",
+    }),
+    lead,
+    senderName: GK_SENDER,
+    senderCompany: "",
+    allowCallAsk: false,
+    knowledge: { masterKnowledge: "", samples: "" },
+    failedReasons: ["subject_sounds_generated", "meta opener"],
+    audit: async () => ({
+      passed: false,
+      reasons: ["Fixed"],
+      estimatedTokens: 100,
+      suggested: {
+        subject: "A smoother navigation for Arden",
+        body: gkMessage().body!,
+      },
+    }),
+  });
+  assert.ok(aiFixed);
+  assert.equal(
+    validateAndNormalizeSubject(aiFixed!.subject, { companyName: lead.business }).valid,
+    true,
+  );
 });

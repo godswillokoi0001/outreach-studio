@@ -20,6 +20,7 @@ import {
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
 import { authedGet, authedPost, errorMessage } from "@/lib/client";
 import { runAutoHealingRewrite, type AutoHealingStatus } from "@/lib/resilient-rewrite";
+import { runBatchUntilDone } from "@/lib/resilience/client-runner";
 import { MAX_PROCESS_ATTEMPTS } from "@/lib/resilience/policy";
 import { runStudioQueue, studioProspectLabel } from "@/lib/studio-queue";
 import {
@@ -508,10 +509,11 @@ export function EmailRewriteWorkspace({
   };
 
   /**
-   * The one promotion loop: 3 items per request to
-   * /api/emails/resolve-and-promote, then automatically retries only the items
-   * the server could not yet fix. Strictly ref-driven, so rows moving to
-   * Approved never cancel the remaining self-healing passes.
+   * The one promotion loop: 1 item per request to
+   * /api/emails/resolve-and-promote via `runBatchUntilDone`, so no Vercel
+   * function ever times out on multi-item crawls/rewrites and no 504/HTML error
+   * stops the remaining queue. Strictly ref-driven, so re-renders or rows
+   * moving to Approved never cancel the active queue.
    */
   const promote = async (
     ids: string[],
@@ -539,107 +541,125 @@ export function EmailRewriteWorkspace({
     setPromotion({ remaining: unique.length, pass: 1, maxAttempts, moved: 0, target });
 
     const rowById = new Map(rows.map((row) => [row.messageId, row] as const));
-    let remaining = unique.map((id) => ({
-      messageId: id,
-      subject: overrides?.[id]?.subject ?? rowById.get(id)?.rewrittenSubject,
-      body: overrides?.[id]?.body ?? rowById.get(id)?.rewrittenBody,
-    }));
-    let pass = 1;
+    const draftMap = new Map(
+      unique.map((id) => [
+        id,
+        {
+          messageId: id,
+          subject: overrides?.[id]?.subject ?? rowById.get(id)?.rewrittenSubject,
+          body: overrides?.[id]?.body ?? rowById.get(id)?.rewrittenBody,
+        },
+      ]),
+    );
+
     let moved = 0;
     let pruned = 0;
     const held: Array<{ id: string; reason: string }> = [];
-    let stopped = false;
 
-    while (remaining.length > 0) {
-      if (promoteStopRef.current || activePromoteRunIdRef.current !== runId) {
-        stopped = true;
-        break;
-      }
-      setPromotion({ remaining: remaining.length, pass, maxAttempts, moved, target });
-      const nextPass: typeof remaining = [];
-      let needsNextPass = false;
-
-      for (let index = 0; index < remaining.length; index += 3) {
-        if (promoteStopRef.current || activePromoteRunIdRef.current !== runId) {
-          stopped = true;
-          break;
-        }
-        const chunk = remaining.slice(index, index + 3);
-        let res: PromoteApiResponse;
-        try {
-          res = await authedPost<PromoteApiResponse>(
-            "/api/emails/resolve-and-promote",
-            { items: chunk, targetStatus: target, attempt: pass, maxAttempts },
-            { retryTransient: false },
-          );
-        } catch (err) {
-          setError(errorMessage(err));
-          stopped = true;
-          break;
-        }
+    const result = await runBatchUntilDone({
+      items: unique,
+      stopRef: promoteStopRef,
+      maxAttemptsPerItem: maxAttempts,
+      attemptTimeoutMs: 50_000,
+      staggerMs: 250,
+      onProgress: (progress) => {
         if (activePromoteRunIdRef.current !== runId) return;
-
+        const left = Math.max(0, progress.total - progress.done - progress.failed - progress.held);
+        setPromotion({
+          remaining: left,
+          pass: Math.max(1, progress.retrying > 0 ? 2 : 1),
+          maxAttempts,
+          moved,
+          target,
+        });
+      },
+      processItem: async ({ item: id, attempt, signal }) => {
+        if (activePromoteRunIdRef.current !== runId) {
+          promoteStopRef.current = true;
+        }
+        const entry = draftMap.get(id) ?? { messageId: id };
+        const res = await authedPost<PromoteApiResponse>(
+          "/api/emails/resolve-and-promote",
+          { items: [entry], targetStatus: target, attempt, maxAttempts },
+          { retryTransient: false, signal },
+        );
+        if (activePromoteRunIdRef.current !== runId) {
+          return { state: "already_finalized" };
+        }
         if (res.workspace) setWorkspace(res.workspace);
-        moved += res.promotedIds.length;
-        pruned += res.alreadyFinalizedIds.length;
+
         if (res.promoted.length > 0) {
+          moved += res.promotedIds.length;
           await onApprovedMessages?.(
-            res.promoted.map((entry) => ({
-              id: entry.id,
-              subject: entry.subject,
-              body: entry.body,
-              status: entry.status,
-              approved_at: entry.approvedAt,
-              scheduled_for: entry.scheduledFor ?? null,
-              schedule_timezone: entry.timeZone ?? null,
+            res.promoted.map((promotedRow) => ({
+              id: promotedRow.id,
+              subject: promotedRow.subject,
+              body: promotedRow.body,
+              status: promotedRow.status,
+              approved_at: promotedRow.approvedAt,
+              scheduled_for: promotedRow.scheduledFor ?? null,
+              schedule_timezone: promotedRow.timeZone ?? null,
             })),
           );
+        } else if (res.promotedIds.includes(id)) {
+          moved += 1;
         }
-        for (const entry of res.heldItems) {
-          held.push({ id: entry.id, reason: entry.reason });
-          setPromoteHolds((prev) => ({ ...prev, [entry.id]: entry.reason }));
+
+        if (res.alreadyFinalizedIds.includes(id)) {
+          pruned += 1;
         }
-        if (res.needsAnotherPass.length > 0) {
-          needsNextPass = true;
-          nextPass.push(
-            ...res.needsAnotherPass.map((entry) => ({
-              messageId: entry.id,
-              subject: entry.subject,
-              body: entry.body,
-            })),
-          );
+
+        for (const heldEntry of res.heldItems) {
+          held.push({ id: heldEntry.id, reason: heldEntry.reason });
+          setPromoteHolds((prev) => ({ ...prev, [heldEntry.id]: heldEntry.reason }));
         }
 
         const cleared = [
           ...res.promotedIds,
           ...res.alreadyFinalizedIds,
-          ...res.heldItems.map((entry) => entry.id),
+          ...res.heldItems.map((heldEntry) => heldEntry.id),
         ];
         if (cleared.length > 0) {
-          setSelectedQueueIds((prev) => prev.filter((id) => !cleared.includes(id)));
+          setSelectedQueueIds((prev) => prev.filter((sid) => !cleared.includes(sid)));
           advanceAfter(res.workspace, cleared);
         }
 
-        const delayMs = res.needsAnotherPass.reduce(
-          (max, entry) => Math.max(max, entry.retryDelayMs || 0),
-          0,
-        );
-        if (delayMs > 0 && res.needsAnotherPass.length > 0) {
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (res.promotedIds.includes(id)) {
+          return { state: "completed" };
         }
-      }
+        if (res.alreadyFinalizedIds.includes(id)) {
+          return { state: "already_finalized" };
+        }
+        if (res.heldItems.some((heldEntry) => heldEntry.id === id)) {
+          return { state: "held_human_blocker" };
+        }
 
-      if (stopped) break;
-      if (!needsNextPass) break;
-      remaining = nextPass;
-      pass += 1;
-    }
+        const retryEntry = res.needsAnotherPass.find((candidate) => candidate.id === id);
+        if (retryEntry) {
+          draftMap.set(id, {
+            messageId: id,
+            subject: retryEntry.subject,
+            body: retryEntry.body,
+          });
+          return {
+            retry: true,
+            reason: retryEntry.remainingReasons[0] ?? "Rewriting to clear remaining check",
+            retryAfterMs: retryEntry.retryDelayMs,
+          };
+        }
+        return { state: "completed" };
+      },
+    });
 
     if (activePromoteRunIdRef.current !== runId) return;
     setPromotion(null);
     setBusyAction(null);
+    const failedExhausted = result.outcomes.filter((outcome) => outcome.state === "failed_after_8_attempts");
+    if (failedExhausted.length > 0 && moved === 0) {
+      setError(failedExhausted[0]?.reason ?? "Could not finish verifying these emails.");
+    }
     const destination = target === "scheduled" ? "Scheduled" : "Approved";
-    if (stopped) {
+    if (result.stopped) {
       toast.info("Stopped", `${moved} moved to ${destination}. The rest stay in Studio.`);
       return;
     }
@@ -654,6 +674,8 @@ export function EmailRewriteWorkspace({
       );
     } else if (pruned > 0) {
       toast.info(`Removed ${pruned} already finalized email${pruned === 1 ? "" : "s"} from Studio.`);
+    } else if (failedExhausted.length > 0) {
+      toast.info("Needs another try", `${failedExhausted.length} email${failedExhausted.length === 1 ? "" : "s"} failed after 8 attempts.`);
     } else {
       toast.info("Nothing to save", "Those emails are no longer in the Studio.");
     }

@@ -21,7 +21,9 @@ export type OutreachRuleCode =
   | "missing_sender_context"
   | "cta_alignment"
   | "salutation_hygiene"
-  | "double_signoff";
+  | "double_signoff"
+  | "subject_lowercase"
+  | "subject_sounds_generated";
 
 export interface OutreachRuleViolation {
   code: OutreachRuleCode;
@@ -270,7 +272,6 @@ export function roboticFlowViolations(body: string): OutreachRuleViolation[] {
 
 /* ------------------------------------------------------------------ */
 /* C. Sender context before a mockup pitch                              */
-/* ------------------------------------------------------------------ */
 
 const OFFER_RE = /\b(mock ?up|mock-up|homepage concept|concept design|new homepage|redesign|preview)\b/i;
 
@@ -550,4 +551,266 @@ export function validateOutreachCopy(input: OutreachCopyInput): OutreachRuleViol
   }
 
   return violations;
+}
+
+/* ------------------------------------------------------------------ */
+/* G. Human email subjects & first-word capitalization                  */
+/* ------------------------------------------------------------------ */
+
+export interface SubjectValidationContext {
+  companyName?: string | null;
+  contactName?: string | null;
+}
+
+export interface SubjectValidationResult {
+  valid: boolean;
+  onlyCaseFixed: boolean;
+  startsWithLowercase: boolean;
+  soundsGenerated: boolean;
+  rawSubject: string;
+  normalizedSubject: string;
+  issueCode: "subject_empty" | "subject_lowercase" | "subject_sounds_generated" | null;
+  reasons: string[];
+}
+
+const BANNED_SUBJECT_FORMULAS: { pattern: RegExp; reason: string }[] = [
+  {
+    pattern: /^(?:a\s+)?(?:fresh|new|modern|clean)\s+homepage\s+concept\b/i,
+    reason: 'uses an AI pitch formula ("Fresh homepage concept...")',
+  },
+  {
+    pattern: /^(?:a\s+)?smoother\s+(?:way|navigation|experience|path)\b/i,
+    reason: 'uses an AI pitch formula ("Smoother navigation/way...")',
+  },
+  {
+    pattern: /^(?:a\s+)?simple\s+way\s+to\s+(?:serve|help|grow|boost)\b/i,
+    reason: 'uses an AI pitch formula ("Simple way to serve/help...")',
+  },
+  {
+    pattern: /^(?:a\s+)?quick\s+idea\s+to\s+give\b/i,
+    reason: 'uses an AI pitch formula ("Quick idea to give...")',
+  },
+  {
+    pattern: /^your\s+community'?s\s+\d+\s+reviews\s+deserve\b/i,
+    reason: "uses a generated review-count cliché",
+  },
+  {
+    pattern: /^quick\s+note\s+on\s+[a-z0-9-]+\.(?:org|com|net|church|io|co|edu|us|uk)\b/i,
+    reason: "drops a raw website domain slug instead of the organization name",
+  },
+];
+
+const RAW_DOMAIN_SLUG_RE =
+  /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:org|com|net|church|io|co|edu|us|uk)\b/i;
+
+const SUBJECT_HYPE_RE =
+  /\b(?:unlock|elevate|transform|boost\s+your|revolutionize|supercharge)\b/i;
+
+const SUBJECT_EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+
+function capitalizeFirstAlpha(text: string): string {
+  const index = text.search(/[A-Za-z]/);
+  if (index === -1) return text;
+  const ch = text[index]!;
+  if (ch >= "A" && ch <= "Z") return text;
+  return `${text.slice(0, index)}${ch.toUpperCase()}${text.slice(index + 1)}`;
+}
+
+function restoreProperNounsSentenceCase(text: string, context: SubjectValidationContext): string {
+  let out = capitalizeFirstAlpha(text.toLowerCase());
+  const properPhrases = [context.companyName, context.contactName]
+    .map((v) => normalizeRuleText(v ?? "").trim())
+    .filter((v) => v.length >= 2);
+  for (const phrase of properPhrases) {
+    for (const token of phrase.split(/\s+/)) {
+      if (token.length < 2 || !/[A-Za-z]/.test(token)) continue;
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out = out.replace(new RegExp(`\\b${escaped}\\b`, "gi"), token);
+    }
+  }
+  return capitalizeFirstAlpha(out);
+}
+
+/**
+ * Deterministic validator and first-word Sentence Case normalizer for every email
+ * subject. Rejects lowercase-only subjects (`onlyCaseFixed: true`), AI-generated
+ * pitch formulas, raw domain dumps, clickbait hype, exclamation marks, emojis,
+ * ALL CAPS, and subjects over 9 words or 60 characters.
+ */
+export function validateAndNormalizeSubject(
+  subject: string | null | undefined,
+  context: SubjectValidationContext = {},
+): SubjectValidationResult {
+  const rawClean = normalizeRuleText(subject ?? "")
+    .replace(/\r?\n/g, " ")
+    .replace(/^\s*subject\s*:\s*/i, "")
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!rawClean) {
+    return {
+      valid: false,
+      onlyCaseFixed: false,
+      startsWithLowercase: false,
+      soundsGenerated: false,
+      rawSubject: "",
+      normalizedSubject: "",
+      issueCode: "subject_empty",
+      reasons: ["Missing email subject line."],
+    };
+  }
+
+  const firstAlphaMatch = rawClean.match(/[A-Za-z]/);
+  const firstAlpha = firstAlphaMatch?.[0] ?? "";
+  const startsWithLowercase = Boolean(firstAlpha && firstAlpha >= "a" && firstAlpha <= "z");
+
+  const alphaOnly = rawClean.replace(/[^A-Za-z]/g, "");
+  const isAllCaps =
+    alphaOnly.length >= 4 && alphaOnly === alphaOnly.toUpperCase() && !/[a-z]/.test(rawClean);
+
+  const normalizedSubject = isAllCaps
+    ? restoreProperNounsSentenceCase(rawClean, context)
+    : capitalizeFirstAlpha(rawClean);
+
+  const reasons: string[] = [];
+  let soundsGenerated = false;
+
+  for (const formula of BANNED_SUBJECT_FORMULAS) {
+    if (formula.pattern.test(rawClean)) {
+      soundsGenerated = true;
+      reasons.push(`Subject ${formula.reason} — write a short, natural human subject instead.`);
+      break;
+    }
+  }
+
+  if (!soundsGenerated && RAW_DOMAIN_SLUG_RE.test(rawClean)) {
+    soundsGenerated = true;
+    reasons.push("Subject includes a raw domain name instead of the organization name.");
+  }
+
+  if (SUBJECT_HYPE_RE.test(rawClean)) {
+    soundsGenerated = true;
+    reasons.push("Subject uses marketing hype words; write in plain everyday words.");
+  }
+
+  if (rawClean.includes("!")) {
+    soundsGenerated = true;
+    reasons.push("Remove exclamation marks from the subject line.");
+  }
+
+  if (SUBJECT_EMOJI_RE.test(rawClean)) {
+    soundsGenerated = true;
+    reasons.push("Remove emojis from the subject line.");
+  }
+
+  if (isAllCaps) {
+    soundsGenerated = true;
+    reasons.push("Avoid ALL CAPS in the subject line; use normal Sentence Case.");
+  }
+
+  const wordCount = rawClean.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 9) {
+    soundsGenerated = true;
+    reasons.push(`Subject has ${wordCount} words — keep it concise (3–7 words, max 9).`);
+  }
+
+  if (rawClean.length > 60) {
+    soundsGenerated = true;
+    reasons.push(`Subject is ${rawClean.length} characters — keep it under 60 characters.`);
+  }
+
+  if (startsWithLowercase) {
+    reasons.push("Subject must start with a capital first letter (Sentence Case).");
+  }
+
+  const onlyCaseFixed = startsWithLowercase && !soundsGenerated;
+  const valid = !startsWithLowercase && !soundsGenerated;
+  const issueCode: SubjectValidationResult["issueCode"] = soundsGenerated
+    ? "subject_sounds_generated"
+    : startsWithLowercase
+      ? "subject_lowercase"
+      : null;
+
+  return {
+    valid,
+    onlyCaseFixed,
+    startsWithLowercase,
+    soundsGenerated,
+    rawSubject: rawClean,
+    normalizedSubject,
+    issueCode,
+    reasons,
+  };
+}
+
+function cleanOrgForSubject(companyName?: string | null): string {
+  let name = normalizeRuleText(companyName ?? "")
+    .replace(/\b(?:llc|inc\.?|ltd\.?|corp\.?|co\.?)\b/gi, "")
+    .replace(/[|—–-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!name || RAW_DOMAIN_SLUG_RE.test(name)) return "";
+  const words = name.split(" ").filter(Boolean);
+  if (words.length > 4) {
+    name = words.slice(0, 3).join(" ");
+  }
+  if (name.length > 30) {
+    name = words.slice(0, 2).join(" ");
+  }
+  return capitalizeFirstAlpha(name);
+}
+
+/**
+ * Build a concise, human, first-word-capitalized fallback subject grounded in
+ * verified research and the prospect's name — guaranteed to pass
+ * `validateAndNormalizeSubject`.
+ */
+export function buildHumanFallbackSubject(input: {
+  companyName?: string | null;
+  contactName?: string | null;
+  hooks?: string[];
+  issues?: string[];
+  kind?: "initial" | "followup" | "reply";
+}): string {
+  const org = cleanOrgForSubject(input.companyName);
+  const firstName = normalizeRuleText(input.contactName ?? "").trim().split(/\s+/)[0] ?? "";
+  const corpus = [...(input.issues ?? []), ...(input.hooks ?? [])].join(" ").toLowerCase();
+
+  let topic = "homepage";
+  if (/sermon|worship|service\s+time|Sunday/i.test(corpus)) topic = "service times";
+  else if (/menu|nav|navigation|dropdown|tap target/i.test(corpus)) topic = "website navigation";
+  else if (/book|appointment|schedule|calendar/i.test(corpus)) topic = "booking page";
+  else if (/contact|form|inquiry|enquiry/i.test(corpus)) topic = "contact page";
+  else if (/pantry|ministry|community/i.test(corpus)) topic = "ministry page";
+  else if (/not secure|https|http|ssl/i.test(corpus)) topic = "website check";
+
+  const candidates: string[] = [];
+  if (input.kind === "followup") {
+    if (org) candidates.push(`Following up on ${org}`);
+    if (org) candidates.push(`Quick note, ${org}`);
+    candidates.push("Following up quickly");
+  } else {
+    if (org) {
+      candidates.push(`${org} ${topic}`);
+      candidates.push(`Question about ${org}`);
+      candidates.push(`Quick note on ${org}`);
+      candidates.push(`${org} homepage`);
+    }
+    if (firstName && /^[A-Za-z]{2,18}$/.test(firstName)) {
+      candidates.push(`Quick question, ${capitalizeFirstAlpha(firstName)}`);
+    }
+    candidates.push("Quick question about your site");
+  }
+
+  for (const candidate of candidates) {
+    const check = validateAndNormalizeSubject(candidate, {
+      companyName: input.companyName,
+      contactName: input.contactName,
+    });
+    if (check.valid || check.onlyCaseFixed) {
+      return check.normalizedSubject;
+    }
+  }
+  return "Quick question about your site";
 }

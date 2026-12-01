@@ -59,7 +59,7 @@ HARD RULES
 2. DO NOT reject a free mockup, free homepage preview or concept offer as a "premature CTA" — that IS the approved Touch 1 CTA. DO NOT demand verbatim quotes of visitor slogans ("join us for Sunday Worship"); paraphrase is correct.
 3. DO reject asking for a call, a meeting, "15 minutes" or a calendar slot on a first touch, unless the master knowledge explicitly allows it.
 4. Names, quotes and issues must match the verified facts. Major issues outrank minor ones. Never invent.
-5. If the verdict is fail, write a complete replacement email in the same voice using only verified facts and the supplied master knowledge: suggestedSubject and suggestedBody, one sign-off, no placeholders.
+5. Subject lines must be 3-7 words, natural Sentence Case (first word + proper nouns ONLY), never start lowercase, never dump a raw domain (ascension-pca.org), and never use AI formulas ("A fresh homepage concept for...", "A smoother navigation..."). If the verdict is fail, write a complete replacement email with a human Sentence Case suggestedSubject and suggestedBody, one sign-off, no placeholders.
 VERDICT JSON: {"verdict":"pass"|"fail","reasons":["plain English"],"suggestedSubject":"","suggestedBody":""}`;
 
 export function buildGatekeeperSemanticPrompt(input: GatekeeperSemanticInput): {

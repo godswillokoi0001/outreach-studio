@@ -73,6 +73,7 @@ import { startGoogleConnection } from "@/lib/workspace";
 import { formatEmailHtml } from "@/lib/email-format";
 import {
   buildLiveKnowledgeDigest,
+  cancelScheduledMessages,
   drainSendQueue,
   flushDueScheduledSends,
   scheduleApprovedMessages,
@@ -442,6 +443,10 @@ export default function ReviewPage() {
     () => inCampaign.filter((m) => m.status === "failed" || m.status === "bounced").map((m) => m.id),
     [inCampaign],
   );
+  const cancelledIds = useMemo(
+    () => inCampaign.filter((m) => m.status === "cancelled").map((m) => m.id),
+    [inCampaign],
+  );
   const heldRows = inCampaign.filter((m) => m.gatekeeper_status === "held");
 
   const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
@@ -464,6 +469,11 @@ export default function ReviewPage() {
   const selectedApprovedIds = useMemo(
     () =>
       selectedIds.filter((id) => rows.find((message) => message.id === id)?.status === "approved"),
+    [rows, selectedIds],
+  );
+  const selectedScheduledIds = useMemo(
+    () =>
+      selectedIds.filter((id) => rows.find((message) => message.id === id)?.status === "scheduled"),
     [rows, selectedIds],
   );
 
@@ -1075,23 +1085,104 @@ export default function ReviewPage() {
     }
   };
 
-  /** Cancel one queued send and put it back in the approved queue. */
-  const cancelSchedule = async (messageId: string) => {
-    setBusy(`cancel-schedule:${messageId}`);
+  /** Cancel one or more queued sends (or recover canceled rows) cleanly back to Approved. */
+  const cancelSchedulesBulk = async (ids: string[], opts?: { mode?: "cancel" | "recover" }) => {
+    const unique = Array.from(new Set(ids.filter(Boolean)));
+    if (unique.length === 0) return;
+    const mode = opts?.mode ?? "cancel";
+    setBusy(unique.length === 1 ? `cancel-schedule:${unique[0]}` : "cancel_schedules_bulk");
     setError(null);
     try {
-      await updateMessageStatus(user.uid, messageId, "approved", {
-        scheduled_for: null,
-        schedule_timezone: null,
-        schedule_reason: null,
-      });
-      toast.info("Schedule cancelled", "It stays approved and will not send on its own.");
+      const res = await cancelScheduledMessages(user.uid, { messageIds: unique });
+      const updatedSet = new Set(res.updatedIds);
+      const nowIso = new Date().toISOString();
+      if (updatedSet.size > 0) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            updatedSet.has(m.id)
+              ? {
+                  ...m,
+                  status: "approved",
+                  scheduled_for: null,
+                  schedule_timezone: null,
+                  schedule_reason: null,
+                  processing_started_at: null,
+                  approved_at: m.approved_at || nowIso,
+                }
+              : m,
+          ),
+        );
+        setSelectedIds((prev) => prev.filter((id) => !updatedSet.has(id)));
+      }
+      if (mode === "recover") {
+        toast.success(
+          res.updatedIds.length === 1
+            ? "Moved back to Approved."
+            : `Moved ${res.updatedIds.length} canceled emails back to Approved.`,
+          "You can Send Now or Schedule for their next prime window.",
+        );
+      } else {
+        toast.success(
+          res.updatedIds.length <= 1
+            ? "Schedule canceled — moved back to Approved."
+            : `${res.updatedIds.length} schedules canceled — moved back to Approved.`,
+          "Verified copy kept intact. Use Send Now or Schedule any time.",
+        );
+      }
+      if (review && updatedSet.has(review.id)) {
+        setReview((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: "approved",
+                scheduled_for: null,
+                schedule_timezone: null,
+                schedule_reason: null,
+                processing_started_at: null,
+              }
+            : prev,
+        );
+      }
       await reload();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setBusy(null);
     }
+  };
+
+  const cancelSchedule = async (messageId: string) => {
+    await cancelSchedulesBulk([messageId], { mode: "cancel" });
+  };
+
+  const sendCancelledNow = async (messageId: string) => {
+    setBusy(`send:${messageId}`);
+    setError(null);
+    try {
+      await cancelScheduledMessages(user.uid, { messageIds: [messageId] });
+      await reload();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(null);
+      return;
+    }
+    setBusy(null);
+    gate([messageId], "send", () => performSendScheduledNow(messageId));
+  };
+
+  const rescheduleCancelled = async (messageId: string) => {
+    setBusy(`schedule:${messageId}`);
+    setError(null);
+    try {
+      await cancelScheduledMessages(user.uid, { messageIds: [messageId] });
+      await reload();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(null);
+      return;
+    }
+    setBusy(null);
+    await scheduleAll([messageId]);
   };
 
   const act = async (action: "approve_all" | "reject" | "regenerate", id?: string) => {
@@ -1331,7 +1422,7 @@ export default function ReviewPage() {
       try {
         const result = await authedPost<{ ok?: boolean; error?: string; paused?: boolean }>(
           "/api/autopilot/tick",
-          { missionId, maxItems: 2 },
+          { missionId, maxItems: 1 },
           { silent: true },
         );
         if (cancelled) return;
@@ -1505,9 +1596,31 @@ export default function ReviewPage() {
             ...(selectedApprovedIds.length > 0
               ? [
                   {
+                    label: `Send selected now (${selectedApprovedIds.length})`,
+                    onSelect: () =>
+                      gate(selectedApprovedIds, "send", (passing) =>
+                        performPrimarySend({ sendIds: passing, scheduleIds: [], scheduleAll: false }, passing),
+                      ),
+                    disabled: busy !== null,
+                  },
+                  {
+                    label: `Schedule selected (${selectedApprovedIds.length})`,
+                    onSelect: () => openScheduleBatch("selected"),
+                    disabled: busy !== null,
+                  },
+                  {
                     label: `Move selected back to review (${selectedApprovedIds.length})`,
                     onSelect: () =>
                       void revertToReview({ scope: "selected", ids: selectedApprovedIds }),
+                    disabled: busy !== null,
+                  },
+                ]
+              : []),
+            ...(selectedScheduledIds.length > 0
+              ? [
+                  {
+                    label: `Cancel selected schedules (${selectedScheduledIds.length})`,
+                    onSelect: () => void cancelSchedulesBulk(selectedScheduledIds, { mode: "cancel" }),
                     disabled: busy !== null,
                   },
                 ]
@@ -1754,6 +1867,70 @@ export default function ReviewPage() {
                 />
               </div>
             </div>
+            {tab === "scheduled" && selectedScheduledIds.length > 0 && (
+              <div
+                className="row"
+                style={{
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "10px 12px",
+                  marginBottom: 12,
+                  borderRadius: 10,
+                  border: "1px solid var(--line)",
+                  background: "var(--surface-2)",
+                }}
+              >
+                <span className="tiny strong">
+                  {selectedScheduledIds.length} scheduled email{selectedScheduledIds.length === 1 ? "" : "s"} selected
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy !== null}
+                  onClick={() => void cancelSchedulesBulk(selectedScheduledIds, { mode: "cancel" })}
+                >
+                  <Undo2 size={12} aria-hidden="true" />
+                  {busy === "cancel_schedules_bulk" ? "Canceling…" : `Cancel Schedule (${selectedScheduledIds.length})`}
+                </button>
+              </div>
+            )}
+            {tab === "cancelled,failed,bounced" && cancelledIds.length > 0 && (
+              <div
+                className="row"
+                style={{
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "10px 12px",
+                  marginBottom: 12,
+                  borderRadius: 10,
+                  border: "1px solid var(--line)",
+                  background: "var(--surface-2)",
+                }}
+              >
+                <div className="stack" style={{ gap: 2 }}>
+                  <span className="strong" style={{ fontSize: 13 }}>
+                    {cancelledIds.length} canceled email{cancelledIds.length === 1 ? "" : "s"} can return to Approved
+                  </span>
+                  <span className="tiny muted">
+                    Moves them cleanly back to Approved with their verified copy intact so you can Send Now or Re-schedule.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy !== null}
+                  onClick={() => void cancelSchedulesBulk(cancelledIds, { mode: "recover" })}
+                >
+                  {busy === "cancel_schedules_bulk"
+                    ? "Moving…"
+                    : `Move All Canceled to Approved (${cancelledIds.length})`}
+                </button>
+              </div>
+            )}
             {tab === "cancelled,failed,bounced" && (failedIds.length > 0 || fixProgress) && (
               <div
                 className="row"
@@ -1835,6 +2012,54 @@ export default function ReviewPage() {
                       statusTone={statusTone(message.status) as "ok" | "warn" | "bad" | "info"}
                       onClick={() => openReview(message)}
                     />
+                    {message.status === "cancelled" && (
+                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy !== null}
+                          onClick={() => void cancelSchedulesBulk([message.id], { mode: "recover" })}
+                        >
+                          Move to Approved
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          onClick={() => void sendCancelledNow(message.id)}
+                        >
+                          Send Now
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          onClick={() => void rescheduleCancelled(message.id)}
+                        >
+                          Re-schedule
+                        </button>
+                      </div>
+                    )}
+                    {message.status === "approved" && (
+                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          onClick={() => void sendScheduledNow(message.id)}
+                        >
+                          Send Now
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          onClick={() => void scheduleOne(message.id)}
+                        >
+                          Re-schedule
+                        </button>
+                      </div>
+                    )}
                     {diagnosis && (
                       <div className="row" style={{ paddingLeft: 12, paddingBottom: 6 }}>
                         {diagnosis.failureCategory === "gmail_auth" ? (
@@ -2040,10 +2265,21 @@ export default function ReviewPage() {
                           <>
                             <button
                               type="button"
+                              className="btn btn-sm btn-primary"
+                              style={{ marginRight: 4 }}
+                              title="Send this approved email right now"
+                              aria-label={`Send ${message.displayName} now`}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                              onClick={() => void sendScheduledNow(message.id)}
+                            >
+                              <Send size={12} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
                               className="btn btn-sm btn-ghost"
                               title="Schedule for the prospect's prime window"
                               aria-label={`Schedule ${message.displayName} for their prime window`}
-                              disabled={busy !== null}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
                               onClick={() => void scheduleOne(message.id)}
                             >
                               <CalendarClock size={12} aria-hidden="true" />
@@ -2057,6 +2293,39 @@ export default function ReviewPage() {
                               onClick={() => void revertToReview({ scope: "single", ids: [message.id] })}
                             >
                               <Undo2 size={12} aria-hidden="true" />
+                            </button>
+                          </>
+                        )}
+                        {message.status === "cancelled" && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              style={{ marginRight: 4 }}
+                              disabled={busy !== null}
+                              onClick={() => void cancelSchedulesBulk([message.id], { mode: "recover" })}
+                            >
+                              {busy === `cancel-schedule:${message.id}` ? "Moving…" : "Move to Approved"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              title="Send Now"
+                              aria-label={`Send ${message.displayName} now`}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                              onClick={() => void sendCancelledNow(message.id)}
+                            >
+                              <Send size={12} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              title="Re-schedule"
+                              aria-label={`Re-schedule ${message.displayName}`}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                              onClick={() => void rescheduleCancelled(message.id)}
+                            >
+                              <CalendarClock size={12} aria-hidden="true" />
                             </button>
                           </>
                         )}
@@ -2321,32 +2590,61 @@ export default function ReviewPage() {
                       {review.schedule_reason ? ` — ${review.schedule_reason}` : ""}
                     </div>
                   )}
+                  {review.status === "scheduled" && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => void cancelSchedule(review.id)}
+                      disabled={busy !== null}
+                      type="button"
+                    >
+                      <Undo2 size={12} aria-hidden="true" />
+                      {busy === `cancel-schedule:${review.id}` ? "Canceling…" : "Cancel schedule"}
+                    </button>
+                  )}
+                  {review.status === "cancelled" && (
+                    <button
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void cancelSchedulesBulk([review.id], { mode: "recover" })}
+                      disabled={busy !== null}
+                      type="button"
+                    >
+                      {busy === `cancel-schedule:${review.id}` ? "Moving…" : "Move to Approved"}
+                    </button>
+                  )}
                   <button
                     className={
                       drawerCta.primaryAction === "schedule" ? "btn btn-sm btn-primary" : "btn btn-sm"
                     }
-                    onClick={() => void scheduleOne(review.id)}
+                    onClick={() =>
+                      review.status === "cancelled"
+                        ? void rescheduleCancelled(review.id)
+                        : void scheduleOne(review.id)
+                    }
                     disabled={
                       busy !== null ||
                       !hasSendableEmail(review.lead_email) ||
-                      (review.status !== "approved" && review.status !== "scheduled")
+                      (review.status !== "approved" && review.status !== "scheduled" && review.status !== "cancelled")
                     }
                     type="button"
                   >
                     <CalendarClock size={12} aria-hidden="true" />
-                    Schedule
+                    {review.status === "cancelled" ? "Re-schedule" : "Schedule"}
                   </button>
                   <button
                     className={
                       drawerCta.primaryAction === "send" ? "btn btn-sm btn-primary" : "btn btn-sm"
                     }
-                    onClick={() => void sendNow(review)}
+                    onClick={() =>
+                      review.status === "cancelled"
+                        ? void sendCancelledNow(review.id)
+                        : void sendNow(review)
+                    }
                     disabled={busy !== null || !hasSendableEmail(review.lead_email)}
                     type="button"
                   >
                     {busy === `send:${review.id}`
                       ? "Sending…"
-                      : drawerCta.primaryAction === "schedule"
+                      : drawerCta.primaryAction === "schedule" && review.status !== "cancelled"
                         ? "Force send"
                         : "Send now"}
                   </button>

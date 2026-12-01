@@ -3,6 +3,7 @@ import { Type } from "@google/genai";
 import { handleApiError } from "@/lib/api-helpers";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "@/lib/ai/orchestrator";
 import { LLMGateway } from "@/lib/llm/gateway";
+import { validateAndNormalizeSubject } from "@/lib/outreach-rules";
 import { verifyRequest } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
@@ -10,15 +11,18 @@ export const maxDuration = 60;
 
 const MAX_BODY = 8_000;
 
-function cleanSubject(raw: unknown): string {
+function cleanSubject(raw: unknown, business?: string): string {
   if (typeof raw !== "string") return "";
-  return stripUnresolvedPlaceholders(
+  const cleaned = stripUnresolvedPlaceholders(
     raw
       .replace(/^\s*(subject|re)\s*:\s*/i, "")
       .replace(/^["'“”]+|["'“”]+$/g, "")
       .replace(/\s+/g, " ")
       .trim(),
   ).slice(0, 120);
+  const verdict = validateAndNormalizeSubject(cleaned, { companyName: business });
+  if (verdict.soundsGenerated || !verdict.normalizedSubject) return "";
+  return verdict.normalizedSubject;
 }
 
 /**
@@ -48,8 +52,9 @@ export async function POST(req: NextRequest) {
     }
 
     const taskInstructions = [
-      "Suggest exactly three subject lines following Module 3 Subject Line Architecture (2-5 words, under 40 chars preferred, all-lowercase or natural sentence case, zero emojis, zero clickbait, zero ALL CAPS, zero exclamation marks).",
-      "Every subject must stay strictly grounded in the message: never invent offers, numbers, or urgency, and never include raw {{...}} tags.",
+      "Suggest exactly three short, natural, human subject lines (3-7 words, max 60 chars) in Sentence Case: capitalize the FIRST word and proper nouns (church/company/person name) ONLY.",
+      "Sound like a real neighbor or colleague, never a marketer or AI. Good examples: 'Ascension sermon archive', 'Quick question about Grace Fellowship', 'Homepage idea for St. Luke'.",
+      "FORBIDDEN: lowercase starters ('quick note on...'), raw domain slugs ('ascension-pca.org'), AI pitch templates ('A fresh homepage concept for...', 'A smoother way for...'), emojis, exclamation marks, or ALL CAPS.",
       isReply
         ? "This is a reply to a prospect, so keep the subject conversational and thread-native."
         : "This is a cold or follow-up email: never fake Re:/Fwd: prefixes on a new cold touch.",
@@ -84,7 +89,7 @@ export async function POST(req: NextRequest) {
     const seen = new Set<string>();
     const subjects: string[] = [];
     for (const raw of Array.isArray(result.subjects) ? result.subjects : []) {
-      const value = cleanSubject(raw);
+      const value = cleanSubject(raw, business);
       const key = value.toLowerCase();
       if (!value || seen.has(key)) continue;
       seen.add(key);

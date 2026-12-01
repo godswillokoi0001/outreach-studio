@@ -13,7 +13,7 @@
 
 import { MAX_PROCESS_ATTEMPTS, computeRetryDelayMs } from "./resilience/policy";
 
-export const STUDIO_ITEM_TIMEOUT_MS = 25_000;
+export const STUDIO_ITEM_TIMEOUT_MS = 45_000;
 export const STUDIO_ITEM_STAGGER_MS = 400;
 export const STUDIO_RETRY_DELAY_MS = 2_500;
 /** Same single flat cap as every other non-sending workflow. */
@@ -102,7 +102,7 @@ export function isTransientStudioError(err: unknown): boolean {
   const status = Number((err as { status?: unknown } | null)?.status ?? 0);
   if ([408, 425, 429, 500, 502, 503, 504].includes(status)) return true;
   const message = err instanceof Error ? err.message : String(err ?? "");
-  return /429|502|503|504|timed? ?out|timeout|network|fetch failed|aborted|rate limit|temporarily unavailable|overloaded/i.test(
+  return /429|500|502|503|504|timed? ?out|timeout|network|fetch failed|aborted|rate limit|temporarily unavailable|overloaded|html page instead of json|incomplete response|empty response|gateway|unexpected token/i.test(
     message,
   );
 }

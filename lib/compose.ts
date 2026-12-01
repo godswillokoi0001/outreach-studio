@@ -7,7 +7,11 @@ import { ensureFreshResearchForDraft, strongestVerifiedIssue } from "./research"
 import { cleanEmailText, normalizeEmailGreeting } from "./outreach-utils";
 import { auditCopy, hasSenderContext, offersPreview } from "./copy-quality";
 import { describeGreetingProblem, evaluateGreetingName } from "./contact-name";
-import { enforceSingleCanonicalSignOff, validateOutreachCopy } from "./outreach-rules";
+import {
+  enforceSingleCanonicalSignOff,
+  validateAndNormalizeSubject,
+  validateOutreachCopy,
+} from "./outreach-rules";
 import {
   receiptReasons,
   runProtocol,
@@ -329,7 +333,17 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     );
   }
 
-  if (!subj) issues.push("Missing email subject.");
+  if (!subj) {
+    issues.push("Missing email subject.");
+  } else {
+    const subjCheck = validateAndNormalizeSubject(subj, {
+      companyName: input.leadBusiness,
+      contactName: input.leadContactName,
+    });
+    if (subjCheck.soundsGenerated) {
+      issues.push(`subject_sounds_generated: ${subjCheck.reasons[0] ?? "Write a short, human subject line."}`);
+    }
+  }
 
   if (input.kind === "initial") {
     if (words < 50 || words > 115) {
@@ -656,7 +670,11 @@ const SCHEMA: Schema = {
       enum: ["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"],
       description: "The Module 3 template scenario selected by deterministic routing",
     },
-    subject: { type: Type.STRING, description: "2-5 words, lowercase or natural sentence case, zero clickbait" },
+    subject: {
+      type: Type.STRING,
+      description:
+        "3-7 words (max 9 words, max 60 chars), natural Sentence Case (first word and proper nouns capitalized ONLY). Sound like a real neighbor/colleague; never use AI templates or raw domains.",
+    },
     body: {
       type: Type.STRING,
       description: "Plain text email body (45-95 words for Touch 1, 20-65 words for follow-ups), short paragraphs, zero {{...}} placeholders",
@@ -691,6 +709,7 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
 - The Touch 1 CTA is a written reply only ("Mind if I send a quick mockup over?", "Open to seeing a fast homepage concept?"). Never ask for "a brief chat", "a quick call", a meeting or "15 minutes" in Touch 1.
 - Pick the strongest, most visually obvious, currently-true finding from the research JSON (navigation/dropdown gaps, cramped layout, expired events still on the homepage, missing visit/enquiry path). Never recycle a stale single note such as "coming soon" text, a stray menu label, or an event that has already passed.
 - Mirror the cadence, paragraph length, sentence rhythm and proof style of the SAMPLE EMAILS supplied below without copying their wording.
+- SUBJECT LINE RULE: Write a short, natural, human subject line (3-7 words) that sounds like a real person emailing a neighbor or colleague — NEVER a marketer or AI. Use Sentence Case ONLY (capitalize the first word and proper nouns such as church/company/person name). Good examples: "Ascension sermon archive", "Quick question about Grace Fellowship", "Homepage idea for St. Luke", "Prayer request page on Andrews". FORBIDDEN: lowercase starters ("quick note on..."), raw domain slugs ("ascension-pca.org"), or AI templates ("A fresh homepage concept for...", "A smoother way for your congregation...").
 - Never write the sender's name at the end: the account signature adds it once. At most one short closing line such as "Best,".`;
 
 const COMPOSE_FOLLOWUP_TASK = `Execute Workflow B (draft_outreach — Same-Thread Follow-Up):
@@ -760,6 +779,7 @@ function sanitizeComposedDraft(
   sendingTier: "free_gmail_starter" | "authenticated_custom_domain",
   greeting?: { contactName?: string | null; role?: string | null; contact_name_verified?: boolean },
   sender?: SenderIdentity,
+  leadContext?: { companyName?: string | null; contactName?: string | null },
 ): ComposedEmail {
   const greeted = normalizeEmailGreeting(
     cleanEmailText(stripUnresolvedPlaceholders(raw.body)),
@@ -775,7 +795,12 @@ function sanitizeComposedDraft(
         role: sender.role,
       })
     : greeted;
-  const cleanSubject = cleanEmailText(stripUnresolvedPlaceholders(raw.subject)).split("\n")[0];
+  const rawCleanSubject = cleanEmailText(stripUnresolvedPlaceholders(raw.subject)).split("\n")[0];
+  const subjCheck = validateAndNormalizeSubject(rawCleanSubject, {
+    companyName: leadContext?.companyName,
+    contactName: leadContext?.contactName ?? greeting?.contactName,
+  });
+  const cleanSubject = subjCheck.normalizedSubject || rawCleanSubject;
   const deliv = checkSendingTierDeliverability({
     tier: sendingTier,
     subject: cleanSubject,
@@ -872,7 +897,10 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
     role: lead.role ?? research.decision_maker?.role ?? null,
     contact_name_verified: lead.contact_name_verified,
   };
-  const cleaned = sanitizeComposedDraft(draft, true, sendingTier, greeting, sender);
+  const cleaned = sanitizeComposedDraft(draft, true, sendingTier, greeting, sender, {
+    companyName: lead.business,
+    contactName: lead.contact_name,
+  });
 
   const finalized = await finalizeDraft(
     cleaned,
@@ -906,7 +934,10 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
         schema: SCHEMA,
         maxTokens: 1600,
       });
-      return sanitizeComposedDraft(revised, true, sendingTier, greeting, sender);
+      return sanitizeComposedDraft(revised, true, sendingTier, greeting, sender, {
+        companyName: lead.business,
+        contactName: lead.contact_name,
+      });
     },
   );
   return applyProtocolReceipt(finalized, lead, settings, "initial");
@@ -978,7 +1009,10 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
     },
   });
   const greeting = { contactName: lead.contact_name, role: lead.role, contact_name_verified: lead.contact_name_verified };
-  const cleaned = sanitizeComposedDraft(draft, false, sendingTier, greeting, sender);
+  const cleaned = sanitizeComposedDraft(draft, false, sendingTier, greeting, sender, {
+    companyName: lead.business,
+    contactName: lead.contact_name,
+  });
 
   const finalized = await finalizeDraft(
     cleaned,
@@ -1012,7 +1046,10 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
         schema: SCHEMA,
         maxTokens: 1600,
       });
-      return sanitizeComposedDraft(revised, false, sendingTier, greeting, sender);
+      return sanitizeComposedDraft(revised, false, sendingTier, greeting, sender, {
+        companyName: lead.business,
+        contactName: lead.contact_name,
+      });
     },
   );
   return applyProtocolReceipt(finalized, lead, settings, "followup");

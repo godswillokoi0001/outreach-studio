@@ -11,6 +11,7 @@ import { getSupabaseSettingsServer } from "../supabase-server";
 import { confirmLeadResearchLive, ensureFreshResearchForDraft } from "../research";
 import { researchIsStale } from "../research-batch";
 import { receiptReasons, runProtocol, type ProtocolLead } from "../protocol/pipeline";
+import { validateAndNormalizeSubject } from "../outreach-rules";
 import { inspectEmailDeterministically } from "./inspect";
 import { contentHash } from "./hash";
 import {
@@ -223,8 +224,9 @@ async function checkOne(input: {
   senderCompany: string;
   allowCallAsk: boolean;
   knowledge: { masterKnowledge: string; samples: string };
-}): Promise<GatekeeperInspection> {
-  const { ownerId, message, senderName, senderCompany } = input;
+}): Promise<GatekeeperInspection & { autoFixedSubject?: string }> {
+  const { ownerId, senderName, senderCompany } = input;
+  let message = input.message;
   let lead = input.lead;
   const reasons: string[] = [];
 
@@ -284,6 +286,16 @@ async function checkOne(input: {
     } catch {
       /* the deterministic proof check reports the honest failure below */
     }
+  }
+
+  let autoFixedSubject: string | undefined;
+  const subjectVerdict = validateAndNormalizeSubject(message.subject ?? "", {
+    companyName: lead.business,
+    contactName: lead.contact_name,
+  });
+  if (subjectVerdict.onlyCaseFixed && subjectVerdict.normalizedSubject) {
+    autoFixedSubject = subjectVerdict.normalizedSubject;
+    message = { ...message, subject: autoFixedSubject };
   }
 
   const deterministic = inspectEmailDeterministically({
@@ -428,7 +440,12 @@ async function checkOne(input: {
           }
         : {}),
   };
-  return { messageId: message.id, report, status: passed ? "passed" : "held" };
+  return {
+    messageId: message.id,
+    report,
+    status: passed ? "passed" : "held",
+    ...(autoFixedSubject ? { autoFixedSubject } : {}),
+  };
 }
 
 /** Inspect up to a handful of emails (the API route chunks larger batches). */
@@ -487,9 +504,19 @@ export async function inspectGatekeeperBatch(input: {
       allowCallAsk,
       knowledge,
     });
-    await persistReport(input.ownerId, id, inspection.status, inspection.report);
-    if (inspection.status === "passed") passed.push(inspection);
-    else held.push(inspection);
+    if (inspection.autoFixedSubject) {
+      await store
+        .updateMessage(input.ownerId, id, {
+          subject: inspection.autoFixedSubject,
+          updated_at: new Date().toISOString(),
+        })
+        .catch(() => undefined);
+    }
+    const { autoFixedSubject: _omit, ...cleanInspection } = inspection;
+    void _omit;
+    await persistReport(input.ownerId, id, cleanInspection.status, cleanInspection.report);
+    if (cleanInspection.status === "passed") passed.push(cleanInspection);
+    else held.push(cleanInspection);
   }
 
   return { passed, held };

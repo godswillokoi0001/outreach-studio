@@ -206,6 +206,10 @@ export type BatchItemTerminalState =
 export interface BatchItemAck {
   /** The item was already in a final state before any attempt. */
   state?: "completed" | "already_finalized" | "held_human_blocker";
+  /** True when the server handled the request cleanly yet the item needs another automatic pass. */
+  retry?: boolean;
+  reason?: string;
+  retryAfterMs?: number | null;
 }
 
 export interface BatchItemContext<TItem> extends AutoRetryAttemptContext {
@@ -365,6 +369,21 @@ export async function runBatchUntilDone<TItem>(
         previousReason: entry.previousReason,
         signal: controller.signal,
       });
+      if (ack?.retry) {
+        const reason = ack.reason || "Needs another automatic pass.";
+        entry.previousReason = reason;
+        if (attempt < maxAttempts) {
+          entry.attempts = attempt;
+          entry.nextAt = now() + computeRetryDelayMs(attempt, ack.retryAfterMs ?? null, input.random);
+          queue.push(entry);
+          report();
+          continue;
+        }
+        entry.attempts = attempt;
+        finish(entry, "failed_after_8_attempts", reason);
+        report();
+        continue;
+      }
       finish(entry, ack?.state ?? "completed");
       report();
     } catch (rawError) {

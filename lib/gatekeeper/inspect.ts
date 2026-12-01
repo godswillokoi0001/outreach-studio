@@ -11,9 +11,11 @@ import { auditCopy, replaceJargon } from "../copy-quality";
 import { formatEmailHtml } from "../email-format";
 import { hasRawMarkdownLink } from "../email-mime";
 import {
+  buildHumanFallbackSubject,
   countClosingSalutations,
   enforceSingleCanonicalSignOff,
   stripRuleBreachingSentences,
+  validateAndNormalizeSubject,
   validateOutreachCopy,
   type OutreachRuleViolation,
 } from "../outreach-rules";
@@ -639,6 +641,47 @@ export function inspectEmailDeterministically(
     checks.push({ id: "salutation_hygiene", label: "Clean greeting", passed: true, layer: "deterministic" });
   }
 
+  const subjectCheck = validateAndNormalizeSubject(subject, {
+    companyName: lead?.business ?? null,
+    contactName: lead?.contact_name ?? null,
+  });
+  if (subjectCheck.soundsGenerated) {
+    checks.push({
+      id: "subject_quality_and_case",
+      label: "AI-sounding subject",
+      passed: false,
+      reason: `subject_sounds_generated: ${subjectCheck.reasons.join(" ")}`,
+      layer: "deterministic",
+    });
+    fixNotes.push("wrote a concise, natural human subject line");
+    needsCopyRewrite = true;
+  } else if (subjectCheck.startsWithLowercase) {
+    checks.push({
+      id: "subject_quality_and_case",
+      label: "Subject capitalization",
+      passed: false,
+      reason: `Capitalize the first word of the subject line ("${subjectCheck.normalizedSubject}").`,
+      layer: "deterministic",
+    });
+    fixNotes.push("capitalized the first word of the subject line");
+  } else if (!subjectCheck.valid) {
+    checks.push({
+      id: "subject_quality_and_case",
+      label: "Missing subject",
+      passed: false,
+      reason: "Missing email subject line.",
+      layer: "deterministic",
+    });
+    fixNotes.push("added a grounded human subject line");
+  } else {
+    checks.push({
+      id: "subject_quality_and_case",
+      label: "Human subject",
+      passed: true,
+      layer: "deterministic",
+    });
+  }
+
   // A detail we do not have (no address, a stopped contact, a dead site with no
   // stored facts) is the only true dead end. Everything else is fixable.
   const deadSiteWithoutContext =
@@ -658,7 +701,7 @@ export function inspectEmailDeterministically(
     checks,
     passed,
     fixable,
-    fix: fix && fix.body.trim() && fix.body !== body ? fix : null,
+    fix: fix && fix.body.trim() && (fix.body !== body || fix.subject !== subject) ? fix : null,
     needsCopyRewrite,
     verifiedProofUrl,
     nameStatus,
@@ -777,6 +820,29 @@ export function buildDeterministicFix(
     return match;
   });
   if (body !== beforeUrl) changes.push("removed the duplicated raw link");
+
+  // Subject quality & first-word Sentence Case enforcement ($0 deterministic fix).
+  const subjCheck = validateAndNormalizeSubject(subject, {
+    companyName: input.lead?.business ?? null,
+    contactName: input.lead?.contact_name ?? null,
+  });
+  if (subjCheck.onlyCaseFixed && subjCheck.normalizedSubject) {
+    subject = subjCheck.normalizedSubject;
+    if (!changes.some((note) => /subject/i.test(note))) {
+      changes.push("capitalized the first word of the subject line");
+    }
+  } else if (!subjCheck.valid) {
+    subject = buildHumanFallbackSubject({
+      companyName: input.lead?.business ?? null,
+      contactName: input.lead?.contact_name ?? null,
+      hooks: input.lead?.research?.appreciation_hooks,
+      issues: (input.lead?.research?.verified_site_issues ?? []).map((issue) => String(issue?.issue ?? "")),
+      kind: input.message.kind,
+    });
+    if (!changes.some((note) => /subject/i.test(note))) {
+      changes.push("wrote a concise, natural human subject line");
+    }
+  }
 
   // Exactly one canonical signature, whatever closings arrived.
   const sender = splitSenderName(input.senderName || "");

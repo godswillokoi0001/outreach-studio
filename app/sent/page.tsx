@@ -3,7 +3,7 @@
 import { BrandLoader } from "@/components/BrandLoader";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Loader2, RotateCcw, Trash2 } from "lucide-react";
+import { CalendarClock, Loader2, RotateCcw, Send, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
@@ -13,6 +13,12 @@ import { authedPost, errorMessage } from "@/lib/client";
 import { isVerifiedSent } from "@/lib/send-counts";
 import { readFailureDiagnosisFromMessage } from "@/lib/send-failure";
 import { runFixAndRerunFailed } from "@/lib/fix-and-rerun-client";
+import {
+  cancelScheduledMessages,
+  scheduleApprovedMessages,
+  sendMessageNow,
+} from "@/lib/pipeline-client";
+import { runWithAutoRetry } from "@/lib/resilience/client-runner";
 import { startGoogleConnection } from "@/lib/workspace";
 import {
   clearOpenEvents,
@@ -234,6 +240,70 @@ export default function SentPage() {
     () => rows.filter((r) => r.status === "failed" || r.status === "bounced").map((r) => r.id),
     [rows],
   );
+  const cancelledIds = useMemo(
+    () => rows.filter((r) => r.status === "cancelled").map((r) => r.id),
+    [rows],
+  );
+
+  const moveCancelledToApproved = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    setBusy(ids.length === 1 ? `recover:${ids[0]}` : "recover_all_cancelled");
+    setError(null);
+    try {
+      const res = await cancelScheduledMessages(user.uid, { messageIds: ids });
+      await reload();
+      toast.success(
+        res.updatedIds.length === 1
+          ? "Moved back to Approved."
+          : `Moved ${res.updatedIds.length} canceled emails back to Approved.`,
+        "You can Send Now or Re-schedule them from Email review.",
+      );
+      if (open && ids.includes(open.id)) setOpen(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const sendCancelledNow = async (id: string) => {
+    setBusy(`send:${id}`);
+    setError(null);
+    try {
+      await cancelScheduledMessages(user.uid, { messageIds: [id] });
+      const res = await sendMessageNow(user.uid, id);
+      await reload();
+      toast.success("Sent now", res.info);
+      if (open && open.id === id) setOpen(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const rescheduleCancelled = async (id: string) => {
+    setBusy(`schedule:${id}`);
+    setError(null);
+    try {
+      await cancelScheduledMessages(user.uid, { messageIds: [id] });
+      const res = await runWithAutoRetry({
+        label: "Re-schedule canceled email",
+        execute: () => scheduleApprovedMessages(user.uid, { ids: [id] }),
+      });
+      await reload();
+      if (res.scheduled > 0) {
+        toast.success("Scheduled for next prime window", res.info);
+      } else {
+        toast.info("Moved to Approved", res.info);
+      }
+      if (open && open.id === id) setOpen(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const fixAndRerun = async (ids: string[]) => {
     if (ids.length === 0) return;
@@ -318,6 +388,39 @@ export default function SentPage() {
         />
 
         <Card tight>
+          {tab === "cancelled" && cancelledIds.length > 0 && (
+            <div
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+                padding: "12px 16px",
+                borderBottom: "1px solid var(--line)",
+                background: "var(--surface-2)",
+              }}
+            >
+              <div className="stack" style={{ gap: 2 }}>
+                <span className="strong" style={{ fontSize: 13 }}>
+                  {cancelledIds.length} canceled email{cancelledIds.length === 1 ? "" : "s"} can return to Approved
+                </span>
+                <span className="tiny muted">
+                  Moves them cleanly back to Approved with verified copy intact so you can Send Now or Re-schedule.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={busy !== null}
+                onClick={() => void moveCancelledToApproved(cancelledIds)}
+              >
+                {busy === "recover_all_cancelled"
+                  ? "Moving…"
+                  : `Move All Canceled to Approved (${cancelledIds.length})`}
+              </button>
+            </div>
+          )}
           {tab === "failed" && (failedIds.length > 0 || fixProgress) && (
             <div
               className="row"
@@ -382,6 +485,34 @@ export default function SentPage() {
                       statusTone={openStats.get(message.id) ? "ok" : isFailed ? "bad" : "info"}
                       onClick={() => setOpen(message)}
                     />
+                    {message.status === "cancelled" && (
+                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy !== null}
+                          onClick={() => void moveCancelledToApproved([message.id])}
+                        >
+                          {busy === `recover:${message.id}` ? "Moving…" : "Move to Approved"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy !== null || !message.lead_email}
+                          onClick={() => void sendCancelledNow(message.id)}
+                        >
+                          Send Now
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy !== null || !message.lead_email}
+                          onClick={() => void rescheduleCancelled(message.id)}
+                        >
+                          Re-schedule
+                        </button>
+                      </div>
+                    )}
                     {diag && (
                       <div className="row" style={{ paddingLeft: 12, paddingBottom: 6 }}>
                         {diag.failureCategory === "gmail_auth" ? (
@@ -439,8 +570,40 @@ export default function SentPage() {
                             ? "Your reply"
                             : "Initial"}
                       </td>
-                      <td onClick={(e) => isFailed && e.stopPropagation()}>
+                      <td onClick={(e) => (isFailed || message.status === "cancelled") && e.stopPropagation()}>
                         <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
+                        {message.status === "cancelled" && (
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={busy !== null}
+                              onClick={() => void moveCancelledToApproved([message.id])}
+                            >
+                              {busy === `recover:${message.id}` ? "Moving…" : "Move to Approved"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              title="Send Now"
+                              disabled={busy !== null || !message.lead_email}
+                              onClick={() => void sendCancelledNow(message.id)}
+                            >
+                              <Send size={12} aria-hidden="true" />
+                              Send Now
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              title="Re-schedule"
+                              disabled={busy !== null || !message.lead_email}
+                              onClick={() => void rescheduleCancelled(message.id)}
+                            >
+                              <CalendarClock size={12} aria-hidden="true" />
+                              Re-schedule
+                            </button>
+                          </div>
+                        )}
                         {diag ? (
                           <div className="stack" style={{ gap: 4, marginTop: 4 }}>
                             <div className="tiny" style={{ color: "var(--bad, #b91c1c)", fontWeight: 600 }}>
@@ -545,8 +708,38 @@ export default function SentPage() {
                 </div>
               );
             })()}
-            {(open.status === "sent" || open.status === "failed" || open.status === "bounced") && (
-              <div className="row" style={{ marginTop: 12, gap: 8 }}>
+            {(open.status === "sent" || open.status === "failed" || open.status === "bounced" || open.status === "cancelled") && (
+              <div className="row" style={{ marginTop: 12, gap: 8, flexWrap: "wrap" }}>
+                {open.status === "cancelled" && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => void moveCancelledToApproved([open.id])}
+                    >
+                      {busy === `recover:${open.id}` ? "Moving…" : "Move to Approved"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy !== null || !open.lead_email}
+                      onClick={() => void sendCancelledNow(open.id)}
+                    >
+                      <Send size={12} aria-hidden="true" />
+                      Send Now
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy !== null || !open.lead_email}
+                      onClick={() => void rescheduleCancelled(open.id)}
+                    >
+                      <CalendarClock size={12} aria-hidden="true" />
+                      Re-schedule
+                    </button>
+                  </>
+                )}
                 {(open.status === "failed" || open.status === "bounced") && (
                   readFailureDiagnosisFromMessage(open, open.lead_email).failureCategory === "gmail_auth" ? (
                     <button

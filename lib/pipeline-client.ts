@@ -710,6 +710,45 @@ export async function runSendBatch(
   };
 }
 
+export async function cancelScheduledMessages(
+  uid: string,
+  options: { messageIds?: string[]; recoverAllCancelled?: boolean } = {},
+): Promise<{
+  ok: boolean;
+  updatedIds: string[];
+  updatedMessages: Array<{
+    id: string;
+    lead_id: string;
+    status: Message["status"];
+    subject: string | null;
+    body: string | null;
+    to_email: string | null;
+    approved_at: string | null;
+    scheduled_for: string | null;
+  }>;
+  info: string;
+}> {
+  void uid;
+  const result = await authedPost<{
+    ok: boolean;
+    updatedIds: string[];
+    updatedMessages: Array<{
+      id: string;
+      lead_id: string;
+      status: Message["status"];
+      subject: string | null;
+      body: string | null;
+      to_email: string | null;
+      approved_at: string | null;
+      scheduled_for: string | null;
+    }>;
+    info: string;
+  }>("/api/emails/cancel-schedule", options);
+  invalidateDataCache("messages");
+  invalidateDataCache("leads");
+  return result;
+}
+
 /**
  * Queue every approved email for its prospect's next prime local window.
  * Returns the earliest queued instant so the UI can say when the first one goes.

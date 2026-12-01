@@ -171,12 +171,31 @@ export async function healingFetch<T>(input: {
         signal: input.signal,
         cache: "no-store",
       });
-      const payload = (await response.json().catch(() => ({}))) as unknown;
+      const raw = await response.text();
+      let payload: unknown = {};
+      let parseFailed = false;
+      if (raw.trim().length > 0) {
+        try {
+          payload = JSON.parse(raw) as unknown;
+        } catch {
+          payload = {};
+          parseFailed = true;
+        }
+      }
       if (!response.ok) {
-        throw new AutoHealingError(payloadMessage(payload), {
-          status: response.status,
+        throw new AutoHealingError(
+          parseFailed ? `Request failed (HTTP ${response.status}).` : payloadMessage(payload),
+          {
+            status: response.status,
+            attempts: 1,
+            providerSummary: payloadProviderSummary(payload),
+          },
+        );
+      }
+      if (parseFailed) {
+        throw new AutoHealingError("The server returned an HTML or incomplete response.", {
+          status: 502,
           attempts: 1,
-          providerSummary: payloadProviderSummary(payload),
         });
       }
       return input.parse ? input.parse(payload) : (payload as T);

@@ -17,6 +17,7 @@ import {
   enforceSingleCanonicalSignOff,
   hasSenderContext,
   normalizeRuleText,
+  validateAndNormalizeSubject,
   validateOutreachCopy,
   type OutreachRuleViolation,
 } from "../outreach-rules";
@@ -465,16 +466,26 @@ function stage4(input: ProtocolInput, body: string, subject: string): { stage: P
     company: input.senderCompany ?? "",
     role: input.senderRole ?? "",
   });
-  const remedied = canonical !== body;
+  let finalSubject = subject;
+  const subjectCheck = validateAndNormalizeSubject(subject, {
+    companyName: input.lead?.business,
+    contactName: input.lead?.contact_name,
+  });
+  if (subjectCheck.onlyCaseFixed && subjectCheck.normalizedSubject) {
+    finalSubject = subjectCheck.normalizedSubject;
+  } else if (subjectCheck.soundsGenerated) {
+    reasons.push(`subject_sounds_generated: ${subjectCheck.reasons[0] ?? "Write a short, natural human subject line."}`);
+  }
+  const remedied = canonical !== body || finalSubject !== subject;
   const finalBody = canonical;
 
   if (countClosingSalutations(finalBody) > 1) {
     reasons.push("The email still carries more than one closing sign-off after formatting.");
   }
-  if (!finalBody.trim() || !subject.trim()) {
+  if (!finalBody.trim() || !finalSubject.trim()) {
     reasons.push("The email is missing a subject or a body.");
   }
-  if (RAW_MARKDOWN_LINK_RE.test(subject)) {
+  if (RAW_MARKDOWN_LINK_RE.test(finalSubject)) {
     reasons.push("The subject line contains raw Markdown link syntax.");
   }
 
@@ -485,7 +496,7 @@ function stage4(input: ProtocolInput, body: string, subject: string): { stage: P
       to: input.lead?.email ?? "prospect@example.com",
       from: "sender@example.com",
       fromName: sender || "Sender",
-      subject,
+      subject: finalSubject,
       body: finalBody,
       rfcMessageId: `<protocol.${hash(finalBody)}@example.com>`,
     });
@@ -501,7 +512,7 @@ function stage4(input: ProtocolInput, body: string, subject: string): { stage: P
     reasons,
     remedied,
   };
-  return { stage, body: finalBody, subject };
+  return { stage, body: finalBody, subject: finalSubject };
 }
 
 /* ------------------------------------------------------------------ */

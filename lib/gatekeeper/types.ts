@@ -14,6 +14,7 @@ export type GatekeeperCheckId =
   | "salutation_hygiene"
   | "proof_confirmed"
   | "hygiene_and_format"
+  | "subject_quality_and_case"
   | "semantic_quality";
 
 /**

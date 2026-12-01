@@ -3,6 +3,10 @@ import { Type, type Schema } from "@google/genai";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "./ai/orchestrator";
 import { normalizeEmailGreeting } from "./outreach-utils";
 import {
+  buildHumanFallbackSubject,
+  validateAndNormalizeSubject,
+} from "./outreach-rules";
+import {
   advanceBackgroundJobStep,
   completeBackgroundJob,
   createOrReuseBackgroundJob,
@@ -1036,7 +1040,7 @@ async function rewriteAndSelfCheckOneMessage(input: {
 5. If MAJOR findings exist, lead with the strongest MAJOR one after the appreciation; only use a MINOR note when there is no major flaw.
 6. Write ONE sign-off; never repeat the sender's name in the body. No placeholders ([Name], {{...}}) and no clichés ("hope this email finds you well", "game-changer", "synergy", "delve").
 7. End with ${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""}${snap.settings.include_opt_out_footer === true ? ` and one brief ${compliance.frameworkName} opt-out line` : " and no generic unsubscribe footer"}.
-8. Return 2-3 subjectOptions and short reasoning for every chosenPattern field.`;
+8. SUBJECT LINE: Write a short, natural, human subject line (3-7 words) that sounds like a neighbor or colleague — Sentence Case ONLY (capitalize the FIRST word and proper nouns ONLY). Good examples: "Ascension sermon archive", "Quick question about Grace Fellowship", "Homepage idea for St. Luke", "Prayer request page on Andrews". FORBIDDEN: lowercase starters ("quick note on..."), raw domain slugs ("ascension-pca.org"), or AI formulas ("A fresh homepage concept for...", "A smoother way for your congregation..."). Return 2-3 subjectOptions and short reasoning for every chosenPattern field.`;
 
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "draft_outreach",
@@ -1137,7 +1141,14 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       },
     );
 
-    candidateSubject = stripUnresolvedPlaceholders(String(generated.subject ?? "")).split("\n")[0].trim();
+    const rawCandidateSubject = stripUnresolvedPlaceholders(String(generated.subject ?? ""))
+      .split("\n")[0]
+      .trim();
+    const subjectVerdict = validateAndNormalizeSubject(rawCandidateSubject, {
+      companyName: lead.business,
+      contactName: lead.contact_name,
+    });
+    candidateSubject = subjectVerdict.normalizedSubject || rawCandidateSubject;
     const sender = splitSenderName(
       snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
     );
@@ -1159,7 +1170,15 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
         [
           candidateSubject,
           ...(Array.isArray(generated.subjectOptions)
-            ? generated.subjectOptions.map((s) => stripUnresolvedPlaceholders(String(s ?? "")).trim())
+            ? generated.subjectOptions
+                .map((s) => {
+                  const cleanedOpt = stripUnresolvedPlaceholders(String(s ?? "")).trim();
+                  const optVerdict = validateAndNormalizeSubject(cleanedOpt, {
+                    companyName: lead.business,
+                    contactName: lead.contact_name,
+                  });
+                  return optVerdict.soundsGenerated ? "" : optVerdict.normalizedSubject;
+                })
             : []),
         ].filter(Boolean),
       ),
@@ -1206,7 +1225,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
         toneReason: String(rawCp.toneReason ?? "Aligned to brand voice and lead role.").trim(),
         lengthAndStructure: String(rawCp.lengthAndStructure ?? "Short 3-paragraph scan").trim(),
         lengthReason: String(rawCp.lengthReason ?? "Easy mobile skim for busy decision makers.").trim(),
-        subjectLineApproach: String(rawCp.subjectLineApproach ?? "2-4 word lowercase observation").trim(),
+        subjectLineApproach: String(rawCp.subjectLineApproach ?? "3-7 word human sentence case").trim(),
         subjectReason: String(rawCp.subjectReason ?? "Natural inbox delivery without clickbait.").trim(),
         ctaStyle: String(rawCp.ctaStyle ?? "Soft interest check").trim(),
         ctaReason: String(rawCp.ctaReason ?? "Low-friction question invites reply.").trim(),
@@ -1279,6 +1298,21 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     });
     candidateSubject = protocol.subject || candidateSubject;
     candidateBody = protocol.body || candidateBody;
+    const finalSubjectVerdict = validateAndNormalizeSubject(candidateSubject, {
+      companyName: lead.business,
+      contactName: lead.contact_name,
+    });
+    if (attempt === MAX_SELF_CHECK_ATTEMPTS && finalSubjectVerdict.soundsGenerated) {
+      candidateSubject = buildHumanFallbackSubject({
+        companyName: lead.business,
+        contactName: lead.contact_name,
+        hooks: lead.research?.appreciation_hooks,
+        issues: (lead.research?.verified_site_issues ?? []).map((issue) => String(issue.issue ?? "")),
+        kind: message.kind,
+      });
+    } else {
+      candidateSubject = finalSubjectVerdict.normalizedSubject || candidateSubject;
+    }
 
     lastCheckIssues = Array.from(
       new Set([...detAudit.issues, ...priorityGate.issues, ...receiptReasons(protocol)]),

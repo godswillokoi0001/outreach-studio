@@ -1573,6 +1573,7 @@ export async function updateMessageStatus(
     scheduled_for?: string | null;
     schedule_timezone?: string | null;
     schedule_reason?: string | null;
+    processing_started_at?: string | null;
   },
 ): Promise<void> {
   const path = `users/${uid}/messages/${id}`;
@@ -1589,6 +1590,7 @@ export async function updateMessageStatus(
     if (extra?.scheduled_for !== undefined) payload.scheduled_for = extra.scheduled_for;
     if (extra?.schedule_timezone !== undefined) payload.schedule_timezone = extra.schedule_timezone;
     if (extra?.schedule_reason !== undefined) payload.schedule_reason = extra.schedule_reason;
+    if (extra?.processing_started_at !== undefined) payload.processing_started_at = extra.processing_started_at;
     await updateDoc(doc(db, "users", uid, "messages", id), payload);
   } catch (err) {
     handleDataError(err, OperationType.UPDATE, path);

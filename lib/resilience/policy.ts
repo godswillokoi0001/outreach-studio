@@ -134,6 +134,12 @@ const RETRYABLE_PATTERNS = [
   /aborted/i,
   /scrape/i,
   /search (?:timed out|failed)/i,
+  /html page instead of json/i,
+  /incomplete response/i,
+  /empty response/i,
+  /http\s*(?:408|425|429|500|502|503|504)/i,
+  /gateway time-?out|bad gateway|function_invocation_timeout|deployment_not_found/i,
+  /unexpected token\s*</i,
 ];
 
 const FATAL_STATUSES = new Set([400, 401, 403, 404, 405, 422]);
@@ -184,6 +190,14 @@ export function classifyProcessFailure(error: unknown): ProcessFailure {
 
   if (RETRYABLE_STATUSES.has(status)) {
     return { kind: "retryable", retryable: true, status, reason, retryAfterMs };
+  }
+
+  if (
+    error &&
+    typeof error === "object" &&
+    (error as { retryable?: unknown }).retryable === true
+  ) {
+    return { kind: "retryable", retryable: true, status: status || 503, reason, retryAfterMs };
   }
 
   // A provider 400 is model/request-shape specific far more often than it is a

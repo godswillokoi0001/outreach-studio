@@ -23,7 +23,11 @@ import {
   type RewriteOwnerSnapshot,
 } from "./email-rewrite-server";
 import { ensureLeadMicroResearch } from "./micro-research";
-import { enforceSingleCanonicalSignOff } from "./outreach-rules";
+import {
+  buildHumanFallbackSubject,
+  enforceSingleCanonicalSignOff,
+  validateAndNormalizeSubject,
+} from "./outreach-rules";
 import { runProtocol, type ProtocolLead, type ProtocolReceipt } from "./protocol/pipeline";
 import {
   applyGreetingToBody,
@@ -216,8 +220,13 @@ function repairCopy(input: {
     company: input.company ?? "",
     role: input.role ?? "",
   });
+  const strippedSubject = stripUnresolvedPlaceholders(input.subject).trim();
+  const subjCheck = validateAndNormalizeSubject(strippedSubject, {
+    companyName: input.lead.business,
+    contactName: input.lead.contact_name,
+  });
   return {
-    subject: stripUnresolvedPlaceholders(input.subject).trim(),
+    subject: subjCheck.onlyCaseFixed ? subjCheck.normalizedSubject : strippedSubject,
     body: stripUnresolvedPlaceholders(single),
     greeting,
   };
@@ -477,21 +486,38 @@ export async function resolveAndPromote(input: {
           ...lastReasons,
           "The AI rewrite could not be completed; it will be retried automatically.",
         ];
-        break;
+      } else {
+        repaired = repairCopy({
+          lead,
+          subject: rewritten.subject,
+          body: rewritten.body,
+          senderName,
+          company: snap.settings.sender_company,
+          role: snap.settings.sender_role,
+        });
+        const postSubj = validateAndNormalizeSubject(repaired.subject, {
+          companyName: lead.business,
+          contactName: lead.contact_name,
+        });
+        if (postSubj.soundsGenerated) {
+          repaired = {
+            ...repaired,
+            subject: buildHumanFallbackSubject({
+              companyName: lead.business,
+              contactName: lead.contact_name,
+              hooks: lead.research?.appreciation_hooks,
+              issues: (lead.research?.verified_site_issues ?? []).map((issue) => String(issue.issue ?? "")),
+              kind: message.kind,
+            }),
+          };
+        } else if (postSubj.onlyCaseFixed && postSubj.normalizedSubject) {
+          repaired = { ...repaired, subject: postSubj.normalizedSubject };
+        }
+        subject = repaired.subject;
+        body = repaired.body;
+        receipt = runCheck();
+        lastReasons = failedReasons(receipt);
       }
-
-      repaired = repairCopy({
-        lead,
-        subject: rewritten.subject,
-        body: rewritten.body,
-        senderName,
-        company: snap.settings.sender_company,
-        role: snap.settings.sender_role,
-      });
-      subject = repaired.subject;
-      body = repaired.body;
-      receipt = runCheck();
-      lastReasons = failedReasons(receipt);
     }
 
     if (receipt.passed) {

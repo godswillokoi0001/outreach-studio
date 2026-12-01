@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, Loader2, Wand2 } from "lucide-react";
 import { authedPost, errorMessage } from "@/lib/client";
-import { runWithAutoRetry } from "@/lib/resilience/client-runner";
+import { runBatchUntilDone, runWithAutoRetry } from "@/lib/resilience/client-runner";
 import { isRetryableProcessError } from "@/lib/resilience/policy";
 import { gatekeeperCardLabel } from "@/lib/gatekeeper/label";
 import type { GatekeeperInspection } from "@/lib/gatekeeper/types";
@@ -22,7 +22,7 @@ export interface GatekeeperRun {
   labelFor?: (id: string) => string;
 }
 
-const CHUNK = 4;
+const CHUNK = 1;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -180,11 +180,39 @@ export function GatekeeperCheckpoint({
     setBusy(ids.join(","));
     setError(null);
     try {
-      const result = await runWithAutoRetry({
-        label: "Gatekeeper auto-fix",
-        isRetryable: (err) => !cancelled.current && isRetryableProcessError(err),
-        onRetry: (event) => setRetry({ ...event, chunkLabel: `${ids.length} email${ids.length === 1 ? "" : "s"}` }),
-        execute: () => authedPost<FixResponse>(endpoint, { messageIds: ids, intent: run.intent }),
+      const result: FixResponse = { ready: [], held: [], failed: [] };
+      const stopRef = {
+        get current() {
+          return cancelled.current;
+        },
+        set current(v: boolean) {
+          cancelled.current = v;
+        },
+      };
+      await runBatchUntilDone({
+        items: ids,
+        stopRef,
+        attemptTimeoutMs: 50_000,
+        staggerMs: 200,
+        processItem: async ({ item: id, signal }) => {
+          const single = await authedPost<FixResponse>(
+            endpoint,
+            { messageIds: [id], intent: run.intent },
+            { retryTransient: false, signal },
+          );
+          result.ready.push(...(single.ready ?? []));
+          result.held.push(...(single.held ?? []));
+          result.failed.push(...(single.failed ?? []));
+          return { state: "completed" };
+        },
+        onItemDone: (outcome) => {
+          if (outcome.state === "failed_after_8_attempts" || outcome.state === "held_human_blocker") {
+            result.failed.push({
+              id: outcome.item,
+              error: outcome.reason ?? "Auto-fix could not finish for this email.",
+            });
+          }
+        },
       });
       setRetry(null);
       const settled = new Set([...result.ready, ...result.failed.map((item) => item.id)]);

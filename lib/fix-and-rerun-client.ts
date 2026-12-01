@@ -2,7 +2,8 @@
 
 import { authedPost } from "./client";
 import { invalidateDataCache } from "./db-client";
-import { runWithAutoRetry } from "./resilience/client-runner";
+import { runBatchUntilDone, type StopRef } from "./resilience/client-runner";
+import { MAX_PROCESS_ATTEMPTS } from "./resilience/policy";
 import type { FailureCategory } from "./send-failure";
 
 export interface FixAndRerunClientOutcome {
@@ -18,15 +19,15 @@ export interface FixAndRerunClientOutcome {
   summary: string;
 }
 
-const CHUNK_SIZE = 3;
-
 /**
- * Run smart "Fix & Re-run" across 1 or N failed emails in chunks of 3 with the
- * shared 8-attempt resilience runner and live progress updates.
+ * Run smart "Fix & Re-run" strictly 1 item per HTTP request via
+ * `runBatchUntilDone` (8-attempt queue-rotation retry budget, never aborting
+ * the rest of the queue on a single 504 or HTML error page).
  */
 export async function runFixAndRerunFailed(input: {
   messageIds: string[];
   onProgress?: (label: string) => void;
+  stopRef?: StopRef;
 }): Promise<FixAndRerunClientOutcome> {
   const unique = Array.from(new Set(input.messageIds.map((id) => id.trim()).filter(Boolean)));
   const total = unique.length;
@@ -35,36 +36,67 @@ export async function runFixAndRerunFailed(input: {
   let replacedCount = 0;
   const stillFailedItems: FixAndRerunClientOutcome["stillFailedItems"] = [];
 
-  for (let start = 0; start < unique.length; start += CHUNK_SIZE) {
-    const chunk = unique.slice(start, start + CHUNK_SIZE);
-    const doneCount = Math.min(total, start + chunk.length);
-    input.onProgress?.(
-      total === 1
-        ? "Fixing email: verifying address & scheduling…"
-        : `Fixing ${doneCount} of ${total}: finding valid email & scheduling…`,
-    );
-
-    const res = await runWithAutoRetry({
-      label: "Fix & Re-run Failed",
-      execute: () =>
-        authedPost<{
-          sentNowIds?: string[];
-          scheduledIds?: string[];
-          replacedEmails?: unknown[];
-          stillFailedItems?: FixAndRerunClientOutcome["stillFailedItems"];
-        }>(
-          "/api/emails/fix-and-rerun-failed",
-          { messageIds: chunk },
-          { attachWorkspace: true, retryTransient: false },
-        ),
-    });
-
-    if (Array.isArray(res.sentNowIds)) sentNowIds.push(...res.sentNowIds);
-    if (Array.isArray(res.scheduledIds)) scheduledIds.push(...res.scheduledIds);
-    if (Array.isArray(res.replacedEmails)) replacedCount += res.replacedEmails.length;
-    if (Array.isArray(res.stillFailedItems)) stillFailedItems.push(...res.stillFailedItems);
+  if (total === 0) {
+    return {
+      sentNowIds,
+      scheduledIds,
+      replacedCount,
+      stillFailedItems,
+      summary: "No failed emails needed action.",
+    };
   }
 
+  let settled = 0;
+  input.onProgress?.(
+    total === 1
+      ? "Fixing email: verifying address & scheduling…"
+      : `Fixing 1 of ${total}: finding valid email & scheduling…`,
+  );
+
+  const batchResult = await runBatchUntilDone({
+    items: unique,
+    stopRef: input.stopRef,
+    maxAttemptsPerItem: MAX_PROCESS_ATTEMPTS,
+    attemptTimeoutMs: 55_000,
+    staggerMs: 250,
+    processItem: async ({ item: id, signal }) => {
+      const res = await authedPost<{
+        sentNowIds?: string[];
+        scheduledIds?: string[];
+        replacedEmails?: unknown[];
+        stillFailedItems?: FixAndRerunClientOutcome["stillFailedItems"];
+      }>(
+        "/api/emails/fix-and-rerun-failed",
+        { messageIds: [id] },
+        { attachWorkspace: true, retryTransient: false, signal },
+      );
+
+      if (Array.isArray(res.sentNowIds)) sentNowIds.push(...res.sentNowIds);
+      if (Array.isArray(res.scheduledIds)) scheduledIds.push(...res.scheduledIds);
+      if (Array.isArray(res.replacedEmails)) replacedCount += res.replacedEmails.length;
+      if (Array.isArray(res.stillFailedItems)) stillFailedItems.push(...res.stillFailedItems);
+
+      return { state: "completed" };
+    },
+    onItemDone: (outcome) => {
+      settled += 1;
+      if (outcome.state === "failed_after_8_attempts") {
+        stillFailedItems.push({
+          id: outcome.item,
+          failureCategory: "transient_send",
+          failureReason: outcome.reason ?? "Fix & Re-run timed out after 8 automatic attempts.",
+          recommendedAction: "Retry Fix & Re-run or inspect the recipient details.",
+        });
+      }
+      input.onProgress?.(
+        total === 1
+          ? "Finished fixing email."
+          : `Fixed ${settled} of ${total}: finding valid email & scheduling…`,
+      );
+    },
+  });
+
+  void batchResult;
   invalidateDataCache("messages");
   invalidateDataCache("leads");
 

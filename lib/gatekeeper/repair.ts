@@ -19,7 +19,11 @@
  */
 
 import { evaluateGreetingName } from "../contact-name";
-import { enforceSingleCanonicalSignOff } from "../outreach-rules";
+import {
+  buildHumanFallbackSubject,
+  enforceSingleCanonicalSignOff,
+  validateAndNormalizeSubject,
+} from "../outreach-rules";
 import { receiptReasons, runProtocol, type ProtocolLead } from "../protocol/pipeline";
 import { splitSenderName } from "../signoff";
 import { greetingOf, inspectEmailDeterministically } from "./inspect";
@@ -156,7 +160,20 @@ export function sanitizeGatekeeperCopy(input: {
   subject = subject.replace(/\s+/g, " ").trim();
 
   if (body.length < 40) return null;
-  return { subject: subject || "A quick thought", body };
+  const subjCheck = validateAndNormalizeSubject(subject, {
+    companyName: input.lead?.business ?? null,
+    contactName: input.lead?.contact_name ?? null,
+  });
+  const finalSubject =
+    subjCheck.valid || subjCheck.onlyCaseFixed
+      ? subjCheck.normalizedSubject
+      : buildHumanFallbackSubject({
+          companyName: input.lead?.business ?? null,
+          contactName: input.lead?.contact_name ?? null,
+          hooks: input.lead?.research?.appreciation_hooks,
+          issues: (input.lead?.research?.verified_site_issues ?? []).map((issue) => String(issue?.issue ?? "")),
+        });
+  return { subject: finalSubject, body };
 }
 
 export interface GenerateVerifiedFixInput {
@@ -214,8 +231,18 @@ export async function generateVerifiedGatekeeperFix(
       continue;
     }
 
+    const previousSubject = String(input.message.subject ?? "").trim();
     const cleaned = sanitizeGatekeeperCopy({
-      subject: raw.subject,
+      subject:
+        raw.subject && raw.subject.trim() !== previousSubject
+          ? raw.subject
+          : buildHumanFallbackSubject({
+              companyName: lead.business,
+              contactName: lead.contact_name,
+              hooks: lead.research?.appreciation_hooks,
+              issues: (lead.research?.verified_site_issues ?? []).map((i) => String(i.issue ?? "")),
+              kind: input.message.kind,
+            }),
       body: raw.body,
       lead,
       senderName: input.senderName,
@@ -225,7 +252,24 @@ export async function generateVerifiedGatekeeperFix(
       feedback = ["The replacement was too short. Write the full email."];
       continue;
     }
-    if (cleaned.body.trim() === previous) {
+    const postCleanSubj = validateAndNormalizeSubject(cleaned.subject, {
+      companyName: lead.business,
+      contactName: lead.contact_name,
+    });
+    if (!postCleanSubj.valid) {
+      cleaned.subject = buildHumanFallbackSubject({
+        companyName: lead.business,
+        contactName: lead.contact_name,
+        hooks: lead.research?.appreciation_hooks,
+        issues: (lead.research?.verified_site_issues ?? []).map((i) => String(i.issue ?? "")),
+        kind: input.message.kind,
+      });
+    }
+    const prevSubjVerdict = validateAndNormalizeSubject(previousSubject, {
+      companyName: lead.business,
+      contactName: lead.contact_name,
+    });
+    if (cleaned.body.trim() === previous && prevSubjVerdict.valid) {
       feedback = [
         "The replacement was identical to the rejected copy. Write genuinely different copy.",
         ...(semantic.reasons ?? []),

@@ -1121,18 +1121,25 @@ export function DashboardChat({
     });
     setStatusLabel(initial);
 
+    const effectivePlan =
+      plan.jobType === "research_and_rewrite" ? { ...plan, chunkSize: 1 } : plan;
+
     const run = await runOperatorBatchChunks({
-      plan,
+      plan: effectivePlan,
       transport: (chunk) =>
-        authedPost<OperatorBatchStepOutcome>("/api/operator/batch-step", {
-          jobType: plan.jobType,
-          itemIds: chunk,
-          keepInStatus: plan.keepInStatus,
-          targetStatus: plan.keepInStatus,
-          campaignId: plan.campaignId,
-          instruction: plan.instruction,
-          chunkSize: plan.chunkSize,
-        }),
+        authedPost<OperatorBatchStepOutcome>(
+          "/api/operator/batch-step",
+          {
+            jobType: effectivePlan.jobType,
+            itemIds: chunk,
+            keepInStatus: effectivePlan.keepInStatus,
+            targetStatus: effectivePlan.keepInStatus,
+            campaignId: effectivePlan.campaignId,
+            instruction: effectivePlan.instruction,
+            chunkSize: effectivePlan.chunkSize,
+          },
+          { retryTransient: false },
+        ),
       shouldStop: () => cancelledRef.current,
       shouldPause: () => batchPauseRef.current,
       onProgress: (progress) => {

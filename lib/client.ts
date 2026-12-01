@@ -207,7 +207,7 @@ export async function authedPost<T>(
       error.code = errorObj.code;
       error.canUseOwnKey = errorObj.canUseOwnKey;
       error.canFallbackToPlatform = errorObj.canFallbackToPlatform;
-      error.retryable = errorObj.retryable;
+      error.retryable = isTransientStatus ? (errorObj.retryable ?? true) : errorObj.retryable;
       error.providerSummary = errorObj.providerSummary;
       if (!options?.silent && !path.startsWith("/api/ai/")) {
         toastOnce("Something went wrong", message);
@@ -224,15 +224,21 @@ export async function authedPost<T>(
         contentType.includes("text/html") ||
         text.trimStart().startsWith("<!") ||
         text.trimStart().startsWith("<html");
+      const badPayloadError = (msg: string): Error & { status?: number; retryable?: boolean } => {
+        const err = new Error(msg) as Error & { status?: number; retryable?: boolean };
+        err.status = 502;
+        err.retryable = true;
+        return err;
+      };
       if (looksHtml || res.redirected) {
-        throw new Error(
+        throw badPayloadError(
           "The server returned an HTML page instead of JSON. Your preview session may have refreshed — reload the page and try again.",
         );
       }
       if (parseFailed) {
-        throw new Error("The server returned an incomplete response. Please try again.");
+        throw badPayloadError("The server returned an incomplete response. Please try again.");
       }
-      throw new Error("The server returned an empty response. Please try again.");
+      throw badPayloadError("The server returned an empty response. Please try again.");
     }
 
     return data as T;
