@@ -159,6 +159,10 @@ export interface Lead {
   extra: string | null;
   /** How the address was obtained: live_site, hunter, pattern_guess, … */
   email_source?: string | null;
+  /** Page URL where the verified address was published. */
+  email_evidence_url?: string | null;
+  /** When the address was last verified; inside 14 days takes the MX-only path. */
+  email_verified_at?: string | null;
   /** True only when a verification API (or the site itself) confirmed the mailbox. */
   email_verified?: boolean | null;
   /** Set when a bounce proves this address must never be contacted again. */

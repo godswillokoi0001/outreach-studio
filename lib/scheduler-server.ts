@@ -348,18 +348,27 @@ export async function scheduleEmailsForBestWindows(
     const lead = leadMap.get(message.lead_id) ?? null;
     const deliverability = deliverabilityById.get(message.id);
     if (deliverability && !deliverability.ok) {
+      const reason =
+        deliverability.reason === RECOVERY_NOT_FOUND_REASON
+          ? "No verified email found on website or online"
+          : deliverability.reason ?? RECOVERY_NOT_FOUND_REASON;
       blocked.push({
         id: message.id,
         result: {
           passed: false,
           subject: message.subject ?? "",
           body: message.body ?? "",
-          reasons: [deliverability.reason ?? RECOVERY_NOT_FOUND_REASON],
+          reasons: [reason],
           report: null,
           source: "deterministic",
         },
       });
       continue;
+    }
+    if (deliverability?.recovered && deliverability.email) {
+      console.info(
+        `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
+      );
     }
     const repair = repairScheduledCopy({
       message,
@@ -963,9 +972,17 @@ export async function processScheduledBatch(
       // guards scheduling also guards the send. A guessed address that cannot be
       // confirmed on the prospect's own site never reaches Gmail.
       const deliverability = deliverabilityByMessage.get(message.id) ?? null;
+      if (deliverability?.recovered && deliverability.email) {
+        console.info(
+          `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
+        );
+      }
       if (deliverability && !deliverability.ok) {
         const nowIso = new Date().toISOString();
-        const reason = deliverability.reason ?? RECOVERY_NOT_FOUND_REASON;
+        const reason =
+          deliverability.reason === RECOVERY_NOT_FOUND_REASON
+            ? "No verified email found on website or online"
+            : deliverability.reason ?? RECOVERY_NOT_FOUND_REASON;
         await client
           .from("messages")
           .update({

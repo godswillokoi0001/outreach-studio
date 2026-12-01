@@ -3,6 +3,10 @@ import { buildOrchestratedSystemPrompt } from "./ai/orchestrator";
 import { getActiveOwnerAiContext } from "./ai/context";
 import { normalizeWebsite } from "./columns";
 import { LLMGateway } from "./llm/gateway";
+import {
+  verifyOrRecoverRealEmail,
+  type VerifyLeadLike,
+} from "./email-verification/verifyAndRecover";
 import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./micro-research";
 import { supabaseServer } from "./supabase-server";
 import { isFetchableUrl } from "./outreach-utils";
@@ -479,6 +483,21 @@ export async function ensureFreshResearchForDraft(
 ): Promise<Lead> {
   const now = options?.now ?? Date.now();
   if (!options?.forceRefresh && !researchNeedsDeepRefresh(lead, now)) return lead;
+
+  // Research checkpoint: when this lead is actually being researched, verify
+  // the recipient and recover the real address if the stored one is guessed or
+  // dead. Site-only at this stage — scheduling/sending own the full web hunt.
+  // Skipped when the caller explicitly does not persist (tests, dry runs).
+  if (options?.persist !== false && lead.id) {
+    const verification = await verifyOrRecoverRealEmail({
+      ownerId,
+      lead: lead as unknown as VerifyLeadLike,
+      currentEmail: lead.email,
+      timeoutMs: 7_000,
+      skipWebSearch: true,
+    }).catch(() => null);
+    if (verification?.ok && verification.email) lead = { ...lead, email: verification.email };
+  }
 
   const cacheKey = `${ownerId}:${lead.id}`;
   const cached = deepRefreshCache.get(cacheKey);

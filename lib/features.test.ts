@@ -13279,6 +13279,11 @@ test("Research, scheduling and sending all call the one verify-or-recover engine
   const { readFileSync } = await import("node:fs");
   const scheduler = readFileSync(new URL("./scheduler-server.ts", import.meta.url), "utf8");
   const intelligence = readFileSync(new URL("./intelligence.ts", import.meta.url), "utf8");
+  const researchBatch = readFileSync(
+    new URL("./research-batch-server.ts", import.meta.url),
+    "utf8",
+  );
+  const research = readFileSync(new URL("./research.ts", import.meta.url), "utf8");
   const engine = readFileSync(
     new URL("./email-verification/verifyAndRecover.ts", import.meta.url),
     "utf8",
@@ -13290,9 +13295,11 @@ test("Research, scheduling and sending all call the one verify-or-recover engine
   assert.doesNotMatch(scheduler, /verifyRecipientDeliverable/);
   assert.match(scheduler, /recipientEmail: deliverability\?\.email/);
 
-  // Research checkpoint.
+  // Research checkpoint: discovery and batch/Autopilot research.
   assert.match(intelligence, /verifyOrRecoverRealEmail\(/);
   assert.match(intelligence, /isGuessedAddress/);
+  assert.match(researchBatch, /verifyOrRecoverRealEmail\(/);
+  assert.match(research, /verifyOrRecoverRealEmail\(/);
 
   // Persistence updates both tables and skips already-sent/bounced rows.
   assert.match(engine, /to_email: input\.email/);

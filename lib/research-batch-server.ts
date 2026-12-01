@@ -2,6 +2,10 @@ import { supabaseServer } from "./supabase-server";
 import type { Lead } from "./types";
 import { RESEARCH_BATCH_CHUNK_SIZE, RESEARCH_BATCH_STAGGER_MS } from "./research-batch";
 import { runIndependentProspectResearch } from "./research";
+import {
+  verifyOrRecoverRealEmail,
+  type VerifyLeadLike,
+} from "./email-verification/verifyAndRecover";
 
 /**
  * Server side of one micro-batch of prospect research.
@@ -42,6 +46,11 @@ function mapLead(row: Record<string, unknown>): Lead {
     role: row.role ? String(row.role) : null,
     email: row.email ? String(row.email) : null,
     email_norm: row.email_norm ? String(row.email_norm) : null,
+    email_source: row.email_source ? String(row.email_source) : null,
+    email_evidence_url: row.email_evidence_url ? String(row.email_evidence_url) : null,
+    email_verified_at: row.email_verified_at ? String(row.email_verified_at) : null,
+    email_verified:
+      typeof row.email_verified === "boolean" ? row.email_verified : undefined,
     website: row.website ? String(row.website) : null,
     phone: row.phone ? String(row.phone) : null,
     location: row.location ? String(row.location) : null,
@@ -104,6 +113,16 @@ export async function researchBatchStep(input: {
       continue;
     }
     try {
+      // Research checkpoint: verify the address, or recover the real one from
+      // their own site before this lead is ever drafted or scheduled.
+      const verification = await verifyOrRecoverRealEmail({
+        ownerId: input.ownerId,
+        lead: lead as unknown as VerifyLeadLike,
+        currentEmail: lead.email,
+        timeoutMs: 7_000,
+      }).catch(() => null);
+      if (verification?.ok && verification.email) lead.email = verification.email;
+
       const outcome = await runIndependentProspectResearch(lead, {
         ownerId: input.ownerId,
         forceFresh: true,
