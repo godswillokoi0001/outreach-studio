@@ -11,6 +11,7 @@ import { randomId } from "./crypto";
 import { buildOutgoingEmailHtml, buildOutgoingEmailText, normalizeEmailTemplate } from "./email-template";
 import { openRecord, refreshAccessToken, type RefreshRecord } from "./google-oauth";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
+import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
 import {
   checkSendingTierDeliverability,
   evaluateLeadSendEligibility,
@@ -504,6 +505,8 @@ async function sendWithGmail(input: {
   campaign: Campaign | null;
   settings: Settings;
   context: OwnerContext;
+  /** Stage 4 copy approved by the protocol in the scheduler loop. */
+  approvedBody?: string;
 }): Promise<SendOutcome> {
   const { message, lead, settings, context } = input;
   const senderEmail = settings.sender_email?.trim() || "";
@@ -533,7 +536,7 @@ async function sendWithGmail(input: {
     ? null
     : buildOpenPixelUrl(origin, { ownerId: input.ownerId, messageId: message.id, leadId: lead.id });
   // Scheduled sends leave through the same canonical sign-off as manual ones.
-  const finalBody = enforceSingleCanonicalSignOff(message.body ?? "", settings.sender_name || "", {
+  const finalBody = enforceSingleCanonicalSignOff(input.approvedBody ?? message.body ?? "", settings.sender_name || "", {
     company: settings.sender_company,
     role: settings.sender_role,
   });
@@ -795,6 +798,45 @@ export async function processScheduledBatch(
         continue;
       }
 
+      // Stages 1, 3 and 4 again, live, on the exact copy about to leave. A row
+      // marked "scheduled" is never trusted: a polluted greeting, banned
+      // cliché or stacked sign-off aborts the send and returns it to Held.
+      const protocol = runProtocol({
+        message: {
+          id: message.id,
+          subject: message.subject ?? "",
+          body: message.body ?? "",
+          kind: message.kind,
+          status: message.status,
+        },
+        lead: lead as unknown as ProtocolLead,
+        senderName: context.settings.sender_name,
+        senderCompany: context.settings.sender_company,
+        senderRole: context.settings.sender_role,
+        intent: "send",
+        background: true,
+        missionAuthorized: true,
+      });
+      if (!protocol.passed) {
+        const heldReasons = receiptReasons(protocol);
+        await client
+          .from("messages")
+          .update({
+            status: "approved",
+            scheduled_for: null,
+            schedule_timezone: null,
+            schedule_reason: null,
+            gatekeeper_status: "held",
+            last_send_error: heldReasons[0] ?? "Held by the outreach protocol before sending.",
+            processing_started_at: null,
+            updated_at: new Date().toISOString(),
+          } as never)
+          .eq("owner_id", ownerId)
+          .eq("id", message.id);
+        summary.skipped += 1;
+        continue;
+      }
+
       if (!accessToken) {
         const reason = "Google is not connected for scheduled sends. Reconnect Gmail in Settings → Integrations.";
         await client
@@ -851,6 +893,7 @@ export async function processScheduledBatch(
           campaign,
           settings: context.settings,
           context,
+          approvedBody: protocol.body,
         });
       } catch (error) {
         outcome = {

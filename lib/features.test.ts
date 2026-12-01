@@ -7132,7 +7132,7 @@ test("zero Sources new user gets a full 4-beat hand-raiser draft in one pass", a
     );
 
     assert.equal(composed.check?.passed, true, composed.check?.issues.join("; "));
-    assert.equal(composed.needs_attention, undefined);
+    assert.equal(composed.needs_attention, undefined, composed.check?.issues.join("; "));
     assert.ok(payloads.some((payload) => payload.includes("PRIORITY #0")));
     assert.ok(composed.body.includes("food pantry"));
     assert.ok(composed.body.includes("Sunday School (coming soon)"));
@@ -8547,7 +8547,23 @@ test("Studio Approve All persists the rewrite and status=approved in one verifie
     loadOwnerSnapshot: async () =>
       ({
         messages: Array.from(rows.values()),
-        leads: [],
+        // Every approvable message now needs its linked prospect so Stage 1 can
+        // verify the contact before the copy is written as approved.
+        leads: ["msg_a", "msg_b", "msg_c", "msg_live"].map(
+          (id) =>
+            ({
+              id: `lead_${id}`,
+              ownerId: owner,
+              business: `Business ${id}`,
+              contact_name: null,
+              contact_name_verified: false,
+              role: null,
+              email: `${id}@example.com`,
+              website: "https://example.com",
+              status: "new",
+              research: null,
+            }) as unknown as import("./types").Lead,
+        ),
         campaigns: [],
         replies: [],
         opens: [],

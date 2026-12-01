@@ -43,6 +43,12 @@ import {
 } from "./research";
 import { validateEmailQuality } from "./compose";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
+import {
+  receiptReasons,
+  runProtocol,
+  scopeIds,
+  type ProtocolLead,
+} from "./protocol/pipeline";
 import { splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
 import { supabaseServer } from "./supabase-server";
@@ -1166,7 +1172,28 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       leadSiteText: leadSiteText || null,
     });
 
-    lastCheckIssues = Array.from(new Set([...detAudit.issues, ...priorityGate.issues]));
+    // The non-bypassable protocol: the rewrite leaves through the same five
+    // stages as Compose, so a fresh receipt is what makes it approvable.
+    const protocol = runProtocol({
+      message: {
+        id: message.id,
+        subject: candidateSubject,
+        body: candidateBody,
+        kind: message.kind,
+        status: message.status,
+      },
+      lead: lead as unknown as ProtocolLead,
+      senderName: snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
+      senderCompany: snap.settings.sender_company,
+      senderRole: snap.settings.sender_role,
+      intent: input.instruction ? "refine" : "rewrite",
+    });
+    candidateSubject = protocol.subject || candidateSubject;
+    candidateBody = protocol.body || candidateBody;
+
+    lastCheckIssues = Array.from(
+      new Set([...detAudit.issues, ...priorityGate.issues, ...receiptReasons(protocol)]),
+    );
 
     criteriaPassed = {
       kbGroundedOnly,
@@ -1179,6 +1206,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     passed =
       detAudit.passed &&
       priorityGate.passed &&
+      protocol.passed &&
       kbGroundedOnly &&
       matchesBrandVoice &&
       lastCheckIssues.length === 0;
@@ -1717,6 +1745,7 @@ export type RewriteSkipReason =
   | "missing_email"
   | "missing_copy"
   | "changed_on_server"
+  | "failed_protocol"
   | "not_found";
 
 export interface RewriteSkip {
@@ -1831,16 +1860,34 @@ export async function approveRewrittenMessages(input: {
       continue;
     }
 
-    const subject = stripUnresolvedPlaceholders(
+    let subject = stripUnresolvedPlaceholders(
       (edit?.subject ?? item?.rewrittenSubject ?? ownedMsg.subject ?? "").trim(),
     );
-    const body = stripUnresolvedPlaceholders(
+    let body = stripUnresolvedPlaceholders(
       (edit?.body ?? item?.rewrittenBody ?? ownedMsg.body ?? "").trim(),
     );
     if (!subject || !body) {
       skip(id, "missing_copy");
       continue;
     }
+
+    // Stage 1-5 on the exact copy about to become "approved". Nothing is
+    // approved on the strength of a rewrite from an earlier turn.
+    const approval = runProtocol({
+      message: { id, subject, body, kind: ownedMsg.kind, status: ownedMsg.status },
+      lead: (lead ?? null) as unknown as ProtocolLead,
+      senderName: snap.settings.sender_name,
+      senderCompany: snap.settings.sender_company,
+      senderRole: snap.settings.sender_role,
+      intent: "approve",
+      explicitIds: explicitIds.length > 0 ? explicitIds : [id],
+    });
+    if (!approval.passed) {
+      skip(id, "failed_protocol");
+      continue;
+    }
+    subject = approval.subject;
+    body = approval.body;
 
     const row = await store.updateMessageFields(input.ownerId, id, {
       subject,
@@ -1897,6 +1944,7 @@ export async function applyRewriteItemAction(input: {
     | "restore_version"
     | "dismiss";
   messageId?: string;
+  messageIds?: string[];
   subject?: string;
   body?: string;
   instruction?: string;
@@ -1905,9 +1953,12 @@ export async function applyRewriteItemAction(input: {
   if (input.action === "approve" || input.action === "approve_all") {
     const messageId = (input.messageId ?? "").trim();
     if (input.action === "approve" && !messageId) throw new Error("messageId is required.");
+    // An explicit id list is mandatory for a bulk approval: an empty scope can
+    // never mean "approve everything" (Stage 5).
+    const scopedIds = input.action === "approve" ? [messageId] : scopeIds(input.messageIds, "approve");
     return approveRewrittenMessages({
       ownerId: input.ownerId,
-      messageIds: input.action === "approve" ? [messageId] : undefined,
+      messageIds: scopedIds,
       edits:
         input.action === "approve"
           ? [{ messageId, subject: input.subject, body: input.body }]

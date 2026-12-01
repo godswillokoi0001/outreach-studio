@@ -8,7 +8,7 @@
     "start": "next start -p 3100",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "npx --yes tsx --test lib/send-timing.test.ts lib/outreach.test.ts lib/features.test.ts"
+    "test": "npx --yes tsx --test lib/send-timing.test.ts lib/outreach.test.ts lib/protocol-audit.test.ts lib/features.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",

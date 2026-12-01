@@ -21,6 +21,7 @@ export async function POST(req: NextRequest) {
         | "restore_version"
         | "dismiss";
       messageId?: string;
+      messageIds?: unknown;
       subject?: string;
       body?: string;
       instruction?: string;
@@ -42,10 +43,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid rewrite action." }, { status: 400 });
     }
 
+    const messageIds = Array.isArray(body.messageIds)
+      ? body.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)
+      : undefined;
+    if (body.action === "approve_all" && (!messageIds || messageIds.length === 0)) {
+      return NextResponse.json(
+        { error: "Select at least one rewritten email to approve.", code: "protocol_unscoped" },
+        { status: 400 },
+      );
+    }
+
     const res = await applyRewriteItemAction({
       ownerId: user.ownerId,
       action: body.action,
       messageId: body.messageId,
+      messageIds,
       subject: body.subject,
       body: body.body,
       instruction: body.instruction,

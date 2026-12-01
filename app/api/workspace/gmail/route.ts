@@ -10,6 +10,7 @@ import {
 import { verifyRequest } from "@/lib/server-auth";
 import { buildOpenPixelUrl, buildRawEmail, encodeBase64Url, type RawEmailInput } from "@/lib/outreach-utils";
 import { enforceSingleCanonicalSignOff } from "@/lib/outreach-rules";
+import { receiptReasons, runProtocol, type ProtocolLead } from "@/lib/protocol/pipeline";
 import { getSupabaseSettingsServer, supabaseServer } from "@/lib/supabase-server";
 import { clientIpFromHeaders, hashSenderIp } from "@/lib/tracking-guard";
 import { gateScheduledSend } from "@/lib/gatekeeper/inspect";
@@ -290,12 +291,51 @@ export async function POST(req: NextRequest) {
         accountFooter = "";
       }
 
-      // The last exit point before Gmail: whatever the draft carried, exactly
-      // one canonical sign-off leaves the building.
-      const finalBody = enforceSingleCanonicalSignOff(body.email.body, senderName || "", {
+      // The last exit point before Gmail: Stage 4 always canonicalises the copy,
+      // and a tracked cold email runs the full protocol on exactly what sends.
+      let finalBody = enforceSingleCanonicalSignOff(body.email.body, senderName || "", {
         company: senderCompany,
         role: senderRole,
       });
+      if (gateLead && linkedKind !== "reply") {
+        const protocol = runProtocol({
+          message: {
+            id: tracking?.messageId ?? "manual-send",
+            subject: body.email.subject ?? "",
+            body: finalBody,
+            kind: linkedKind,
+            status: "approved",
+          },
+          lead: gateLead as unknown as ProtocolLead,
+          senderName,
+          senderCompany,
+          senderRole,
+          intent: "send",
+        });
+        if (!protocol.passed) {
+          const reason = receiptReasons(protocol)[0] ?? "This email needs a fix before it can be sent.";
+          if (tracking?.messageId && supabaseServer) {
+            try {
+              await supabaseServer
+                .from("messages")
+                .update({
+                  gatekeeper_status: "held",
+                  gatekeeper_report: protocol,
+                  last_send_error: reason,
+                } as never)
+                .eq("owner_id", user.ownerId)
+                .eq("id", tracking.messageId);
+            } catch {
+              /* the hold is reported to the user regardless */
+            }
+          }
+          return NextResponse.json(
+            { error: `Held by the outreach protocol before sending: ${reason}`, code: "PROTOCOL_HELD", protocol },
+            { status: 400 },
+          );
+        }
+        finalBody = protocol.body || finalBody;
+      }
 
       const templateInput = {
         body: finalBody,

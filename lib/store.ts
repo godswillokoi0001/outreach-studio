@@ -18,6 +18,7 @@ import {
   handleDataError,
   OperationType,
 } from "./db-client";
+import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
 
 import {
   extractEmailsFromRow,
@@ -1783,6 +1784,7 @@ export async function approveMessagesInCampaign(
   const supSet = new Set(suppressions.map((s) => s.email.toLowerCase()));
   const nowIso = new Date().toISOString();
   let approvedCount = 0;
+  const protocolRefusals: string[] = [];
 
   for (const id of targets) {
     const m = byId.get(id);
@@ -1798,6 +1800,24 @@ export async function approveMessagesInCampaign(
     });
     if (!gate.eligible) continue;
 
+    // The five-stage protocol is the approval gate, not an optional extra: a
+    // message that fails it is never written as approved.
+    const protocol = runProtocol({
+      message: { id: m.id, subject: m.subject ?? "", body: m.body ?? "", kind: m.kind, status: m.status },
+      lead: lead as unknown as ProtocolLead,
+      senderName: settings.sender_name,
+      senderCompany: settings.sender_company,
+      senderRole: settings.sender_role,
+      intent: "approve",
+      explicitIds: [m.id],
+    });
+    if (!protocol.passed) {
+      protocolRefusals.push(
+        `${lead.business || lead.email || m.id}: ${receiptReasons(protocol)[0] ?? "failed the outreach protocol"}`,
+      );
+      continue;
+    }
+
     await updateMessageStatus(uid, id, "approved", { approved_at: nowIso });
     await updateLeadFields(uid, m.lead_id, { status: "approved" });
     approvedCount += 1;
@@ -1809,7 +1829,10 @@ export async function approveMessagesInCampaign(
     scope: "explicit_ids",
   });
   if (approvedCount === 0) {
-    throw new BulkApproveError("None of those emails passed the send guardrails, so nothing was approved.");
+    throw new BulkApproveError(
+      protocolRefusals[0] ??
+        "None of those emails passed the send guardrails, so nothing was approved.",
+    );
   }
   return approvedCount;
 }

@@ -36,9 +36,12 @@ Every Touch 1 email is 65-115 words, Grade 3-5 plain conversational English, sho
 - BANNED everywhere: "My name is...", "I'm a [designer/developer/marketer/consultant/agency/founder]...", "I help [ICP] build/grow/scale...", "We specialize in...", resume talk.
 - Speak with quiet authority about the exact practical outcome, grounded in the active user's Master Knowledge, using You/Your at least 2:1 over I/My.
 - BANNED disguised resumes too: "I design/build/create/make/develop/run/manage websites/sites/ads/campaigns/software for ..." is still a self-intro. Beat 3 is 100% about the prospect's outcome, never the sender's service list.
+- ONE EXCEPTION, and it is mandatory when Beat 4 offers a free look or mockup: one short plain clause saying who is sending the offer, in the sender's own voice ("I'm a freelance web designer", "I build church websites"). No agency claims, no team voice, no fabricated results — just enough that the free offer is not anonymous.
 
 **BEAT 4 — Low-friction hand-raiser CTA (1 short sentence).**
 - End with an effortless, curiosity-driven offer from the user's Master Knowledge that makes THEM raise their hand (quick free look / preview / short breakdown). In Touch 1 the ask is written only — "Mind if I send a quick mockup over?" — never "a brief chat", "a quick call", a meeting or "15 minutes" unless the user explicitly configured call CTAs.
+- A free look / one-page mockup / preview offer IS the approved Touch 1 CTA. It is never a "premature CTA" and must never be removed or downgraded to a call.
+- NEVER quote their visitor-facing copy verbatim ("You are welcome here", "Join us this Sunday", "Come as you are", "Plan your visit"). React to the work in your own plain words instead.
 - No forced opt-out footer unless the user enabled it; a single canonical sender sign-off.
 
 **NON-NEGOTIABLE SUPPORTING RULES**

@@ -235,6 +235,7 @@ export function EmailRewriteWorkspace({
       body?: string;
       instruction?: string;
       versionId?: string;
+      messageIds?: string[];
     },
   ): Promise<boolean> => {
     setBusyAction(`${action}:${payload?.messageId ?? "bulk"}`);
@@ -417,7 +418,13 @@ export function EmailRewriteWorkspace({
                   type="button"
                   className="btn btn-sm btn-primary"
                   disabled={busyAction !== null || Boolean(activeRunning)}
-                  onClick={() => void runItemAction("approve_all")}
+                  onClick={() =>
+                    void runItemAction("approve_all", {
+                      messageIds: items
+                        .filter((item) => item.status === "rewritten")
+                        .map((item) => item.messageId),
+                    })
+                  }
                   title="Saves every passing rewrite and approves it, so it moves to the Approved tab"
                 >
                   <Check size={13} />

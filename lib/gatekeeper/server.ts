@@ -11,6 +11,7 @@ import { getSupabaseSettingsServer } from "../supabase-server";
 import { confirmLeadResearchLive, ensureFreshResearchForDraft } from "../research";
 import { researchIsStale } from "../research-batch";
 import { enforceSingleCanonicalSignOff } from "../outreach-rules";
+import { receiptReasons, runProtocol, type ProtocolLead } from "../protocol/pipeline";
 import { splitSenderName } from "../signoff";
 import { inspectEmailDeterministically } from "./inspect";
 import { auditEmailSemantics, type GatekeeperSemanticInput } from "./semantic";
@@ -298,7 +299,34 @@ async function checkOne(input: {
     }
   }
 
-  const passed = checks.every((check) => check.passed);
+  // The Gatekeeper defers to the same five-stage protocol as every writer, so
+  // it can never pass an email the pipeline would reject (or vice versa).
+  const protocol = runProtocol({
+    message: {
+      id: message.id,
+      subject: message.subject ?? "",
+      body: message.body ?? "",
+      kind: message.kind,
+      status: message.status,
+    },
+    lead: lead as unknown as ProtocolLead,
+    senderName,
+    senderCompany,
+    intent: "draft",
+  });
+  if (!protocol.passed) {
+    const protocolReasons = receiptReasons(protocol);
+    for (const reason of protocolReasons) if (!reasons.includes(reason)) reasons.push(reason);
+    checks.push({
+      id: "semantic_quality",
+      label: "Protocol",
+      passed: false,
+      reason: protocolReasons[0] ?? "The outreach protocol rejected this copy.",
+      layer: "deterministic",
+    });
+  }
+
+  const passed = checks.every((check) => check.passed) && protocol.passed;
   const report: GatekeeperReport = {
     checkedAt: new Date().toISOString(),
     passed,

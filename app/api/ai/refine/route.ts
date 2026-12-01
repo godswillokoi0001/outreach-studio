@@ -4,6 +4,7 @@ import { handleApiError } from "@/lib/api-helpers";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "@/lib/ai/orchestrator";
 import { LLMGateway } from "@/lib/llm/gateway";
 import { validateEmailQuality } from "@/lib/compose";
+import { receiptReasons, runProtocol, type ProtocolLead } from "@/lib/protocol/pipeline";
 import { assembleRewritePrompt } from "@/lib/rewrite-budget";
 import { stripTrailingSignOff } from "@/lib/signoff";
 import type { Lead } from "@/lib/types";
@@ -67,7 +68,7 @@ export async function POST(req: NextRequest) {
       "Do NOT reuse the previous draft's opening, its bridge wording or its CTA phrasing: every rewrite must feel fresher and sharper, not reskinned. " +
       "Never open with a scraped page title ('Your page on …', 'Your article on …', 'Your website shows …'), a raw <title> string, or a privacy/cookie/GDPR/terms page: say what their work is for real people in your own plain words. " +
       "BANNED stock phrasing: 'stood out', 'above-the-fold', 'high-value visitors', 'showcases deep expertise', 'turning interest into enquiries', 'worth a brief chat'. Write plain everyday English with zero marketing/UX jargon. " +
-      "The ask is a quick written reply ('Mind if I send a quick mockup over?') — never 'a brief chat', 'a quick call' or '15 minutes'. " +
+      "The ask is a quick written reply ('Mind if I send a quick mockup over?') — never 'a brief chat', 'a quick call' or '15 minutes'. A free look / homepage mockup IS the approved Touch 1 CTA, never a 'premature CTA', and it needs ONE short plain clause about who is sending it. Never quote their visitor-facing copy verbatim ('You are welcome here', 'Join us this Sunday', 'Plan your visit'). " +
       "No self-introduction, You/Your at least 2:1 over I/My, 65-115 words for Touch 1, one hand-raiser question.";
     const orchestrated = await buildOrchestratedSystemPrompt({
       workflow: isReply ? "handle_reply" : "draft_outreach",
@@ -153,10 +154,32 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // Refine is a writer, so it leaves through the same 5-stage protocol as
+    // Compose and Rewrite: the returned text is Stage 4's canonical copy.
+    const protocol = runProtocol({
+      message: {
+        id: `refine_${lead?.id ?? "thread"}`,
+        subject: "refine",
+        body: refined,
+        kind: isReply ? "reply" : "initial",
+        status: "pending_approval",
+      },
+      lead: (lead ?? null) as unknown as ProtocolLead,
+      senderName: "",
+      intent: "refine",
+    });
+    const protocolIssues = receiptReasons(protocol);
+    const finalCheck = {
+      ...check,
+      passed: check.passed && protocol.passed,
+      issues: Array.from(new Set([...(check.issues ?? []), ...protocolIssues])),
+    };
+
     return NextResponse.json({
-      text: refined,
-      check,
-      needs_attention: check.passed ? false : true,
+      text: protocol.body || refined,
+      check: finalCheck,
+      protocol,
+      needs_attention: finalCheck.passed ? false : true,
     });
   } catch (err) {
     return handleApiError(err);

@@ -166,6 +166,15 @@ export function handleApiError(err: unknown, route?: string, ownerId?: string): 
     );
   }
 
+  // A protocol refusal carries its own 4xx status (see protocol/pipeline).
+  const declared = (err as { status?: unknown } | null)?.status;
+  if (typeof declared === "number" && declared >= 400 && declared < 500) {
+    return NextResponse.json(
+      { error: message, code: extractErrorCode(err, "BAD_REQUEST") },
+      { status: declared },
+    );
+  }
+
   const status = defaultStatusFor(err);
   // Always leave a server-side trail with the route and account that failed.
   console.error(

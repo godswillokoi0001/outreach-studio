@@ -1,5 +1,6 @@
 import { supabaseServer } from "./supabase-server";
 import type { OperatorBatchStepOutcome } from "./operator-batch";
+import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
 
 /**
  * Server-side mutations for the Operator's chunked bulk jobs.
@@ -39,17 +40,23 @@ export async function setOperatorMessageStatuses(input: {
 
   const { data, error } = await supabaseServer
     .from("messages")
-    .select("id, status, lead_id")
+    .select("id, status, lead_id, subject, body, kind")
     .eq("owner_id", input.ownerId)
     .in("id", ids);
   if (error) throw new Error(`Could not read the selected emails: ${error.message}`);
 
-  const rows = new Map<string, { id: string; status: string; lead_id: string | null }>();
+  const rows = new Map<
+    string,
+    { id: string; status: string; lead_id: string | null; subject: string; body: string; kind: string }
+  >();
   for (const row of (data ?? []) as Record<string, unknown>[]) {
     rows.set(String(row.id), {
       id: String(row.id),
       status: String(row.status ?? ""),
       lead_id: row.lead_id ? String(row.lead_id) : null,
+      subject: String(row.subject ?? ""),
+      body: String(row.body ?? ""),
+      kind: String(row.kind ?? "initial"),
     });
   }
 
@@ -57,14 +64,16 @@ export async function setOperatorMessageStatuses(input: {
   // again by the send path's guardrails, so this step cannot bypass them.
   const leadIds = Array.from(new Set(Array.from(rows.values()).map((row) => row.lead_id).filter((id): id is string => Boolean(id))));
   const leadEmailById = new Map<string, string>();
+  const leadById = new Map<string, ProtocolLead>();
   for (const part of chunkArray(leadIds, 100)) {
     const { data: leadRows } = await supabaseServer
       .from("leads")
-      .select("id, email")
+      .select("*")
       .eq("owner_id", input.ownerId)
       .in("id", part);
     for (const lead of (leadRows ?? []) as Record<string, unknown>[]) {
       leadEmailById.set(String(lead.id), String(lead.email ?? "").trim());
+      leadById.set(String(lead.id), lead as unknown as ProtocolLead);
     }
   }
 
@@ -82,6 +91,25 @@ export async function setOperatorMessageStatuses(input: {
       const email = row.lead_id ? leadEmailById.get(row.lead_id) ?? "" : "";
       if (!EMAIL_SHAPE.test(email)) {
         failed.push({ id, error: "Contact has no usable email address." });
+        continue;
+      }
+      // Bulk approval runs the same five stages as the UI: an email that fails
+      // the protocol is refused here with its exact reason.
+      const protocol = runProtocol({
+        message: {
+          id,
+          subject: row.subject,
+          body: row.body,
+          kind: row.kind === "followup" || row.kind === "reply" ? row.kind : "initial",
+          status: row.status,
+        },
+        lead: (row.lead_id ? leadById.get(row.lead_id) ?? null : null) as ProtocolLead | null,
+        senderName: "",
+        intent: "approve",
+        explicitIds: ids,
+      });
+      if (!protocol.passed) {
+        failed.push({ id, error: receiptReasons(protocol)[0] ?? "Failed the outreach protocol." });
         continue;
       }
     }

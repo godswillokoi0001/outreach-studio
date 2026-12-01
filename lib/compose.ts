@@ -8,6 +8,12 @@ import { cleanEmailText, normalizeEmailGreeting } from "./outreach-utils";
 import { auditCopy, hasSenderContext, offersPreview } from "./copy-quality";
 import { describeGreetingProblem, evaluateGreetingName } from "./contact-name";
 import { enforceSingleCanonicalSignOff, validateOutreachCopy } from "./outreach-rules";
+import {
+  receiptReasons,
+  runProtocol,
+  type ProtocolLead,
+  type ProtocolReceipt,
+} from "./protocol/pipeline";
 import { splitSenderName, type SenderIdentity } from "./signoff";
 import type { CampaignConfig, Lead, Message, ResearchResult, Settings } from "./types";
 
@@ -24,6 +30,8 @@ export interface ComposedEmail {
   deliverability_warnings?: string[];
   /** Set when the gate still fails after retries; callers must flag, not save as clean. */
   needs_attention?: boolean;
+  /** The 5-stage receipt for this draft; only a passing one may be approved. */
+  protocol?: ProtocolReceipt;
 }
 
 export interface DraftCheck {
@@ -598,6 +606,48 @@ async function finalizeDraft(
   };
 }
 
+/**
+ * Every composed draft leaves through the 5-stage protocol. A failure is
+ * reported as needs_attention with the exact reasons — never silently clean.
+ */
+function applyProtocolReceipt(
+  draft: ComposedEmail,
+  lead: Lead,
+  settings: Settings,
+  kind: "initial" | "followup",
+): ComposedEmail {
+  const receipt = runProtocol({
+    message: {
+      id: `draft_${lead.id || "lead"}`,
+      subject: draft.subject,
+      body: draft.body,
+      kind,
+      status: "pending_approval",
+    },
+    lead: lead as unknown as ProtocolLead,
+    senderName: settings.sender_name,
+    senderCompany: settings.sender_company,
+    senderRole: settings.sender_role,
+    intent: "draft",
+  });
+  const reasons = receiptReasons(receipt);
+  return {
+    ...draft,
+    subject: receipt.subject || draft.subject,
+    body: receipt.body || draft.body,
+    protocol: receipt,
+    check: draft.check
+      ? {
+          ...draft.check,
+          passed: draft.check.passed && receipt.passed,
+          issues: Array.from(new Set([...(draft.check.issues ?? []), ...reasons])),
+          needs_attention: receipt.passed ? draft.check.needs_attention : true,
+        }
+      : draft.check,
+    needs_attention: receipt.passed ? draft.needs_attention : true,
+  };
+}
+
 const SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {
@@ -628,9 +678,10 @@ const COMPOSE_INITIAL_TASK = `Execute Workflow B (draft_outreach — Touch 1 Ini
 - FIRST PASS MUST BE SEND-READY. PRIORITY #0 sits at the top and bottom of this prompt: it wins over every older template. Follow this exact 4-beat flow:
   1) BEAT 1: Greeting with the verified first name/title (or "Hi there," only when no name exists) followed immediately by 1–2 sentences of genuine, specific appreciation of their work drawn from appreciation_hooks. It is ALWAYS the first thing after the greeting. It must pass the COFFEE-SHOP TEST: a sentence you could say out loud, face to face, to that founder/partner/pastor without sounding scripted, flattering or creepy. Never scripted boilerplate like "I really appreciated seeing how..." or "It is clear your church serves a vital role."
   2) BEAT 2: Bridge into ONE verified issue in a fresh sentence written for THIS prospect and THIS industry — never a fixed transition formula. Read their real work and write the bridge that fits them (contrast their strong real-world work with what a first-time phone visitor actually hits; name the friction point straight; or say it peer to peer). Frame it only as the real-world result they lose today, never technical jargon. The flaw NEVER appears before the appreciation.
-  3) BEAT 3: No resume or services pitch (never "I help...", "we specialize in...", and no disguised resume like "I design websites for churches..."). If you offer a free preview, ONE short plain clause saying what you do ("I build church websites") is allowed so the offer feels earned; otherwise Beat 3 is 100% about the practical outcome in their world, with You/Your at least 2:1 over I/My.
+  3) BEAT 3: No resume or services pitch (never "I help...", "we specialize in...", and no disguised resume like "I design websites for churches..."). If you offer a free preview, ONE short plain clause saying what you do ("I build church websites") is required so the offer is never anonymous; otherwise Beat 3 is 100% about the practical outcome in their world, with You/Your at least 2:1 over I/My.
   4) BEAT 4: One short low-friction hand-raiser question grounded in the user's Master Knowledge (e.g. a quick free look). No forced calls.
 - Never open with a bug report, "I wanted to reach out", "I came across your website", "I saw your listing", or generic praise like "Love your brand".
+- Never quote their visitor-facing copy verbatim ("You are welcome here", "Join us this Sunday", "Come as you are", "Plan your visit"): react in your own plain words. A free look / homepage mockup is the approved Touch 1 CTA, never a "premature CTA".
 - NEVER open with, or quote, a scraped page title: no "Your page on ...", "Your article on ...", "Your website shows ...", no raw <title> text containing "|", "-" or "—", and no legal/policy page (privacy, cookies, GDPR, terms, compliance). Say what the organisation actually does for real people, in your own plain words.
 - ZERO marketing/UX jargon. Banned: "above-the-fold", "high-value visitors", "showcases deep expertise", "turning interest into enquiries", "conversion", "CTA", "hero section", "user journey". Say "the top of your homepage", "people ready to book", "the button that starts an enquiry".
 - ZERO technical jargon. Never write "unencrypted HTTP", "SSL certificate", "HTTPS protocol", "your online presence", or "When visitors land...". Say what a real person sees: a browser "Not Secure" warning, a first-time family on their phone.
@@ -823,7 +874,7 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
   };
   const cleaned = sanitizeComposedDraft(draft, true, sendingTier, greeting, sender);
 
-  return finalizeDraft(
+  const finalized = await finalizeDraft(
     cleaned,
     {
       leadBusiness: lead.business,
@@ -858,6 +909,7 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
       return sanitizeComposedDraft(revised, true, sendingTier, greeting, sender);
     },
   );
+  return applyProtocolReceipt(finalized, lead, settings, "initial");
 }
 
 export async function composeFollowUpServer(
@@ -928,7 +980,7 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
   const greeting = { contactName: lead.contact_name, role: lead.role, contact_name_verified: lead.contact_name_verified };
   const cleaned = sanitizeComposedDraft(draft, false, sendingTier, greeting, sender);
 
-  return finalizeDraft(
+  const finalized = await finalizeDraft(
     cleaned,
     {
       leadBusiness: lead.business,
@@ -963,4 +1015,5 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
       return sanitizeComposedDraft(revised, false, sendingTier, greeting, sender);
     },
   );
+  return applyProtocolReceipt(finalized, lead, settings, "followup");
 }

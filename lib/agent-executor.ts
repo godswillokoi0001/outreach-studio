@@ -2,6 +2,7 @@
 
 import { MUTATING_TOOLS, sanitizeRoute, type AppRoute } from "./agent-meta";
 import { authedGet, authedPost, errorMessage } from "./client";
+import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
 import type { ComposedEmail } from "./compose";
 import {
   addKnowledgeSource,
@@ -1403,6 +1404,26 @@ export async function executeAgentTool(
         const msg = messages.find((m) => m.id === messageId);
         if (!msg) {
           return { ok: false, summary: `Message ${messageId} not found.`, data: { error: "Message not found" } };
+        }
+        // Approving from chat is the same gate as approving in the UI.
+        const [approvalLeads, approvalSettings] = await Promise.all([listLeads(uid), getSettings(uid)]);
+        const approvalLead = approvalLeads.find((lead) => lead.id === msg.lead_id) ?? null;
+        const protocol = runProtocol({
+          message: { id: msg.id, subject: msg.subject ?? "", body: msg.body ?? "", kind: msg.kind, status: msg.status },
+          lead: approvalLead as unknown as ProtocolLead,
+          senderName: approvalSettings.sender_name,
+          senderCompany: approvalSettings.sender_company,
+          senderRole: approvalSettings.sender_role,
+          intent: "approve",
+          explicitIds: [messageId],
+        });
+        if (!protocol.passed) {
+          const reason = receiptReasons(protocol)[0] ?? "This email failed the outreach protocol.";
+          return {
+            ok: false,
+            summary: `Held ${messageId}: ${reason}`,
+            data: { error: reason, code: "failed_protocol", protocol },
+          };
         }
         await updateMessageStatus(uid, messageId, "approved", { approved_at: new Date().toISOString() });
         await updateLeadFields(uid, msg.lead_id, { status: "approved" });
