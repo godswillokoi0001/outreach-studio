@@ -7400,6 +7400,15 @@ import {
 import { runResearchBatch } from "./research-batch-client";
 import { confirmLeadResearchLive } from "./research";
 import { buildRewriteProofReceipt } from "./email-rewrite-server";
+import { gateScheduledSend, inspectEmailDeterministically } from "./gatekeeper/inspect";
+import {
+  buildGatekeeperSemanticPrompt,
+  GATEKEEPER_PROMPT_TOKEN_BUDGET,
+} from "./gatekeeper/semantic";
+import type {
+  GatekeeperLead,
+  GatekeeperMessageInput,
+} from "./gatekeeper/types";
 import { evaluateSendTiming } from "./send-timing";
 
 const CHURCH_HOUSTON = {
@@ -9592,4 +9601,209 @@ test("rewrite proof receipt cites the strongest live proof and the verified name
   assert.equal(receipt.nameProofStatus, "verified");
   assert.equal(receipt.liveCheck, "reachable");
   assert.equal(receipt.sourceUrl, "https://gracechurch.org");
+});
+
+/* ------------------------------------------------------------------ */
+/* Outreach Gatekeeper: split-batch holds + 1-click repair             */
+/* ------------------------------------------------------------------ */
+
+const GK_RESEARCH = {
+  appreciation_hooks: ["Weekly food pantry serves 200 families"],
+  verified_site_issues: [
+    {
+      category: "performance_mobile",
+      severity: "major" as const,
+      issue: "Mobile menu is unusable",
+      proof: "tap targets are 18px",
+      fix: "Rebuild the navigation",
+    },
+  ],
+};
+
+const GK_SENDER = "Godswill Okoi";
+
+function gkLead(overrides: Partial<GatekeeperLead> = {}): GatekeeperLead {
+  return {
+    id: "lead-1",
+    business: "Grace Community Church",
+    email: "pastor@gracechurch.org",
+    website: "https://gracechurch.org",
+    status: "new",
+    contact_name: "Shane",
+    contact_name_verified: true,
+    contact_name_evidence: {
+      sourceUrl: "https://gracechurch.org/about",
+      quote: "Shane Miller, Lead Pastor",
+      matchedRole: "Lead Pastor",
+      method: "live_site_quote",
+    },
+    research: GK_RESEARCH,
+    research_at: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+function gkMessage(overrides: Partial<GatekeeperMessageInput> = {}): GatekeeperMessageInput {
+  return {
+    id: "msg-1",
+    lead_id: "lead-1",
+    subject: "A quick idea for Grace",
+    kind: "initial",
+    status: "approved",
+    body: `Hi Shane,
+
+Your food pantry serves 200 families every week, and that steady care is rare.
+
+Looking at how people reach you on a phone, the menu is unusable: the tap targets are 18px, so visitors can't find your service times.
+
+I help churches fix exactly that. Would you like me to send a quick example?
+
+Best,
+${GK_SENDER}`,
+    ...overrides,
+  };
+}
+
+test("Gatekeeper splits a batch: clean emails pass, unverified name and cliché copy are held with fixes", () => {
+  const clean = gkLead();
+  const badName = gkLead({
+    id: "lead-2",
+    contact_name_verified: false,
+    contact_name_evidence: {
+      sourceUrl: "https://www.yelp.com/biz/grace-community-church",
+      quote: "Shane M.",
+      matchedRole: "Pastor",
+      method: "live_site_quote",
+    },
+  });
+  const cliche = gkLead({ id: "lead-3" });
+
+  const cleanMessages = [1, 2, 3].map((n) =>
+    gkMessage({ id: `clean-${n}`, lead_id: "lead-1" }),
+  );
+  const nameMessage = gkMessage({ id: "bad-name", lead_id: "lead-2" });
+  const clicheMessage = gkMessage({
+    id: "bad-copy",
+    lead_id: "lead-3",
+    body: `Hi Shane,
+
+Your food pantry serves 200 families every week. That's why it stood out.
+
+Looking at how people reach you on a phone, the menu is unusable: the tap targets are 18px.
+
+I help churches fix that.
+
+Best,
+${GK_SENDER}
+Best,
+${GK_SENDER}`,
+  });
+
+  const inspect = (message: GatekeeperMessageInput, lead: GatekeeperLead) =>
+    inspectEmailDeterministically({ message, lead, senderName: GK_SENDER });
+
+  const results = [
+    ...cleanMessages.map((message) => inspect(message, clean)),
+    inspect(nameMessage, badName),
+    inspect(clicheMessage, cliche),
+  ];
+
+  assert.equal(results.filter((result) => result.passed).length, 3, "the three clean emails pass");
+  const held = results.filter((result) => !result.passed);
+  assert.equal(held.length, 2, "exactly the two bad emails are held aside");
+
+  const nameResult = results[3]!;
+  assert.equal(nameResult.nameStatus, "not_verified");
+  const nameReasons = nameResult.checks.filter((check) => !check.passed).map((check) => check.reason ?? "");
+  assert.ok(nameReasons.some((reason) => /Couldn't confirm "Shane"/.test(reason)));
+  assert.ok(nameResult.fix?.body, "a ready-to-apply greeting fix is generated");
+  assert.match(nameResult.fix!.body, /^Hi there,/);
+
+  const copyResult = results[4]!;
+  const copyReasons = copyResult.checks.filter((check) => !check.passed).map((check) => check.reason ?? "");
+  assert.ok(copyReasons.some((reason) => /stood out/.test(reason)), "the cliché is named");
+  assert.ok(copyReasons.some((reason) => /Double sign-off/.test(reason)), "the double sign-off is named");
+  assert.ok(copyResult.fix?.body, "a clean suggested body is generated");
+  assert.equal(/stood out/i.test(copyResult.fix!.body), false);
+  assert.equal((copyResult.fix!.body.match(/Best,/g) ?? []).length, 1, "exactly one sign-off remains");
+
+  // 1-click repair: both suggestions pass the very same Layer 1 gate.
+  const repairedName = inspect(
+    { ...nameMessage, subject: nameResult.fix!.subject, body: nameResult.fix!.body },
+    badName,
+  );
+  const repairedCopy = inspect(
+    { ...clicheMessage, subject: copyResult.fix!.subject, body: copyResult.fix!.body },
+    cliche,
+  );
+  assert.equal(repairedName.passed, true, "the name fix passes 100% on re-inspection");
+  assert.equal(repairedCopy.passed, true, "the copy fix passes 100% on re-inspection");
+
+  // A deterministic fix is never invented when it would not pass.
+  const missingEmail = gkLead({ id: "lead-4", email: "" });
+  const blocked = inspect(gkMessage({ id: "no-email", lead_id: "lead-4" }), missingEmail);
+  assert.equal(blocked.passed, false);
+  assert.equal(blocked.fix, null, "a human blocker offers no fake fix");
+});
+
+test("Gatekeeper's send-time cron guard refuses a bad scheduled email and offers the held report", () => {
+  const message = gkMessage();
+  const allowed = gateScheduledSend({ message, lead: gkLead(), senderName: GK_SENDER });
+  assert.equal(allowed.allowed, true);
+  assert.equal(allowed.report, null);
+
+  const stopped = gateScheduledSend({
+    message,
+    lead: gkLead({ status: "unsubscribed" }),
+    senderName: GK_SENDER,
+  });
+  assert.equal(stopped.allowed, false, "a stopped contact is never handed to Gmail");
+  assert.match(stopped.reason ?? "", /unsubscribed|opted/i);
+  assert.equal(stopped.report?.passed, false);
+  assert.equal(stopped.report?.checks.some((check) => check.id === "contact_safety" && !check.passed), true);
+
+  const placeholder = gateScheduledSend({
+    message: gkMessage({ body: gkMessage().body!.replace("Grace", "{{company}}") + "\n\n{{sender}}" }),
+    lead: gkLead(),
+    senderName: GK_SENDER,
+  });
+  assert.equal(placeholder.allowed, false);
+  assert.match(placeholder.reason ?? "", /placeholder/i);
+  assert.ok(placeholder.report?.suggestedBody, "the held report carries a ready fix");
+
+  const cliche = gateScheduledSend({
+    message: gkMessage({
+      body: `Hi Shane,\n\nHope this finds you well. I came across your website and it stood out.\n\nWould you like a quick look?\n\nBest,\n${GK_SENDER}`,
+    }),
+    lead: gkLead(),
+    senderName: GK_SENDER,
+  });
+  assert.equal(cliche.allowed, false);
+
+  const doubleSignoff = gateScheduledSend({
+    message: gkMessage({ body: `${gkMessage().body}\n\nBest,\n${GK_SENDER}` }),
+    lead: gkLead(),
+    senderName: GK_SENDER,
+  });
+  assert.equal(doubleSignoff.allowed, false);
+});
+
+test("Gatekeeper's semantic prompt stays inside the 2,200-token provider budget", () => {
+  const huge = "word ".repeat(4_000);
+  const prompt = buildGatekeeperSemanticPrompt({
+    subject: huge,
+    body: huge,
+    business: huge,
+    contactName: huge,
+    hooks: Array.from({ length: 20 }, () => huge),
+    issues: Array.from({ length: 20 }, () => ({ issue: huge, proof: huge, severity: "major" as const })),
+    masterKnowledge: huge,
+    samples: huge,
+  });
+  assert.ok(
+    prompt.estimatedTokens <= GATEKEEPER_PROMPT_TOKEN_BUDGET,
+    `prompt must stay inside the budget (got ${prompt.estimatedTokens})`,
+  );
+  assert.match(prompt.system, /Gatekeeper/);
+  assert.match(prompt.user, /VERIFIED APPRECIATION HOOKS/);
 });

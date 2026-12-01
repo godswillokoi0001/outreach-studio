@@ -1232,6 +1232,30 @@ function mapMessage(id: string, data: Record<string, unknown>): Message {
     sent_at: data.sent_at ? String(data.sent_at) : null,
     error: data.error ? String(data.error) : null,
     approved_at: data.approved_at ? String(data.approved_at) : null,
+    gatekeeper_status:
+      data.gatekeeper_status === "passed" || data.gatekeeper_status === "held" || data.gatekeeper_status === "pending"
+        ? data.gatekeeper_status
+        : null,
+    gatekeeper_score: Number.isFinite(Number(data.gatekeeper_score)) ? Number(data.gatekeeper_score) : null,
+    gatekeeper_report: (() => {
+      // jsonb arrives as an object; a stringified mirror is parsed too so the
+      // held-by-Gatekeeper view survives every storage path.
+      const raw = data.gatekeeper_report;
+      if (!raw) return null;
+      if (typeof raw === "object") return raw as Message["gatekeeper_report"];
+      if (typeof raw === "string") {
+        try {
+          const parsed = JSON.parse(raw) as unknown;
+          return parsed && typeof parsed === "object"
+            ? (parsed as Message["gatekeeper_report"])
+            : null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    })(),
+    gatekeeper_checked_at: data.gatekeeper_checked_at ? String(data.gatekeeper_checked_at) : null,
     scheduled_for: data.scheduled_for ? String(data.scheduled_for) : null,
     schedule_timezone: data.schedule_timezone ? String(data.schedule_timezone) : null,
     schedule_reason: data.schedule_reason ? String(data.schedule_reason) : null,
@@ -1274,6 +1298,10 @@ export async function listMessageIndex(uid: string): Promise<Message[]> {
         "sent_at",
         "error",
         "approved_at",
+        "gatekeeper_status",
+        "gatekeeper_score",
+        "gatekeeper_report",
+        "gatekeeper_checked_at",
         "scheduled_for",
         "schedule_timezone",
         "schedule_reason",

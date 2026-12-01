@@ -30,6 +30,7 @@ import {
   type ScheduleCandidate,
 } from "./scheduler-plan";
 import { DEFAULT_SETTINGS, type Campaign, type Lead, type Message, type Settings } from "./types";
+import { gateScheduledSend } from "./gatekeeper/inspect";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
 const STALE_LOCK_MS = 5 * 60_000;
@@ -745,6 +746,46 @@ export async function processScheduledBatch(
           .eq("owner_id", ownerId)
           .eq("id", message.id);
         summary.cancelled += 1;
+        continue;
+      }
+
+      // Last-second Gatekeeper guard. A scheduled email that would fail the
+      // deterministic checks is never handed to Gmail: it goes back to the
+      // Approved tab as "held" with the exact reason and a ready fix.
+      const gate = gateScheduledSend({
+        message: {
+          id: message.id,
+          lead_id: message.lead_id,
+          subject: message.subject,
+          body: message.body,
+          kind: message.kind,
+          status: message.status,
+        },
+        lead: lead as unknown as Parameters<typeof gateScheduledSend>[0]["lead"],
+        senderName: context.settings.sender_name,
+        senderCompany: context.settings.sender_company,
+        allowCallAsk: false,
+      });
+      if (!gate.allowed) {
+        const nowIso = new Date().toISOString();
+        await client
+          .from("messages")
+          .update({
+            status: "approved",
+            scheduled_for: null,
+            schedule_timezone: null,
+            schedule_reason: null,
+            gatekeeper_status: "held",
+            gatekeeper_score: gate.report?.score ?? 0,
+            gatekeeper_report: gate.report,
+            gatekeeper_checked_at: nowIso,
+            last_send_error: gate.reason ?? "Held by the Gatekeeper before sending.",
+            processing_started_at: null,
+            updated_at: nowIso,
+          } as never)
+          .eq("owner_id", ownerId)
+          .eq("id", message.id);
+        summary.skipped += 1;
         continue;
       }
 

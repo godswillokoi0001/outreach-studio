@@ -14,9 +14,10 @@ import { PageActionBar } from "@/components/ui/PageActionBar";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
-import { drainSendQueue, scheduleApprovedMessages } from "@/lib/pipeline-client";
+import { scheduleApprovedMessages, sendMessageNow } from "@/lib/pipeline-client";
 import { decideSendCta } from "@/lib/scheduler-plan";
-import { loadFollowupBoard, listCampaigns, listLeads, updateLeadFields } from "@/lib/store";
+import { listCampaigns, listLeads, listMessages, loadFollowupBoard, updateLeadFields } from "@/lib/store";
+import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
 import type { Campaign, Lead } from "@/lib/types";
 import { snoozeLastContactedAt, type FollowupBoard } from "@/lib/followups";
 import { fmtDate } from "@/lib/format";
@@ -35,6 +36,7 @@ export default function FollowupsPage() {
   const [tab, setTab] = usePersistedPageState<TabKey>("followups:tab", "due");
   const [leads, setLeads] = useState<Lead[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [gatekeeperRun, setGatekeeperRun] = useState<GatekeeperRun | null>(null);
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -143,17 +145,58 @@ export default function FollowupsPage() {
     unknown: dueTiming.perLead.filter((item) => !item.timeZone).length,
   });
 
-  const sendApproved = async () => {
+  /**
+   * Follow-up sends and schedules are gated too: only emails that pass the
+   * Gatekeeper are sent or queued, and the rest are held with a fix.
+   */
+  const gateApproved = async (intent: "send" | "schedule") => {
+    try {
+      const messages = await listMessages(user.uid);
+      const approved = messages.filter(
+        (message) => message.status === "approved" && message.kind === "followup",
+      );
+      if (approved.length === 0) {
+        toast.info("Nothing ready", "Prepare the due follow-ups first, then send or schedule them.");
+        return;
+      }
+      setGatekeeperRun({
+        ids: approved.map((message) => message.id),
+        intent,
+        onProceed: async (passing) => {
+          if (intent === "schedule") await performSchedule(passing);
+          else await performSend(passing);
+        },
+        labelFor: (id) => {
+          const message = approved.find((item) => item.id === id);
+          const lead = message ? leads.find((item) => item.id === message.lead_id) : null;
+          return lead?.business || lead?.email || "This follow-up";
+        },
+      });
+    } catch (err) {
+      toast.error("Could not check these emails", errorMessage(err));
+    }
+  };
+
+  const performSend = async (ids: string[]) => {
     setBusy("send");
     try {
-      const result = await drainSendQueue(user.uid, { limit: 2 });
-      if (result.processed > 0) {
+      let sent = 0;
+      const failures: string[] = [];
+      for (const id of ids) {
+        try {
+          await sendMessageNow(user.uid, id);
+          sent += 1;
+        } catch (err) {
+          failures.push(errorMessage(err));
+        }
+      }
+      if (sent > 0) {
         toast.success(
-          `Sent ${result.processed} email${result.processed === 1 ? "" : "s"}`,
-          result.errors[0] ?? "Gmail confirmed every send.",
+          `Sent ${sent} email${sent === 1 ? "" : "s"}`,
+          failures[0] ?? "Gmail confirmed every send.",
         );
       } else {
-        toast.info("Nothing sent", result.info ?? result.errors[0] ?? "Nothing was sent.");
+        toast.info("Nothing sent", failures[0] ?? "Nothing was sent.");
       }
       await reload();
     } catch (err) {
@@ -163,10 +206,10 @@ export default function FollowupsPage() {
     }
   };
 
-  const scheduleApproved = async () => {
+  const performSchedule = async (ids: string[]) => {
     setBusy("schedule");
     try {
-      const result = await scheduleApprovedMessages(user.uid);
+      const result = await scheduleApprovedMessages(user.uid, { ids, limit: ids.length });
       if (result.scheduled > 0) {
         toast.success(result.info, "Each one lands in its prospect's next local prime window.");
       } else {
@@ -178,6 +221,14 @@ export default function FollowupsPage() {
     } finally {
       setBusy(null);
     }
+  };
+
+  const sendApproved = async () => {
+    await gateApproved("send");
+  };
+
+  const scheduleApproved = async () => {
+    await gateApproved("schedule");
   };
 
   return (
@@ -377,6 +428,11 @@ export default function FollowupsPage() {
           </Card>
         )}
       </div>
+      <GatekeeperCheckpoint
+        run={gatekeeperRun}
+        onClose={() => setGatekeeperRun(null)}
+        onHeld={() => void reload()}
+      />
     </main>
   );
 }

@@ -31,6 +31,7 @@ import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
+import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
 import { ReviewChatPanel } from "@/components/ReviewChatPanel";
 import type { ApprovedRewriteMessage, RewriteScope } from "@/lib/email-rewrite";
 import { useConfirm, useToast } from "@/components/Feedback";
@@ -105,6 +106,7 @@ interface MessageRow extends Message {
 const TABS = [
   ["pending_approval", "Awaiting approval"],
   ["approved", "Approved"],
+  ["held", "Held by Gatekeeper"],
   ["scheduled", "Scheduled"],
   ["sent", "Sent"],
   ["cancelled,failed", "Rejected / failed"],
@@ -155,6 +157,7 @@ export default function ReviewPage() {
     nextAt: string | null;
   } | null>(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
+  const [gatekeeperRun, setGatekeeperRun] = useState<GatekeeperRun | null>(null);
   const [researchBatch, setResearchBatch] = useState<{
     paused: boolean;
     done: number;
@@ -328,6 +331,7 @@ export default function ReviewPage() {
   const tabCount = (value: string): number => {
     if (value === "pending_approval") return counts.pending;
     if (value === "approved") return counts.approved;
+    if (value === "held") return heldRows.length;
     if (value === "scheduled") return counts.scheduled;
     if (value === "sent") return counts.sent;
     if (value === "cancelled,failed") return counts.rejected;
@@ -338,6 +342,9 @@ export default function ReviewPage() {
   const filtered = useMemo(() => {
     if (tab === "missing_email") {
       return inCampaign.filter((m) => !hasSendableEmail(m.lead_email) && m.status !== "sent");
+    }
+    if (tab === "held") {
+      return inCampaign.filter((m) => m.gatekeeper_status === "held");
     }
     const allowed = tab === "all" ? null : new Set(tab.split(","));
     return inCampaign.filter((m) => {
@@ -369,6 +376,7 @@ export default function ReviewPage() {
     () => inCampaign.filter((m) => m.status === "approved" && hasSendableEmail(m.lead_email)),
     [inCampaign],
   );
+  const heldRows = inCampaign.filter((m) => m.gatekeeper_status === "held");
 
   const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
   const campaignMap = useMemo(
@@ -462,12 +470,14 @@ export default function ReviewPage() {
     setError(null);
   };
 
+  const rewriteNonce = useRef(0);
   const launchRewrite = (ids: string[]) => {
     if (ids.length === 0) return;
+    rewriteNonce.current += 1;
     setRewriteTrigger({
       scope: "selected",
       selectedIds: ids.slice(0, MAX_REWRITE_BATCH),
-      nonce: Date.now(),
+      nonce: rewriteNonce.current,
     });
     setDrawerMode("rewrite");
     setError(null);
@@ -624,7 +634,47 @@ export default function ReviewPage() {
     }
   };
 
+  /**
+   * Every send and schedule goes through here first: the passing emails
+   * continue immediately, the failing ones are held aside with a fix.
+   */
+  const gate = useCallback(
+    (
+      ids: string[],
+      intent: "send" | "schedule",
+      onProceed: (passing: string[]) => Promise<void> | void,
+      repairOnly = false,
+    ) => {
+      const unique = Array.from(new Set(ids.filter(Boolean)));
+      setGatekeeperRun({
+        ids: unique,
+        intent,
+        onProceed,
+        repairOnly,
+        labelFor: (id) => {
+          const row = rows.find((item) => item.id === id);
+          return row?.business || row?.contact_name || row?.lead_email || "This email";
+        },
+      });
+    },
+    [rows],
+  );
+
   const sendNow = async (message: MessageRow) => {
+    // Save the visible draft first so the Gatekeeper checks exactly what sends.
+    try {
+      if (subject !== (message.subject ?? "") || body !== (message.body ?? "")) {
+        await updateMessageContent(user.uid, message.id, { subject, body });
+        clearEmailDraft(message.id);
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+      return;
+    }
+    gate([message.id], "send", () => performSendNow(message));
+  };
+
+  const performSendNow = async (message: MessageRow) => {
     setBusy(`send:${message.id}`);
     setError(null);
     setNotice(null);
@@ -659,7 +709,7 @@ export default function ReviewPage() {
   };
 
   /** Send the whole approved queue now, whatever the clock says. */
-  const sendAllNow = async () => {
+  const performSendAllNow = async () => {
     setBusy("send");
     setError(null);
     setNotice(null);
@@ -699,8 +749,13 @@ export default function ReviewPage() {
     return { sent, failures };
   };
 
-  /** Queue the approved queue for each prospect's next local prime window. */
+  /** Queue approved emails for each prospect's next local prime window. */
   const scheduleAll = async (ids?: string[]) => {
+    const targets = ids && ids.length > 0 ? ids : approvedBatch.map((message) => message.id);
+    gate(targets, "schedule", (passing) => performSchedule(passing));
+  };
+
+  const performSchedule = async (ids?: string[]) => {
     setBusy("schedule");
     setError(null);
     setNotice(null);
@@ -864,6 +919,12 @@ export default function ReviewPage() {
       await scheduleAll();
       return;
     }
+    const targets = split.sendIds?.length ? split.sendIds : approvedBatch.map((message) => message.id);
+    gate(targets, "send", (passing) => performPrimarySend(split, passing));
+  };
+
+  const performPrimarySend = async (split: SendSplit, passing: string[]) => {
+    if (passing.length === 0) return;
     setBusy("send");
     setError(null);
     setNotice(null);
@@ -871,17 +932,10 @@ export default function ReviewPage() {
       await ensureWorkspace();
       let sent = 0;
       let failures: string[] = [];
-      if (split.sendIds) {
-        const result = await sendChosenNow(split.sendIds);
+      {
+        const result = await sendChosenNow(passing);
         sent = result.sent;
         failures = result.failures;
-      } else {
-        const result = await drainSendQueue(user.uid, {
-          campaignId: campaign || undefined,
-          limit: 2,
-        });
-        sent = result.processed;
-        failures = result.errors;
       }
       if (split.scheduleIds.length > 0) {
         await scheduleApprovedMessages(user.uid, { ids: split.scheduleIds });
@@ -907,14 +961,7 @@ export default function ReviewPage() {
 
   /** Force send every approved email, even outside the window. */
   const forceSendAll = async () => {
-    setBusy("send");
-    try {
-      await ensureWorkspace();
-      await sendAllNow();
-    } catch (err) {
-      setError(errorMessage(err));
-      setBusy(null);
-    }
+    gate(approvedBatch.map((message) => message.id), "send", () => performSendAllNow());
   };
 
   const scheduleOne = async (messageId: string) => {
@@ -923,6 +970,10 @@ export default function ReviewPage() {
 
   /** Send one queued email right now without waiting for its window. */
   const sendScheduledNow = async (messageId: string) => {
+    gate([messageId], "send", () => performSendScheduledNow(messageId));
+  };
+
+  const performSendScheduledNow = async (messageId: string) => {
     setBusy(`send:${messageId}`);
     setError(null);
     setNotice(null);
@@ -1169,6 +1220,20 @@ export default function ReviewPage() {
                     onSelect: () =>
                       void revertToReview({ scope: "selected", ids: selectedApprovedIds }),
                     disabled: busy !== null,
+                  },
+                ]
+              : []),
+            ...(heldRows.length > 0
+              ? [
+                  {
+                    label: `Review held emails (${heldRows.length})`,
+                    onSelect: () =>
+                      gate(
+                        heldRows.map((message) => message.id),
+                        "schedule",
+                        () => undefined,
+                        true,
+                      ),
                   },
                 ]
               : []),
@@ -1467,6 +1532,9 @@ export default function ReviewPage() {
                       <td className="num">{message.score ?? "—"}</td>
                       <td>
                         <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
+                        {message.gatekeeper_status === "held" && (
+                          <Badge tone="warn">Held by Gatekeeper</Badge>
+                        )}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
                         <button
@@ -1653,6 +1721,7 @@ export default function ReviewPage() {
                     {review.displayName}
                   </span>
                   <Badge tone={statusTone(review.status)}>{label(review.status)}</Badge>
+                  {review.gatekeeper_status === "held" && <Badge tone="warn">Held by Gatekeeper</Badge>}
                   {review.service && <Badge tone="info">{review.service}</Badge>}
                   {review.angle && <Badge tone="gold">{review.angle}</Badge>}
                 </div>
@@ -1843,6 +1912,36 @@ export default function ReviewPage() {
                   </button>
                 </div>
 
+                {review.gatekeeper_status === "held" && review.gatekeeper_report && (
+                  <div
+                    className="stack tiny"
+                    style={{
+                      gap: 6,
+                      padding: 10,
+                      borderRadius: 8,
+                      border: "1px solid rgba(180, 83, 9, 0.28)",
+                      background: "rgba(180, 83, 9, 0.05)",
+                    }}
+                  >
+                    <span className="strong">Gatekeeper held this one</span>
+                    <ul style={{ margin: 0, paddingLeft: 16 }}>
+                      {(review.gatekeeper_report.reasons ?? []).slice(0, 4).map((reason) => (
+                        <li key={reason} style={{ marginBottom: 3 }}>
+                          {reason}
+                        </li>
+                      ))}
+                    </ul>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      style={{ alignSelf: "flex-start" }}
+                      onClick={() => gate([review.id], "schedule", () => undefined, true)}
+                    >
+                      Apply Fix &amp; Allow
+                    </button>
+                  </div>
+                )}
+
                 {review.rationale && (
                   <details>
                     <summary className="tiny strong" style={{ cursor: "pointer" }}>
@@ -1940,6 +2039,12 @@ export default function ReviewPage() {
           </div>
         </div>
       </Modal>
+
+      <GatekeeperCheckpoint
+        run={gatekeeperRun}
+        onClose={() => setGatekeeperRun(null)}
+        onHeld={() => void reload()}
+      />
 
       <SendConfirmModal
         open={sendOpen}

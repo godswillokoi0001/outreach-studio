@@ -222,6 +222,11 @@ export interface Message {
   sent_at: string | null;
   error: string | null;
   approved_at: string | null;
+  /** Outreach Gatekeeper verdict, saved by the pre-send inspection. */
+  gatekeeper_status?: "pending" | "passed" | "held" | null;
+  gatekeeper_score?: number | null;
+  gatekeeper_report?: import("./gatekeeper/types").GatekeeperReport | null;
+  gatekeeper_checked_at?: string | null;
   /** UTC instant the scheduler will send this email, when status is "scheduled". */
   scheduled_for?: string | null;
   /** IANA zone the send was timed for (e.g. America/Chicago). */
