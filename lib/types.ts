@@ -157,6 +157,12 @@ export interface Lead {
   industry: string | null;
   notes: string | null;
   extra: string | null;
+  /** How the address was obtained: live_site, hunter, pattern_guess, … */
+  email_source?: string | null;
+  /** True only when a verification API (or the site itself) confirmed the mailbox. */
+  email_verified?: boolean | null;
+  /** Set when a bounce proves this address must never be contacted again. */
+  do_not_contact?: boolean | null;
   source: string | null;
   source_ref: string | null;
   sheet_row: number | null;
@@ -200,6 +206,7 @@ export type MessageStatus =
   | "sending"
   | "sent"
   | "failed"
+  | "bounced"
   | "skipped"
   | "cancelled";
 

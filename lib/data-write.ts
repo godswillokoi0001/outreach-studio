@@ -24,6 +24,7 @@ export const DATA_COLUMNS: Record<string, string[]> = {
   leads: [
     "id", "owner_id", "campaign_id", "business", "contact_name", "role", "email",
     "email_norm", "website", "phone", "location", "industry", "notes", "extra",
+    "email_source", "email_verified", "do_not_contact",
     "source", "source_ref", "sheet_row", "status", "score", "priority",
     "score_reason", "research", "research_at", "research_ok", "manual_research",
     "last_contacted_at", "created_at", "updated_at",

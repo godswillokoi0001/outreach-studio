@@ -9,7 +9,8 @@ import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { useConfirm, useToast } from "@/components/Feedback";
-import { errorMessage } from "@/lib/client";
+import { authedPost, errorMessage } from "@/lib/client";
+import { isVerifiedSent } from "@/lib/send-counts";
 import {
   clearOpenEvents,
   listLeads,
@@ -87,15 +88,32 @@ export default function SentPage() {
 
   const rows: SentRow[] = useMemo(() => {
     const leadMap = new Map(leads.map((l) => [l.id, l]));
-    return messages.map((m) => {
-      const lead = leadMap.get(m.lead_id);
-      return {
-        ...m,
-        business: lead?.business ?? null,
-        lead_email: lead?.email ?? null,
-      };
-    });
+    // Only a Gmail-confirmed send is "Sent". Failed, held, stale and bounced
+    // rows used to inflate this list (8 shown against 2 in Gmail).
+    return messages
+      .filter((m) => isVerifiedSent(m))
+      .map((m) => {
+        const lead = leadMap.get(m.lead_id);
+        return {
+          ...m,
+          business: lead?.business ?? null,
+          lead_email: lead?.email ?? null,
+        };
+      });
   }, [messages, leads]);
+
+  // Reconcile Gmail's bounce notices once per visit, then reload the truth.
+  useEffect(() => {
+    let active = true;
+    authedPost("/api/emails/sync-bounces", {}, { silent: true })
+      .then(() => {
+        if (active) void reload();
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [user.uid, reload]);
 
   // Opens arrive after the email is read, so keep the list fresh instead of
   // showing "Not yet" until the page is reloaded by hand.

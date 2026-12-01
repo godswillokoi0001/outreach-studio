@@ -12912,3 +12912,140 @@ test("list projections strip research blobs and keep list columns slim", async (
   assert.equal(research.pagespeed_raw, undefined);
   assert.ok(String(research.long_note).length <= 2_001);
 });
+
+/* ------------------------------------------------------------------ */
+/* Deliverability gate, bounces and verified send counts               */
+/* ------------------------------------------------------------------ */
+
+test("guessed role addresses are blocked before send unless confirmed on the site", async () => {
+  const {
+    verifyRecipientDeliverable,
+    isPatternGuessedEmail,
+    emailAppearsVerbatim,
+    GUESSED_UNCONFIRMED_REASON,
+  } = await import("./recipient-check");
+
+  // `pastor@`, `info@`, `office@`, `admin@` are guesses; a person's name is not.
+  for (const email of [
+    "pastor@gracechapel.org",
+    "info@gracechapel.org",
+    "office@gracechapel.org",
+    "admin@gracechapel.org",
+    "pastor.john@gracechapel.org",
+  ]) {
+    assert.equal(isPatternGuessedEmail(email), true, `${email} must be treated as a guess`);
+  }
+  assert.equal(isPatternGuessedEmail("sarah.chen@oakwoodcpa.com"), false);
+  assert.equal(isPatternGuessedEmail("hello@gracechapel.org", "pattern_guess"), true);
+  assert.equal(isPatternGuessedEmail("hello@gracechapel.org", "hunter"), true);
+
+  assert.equal(emailAppearsVerbatim("pastor@gracechapel.org", "Write to Pastor@GraceChapel.org today"), true);
+  assert.equal(emailAppearsVerbatim("pastor@gracechapel.org", "pastor@gracechapel.org.uk"), false);
+
+  const blocked = await verifyRecipientDeliverable(
+    {
+      email: "pastor@gracechapel.org",
+      website: "https://gracechapel.org",
+      emailSource: "pattern_guess",
+      emailVerified: false,
+    },
+    { mxVerified: true, siteText: "Welcome to Grace Chapel. Sunday at 10am. Contact the office." },
+  );
+  assert.equal(blocked.deliverable, false);
+  assert.equal(blocked.code, "guessed_unconfirmed");
+  assert.equal(blocked.reason, GUESSED_UNCONFIRMED_REASON);
+  assert.equal(blocked.checkedSite, true);
+
+  // The exact address on their own site is proof enough.
+  const confirmed = await verifyRecipientDeliverable(
+    { email: "pastor@gracechapel.org", website: "https://gracechapel.org" },
+    { mxVerified: true, siteText: "Reach the pastor: pastor@gracechapel.org" },
+  );
+  assert.equal(confirmed.deliverable, true);
+  assert.equal(confirmed.code, "guessed_confirmed");
+
+  // A verification API result short-circuits the site check.
+  const apiVerified = await verifyRecipientDeliverable(
+    { email: "info@gracechapel.org", emailSource: "hunter", emailVerified: true },
+    { mxVerified: true },
+  );
+  assert.equal(apiVerified.deliverable, true);
+
+  // Null MX / dead domain never reaches Gmail.
+  const noMx = await verifyRecipientDeliverable(
+    { email: "pastor@dead-domain.test" },
+    { mxVerified: false, skipSiteFetch: true },
+  );
+  assert.equal(noMx.deliverable, false);
+  assert.equal(noMx.code, "no_mx");
+
+  // A direct address with live MX is not a guess and is allowed.
+  const direct = await verifyRecipientDeliverable(
+    { email: "sarah@oakwoodcpa.com" },
+    { mxVerified: true, skipSiteFetch: true },
+  );
+  assert.equal(direct.deliverable, true);
+  assert.equal(direct.code, "mx_only");
+});
+
+test("Gmail bounce notices name the rejected address and the exact reason", async () => {
+  const { extractBounceEvidence } = await import("./recipient-check");
+
+  const notice = [
+    "Delivery Status Notification (Failure)",
+    "Address not found",
+    "Your message wasn't delivered to pastor@gracechapel.org because the address couldn't be found.",
+    "550 5.1.1 The email account that you tried to reach does not exist.",
+    "From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>",
+  ].join("\n");
+  const evidence = extractBounceEvidence(notice);
+  assert.equal(evidence.isBounce, true);
+  assert.ok(evidence.recipients.includes("pastor@gracechapel.org"));
+  assert.ok(!evidence.recipients.includes("mailer-daemon@googlemail.com"));
+  assert.match(evidence.reason, /Address not found/);
+
+  assert.equal(extractBounceEvidence("Thanks for the call yesterday.").isBounce, false);
+  assert.deepEqual(extractBounceEvidence("Thanks for the call yesterday.").recipients, []);
+});
+
+test("only Gmail-confirmed sends count toward the daily cap and the Sent tab", async () => {
+  const { isVerifiedSent, countVerifiedSentSince } = await import("./send-counts");
+  const start = Date.parse("2026-12-01T00:00:00.000Z");
+  const today = new Date(start + 60 * 60_000).toISOString();
+  const yesterday = new Date(start - 60 * 60_000).toISOString();
+
+  const messages = [
+    { status: "sent", gmail_id: "18f2a", sent_at: today }, // verified
+    { status: "sent", gmail_id: "", sent_at: today }, // never confirmed by Gmail
+    { status: "sent", gmail_id: null, sent_at: today },
+    { status: "sent", gmail_id: "18f2b", sent_at: null },
+    { status: "bounced", gmail_id: "18f2c", sent_at: today }, // a bounce is not a send
+    { status: "failed", gmail_id: null, sent_at: null },
+    { status: "scheduled", gmail_id: null, sent_at: null },
+    { status: "sending", gmail_id: null, sent_at: null },
+    { status: "sent", gmail_id: "18f2d", sent_at: yesterday }, // previous day
+  ];
+
+  assert.equal(isVerifiedSent(messages[0]), true);
+  assert.equal(isVerifiedSent(messages[1]), false);
+  assert.equal(isVerifiedSent(messages[4]), false);
+  assert.equal(countVerifiedSentSince(messages, start), 1);
+});
+
+test("the worker syncs bounces, gates recipients and releases 3-minute locks", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("./scheduler-server.ts", import.meta.url), "utf8");
+
+  assert.match(source, /STALE_LOCK_MS = 3 \* 60_000/);
+  assert.match(source, /export async function syncGmailBounces/);
+  assert.match(source, /from:mailer-daemon OR subject:"Delivery Status Notification"/);
+  assert.match(source, /async function syncGmailBounces|syncGmailBounces\(ownerId\)/);
+  assert.match(source, /status: "bounced"/);
+  assert.match(source, /do_not_contact: true/);
+  assert.match(source, /verifyRecipientDeliverable\(/);
+  assert.match(source, /countVerifiedSentSince\(/);
+  assert.match(source, /lead\.do_not_contact/);
+
+  // The cap is computed from verified sends, never from the send_logs tally.
+  assert.doesNotMatch(source, /logsRes/);
+});

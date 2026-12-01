@@ -66,6 +66,7 @@ import {
   updateMessageStatus,
 } from "@/lib/store";
 import { fmtDate, label, statusTone } from "@/lib/format";
+import { isVerifiedSent } from "@/lib/send-counts";
 import { formatEmailHtml } from "@/lib/email-format";
 import {
   buildLiveKnowledgeDigest,
@@ -117,7 +118,7 @@ const TABS = [
   ["held", "Held by Gatekeeper"],
   ["scheduled", "Scheduled"],
   ["sent", "Sent"],
-  ["cancelled,failed", "Rejected / failed"],
+  ["cancelled,failed,bounced", "Rejected / bounced"],
   ["missing_email", "Missing email (cannot send)"],
   ["all", "All emails"],
 ] as const;
@@ -374,8 +375,10 @@ export default function ReviewPage() {
       pending: sendable.filter((m) => m.status === "pending_approval").length,
       approved: sendable.filter((m) => m.status === "approved").length,
       scheduled: sendable.filter((m) => m.status === "scheduled").length,
-      sent: inCampaign.filter((m) => m.status === "sent").length,
-      rejected: inCampaign.filter((m) => m.status === "cancelled" || m.status === "failed").length,
+      sent: inCampaign.filter((m) => isVerifiedSent(m)).length,
+      rejected: inCampaign.filter(
+        (m) => m.status === "cancelled" || m.status === "failed" || m.status === "bounced",
+      ).length,
       missingEmail: inCampaign.filter(
         (m) => !hasSendableEmail(m.lead_email) && m.status !== "sent",
       ).length,
@@ -389,7 +392,7 @@ export default function ReviewPage() {
     if (value === "held") return heldRows.length;
     if (value === "scheduled") return counts.scheduled;
     if (value === "sent") return counts.sent;
-    if (value === "cancelled,failed") return counts.rejected;
+    if (value === "cancelled,failed,bounced") return counts.rejected;
     if (value === "missing_email") return counts.missingEmail;
     return counts.all;
   };

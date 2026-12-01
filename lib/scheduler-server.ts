@@ -7,7 +7,7 @@
  * small batch that always finishes well inside a serverless timeout.
  */
 
-import { randomId } from "./crypto";
+import { fromB64url, randomId } from "./crypto";
 import { buildOutgoingEmailHtml, buildOutgoingEmailText, normalizeEmailTemplate } from "./email-template";
 import { openRecord, refreshAccessToken, type RefreshRecord } from "./google-oauth";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
@@ -40,9 +40,15 @@ import {
   type ScheduledRepairContext,
   type ScheduledRepairResult,
 } from "./scheduled-repair";
+import {
+  extractBounceEvidence,
+  verifyRecipientDeliverable,
+  GUESSED_UNCONFIRMED_REASON,
+} from "./recipient-check";
+import { countVerifiedSentSince } from "./send-counts";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
-const STALE_LOCK_MS = 5 * 60_000;
+const STALE_LOCK_MS = 3 * 60_000;
 const WORKER_BATCH_SIZE = 8;
 const SEND_PAUSE_MS = 1_000;
 /** Transient Gmail failures (429/5xx/timeout) are retried, never failed on strike 0. */
@@ -216,24 +222,29 @@ interface OwnerContext {
 
 async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   const client = requireClient();
-  const [leadsRes, campaignsRes, messagesRes, suppressionsRes, repliesRes, logsRes, remoteSettings] =
+  const [leadsRes, campaignsRes, messagesRes, suppressionsRes, repliesRes, remoteSettings] =
     await Promise.all([
       client.from("leads").select("*").eq("owner_id", ownerId).limit(5000),
       client.from("campaigns").select("*").eq("owner_id", ownerId).limit(500),
       client.from("messages").select("*").eq("owner_id", ownerId).limit(5000),
       client.from("suppressions").select("email").eq("owner_id", ownerId).limit(5000),
       client.from("replies").select("lead_id, thread_id, received_at").eq("owner_id", ownerId).limit(5000),
-      client.from("send_logs").select("at, status").eq("owner_id", ownerId).limit(5000),
       getSupabaseSettingsServer(ownerId).catch(() => null),
     ]);
 
   const settings = remoteSettings ?? { ...DEFAULT_SETTINGS };
   const { startOfLocalDayUtc } = getLocalSendParts(settings);
-  const sentToday = ((logsRes.data ?? []) as Row[]).filter((row) => {
-    if (str(row.status) !== "sent") return false;
-    const at = new Date(str(row.at)).getTime();
-    return Number.isFinite(at) && at >= startOfLocalDayUtc;
-  }).length;
+  // The cap counts only verified sends: a row with a real Gmail id and a
+  // sent_at. Failed, held, bounced and stale `sent` rows never eat the budget
+  // or stop a healthy email behind them.
+  const sentToday = countVerifiedSentSince(
+    ((messagesRes.data ?? []) as Row[]).map((row) => ({
+      status: str(row.status),
+      gmail_id: row.gmail_id ? str(row.gmail_id) : null,
+      sent_at: iso(row.sent_at),
+    })),
+    startOfLocalDayUtc,
+  );
 
   return {
     ownerId,
@@ -300,6 +311,30 @@ export async function scheduleEmailsForBestWindows(
     .map((message) => message.scheduled_for as string)
     .filter(Boolean);
 
+  // Deliverability gate first: a guessed role address that its own site never
+  // mentions is the exact class that bounced as "Address not found". It is held
+  // before it can ever be queued, and the reason is stored on the row.
+  const deliverabilityById = new Map<string, Awaited<ReturnType<typeof verifyRecipientDeliverable>>>();
+  const deliverabilityQueue = [...targets];
+  await Promise.all(
+    Array.from({ length: Math.min(5, deliverabilityQueue.length) }, async () => {
+      for (;;) {
+        const message = deliverabilityQueue.shift();
+        if (!message) return;
+        const lead = leadMap.get(message.lead_id) ?? null;
+        deliverabilityById.set(
+          message.id,
+          await verifyRecipientDeliverable({
+            email: lead?.email ?? null,
+            website: lead?.website ?? null,
+            emailSource: lead?.email_source ?? null,
+            emailVerified: lead?.email_verified ?? null,
+          }),
+        );
+      }
+    }),
+  );
+
   // The same protocol rules that guard a send also guard the queue: a fixable
   // row is repaired before it is scheduled, and a row that cannot pass is held
   // on the Approved tab instead of being queued to fail later.
@@ -308,6 +343,21 @@ export async function scheduleEmailsForBestWindows(
   const schedulable: Message[] = [];
   for (const message of targets) {
     const lead = leadMap.get(message.lead_id) ?? null;
+    const deliverability = deliverabilityById.get(message.id);
+    if (deliverability && !deliverability.deliverable) {
+      blocked.push({
+        id: message.id,
+        result: {
+          passed: false,
+          subject: message.subject ?? "",
+          body: message.body ?? "",
+          reasons: [deliverability.reason ?? GUESSED_UNCONFIRMED_REASON],
+          report: null,
+          source: "deterministic",
+        },
+      });
+      continue;
+    }
     const repair = repairScheduledCopy({
       message,
       lead: lead as unknown as ScheduledRepairContext["lead"],
@@ -541,6 +591,9 @@ export function scheduledStopReason(context: OwnerContext, message: Message): st
           (message.thread_id && reply.thread_id === message.thread_id),
       );
     if (replied) return "Stopped automatically — prospect replied";
+  }
+  if (lead.do_not_contact) {
+    return "Stopped automatically — address bounced or was marked do not contact";
   }
   if (lead.status === "unsubscribed" || lead.status === "suppressed") {
     return "Stopped automatically — prospect opted out";
@@ -812,6 +865,19 @@ export async function processScheduledBatch(
   let remaining = limit;
   for (const ownerId of await dueOwnerIds(now, limit)) {
     if (remaining <= 0) break;
+    // Bounce notices arrive minutes after a send. Sync them before claiming, so
+    // a bounced prospect stops immediately and its row is never counted sent.
+    try {
+      const synced = await syncGmailBounces(ownerId);
+      if (synced.bounced > 0) {
+        summary.errors.push(`${ownerId}: ${synced.bounced} bounced recipient(s) marked do-not-contact.`);
+      }
+    } catch (error) {
+      summary.errors.push(
+        `${ownerId}: bounce sync failed — ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
     let context: OwnerContext;
     try {
       context = await loadOwnerContext(ownerId);
@@ -830,6 +896,27 @@ export async function processScheduledBatch(
     } catch (error) {
       summary.errors.push(`${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
     }
+
+    // One parallel pass over the claimed rows: a guessed address needs a live
+    // site check, and doing it per row sequentially would outlive the request.
+    const deliverabilityByMessage = new Map<
+      string,
+      Awaited<ReturnType<typeof verifyRecipientDeliverable>>
+    >();
+    await Promise.all(
+      claimed.map(async (message) => {
+        const lead = context.leads.find((row) => row.id === message.lead_id) ?? null;
+        deliverabilityByMessage.set(
+          message.id,
+          await verifyRecipientDeliverable({
+            email: lead?.email ?? null,
+            website: lead?.website ?? null,
+            emailSource: lead?.email_source ?? null,
+            emailVerified: lead?.email_verified ?? null,
+          }),
+        );
+      }),
+    );
 
     for (let index = 0; index < claimed.length; index += 1) {
       const message = claimed[index];
@@ -864,6 +951,32 @@ export async function processScheduledBatch(
           .eq("owner_id", ownerId)
           .eq("id", message.id);
         summary.cancelled += 1;
+        continue;
+      }
+
+      // Deliverability gate immediately before dispatch: the same rule that
+      // guards scheduling also guards the send. A guessed address that cannot be
+      // confirmed on the prospect's own site never reaches Gmail.
+      const deliverability = deliverabilityByMessage.get(message.id) ?? null;
+      if (deliverability && !deliverability.deliverable) {
+        const nowIso = new Date().toISOString();
+        const reason = deliverability.reason ?? GUESSED_UNCONFIRMED_REASON;
+        await client
+          .from("messages")
+          .update({
+            status: "approved",
+            scheduled_for: null,
+            schedule_timezone: null,
+            schedule_reason: null,
+            gatekeeper_status: "held",
+            gatekeeper_checked_at: nowIso,
+            last_send_error: reason,
+            processing_started_at: null,
+            updated_at: nowIso,
+          } as never)
+          .eq("owner_id", ownerId)
+          .eq("id", message.id);
+        summary.skipped += 1;
         continue;
       }
 
@@ -1159,4 +1272,120 @@ export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSumm
   }
 
   return { examined: targets.length, repaired: repairedIds.length, held, scheduled };
+}
+
+/* ------------------------------------------------------------------ */
+/* Gmail bounce sync                                                   */
+/* ------------------------------------------------------------------ */
+
+interface GmailPartShape {
+  mimeType?: string;
+  body?: { data?: string };
+  parts?: GmailPartShape[];
+}
+
+function decodeGmailData(data: string | undefined): string {
+  if (!data) return "";
+  try {
+    return new TextDecoder().decode(fromB64url(data));
+  } catch {
+    return "";
+  }
+}
+
+function gmailPartText(part: GmailPartShape | undefined, depth = 0): string {
+  if (!part || depth > 6) return "";
+  const own = /^text\/(?:plain|html)$/i.test(part.mimeType ?? "") ? decodeGmailData(part.body?.data) : "";
+  const children = (part.parts ?? []).map((child) => gmailPartText(child, depth + 1)).join("\n");
+  return `${own}\n${children}`;
+}
+
+async function gmailJson<T>(token: string, path: string): Promise<T | null> {
+  try {
+    const res = await fetch(`${GMAIL_API}${path}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(GMAIL_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read Gmail's recent delivery-failure notices and turn them into truth.
+ *
+ * A bounce is not a send. The matching message row becomes `bounced` (never
+ * `sent`), the reason is stored, and the lead is marked `bounced` +
+ * `do_not_contact` so no follow-up, autopilot pass or manual send can ever
+ * address it again. Runs before every worker batch and when `/sent` loads.
+ */
+export async function syncGmailBounces(
+  ownerId: string,
+): Promise<{ checked: number; bounced: number }> {
+  const token = await loadGoogleAccessToken(ownerId).catch(() => null);
+  if (!token) return { checked: 0, bounced: 0 };
+
+  const query = 'from:mailer-daemon OR subject:"Delivery Status Notification" newer_than:7d';
+  const list = await gmailJson<{ messages?: { id: string }[] }>(
+    token,
+    `/messages?q=${encodeURIComponent(query)}&maxResults=25`,
+  );
+  const ids = (list?.messages ?? []).map((row) => str(row.id)).filter(Boolean).slice(0, 25);
+  if (ids.length === 0) return { checked: 0, bounced: 0 };
+
+  const context = await loadOwnerContext(ownerId);
+  const client = requireClient();
+  let bounced = 0;
+
+  for (const id of ids) {
+    const full = await gmailJson<{ snippet?: string; payload?: GmailPartShape }>(
+      token,
+      `/messages/${encodeURIComponent(id)}?format=full`,
+    );
+    if (!full) continue;
+    const text = `${full.snippet ?? ""}\n${gmailPartText(full.payload)}`;
+    const evidence = extractBounceEvidence(text);
+    if (!evidence.isBounce) continue;
+
+    for (const address of evidence.recipients) {
+      const lead = context.leads.find(
+        (row) => (row.email_norm || row.email || "").toLowerCase() === address,
+      );
+      if (!lead) continue;
+      const sent = context.messages
+        .filter((row) => row.lead_id === lead.id && row.status === "sent" && row.gmail_id)
+        .sort((a, b) => (b.sent_at ?? "").localeCompare(a.sent_at ?? ""))[0];
+      if (!sent) continue;
+
+      const nowIso = new Date().toISOString();
+      await client
+        .from("messages")
+        .update({
+          status: "bounced",
+          error: evidence.reason,
+          last_send_error: evidence.reason,
+          processing_started_at: null,
+          updated_at: nowIso,
+        } as never)
+        .eq("owner_id", ownerId)
+        .eq("id", sent.id);
+
+      await client
+        .from("leads")
+        .update({
+          status: "bounced",
+          do_not_contact: true,
+          updated_at: nowIso,
+        } as never)
+        .eq("owner_id", ownerId)
+        .eq("id", lead.id);
+
+      bounced += 1;
+    }
+  }
+
+  return { checked: ids.length, bounced };
 }
