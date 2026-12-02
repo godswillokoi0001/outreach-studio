@@ -21,6 +21,7 @@ import {
   type VerifyRecoverResult,
 } from "./email-verification/verifyAndRecover";
 import { ensureLeadMicroResearch } from "./micro-research";
+import { MAX_PROCESS_ATTEMPTS } from "./resilience/policy";
 import { checkSendWindow } from "./outreach-utils";
 import { enforceSingleCanonicalSignOff, validateAndNormalizeSubject } from "./outreach-rules";
 import {
@@ -112,6 +113,8 @@ export interface FixAndRerunResult {
   scheduledIds: string[];
   approvedIds: string[];
   cantBeFixedIds: string[];
+  needsRetryIds: string[];
+  retryReason?: string;
   scheduledItems: FixAndRerunScheduledItem[];
   replacedEmails: FixAndRerunReplacedEmail[];
   stillFailedItems: FixAndRerunStillFailedItem[];
@@ -125,7 +128,15 @@ export interface FixAndRerunDeps {
   verifyEmail: (input: VerifyRecoverInput) => Promise<VerifyRecoverResult>;
   ensureResearch: (ownerId: string, lead: Lead) => Promise<Lead>;
   repairCopy: (context: ScheduledRepairContext) => ScheduledRepairResult;
-  selfHealCopy: (context: ScheduledRepairContext) => Promise<ScheduledRepairResult>;
+  selfHealCopy: (
+    context: ScheduledRepairContext,
+    options?: {
+      timeoutMs?: number;
+      extraFailedReasons?: string[];
+      attempt?: number;
+      forceRewrite?: boolean;
+    },
+  ) => Promise<ScheduledRepairResult>;
   sendNow: (input: {
     ownerId: string;
     accessToken: string;
@@ -307,11 +318,15 @@ export async function fixAndRerunFailedMessages(input: {
   messageIds?: string[];
   gmailToken?: string | null;
   mode?: "send_or_schedule" | "approve_only";
+  attempt?: number;
+  maxAttempts?: number;
 }): Promise<FixAndRerunResult> {
   const deps = depsForRun();
   const context = await deps.loadContext(input.ownerId);
   const now = deps.now ? deps.now() : new Date();
   const mode = input.mode ?? "send_or_schedule";
+  const attempt = Math.max(1, Math.floor(input.attempt ?? 1));
+  const maxAttempts = Math.max(1, Math.min(MAX_PROCESS_ATTEMPTS, Math.floor(input.maxAttempts ?? MAX_PROCESS_ATTEMPTS)));
 
   const wantedIds =
     Array.isArray(input.messageIds) && input.messageIds.length > 0
@@ -345,6 +360,8 @@ export async function fixAndRerunFailedMessages(input: {
   const scheduledIds: string[] = [];
   const approvedIds: string[] = [];
   const cantBeFixedIds: string[] = [];
+  const needsRetryIds: string[] = [];
+  let retryReason: string | undefined;
   const scheduledItems: FixAndRerunScheduledItem[] = [];
   const replacedEmails: FixAndRerunReplacedEmail[] = [];
   const stillFailedItems: FixAndRerunStillFailedItem[] = [];
@@ -391,7 +408,7 @@ export async function fixAndRerunFailedMessages(input: {
     const leadStatus = String(lead.status ?? "").toLowerCase();
     const replied =
       leadStatus === "replied" ||
-      context.replies.some(
+      (context.replies ?? []).some(
         (r) => r.lead_id === lead!.id || (message.thread_id && r.thread_id === message.thread_id),
       );
     if (
@@ -590,7 +607,9 @@ export async function fixAndRerunFailedMessages(input: {
     };
 
     let repaired = deps.repairCopy(repairContext);
-    if (!repaired.passed) {
+    const hasPriorCopyFailure = existingDiagnosis.failureCategory === "protocol_or_copy";
+    const priorCopyReason = hasPriorCopyFailure ? existingDiagnosis.failureReason : "";
+    if (!repaired.passed || hasPriorCopyFailure) {
       if (!lead.research || lead.research.insufficient_data) {
         try {
           lead = await deps.ensureResearch(input.ownerId, lead);
@@ -600,40 +619,63 @@ export async function fixAndRerunFailedMessages(input: {
           /* continue with existing research */
         }
       }
-      repaired = await deps.selfHealCopy(repairContext);
+      const healed = await deps.selfHealCopy(repairContext, {
+        timeoutMs: 25_000,
+        extraFailedReasons: priorCopyReason ? [priorCopyReason] : undefined,
+        attempt,
+        forceRewrite: hasPriorCopyFailure,
+      });
+      if (hasPriorCopyFailure || healed.passed || !repaired.passed) {
+        repaired = healed;
+      }
     }
 
     if (!repaired.passed) {
-      const reason = repaired.reasons[0] ?? "Greeting or copy failed send protocol after repair attempts.";
-      const isPermanentCopyBlocker = Boolean(!lead.research || lead.research.insufficient_data);
+      const reason = repaired.reasons[0] ?? priorCopyReason ?? "Greeting or copy failed send protocol after repair attempts.";
+      const isPermanentMissingResearch = Boolean(!lead.research || lead.research.insufficient_data);
+      if (!isPermanentMissingResearch && attempt < maxAttempts) {
+        needsRetryIds.push(message.id);
+        retryReason = reason;
+        const retryDiag = classifySendFailure(reason, {
+          email: verifiedEmail,
+          gatekeeperReasons: repaired.reasons,
+        });
+        await deps.persistMessagePatch(input.ownerId, message.id, {
+          subject: repaired.subject || subjectForRepair,
+          body: repaired.body || canonicalBody,
+          last_send_error: reason,
+          gatekeeper_report: mergeDiagnosisIntoGatekeeperReport(message.gatekeeper_report, retryDiag),
+          updated_at: now.toISOString(),
+        });
+        continue;
+      }
       const diagnosis: SendFailureDiagnosis = {
         ...classifySendFailure(reason, {
           email: verifiedEmail,
           gatekeeperReasons: repaired.reasons,
         }),
-        ...(isPermanentCopyBlocker
-          ? { cantBeFixed: true, cantBeFixedReason: reason }
-          : { cantBeFixed: false }),
+        cantBeFixed: isPermanentMissingResearch,
+        ...(isPermanentMissingResearch ? { cantBeFixedReason: reason } : {}),
       };
       await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
-      if (isPermanentCopyBlocker) cantBeFixedIds.push(message.id);
+      if (isPermanentMissingResearch) cantBeFixedIds.push(message.id);
       stillFailedItems.push({
         id: message.id,
         failureCategory: diagnosis.failureCategory,
         failureReason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
-        ...(isPermanentCopyBlocker ? { cantBeFixed: true, cantBeFixedReason: reason } : {}),
+        ...(isPermanentMissingResearch ? { cantBeFixed: true, cantBeFixedReason: reason } : {}),
       });
       receipts.push({
         id: message.id,
         leadId: lead.id,
         business: businessName,
-        outcome: isPermanentCopyBlocker ? "cant_be_fixed" : "still_failed",
+        outcome: isPermanentMissingResearch ? "cant_be_fixed" : "still_failed",
         recipientEmail: verifiedEmail,
         previousEmail: currentEmail || null,
         subject: repaired.subject || originalSubject || null,
         fixesApplied,
-        cantBeFixed: isPermanentCopyBlocker,
+        cantBeFixed: isPermanentMissingResearch,
         reason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
       });
@@ -935,12 +977,14 @@ export async function fixAndRerunFailedMessages(input: {
   }
 
   return {
-    ok: stillFailedItems.length === 0,
+    ok: stillFailedItems.length === 0 && needsRetryIds.length === 0,
     processed: targets.length,
     sentNowIds,
     scheduledIds,
     approvedIds,
     cantBeFixedIds,
+    needsRetryIds,
+    ...(retryReason ? { retryReason } : {}),
     scheduledItems,
     replacedEmails,
     stillFailedItems,

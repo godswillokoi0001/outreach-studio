@@ -144,6 +144,8 @@ export async function runFixAndRerunFailed(input: {
         scheduledIds?: string[];
         approvedIds?: string[];
         cantBeFixedIds?: string[];
+        needsRetryIds?: string[];
+        retryReason?: string;
         replacedEmails?: unknown[];
         stillFailedItems?: FixAndRerunClientOutcome["stillFailedItems"];
         receipts?: FixAndRerunItemReceipt[];
@@ -152,10 +154,22 @@ export async function runFixAndRerunFailed(input: {
         {
           messageIds: [id],
           attempt,
+          maxAttempts: MAX_PROCESS_ATTEMPTS,
           ...(input.mode ? { mode: input.mode } : {}),
         },
         { attachWorkspace: true, retryTransient: false, signal },
       );
+
+      if (Array.isArray(res.needsRetryIds) && res.needsRetryIds.includes(id)) {
+        retryingSet.add(id);
+        currentRetryAttempt = Math.min(MAX_PROCESS_ATTEMPTS, attempt + 1);
+        emitState({ currentId: id, settled, done: false });
+        return {
+          retry: true,
+          reason: res.retryReason ?? "Auto-rewriting copy to pass send protocol…",
+          retryAfterMs: 1_200,
+        };
+      }
 
       retryingSet.delete(id);
       if (retryingSet.size === 0) currentRetryAttempt = null;

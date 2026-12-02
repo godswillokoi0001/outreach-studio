@@ -57,6 +57,44 @@ function normalizeEmailList(emails: Array<string | null | undefined>): string[] 
   return out;
 }
 
+const COPY_OR_PROTOCOL_ERROR_RE =
+  /\b(?:paragraph|sentence|bridge|jumps?\s+in|no\s+connection|connection\s+to\s+the\s+first|i\s+noticed|opener|greeting|sign[- ]?off|subject|mission|protocol|gatekeeper|research|placeholder|parroted|jargon|flow|first[- ]line|call\s+ask|copy|missing\s+stored\s+research|unscored|below_min_score|below\s+the\s+campaign\s+minimum\s+score|disqualified)\b/i;
+
+const PERMANENT_UNFIXABLE_RE =
+  /no valid replacement(?: email)?(?: exists| was found)|already replied or opted out|opted out or (?:was )?marked do not contact|missing prospect record/i;
+
+function unwrapTransientInterruptWrapper(text: string): string {
+  const m = text.match(/^Temporary Gmail delivery interruption \((.+)\)\.?$/i);
+  return m?.[1]?.trim() || text;
+}
+
+/** True when a failed row represents a permanently unfixable blocker (exhausted email hunt or opted-out/replied). */
+export function isFailureUnfixable(
+  message: Pick<Message, "status" | "error" | "last_send_error" | "gatekeeper_report" | "to_email">,
+  leadEmail?: string | null,
+): boolean {
+  const report =
+    message.gatekeeper_report && typeof message.gatekeeper_report === "object"
+      ? (message.gatekeeper_report as unknown as Record<string, unknown>)
+      : null;
+  if (report?.cantBeFixed === true) return true;
+  if (report?.failureCategory === "suppressed_or_replied") return true;
+  const combined = [
+    typeof report?.cantBeFixedReason === "string" ? report.cantBeFixedReason : "",
+    typeof report?.failureReason === "string" ? report.failureReason : "",
+    message.last_send_error ?? "",
+    message.error ?? "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (PERMANENT_UNFIXABLE_RE.test(combined)) return true;
+  const diag = classifySendFailure(message.last_send_error || message.error, {
+    email: message.to_email || leadEmail,
+    isBounce: message.status === "bounced",
+  });
+  return diag.failureCategory === "suppressed_or_replied";
+}
+
 /**
  * Classify any send/bounce/dispatch error into a plain-English reason and
  * concrete recommended action. Never returns null.
@@ -136,13 +174,11 @@ export function classifySendFailure(
   // 4. Protocol / Gatekeeper / copy / research / qualification
   if (
     (context.gatekeeperReasons && context.gatekeeperReasons.length > 0) ||
-    /\b(?:gatekeeper|protocol|greeting|sign[- ]?off|placeholder|parroted|jargon|call ask|copy|missing stored research|unscored|below_min_score|below the campaign minimum score|disqualified)\b/i.test(
-      rawDetail,
-    )
+    COPY_OR_PROTOCOL_ERROR_RE.test(rawDetail)
   ) {
     const specific =
       context.gatekeeperReasons?.find((r) => Boolean(r && r.trim()))?.trim() ||
-      rawDetail ||
+      unwrapTransientInterruptWrapper(rawDetail) ||
       "Greeting or copy failed send protocol";
     return {
       failureCategory: "protocol_or_copy",
@@ -218,9 +254,19 @@ export function readFailureDiagnosisFromMessage(
     : bouncedEmail
       ? [bouncedEmail]
       : undefined;
-  const cantBeFixed = report?.cantBeFixed === true;
+  const inferredUnfixable =
+    report?.cantBeFixed === true ||
+    category === "suppressed_or_replied" ||
+    PERMANENT_UNFIXABLE_RE.test(
+      [reason, message.last_send_error ?? "", message.error ?? ""].filter(Boolean).join(" "),
+    );
+  const cantBeFixed = inferredUnfixable;
   const cantBeFixedReason =
-    typeof report?.cantBeFixedReason === "string" ? report.cantBeFixedReason.trim() : undefined;
+    typeof report?.cantBeFixedReason === "string"
+      ? report.cantBeFixedReason.trim()
+      : inferredUnfixable
+        ? reason || message.last_send_error || message.error || undefined
+        : undefined;
   const fixesApplied = Array.isArray(report?.fixesApplied)
     ? (report.fixesApplied as unknown[]).map((v) => String(v ?? "").trim()).filter(Boolean)
     : undefined;
@@ -234,6 +280,20 @@ export function readFailureDiagnosisFromMessage(
     reason &&
     action
   ) {
+    // Self-heal legacy rows that misclassified copy/bridge errors as transient_send.
+    if (category === "transient_send" && COPY_OR_PROTOCOL_ERROR_RE.test(reason)) {
+      const cleanedCopyReason = unwrapTransientInterruptWrapper(reason);
+      return {
+        failureCategory: "protocol_or_copy",
+        failureReason: cleanedCopyReason,
+        recommendedAction: "Auto-repair the email copy/greeting and resend or schedule.",
+        ...(bouncedEmail ? { bouncedEmail } : {}),
+        ...(bouncedEmails?.length ? { bouncedEmails } : {}),
+        ...(cantBeFixed ? { cantBeFixed: true } : {}),
+        ...(cantBeFixedReason ? { cantBeFixedReason } : {}),
+        ...(fixesApplied?.length ? { fixesApplied } : {}),
+      };
+    }
     return {
       failureCategory: category,
       failureReason: reason,

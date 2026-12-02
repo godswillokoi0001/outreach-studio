@@ -12,7 +12,7 @@ import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { isVerifiedSent } from "@/lib/send-counts";
-import { readFailureDiagnosisFromMessage } from "@/lib/send-failure";
+import { isFailureUnfixable, readFailureDiagnosisFromMessage } from "@/lib/send-failure";
 import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
 import {
   cancelScheduledMessages,
@@ -249,11 +249,15 @@ export default function SentPage() {
       rows
         .filter((r) => {
           if (r.status !== "failed" && r.status !== "bounced") return false;
-          return readFailureDiagnosisFromMessage(r, r.lead_email).cantBeFixed === true;
+          return isFailureUnfixable(r, r.lead_email);
         })
         .map((r) => r.id),
     [rows],
   );
+  const fixableFailedIds = useMemo(() => {
+    const unfixableSet = new Set(unfixableIds);
+    return failedIds.filter((id) => !unfixableSet.has(id));
+  }, [failedIds, unfixableIds]);
   const cancelledIds = useMemo(
     () => rows.filter((r) => r.status === "cancelled").map((r) => r.id),
     [rows],
@@ -356,14 +360,17 @@ export default function SentPage() {
     }
   };
 
-  const deleteUnfixableFailed = async (ids: string[]) => {
+  const deleteUnfixableFailed = async (
+    ids: string[],
+    options?: { isBatchUnfixable?: boolean; deleteUncontactableLead?: boolean; skipConfirm?: boolean },
+  ) => {
     if (ids.length === 0) return;
-    if (ids.length > 1) {
+    if (!options?.skipConfirm && (ids.length > 1 || options?.isBatchUnfixable)) {
       const ok = await confirmDialog({
-        title: `Delete ${ids.length} unfixable failed email${ids.length === 1 ? "" : "s"}?`,
+        title: `Permanently delete ${ids.length} unfixable failed email${ids.length === 1 ? "" : "s"} from the system?`,
         message:
-          "These emails exhausted every website, sitemap, and public-web search and could not be repaired. Prospects stay in Leads.",
-        confirmLabel: "Delete unfixable",
+          "They will be permanently removed from your account, queues, and tracking history so they never reappear.",
+        confirmLabel: "Delete All Unfixable",
         tone: "bad",
       });
       if (!ok) return;
@@ -371,12 +378,14 @@ export default function SentPage() {
     setBusy(ids.length === 1 ? `delete:${ids[0]}` : "delete_unfixable");
     setError(null);
     try {
-      const removed = await deleteMessages(user.uid, ids);
+      const removed = await deleteMessages(user.uid, ids, {
+        deleteUncontactableLead: Boolean(options?.deleteUncontactableLead),
+      });
       await reload();
       if (open && ids.includes(open.id)) setOpen(null);
       toast.success(
-        removed === 1 ? "Failed email deleted" : `Deleted ${removed} unfixable emails`,
-        "They are removed from the Failed list.",
+        removed === 1 ? "Failed email permanently deleted" : `Permanently deleted ${removed} emails`,
+        "Removed from the system.",
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -395,6 +404,13 @@ export default function SentPage() {
   const paged = useMemo(
     () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
     [filtered, page],
+  );
+  const openDiag =
+    open && (open.status === "failed" || open.status === "bounced")
+      ? readFailureDiagnosisFromMessage(open, open.lead_email)
+      : null;
+  const openUnfixable = Boolean(
+    open && openDiag && (openDiag.cantBeFixed || isFailureUnfixable(open, open.lead_email)),
   );
 
   return (
@@ -486,10 +502,15 @@ export default function SentPage() {
               >
                 <div className="stack" style={{ gap: 2 }}>
                   <span className="strong" style={{ fontSize: 13 }}>
-                    {fixProgress ?? `${failedIds.length} failed email${failedIds.length === 1 ? "" : "s"} ready to diagnose & fix`}
+                    {fixProgress ??
+                      (fixableFailedIds.length > 0
+                        ? `${fixableFailedIds.length} fixable failed email${fixableFailedIds.length === 1 ? "" : "s"}${
+                            unfixableIds.length > 0 ? ` · ${unfixableIds.length} unfixable` : ""
+                          }`
+                        : `${unfixableIds.length} unfixable failed email${unfixableIds.length === 1 ? "" : "s"} ready to remove`)}
                   </span>
                   <span className="tiny muted">
-                    Runs 1-by-1 across website, sitemap, and web search; repairs copy and sends now or schedules for the next prime window.
+                    Fixable emails repair copy bridges, subjects, and real prospect addresses 1-by-1; unfixable emails can be permanently deleted in one click.
                   </span>
                 </div>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -498,7 +519,12 @@ export default function SentPage() {
                       type="button"
                       className="btn btn-sm btn-danger"
                       disabled={busy !== null}
-                      onClick={() => void deleteUnfixableFailed(unfixableIds)}
+                      onClick={() =>
+                        void deleteUnfixableFailed(unfixableIds, {
+                          isBatchUnfixable: true,
+                          deleteUncontactableLead: true,
+                        })
+                      }
                     >
                       <Trash2 size={12} aria-hidden="true" />
                       {busy === "delete_unfixable"
@@ -506,21 +532,23 @@ export default function SentPage() {
                         : `Delete All Unfixable (${unfixableIds.length})`}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={busy !== null || failedIds.length === 0}
-                    onClick={() => void fixAndRerun(failedIds)}
-                  >
-                    {busy === "fix_all_failed" ? (
-                      <>
-                        <Loader2 size={12} className="spin" aria-hidden="true" />
-                        Fixing…
-                      </>
-                    ) : (
-                      `Fix & Re-run All Failed (${failedIds.length})`
-                    )}
-                  </button>
+                  {fixableFailedIds.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => void fixAndRerun(fixableFailedIds)}
+                    >
+                      {busy === "fix_all_failed" ? (
+                        <>
+                          <Loader2 size={12} className="spin" aria-hidden="true" />
+                          Fixing…
+                        </>
+                      ) : (
+                        `Fix & Re-run Fixable (${fixableFailedIds.length})`
+                      )}
+                    </button>
+                  )}
                 </div>
               </div>
               <FixAndRerunReport
@@ -530,7 +558,12 @@ export default function SentPage() {
                   fixStopRef.current = true;
                 }}
                 onDismiss={() => setFixLiveState(null)}
-                onDeleteMessage={(id) => void deleteUnfixableFailed([id])}
+                onDeleteMessage={(id) =>
+                  void deleteUnfixableFailed([id], {
+                    skipConfirm: true,
+                    deleteUncontactableLead: true,
+                  })
+                }
               />
             </div>
           )}
@@ -550,13 +583,22 @@ export default function SentPage() {
               {paged.map((message) => {
                 const isFailed = message.status === "failed" || message.status === "bounced";
                 const diag = isFailed ? readFailureDiagnosisFromMessage(message, message.lead_email) : null;
+                const isUnfixable = Boolean(
+                  diag && (diag.cantBeFixed || isFailureUnfixable(message, message.lead_email)),
+                );
                 return (
                   <div key={message.id} className="stack" style={{ gap: 6 }}>
                     <MobileFeedRow
                       title={message.business ?? "Untitled prospect"}
-                      subtitle={diag ? diag.failureReason : message.subject ?? "No subject"}
+                      subtitle={diag ? diag.cantBeFixedReason || diag.failureReason : message.subject ?? "No subject"}
                       meta={diag ? diag.recommendedAction : fmtDate(message.sent_at)}
-                      status={openStats.get(message.id) ? `Opened ${openStats.get(message.id)!.count}×` : label(message.status)}
+                      status={
+                        openStats.get(message.id)
+                          ? `Opened ${openStats.get(message.id)!.count}×`
+                          : isUnfixable
+                            ? "Can't Be Fixed"
+                            : label(message.status)
+                      }
                       statusTone={openStats.get(message.id) ? "ok" : isFailed ? "bad" : "info"}
                       onClick={() => setOpen(message)}
                     />
@@ -590,36 +632,73 @@ export default function SentPage() {
                     )}
                     {diag && (
                       <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
-                        {diag.cantBeFixed && <Badge tone="bad">Can&apos;t Be Fixed</Badge>}
-                        {diag.failureCategory === "gmail_auth" ? (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            disabled={busy !== null}
-                            onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
-                          >
-                            Reconnect Google
-                          </button>
+                        {isUnfixable ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void deleteUnfixableFailed([message.id], {
+                                  skipConfirm: true,
+                                  deleteUncontactableLead: true,
+                                })
+                              }
+                            >
+                              <Trash2 size={12} aria-hidden="true" />
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              title="Retry fix & re-run anyway"
+                              aria-label={`Retry fix for ${message.business ?? "prospect"}`}
+                              disabled={busy !== null}
+                              onClick={() => void fixAndRerun([message.id])}
+                            >
+                              <RotateCcw size={12} aria-hidden="true" />
+                            </button>
+                          </>
+                        ) : diag.failureCategory === "gmail_auth" ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={busy !== null}
+                              onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                            >
+                              Reconnect Google
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              title="Permanently delete this failed email"
+                              disabled={busy !== null}
+                              onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                            >
+                              <Trash2 size={12} aria-hidden="true" />
+                            </button>
+                          </>
                         ) : (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            disabled={busy !== null}
-                            onClick={() => void fixAndRerun([message.id])}
-                          >
-                            {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
-                          </button>
-                        )}
-                        {diag.cantBeFixed && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger"
-                            disabled={busy !== null}
-                            onClick={() => void deleteUnfixableFailed([message.id])}
-                          >
-                            <Trash2 size={12} aria-hidden="true" />
-                            Delete
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={busy !== null}
+                              onClick={() => void fixAndRerun([message.id])}
+                            >
+                              {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              title="Permanently delete this failed email"
+                              disabled={busy !== null}
+                              onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                            >
+                              <Trash2 size={12} aria-hidden="true" />
+                            </button>
+                          </>
                         )}
                       </div>
                     )}
@@ -643,6 +722,9 @@ export default function SentPage() {
                   {paged.map((message) => {
                     const isFailed = message.status === "failed" || message.status === "bounced";
                     const diag = isFailed ? readFailureDiagnosisFromMessage(message, message.lead_email) : null;
+                    const rowUnfixable = Boolean(
+                      diag && (diag.cantBeFixed || isFailureUnfixable(message, message.lead_email)),
+                    );
                     return (
                     <tr key={message.id} className="clickable" onClick={() => setOpen(message)}>
                       <td>
@@ -659,8 +741,11 @@ export default function SentPage() {
                       </td>
                       <td onClick={(e) => (isFailed || message.status === "cancelled") && e.stopPropagation()}>
                         <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-                          <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
-                          {diag?.cantBeFixed && <Badge tone="bad">Can&apos;t Be Fixed</Badge>}
+                          {rowUnfixable ? (
+                            <Badge tone="bad">Can&apos;t Be Fixed</Badge>
+                          ) : (
+                            <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
+                          )}
                         </div>
                         {message.status === "cancelled" && (
                           <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 6 }}>
@@ -701,35 +786,73 @@ export default function SentPage() {
                             </div>
                             <div className="tiny muted">{diag.recommendedAction}</div>
                             <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                              {diag.failureCategory === "gmail_auth" ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-primary"
-                                  disabled={busy !== null}
-                                  onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
-                                >
-                                  Reconnect Google
-                                </button>
+                              {rowUnfixable ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-danger"
+                                    disabled={busy !== null}
+                                    onClick={() =>
+                                      void deleteUnfixableFailed([message.id], {
+                                        skipConfirm: true,
+                                        deleteUncontactableLead: true,
+                                      })
+                                    }
+                                  >
+                                    <Trash2 size={12} aria-hidden="true" />
+                                    {busy === `delete:${message.id}` ? "Deleting…" : "Delete"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-ghost"
+                                    title="Retry fix & re-run anyway"
+                                    aria-label={`Retry fix for ${message.business ?? "prospect"}`}
+                                    disabled={busy !== null}
+                                    onClick={() => void fixAndRerun([message.id])}
+                                  >
+                                    <RotateCcw size={12} aria-hidden="true" />
+                                  </button>
+                                </>
+                              ) : diag.failureCategory === "gmail_auth" ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={busy !== null}
+                                    onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                                  >
+                                    Reconnect Google
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-danger"
+                                    title="Permanently delete this failed email"
+                                    disabled={busy !== null}
+                                    onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                                  >
+                                    <Trash2 size={12} aria-hidden="true" />
+                                  </button>
+                                </>
                               ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-primary"
-                                  disabled={busy !== null}
-                                  onClick={() => void fixAndRerun([message.id])}
-                                >
-                                  {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
-                                </button>
-                              )}
-                              {diag.cantBeFixed && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-danger"
-                                  disabled={busy !== null}
-                                  onClick={() => void deleteUnfixableFailed([message.id])}
-                                >
-                                  <Trash2 size={12} aria-hidden="true" />
-                                  Delete
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    disabled={busy !== null}
+                                    onClick={() => void fixAndRerun([message.id])}
+                                  >
+                                    {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-danger"
+                                    title="Permanently delete this failed email"
+                                    disabled={busy !== null}
+                                    onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                                  >
+                                    <Trash2 size={12} aria-hidden="true" />
+                                  </button>
+                                </>
                               )}
                             </div>
                           </div>
@@ -841,27 +964,75 @@ export default function SentPage() {
                     </button>
                   </>
                 )}
-                {(open.status === "failed" || open.status === "bounced") && (
-                  readFailureDiagnosisFromMessage(open, open.lead_email).failureCategory === "gmail_auth" ? (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={busy !== null}
-                      onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
-                    >
-                      Reconnect Google
-                    </button>
+                {openDiag ? (
+                  openUnfixable ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void deleteUnfixableFailed([open.id], {
+                            skipConfirm: true,
+                            deleteUncontactableLead: true,
+                          })
+                        }
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        disabled={busy !== null}
+                        onClick={() => void fixAndRerun([open.id])}
+                      >
+                        <RotateCcw size={12} aria-hidden="true" />
+                        Retry Fix
+                      </button>
+                    </>
+                  ) : openDiag.failureCategory === "gmail_auth" ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy !== null}
+                        onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                      >
+                        Reconnect Google
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={busy !== null}
+                        onClick={() => void deleteUnfixableFailed([open.id], { skipConfirm: true })}
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                        Delete
+                      </button>
+                    </>
                   ) : (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={busy !== null}
-                      onClick={() => void fixAndRerun([open.id])}
-                    >
-                      {busy === `fix:${open.id}` ? "Fixing…" : "Fix & Re-run"}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy !== null}
+                        onClick={() => void fixAndRerun([open.id])}
+                      >
+                        {busy === `fix:${open.id}` ? "Fixing…" : "Fix & Re-run"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        disabled={busy !== null}
+                        onClick={() => void deleteUnfixableFailed([open.id], { skipConfirm: true })}
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                        Delete
+                      </button>
+                    </>
                   )
-                )}
+                ) : null}
                 <button
                   type="button"
                   className="btn btn-sm"

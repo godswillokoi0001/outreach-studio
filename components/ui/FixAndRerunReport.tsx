@@ -5,6 +5,7 @@ import { CheckCircle2, ChevronDown, ChevronUp, Loader2, Square, Trash2, X } from
 import { Badge } from "@/components/ui";
 import type { FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
 import type { FixAndRerunItemReceipt } from "@/lib/fix-and-rerun-server";
+import type { ScheduleApprovedLiveState } from "@/lib/schedule-approved-client";
 import { formatInTimeZone } from "@/lib/send-timing";
 
 function outcomeBadge(receipt: FixAndRerunItemReceipt): {
@@ -32,14 +33,22 @@ function outcomeBadge(receipt: FixAndRerunItemReceipt): {
   return { label: "Needs Attention", tone: "warn" };
 }
 
+function isScheduleState(
+  state: FixAndRerunLiveState | ScheduleApprovedLiveState,
+): state is ScheduleApprovedLiveState {
+  return "heldCount" in state;
+}
+
 export function FixAndRerunReport({
   state,
+  variant = "fix",
   onStop,
   onDismiss,
   onDeleteMessage,
   busy = false,
 }: {
-  state: FixAndRerunLiveState | null;
+  state: FixAndRerunLiveState | ScheduleApprovedLiveState | null;
+  variant?: "fix" | "schedule";
   onStop?: () => void;
   onDismiss?: () => void;
   onDeleteMessage?: (id: string) => void;
@@ -53,6 +62,19 @@ export function FixAndRerunReport({
     state.total > 0 ? Math.min(100, Math.round((state.settled / state.total) * 100)) : 0;
   const activeStep = Math.min(state.total, state.settled + 1);
   const running = !state.done;
+  const scheduleMode = variant === "schedule" || isScheduleState(state);
+
+  const headerText = running
+    ? `${scheduleMode ? "Fixing & scheduling" : "Fixing"} ${activeStep} of ${state.total}${
+        state.currentBusiness ? ` · ${state.currentBusiness}` : ""
+      }…`
+    : state.stopped
+      ? `Stopped after ${state.settled} of ${state.total} email${state.total === 1 ? "" : "s"}`
+      : scheduleMode
+        ? `Scheduled ${state.scheduledCount} of ${state.total} email${state.total === 1 ? "" : "s"}`
+        : `Finished fixing ${state.settled} of ${state.total} failed email${
+            state.total === 1 ? "" : "s"
+          }`;
 
   return (
     <div
@@ -66,9 +88,8 @@ export function FixAndRerunReport({
         background: "var(--surface-2)",
       }}
       role="region"
-      aria-label="Fix & Re-run live progress and repair report"
+      aria-label={scheduleMode ? "Auto-fix & schedule progress" : "Fix & Re-run live progress and repair report"}
     >
-      {/* Live Top Progress Header */}
       <div
         className="row"
         style={{ justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}
@@ -80,15 +101,7 @@ export function FixAndRerunReport({
             <CheckCircle2 size={14} style={{ color: "var(--ok, #0e7c6b)" }} aria-hidden="true" />
           )}
           <span className="strong" style={{ fontSize: 13 }}>
-            {running
-              ? `Fixing ${activeStep} of ${state.total}${
-                  state.currentBusiness ? ` · ${state.currentBusiness}` : ""
-                }…`
-              : state.stopped
-                ? `Stopped after ${state.settled} of ${state.total} failed emails`
-                : `Finished fixing ${state.settled} of ${state.total} failed email${
-                    state.total === 1 ? "" : "s"
-                  }`}
+            {headerText}
           </span>
         </div>
 
@@ -122,7 +135,7 @@ export function FixAndRerunReport({
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              aria-label="Dismiss Fix & Re-run summary"
+              aria-label="Dismiss progress summary"
               onClick={onDismiss}
             >
               <X size={13} aria-hidden="true" />
@@ -131,11 +144,10 @@ export function FixAndRerunReport({
         </div>
       </div>
 
-      {/* Determinate progress bar */}
       <div
         className="progress-track"
         role="progressbar"
-        aria-label="Fix & Re-run batch progress"
+        aria-label="Batch progress"
         aria-valuemin={0}
         aria-valuemax={state.total}
         aria-valuenow={state.settled}
@@ -144,11 +156,14 @@ export function FixAndRerunReport({
         <span style={{ width: `${pct}%`, animation: "none", transform: "none" }} />
       </div>
 
-      {/* Real-time status pill badges */}
       <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-        <Badge tone="ok">Fixed &amp; Sent ({state.sentNowCount})</Badge>
-        <Badge tone="info">Fixed &amp; Scheduled ({state.scheduledCount})</Badge>
-        {state.approvedCount > 0 && (
+        {!scheduleMode && !isScheduleState(state) && (
+          <Badge tone="ok">Fixed &amp; Sent ({state.sentNowCount})</Badge>
+        )}
+        <Badge tone="info">
+          {scheduleMode ? `Scheduled (${state.scheduledCount})` : `Fixed & Scheduled (${state.scheduledCount})`}
+        </Badge>
+        {!isScheduleState(state) && state.approvedCount > 0 && (
           <Badge tone="ok">Fixed &amp; Approved ({state.approvedCount})</Badge>
         )}
         <Badge tone="warn">
@@ -157,10 +172,12 @@ export function FixAndRerunReport({
             ? ` · Attempt ${state.retryAttempt}/8`
             : ""}
         </Badge>
+        {isScheduleState(state) && state.heldCount > state.cantBeFixedCount && (
+          <Badge tone="warn">Held ({state.heldCount - state.cantBeFixedCount})</Badge>
+        )}
         <Badge tone="bad">Can&apos;t Be Fixed ({state.cantBeFixedCount})</Badge>
       </div>
 
-      {/* Expandable Per-Email Fix Report (Assurance Receipt) */}
       {expanded && state.receipts.length > 0 && (
         <div
           className="stack"
@@ -205,14 +222,16 @@ export function FixAndRerunReport({
                   </div>
                   <div className="row" style={{ gap: 6, alignItems: "center" }}>
                     <Badge tone={badge.tone}>{badge.label}</Badge>
-                    {(receipt.cantBeFixed || receipt.outcome === "cant_be_fixed") &&
+                    {(receipt.cantBeFixed ||
+                      receipt.outcome === "cant_be_fixed" ||
+                      receipt.outcome === "still_failed") &&
                       onDeleteMessage && (
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
                           disabled={busy}
                           onClick={() => onDeleteMessage(receipt.id)}
-                          title="Delete unfixable failed email"
+                          title="Permanently delete this email"
                         >
                           <Trash2 size={11} aria-hidden="true" />
                           Delete

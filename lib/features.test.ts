@@ -14508,3 +14508,379 @@ test("fix-and-rerun runs 5 items 1-by-1 past 504 retry, discovers sitemap emails
     __configureFixAndRerunDepsForTests(null);
   }
 });
+
+test("fixAndRerunFailedMessages classifies copy/bridge failures as protocol_or_copy (not transient_send) and self-heals with forceRewrite", async () => {
+  const { classifySendFailure, readFailureDiagnosisFromMessage, isFailureUnfixable } = await import("./send-failure");
+  const { fixAndRerunFailedMessages, __configureFixAndRerunDepsForTests } = await import("./fix-and-rerun-server");
+
+  const bridgeError =
+    "Paragraph 2 jumps in with no connection to the first, and the greeting was missing.";
+  const diag = classifySendFailure(bridgeError, { email: "pastor@areumdown.org" });
+  assert.equal(diag.failureCategory, "protocol_or_copy");
+  assert.notEqual(diag.failureCategory, "transient_send");
+
+  // Legacy mislabeled transient_send row must also self-heal when read back.
+  const legacyMessage = {
+    id: "msg_bridge",
+    ownerId: "owner_copy",
+    lead_id: "lead_bridge",
+    campaign_id: null,
+    step: 1,
+    kind: "initial" as const,
+    subject: "Quick idea for areumdown",
+    body: "Hello Areumdown Church,\n\nWe build modern websites.\n\nBest,\nSarah Lee",
+    angle: null,
+    rationale: null,
+    service: null,
+    status: "failed" as const,
+    gmail_id: null,
+    thread_id: null,
+    rfc_message_id: null,
+    sent_at: null,
+    error: bridgeError,
+    last_send_error: `Temporary Gmail delivery interruption (${bridgeError})`,
+    gatekeeper_report: {
+      failureDiagnosis: {
+        failureCategory: "transient_send",
+        failureReason: `Temporary Gmail delivery interruption (${bridgeError})`,
+        recommendedAction: "Click Fix & Re-run.",
+        rawError: bridgeError,
+      },
+    },
+    created_at: new Date().toISOString(),
+  } as unknown as import("./types").Message;
+
+  const readDiag = readFailureDiagnosisFromMessage(legacyMessage, "pastor@areumdown.org");
+  assert.equal(readDiag.failureCategory, "protocol_or_copy");
+  assert.equal(isFailureUnfixable(legacyMessage, "pastor@areumdown.org"), false);
+
+  const lead = {
+    id: "lead_bridge",
+    ownerId: "owner_copy",
+    business: "Areumdown Church",
+    contact_name: "Pastor Kim",
+    contact_name_verified: true,
+    email: "pastor@areumdown.org",
+    website: "https://areumdown.org",
+    status: "new",
+    location: "Chicago, IL",
+    research: {
+      summary: "Verified site observation",
+      issues: ["Event calendar link returns 404 on mobile"],
+      verifiedAt: new Date().toISOString(),
+    },
+  } as unknown as import("./types").Lead;
+
+  const patchedRows: Record<string, unknown>[] = [];
+  const selfHealCalls: Array<{ forceRewrite?: boolean; extraFailedReasons?: string[]; attempt?: number }> = [];
+
+  try {
+    __configureFixAndRerunDepsForTests({
+      loadContext: async () =>
+        ({
+          ownerId: "owner_copy",
+          messages: [legacyMessage],
+          leads: [lead],
+          campaigns: [],
+          replies: [],
+          settings: { sender_name: "Sarah Lee", daily_limit: 50 },
+          userContext: { variables: { USER_NAME: "Sarah Lee" } },
+          dailyCap: 50,
+          sentToday: 0,
+        }) as unknown as Awaited<ReturnType<import("./fix-and-rerun-server").FixAndRerunDeps["loadContext"]>>,
+      loadAccessToken: async () => "token_ok",
+      verifyEmail: async ({ currentEmail }) => ({
+        ok: true,
+        recovered: false,
+        email: currentEmail ?? "pastor@areumdown.org",
+        previousEmail: null,
+        source: "existing_verified",
+        reason: "MX verified",
+      }),
+      ensureResearch: async (_owner, l) => l,
+      repairCopy: (ctx) => ({
+        passed: true,
+        subject: ctx.message.subject || "Quick idea",
+        body: ctx.message.body || "",
+        reasons: [],
+        report: null,
+        source: "deterministic",
+      }),
+      selfHealCopy: async (_ctx, opts) => {
+        selfHealCalls.push({
+          forceRewrite: opts?.forceRewrite,
+          extraFailedReasons: opts?.extraFailedReasons,
+          attempt: opts?.attempt,
+        });
+        if ((opts?.attempt ?? 1) === 1) {
+          return {
+            passed: false,
+            subject: "Areumdown Church Mobile Calendar",
+            body: "Hi Pastor Kim,\n\nStill needs bridge.",
+            reasons: ["Paragraph 2 transition could be smoother"],
+            report: null,
+            source: "self_heal",
+          };
+        }
+        return {
+          passed: true,
+          subject: "Areumdown Church Calendar Link",
+          body: "Hi Pastor Kim,\n\nI checked Areumdown Church's site on mobile and saw the calendar link misses.\n\nBecause visitors check service times on phones first, fixing that path helps newcomers.\n\nHappy to share the quick mockup.\n\nWarm regards,\nSarah Lee",
+          reasons: [],
+          report: null,
+          source: "self_heal",
+        };
+      },
+      sendNow: async ({ approvedSubject }) => {
+        assert.equal(approvedSubject, "Areumdown Church Calendar Link");
+        return { sent: true, retryable: false, gmailId: "gm_bridge", threadId: "th_bridge" };
+      },
+      persistLeadRecovery: async () => undefined,
+      persistMessagePatch: async (_owner, _id, patch) => {
+        patchedRows.push(patch);
+      },
+      markFailed: async () => {
+        throw new Error("Should retry cleanly instead of re-failing on attempt 1");
+      },
+      now: () => new Date("2026-12-01T16:00:00.000Z"),
+    });
+
+    const first = await fixAndRerunFailedMessages({
+      ownerId: "owner_copy",
+      messageIds: ["msg_bridge"],
+      attempt: 1,
+      maxAttempts: 8,
+    });
+    assert.deepEqual(first.needsRetryIds, ["msg_bridge"]);
+    assert.equal(selfHealCalls[0]?.forceRewrite, true);
+    assert.ok(selfHealCalls[0]?.extraFailedReasons?.some((r) => /Paragraph 2 jumps in/i.test(r)));
+
+    const second = await fixAndRerunFailedMessages({
+      ownerId: "owner_copy",
+      messageIds: ["msg_bridge"],
+      attempt: 2,
+      maxAttempts: 8,
+    });
+    assert.deepEqual(second.sentNowIds, ["msg_bridge"]);
+    assert.equal(second.needsRetryIds.length, 0);
+    assert.ok(
+      second.receipts[0]?.fixesApplied.some((f) =>
+        /Updated subject.*Areumdown Church Calendar Link|Verified clean copy/i.test(f),
+      ),
+      "receipt documents the copy rewrite",
+    );
+    assert.ok(patchedRows.some((p) => p.subject === "Areumdown Church Calendar Link"));
+  } finally {
+    __configureFixAndRerunDepsForTests(null);
+  }
+});
+
+test("resolveAndPromote(scheduled) auto-fixes failing Approved emails until pass, promotes straight to scheduled, and marks unfixable emails cleanly", async () => {
+  const { resolveAndPromote, __configurePromoteDepsForTests } = await import("./promote-server");
+  const fixture = await promotionFixture({
+    ownerId: "owner_sched_autofix",
+    statuses: {
+      m_fixable: "approved",
+      m_unfixable: "approved",
+    },
+    subjects: {
+      m_fixable: "a fresh homepage concept",
+      m_unfixable: "Quick note",
+    },
+    bodies: {
+      m_fixable:
+        "I noticed your site is slow.\n\nHere are some things we do.",
+      m_unfixable:
+        "Hi there,\n\nI checked your schedule page.\n\nWarm regards,\nSarah Lee",
+    },
+    leads: {
+      m_fixable: { contactName: "Pastor Mark", verified: true, email: "mark@adamschurch.org" },
+      m_unfixable: { contactName: "Team", verified: false, email: "bounced@dead-domain.invalid" },
+    },
+  });
+
+  let rewriteCalls = 0;
+  try {
+    __configurePromoteDepsForTests({
+      verifyEmail: async ({ lead, currentEmail }) => {
+        if (lead?.id === "lead_m_unfixable" || currentEmail === "bounced@dead-domain.invalid") {
+          return {
+            ok: false,
+            recovered: false,
+            email: null,
+            previousEmail: currentEmail ?? null,
+            reason:
+              "Bounced previously and searched website, sitemap, and public web — no valid replacement email exists.",
+          };
+        }
+        return {
+          ok: true,
+          recovered: false,
+          email: currentEmail ?? "mark@adamschurch.org",
+          previousEmail: null,
+          source: "existing_verified",
+          reason: "MX verified",
+        };
+      },
+      findDecisionMaker: async () => ({
+        name: "Mark Adams",
+        title: "Pastor",
+        verified: true,
+        evidence: null,
+        sourceUrl: "https://adamschurch.org/staff",
+        method: "own_domain",
+        pagesChecked: ["https://adamschurch.org/staff"],
+      }),
+      ensureResearch: async (_o, l) => l,
+      rewrite: async () => {
+        rewriteCalls += 1;
+        return {
+          passed: true,
+          issues: [],
+          subject: "Adams Church Sunday Page",
+          body: "Hi Pastor Mark,\n\nAdams Presbyterian Church shares service details cleanly on desktop, though the mobile times link takes extra taps.\n\nPutting Sunday times one tap from the top helps visiting families right away.\n\nHappy to send a clean preview if useful.\n\nWarm regards,\nSarah Lee",
+        };
+      },
+      schedule: async (_owner, ids) => {
+        for (const id of ids) {
+          const row = fixture.rows.get(id);
+          if (row) {
+            row.status = "scheduled";
+            row.scheduled_for = "2026-12-03T15:00:00.000Z";
+            row.schedule_timezone = "America/New_York";
+            row.schedule_reason = "Thursday prime local window";
+          }
+        }
+        return { scheduled: ids.length, info: "Scheduled cleanly" };
+      },
+      readScheduled: async (_owner, ids) =>
+        ids.map((id) => {
+          const row = fixture.rows.get(id);
+          return {
+            id,
+            scheduled_for: row?.scheduled_for ?? null,
+            schedule_timezone: row?.schedule_timezone ?? null,
+            schedule_reason: row?.schedule_reason ?? null,
+          };
+        }),
+    });
+
+    const attempt1 = await resolveAndPromote({
+      ownerId: "owner_sched_autofix",
+      items: [{ messageId: "m_fixable" }],
+      targetStatus: "scheduled",
+      attempt: 1,
+      maxAttempts: 8,
+    });
+    assert.equal(rewriteCalls, 1);
+    assert.deepEqual(attempt1.promotedIds, ["m_fixable"]);
+    assert.equal(fixture.rows.get("m_fixable")?.status, "scheduled");
+    assert.equal(attempt1.heldItems.length, 0);
+
+    const blockedRes = await resolveAndPromote({
+      ownerId: "owner_sched_autofix",
+      items: [{ messageId: "m_unfixable" }],
+      targetStatus: "scheduled",
+      attempt: 1,
+      maxAttempts: 8,
+    });
+    assert.equal(blockedRes.promotedIds.length, 0);
+    assert.equal(blockedRes.heldItems[0]?.id, "m_unfixable");
+    assert.equal(blockedRes.heldItems[0]?.cantBeFixed, true);
+    assert.match(blockedRes.heldItems[0]?.reason ?? "", /no valid replacement email exists/i);
+  } finally {
+    __configurePromoteDepsForTests(null);
+    fixture.__configureEmailRewriteStoreForTests(null);
+  }
+});
+
+test("permanentlyDeleteMessages removes rows cleanly after cleaning refs, Studio cards, and uncontactable leads; isFailureUnfixable classifies accurately", async () => {
+  const { permanentlyDeleteMessages, __configureDeleteEmailsDepsForTests } = await import(
+    "./delete-emails-server"
+  );
+  const { isFailureUnfixable } = await import("./send-failure");
+
+  assert.equal(
+    isFailureUnfixable(
+      {
+        status: "failed",
+        error: "no valid replacement email exists",
+        last_send_error: "no valid replacement email exists",
+        gatekeeper_report: null,
+      },
+      "bad@dead.invalid",
+    ),
+    true,
+  );
+  assert.equal(
+    isFailureUnfixable(
+      {
+        status: "failed",
+        error: "Prospect already replied or opted out",
+        last_send_error: "Prospect already replied or opted out",
+        gatekeeper_report: null,
+      },
+      "user@example.com",
+    ),
+    true,
+  );
+  assert.equal(
+    isFailureUnfixable(
+      {
+        status: "failed",
+        error: "Paragraph 2 jumps in with no connection to the first",
+        last_send_error: "Paragraph 2 jumps in with no connection to the first",
+        gatekeeper_report: null,
+      },
+      "pastor@church.org",
+    ),
+    false,
+  );
+
+  const calls: string[] = [];
+  let savedLeads: string[] = [];
+  let savedDeleted: string[] = [];
+  try {
+    __configureDeleteEmailsDepsForTests({
+      loadMessageLeadIds: async (_owner, ids) => ids.map((id) => ({ id, lead_id: `lead_${id}` })),
+      deleteAutopilotRefs: async (_owner, ids) => {
+        calls.push(`autopilot:${ids.join(",")}`);
+      },
+      deleteOpenEvents: async (_owner, ids) => {
+        calls.push(`opens:${ids.join(",")}`);
+      },
+      deleteMessagesRows: async (_owner, ids) => {
+        calls.push(`messages:${ids.join(",")}`);
+        savedDeleted = [...ids];
+        return ids;
+      },
+      pruneStudioItems: async (_owner, ids) => {
+        calls.push(`studio:${ids.join(",")}`);
+      },
+      cleanupUncontactableLeads: async (_owner, leadIds) => {
+        calls.push(`leads:${leadIds.join(",")}`);
+        savedLeads = [...leadIds];
+        return leadIds.length;
+      },
+      writeAudit: async (_owner, ids) => {
+        calls.push(`audit:${ids.join(",")}`);
+      },
+    });
+
+    const res = await permanentlyDeleteMessages({
+      ownerId: "owner_del",
+      messageIds: ["m1", "m2", "m1"],
+      deleteUncontactableLead: true,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.deletedCount, 2);
+    assert.deepEqual(savedDeleted, ["m1", "m2"]);
+    assert.equal(res.deletedLeadCount, 2);
+    assert.deepEqual(savedLeads, ["lead_m1", "lead_m2"]);
+    // FK safety order: autopilot + opens pruned BEFORE deleting messages!
+    assert.ok(calls.indexOf("autopilot:m1,m2") < calls.indexOf("messages:m1,m2"));
+    assert.ok(calls.indexOf("opens:m1,m2") < calls.indexOf("messages:m1,m2"));
+  } finally {
+    __configureDeleteEmailsDepsForTests(null);
+  }
+});

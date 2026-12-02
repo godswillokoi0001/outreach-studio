@@ -6,6 +6,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  invalidateDataCache,
   onSnapshot,
   query,
   serverTimestamp,
@@ -1335,53 +1336,51 @@ export async function listMessageIndex(uid: string): Promise<Message[]> {
 }
 
 /**
- * Delete one email record. Used for drafts that will never send (rejected or
- * failed), where keeping the row only clutters the review queue.
+ * Permanently delete one email record (plus autopilot queue / open-tracking /
+ * Studio references) via `/api/emails/delete` so it never reappears on reload.
  */
-export async function deleteMessage(uid: string, id: string): Promise<void> {
-  const path = `users/${uid}/messages/${id}`;
-  try {
-    await deleteDoc(doc(db, "users", uid, "messages", id));
-    await writeAuditLog(uid, "message_deleted", "message", id);
-  } catch (err) {
-    handleDataError(err, OperationType.DELETE, path);
-  }
+export async function deleteMessage(
+  uid: string,
+  id: string,
+  options: { deleteUncontactableLead?: boolean } = {},
+): Promise<void> {
+  void uid;
+  const cleanId = String(id ?? "").trim();
+  if (!cleanId) return;
+  await authedPost<{ ok: boolean; deletedCount: number }>("/api/emails/delete", {
+    messageIds: [cleanId],
+    ...(options.deleteUncontactableLead ? { deleteUncontactableLead: true } : {}),
+  });
+  invalidateDataCache("messages");
+  invalidateDataCache("leads");
+  invalidateDataCache("tracking");
 }
 
 /**
- * Delete many emails at once, together with the open events recorded against
- * them. Deleting one row per request would time out on a long queue, so the
- * rows go out as one batch and the open events as chunked batches.
+ * Permanently delete many emails at once via `POST /api/emails/delete`,
+ * pruning autopilot_mission_items, email_opens, and Studio cards atomically.
  */
-export async function deleteMessages(uid: string, ids: string[]): Promise<number> {
-  const unique = Array.from(new Set(ids.filter(Boolean)));
+export async function deleteMessages(
+  uid: string,
+  ids: string[],
+  options: { deleteUncontactableLead?: boolean } = {},
+): Promise<number> {
+  void uid;
+  const unique = Array.from(new Set(ids.map((v) => String(v ?? "").trim()).filter(Boolean)));
   if (unique.length === 0) return 0;
-  const path = `users/${uid}/messages`;
-  const wanted = new Set(unique);
-  try {
-    // The API checks ownership of every op before deleting it, so keep each
-    // request small enough to finish well inside its time limit.
-    for (let i = 0; i < unique.length; i += 40) {
-      const batch = writeBatch(db);
-      for (const id of unique.slice(i, i + 40)) batch.delete(doc(db, "users", uid, "messages", id));
-      await batch.commit();
-    }
-
-    const snap = await getDocs(query(collection(db, "tracking"), where("ownerId", "==", uid)), {
-      columns: ["id", "message_id"],
+  let totalDeleted = 0;
+  for (let i = 0; i < unique.length; i += 250) {
+    const chunk = unique.slice(i, i + 250);
+    const res = await authedPost<{ ok: boolean; deletedCount?: number }>("/api/emails/delete", {
+      messageIds: chunk,
+      ...(options.deleteUncontactableLead ? { deleteUncontactableLead: true } : {}),
     });
-    const orphaned = snap.docs.filter((d) => wanted.has(String(d.data().message_id ?? "")));
-    for (let i = 0; i < orphaned.length; i += 100) {
-      const chunk = writeBatch(db);
-      for (const openDoc of orphaned.slice(i, i + 100)) chunk.delete(openDoc.ref);
-      await chunk.commit();
-    }
-
-    await writeAuditLog(uid, "messages_deleted", "message", unique[0], { count: unique.length });
-    return unique.length;
-  } catch (err) {
-    handleDataError(err, OperationType.DELETE, path);
+    totalDeleted += res.deletedCount ?? chunk.length;
   }
+  invalidateDataCache("messages");
+  invalidateDataCache("leads");
+  invalidateDataCache("tracking");
+  return totalDeleted;
 }
 
 export async function createMessage(

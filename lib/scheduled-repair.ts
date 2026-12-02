@@ -154,14 +154,26 @@ export function repairScheduledCopy(context: ScheduledRepairContext): ScheduledR
  */
 export async function fastSelfHealScheduledCopy(
   context: ScheduledRepairContext,
-  options: { timeoutMs?: number; knowledge?: { masterKnowledge?: string; samples?: string } } = {},
+  options: {
+    timeoutMs?: number;
+    knowledge?: { masterKnowledge?: string; samples?: string };
+    extraFailedReasons?: string[];
+    attempt?: number;
+    forceRewrite?: boolean;
+  } = {},
 ): Promise<ScheduledRepairResult> {
   const deterministic = repairScheduledCopy(context);
-  if (deterministic.passed) return deterministic;
+  if (deterministic.passed && !options.forceRewrite) return deterministic;
   if (!context.lead) return deterministic;
 
   const timeoutMs = Math.max(1_000, options.timeoutMs ?? FAST_SELF_HEAL_TIMEOUT_MS);
-  const failedReasons = deterministic.reasons;
+  const failedReasons = Array.from(
+    new Set(
+      [...(options.extraFailedReasons ?? []), ...deterministic.reasons]
+        .map((r) => String(r ?? "").trim())
+        .filter(Boolean),
+    ),
+  );
 
   // Imported lazily: the scheduler must stay loadable in tests without the LLM
   // gateway, and a repair that cannot load simply keeps the deterministic hold.
@@ -181,7 +193,7 @@ export async function fastSelfHealScheduledCopy(
       },
       failedReasons,
       previousBody: context.message.body ?? "",
-      attempts: 1,
+      attempts: Math.max(1, options.attempt ?? 1),
     }).then((fix) => (fix ? { subject: fix.subject, body: fix.body } : null));
   } catch {
     return deterministic;

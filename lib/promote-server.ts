@@ -81,6 +81,7 @@ export interface PromoteHeldItem {
   id: string;
   /** One specific, human-readable blocker. */
   reason: string;
+  cantBeFixed?: boolean;
   subject?: string;
   body?: string;
 }
@@ -311,8 +312,21 @@ export async function resolveAndPromote(input: {
   const heldItems: PromoteHeldItem[] = [];
   const senderName = senderNameOf(snap);
 
-  const hold = (item: PromoteItemInput, reason: string, subject?: string, body?: string) => {
-    heldItems.push({ id: item.messageId, reason, subject, body });
+  const hold = async (
+    item: PromoteItemInput,
+    reason: string,
+    subject?: string,
+    body?: string,
+    options?: { permanent?: boolean },
+  ) => {
+    const permanent = Boolean(options?.permanent);
+    heldItems.push({
+      id: item.messageId,
+      reason,
+      ...(permanent ? { cantBeFixed: true } : {}),
+      subject,
+      body,
+    });
     const existing = nextItems[item.messageId];
     if (existing) {
       nextItems[item.messageId] = {
@@ -324,6 +338,41 @@ export async function resolveAndPromote(input: {
         updatedAt: nowIso,
       };
     }
+    if (supabaseServer && messageById.has(item.messageId)) {
+      const heldReport = {
+        checkedAt: nowIso,
+        passed: false,
+        score: 0,
+        checks: [],
+        reasons: [reason],
+        fixable: permanent ? "human_only_blocker" : "auto_fixable",
+        ...(permanent ? { cantBeFixed: true, cantBeFixedReason: reason } : {}),
+        ...(subject ? { suggestedSubject: subject } : {}),
+        ...(body ? { suggestedBody: body } : {}),
+      };
+      const patch: Record<string, unknown> = {
+        gatekeeper_status: "held",
+        gatekeeper_score: 0,
+        gatekeeper_report: heldReport,
+        gatekeeper_checked_at: nowIso,
+        last_send_error: reason,
+        updated_at: nowIso,
+      };
+      const { error } = await supabaseServer
+        .from("messages")
+        .update(patch as never)
+        .eq("owner_id", input.ownerId)
+        .eq("id", item.messageId);
+      if (error && /gatekeeper_report|last_send_error/.test(error.message)) {
+        delete patch.gatekeeper_report;
+        delete patch.last_send_error;
+        await supabaseServer
+          .from("messages")
+          .update(patch as never)
+          .eq("owner_id", input.ownerId)
+          .eq("id", item.messageId);
+      }
+    }
   };
 
   for (const item of cleanItems) {
@@ -332,7 +381,7 @@ export async function resolveAndPromote(input: {
     const existingItem = nextItems[id];
 
     if (!message) {
-      hold(item, "Email not found");
+      await hold(item, "Email not found", undefined, undefined, { permanent: true });
       continue;
     }
     // 1. Finalized rows are reported, never rewritten and never written.
@@ -343,6 +392,7 @@ export async function resolveAndPromote(input: {
     }
 
     let baseLead = leadById.get(message.lead_id);
+    let failedEmailVerifyReason: string | null = null;
     if (baseLead) {
       const offlineTestMode = Boolean(testDeps && !testDeps.verifyEmail);
       const verification = await deps
@@ -351,7 +401,8 @@ export async function resolveAndPromote(input: {
           lead: baseLead as unknown as VerifyLeadLike,
           currentEmail: message.to_email ?? baseLead.email,
           excludedEmails: getLeadBouncedEmails(baseLead),
-          timeoutMs: 6_000,
+          deepHunt: targetStatus === "scheduled",
+          timeoutMs: targetStatus === "scheduled" ? 12_000 : 6_000,
           ...(offlineTestMode ? { skipDns: true, skipSiteFetch: true, skipWebSearch: true, persist: false } : {}),
         })
         .catch(() => null);
@@ -364,11 +415,14 @@ export async function resolveAndPromote(input: {
           ...(baseLead.status === "bounced" ? { status: "approved", do_not_contact: false } : {}),
         };
         leadById.set(baseLead.id, baseLead);
+      } else if (verification && !verification.ok && !offlineTestMode) {
+        failedEmailVerifyReason =
+          verification.reason ?? "No valid replacement email exists on their website or online.";
       }
     }
-    const blocker = humanBlockerFor(baseLead);
+    const blocker = humanBlockerFor(baseLead) ?? failedEmailVerifyReason;
     if (blocker) {
-      hold(item, blocker);
+      await hold(item, blocker, undefined, undefined, { permanent: true });
       continue;
     }
     let lead = baseLead!;
@@ -417,7 +471,7 @@ export async function resolveAndPromote(input: {
       (item.body ?? existingItem?.rewrittenBody ?? message.body ?? "").trim(),
     );
     if (!subject || !body) {
-      hold(item, "This email has no subject or body to save.");
+      await hold(item, "This email has no subject or body to save.", undefined, undefined, { permanent: true });
       continue;
     }
 
@@ -533,7 +587,7 @@ export async function resolveAndPromote(input: {
         gatekeeper_status: "passed",
       });
       if (!row || row.status !== "approved") {
-        hold(item, "The email changed on the server before it could be saved.", subject, body);
+        await hold(item, "The email changed on the server before it could be saved.", subject, body);
         continue;
       }
       const savedSubject = row.subject ?? subject;
@@ -550,7 +604,7 @@ export async function resolveAndPromote(input: {
         const scheduledRow = rows.find((entry) => entry.id === id);
         const isScheduled = plan.scheduled > 0 || Boolean(scheduledRow) || !supabaseServer;
         if (!isScheduled) {
-          hold(item, "The scheduler could not find a prime window for this email.", savedSubject, savedBody);
+          await hold(item, "The scheduler could not find a prime window for this email.", savedSubject, savedBody);
           continue;
         }
         promoted.push({
@@ -615,12 +669,13 @@ export async function resolveAndPromote(input: {
       continue;
     }
 
-    hold(
+    await hold(
       item,
       lastReasons[0] ??
         `Still failed the send protocol after ${maxAttempts} automatic rewrites.`,
       subject,
       body,
+      { permanent: false },
     );
   }
 

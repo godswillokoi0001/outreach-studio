@@ -30,18 +30,24 @@ export async function POST(req: NextRequest) {
     const body = (await req.json().catch(() => ({}))) as {
       messageIds?: unknown;
       mode?: unknown;
+      attempt?: unknown;
+      maxAttempts?: unknown;
     };
 
     const messageIds = Array.isArray(body.messageIds)
       ? body.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean).slice(0, 10)
       : undefined;
     const mode = body.mode === "approve_only" ? "approve_only" : "send_or_schedule";
+    const attempt = Number.isFinite(Number(body.attempt)) ? Number(body.attempt) : 1;
+    const maxAttempts = Number.isFinite(Number(body.maxAttempts)) ? Number(body.maxAttempts) : 8;
 
     const result = await fixAndRerunFailedMessages({
       ownerId: user.ownerId,
       messageIds,
       gmailToken,
       mode,
+      attempt,
+      maxAttempts,
     });
 
     return NextResponse.json(result, {
