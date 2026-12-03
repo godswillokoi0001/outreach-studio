@@ -1,3 +1,7 @@
+import {
+  isOptionalTableMissing,
+  markOptionalTableMissingIfApplicable,
+} from "./optional-table-guard";
 import { supabaseServer } from "./supabase-server";
 
 export interface UserAvatarState {
@@ -33,29 +37,33 @@ export async function getUserAvatarStateServer(
   if (!supabaseServer || !ownerId) return state;
 
   let foundInTable = false;
-  try {
-    const { data, error } = await supabaseServer
-      .from("user_auth_profiles")
-      .select("avatar_source, google_avatar_url, custom_avatar_data")
-      .eq("owner_id", ownerId)
-      .maybeSingle();
+  if (!isOptionalTableMissing("user_auth_profiles")) {
+    try {
+      const { data, error } = await supabaseServer
+        .from("user_auth_profiles")
+        .select("avatar_source, google_avatar_url, custom_avatar_data")
+        .eq("owner_id", ownerId)
+        .maybeSingle();
 
-    if (!error && data) {
-      foundInTable = true;
-      const r = data as {
-        avatar_source?: string;
-        google_avatar_url?: string | null;
-        custom_avatar_data?: string | null;
-      };
-      state = {
-        avatarSource: r.avatar_source === "custom" ? "custom" : "google",
-        googleAvatarUrl: freshGoogleAvatarUrl?.trim() || r.google_avatar_url || null,
-        customAvatarData: r.custom_avatar_data || null,
-        effectivePhotoUrl: null,
-      };
+      if (error) {
+        markOptionalTableMissingIfApplicable("user_auth_profiles", error);
+      } else if (data) {
+        foundInTable = true;
+        const r = data as {
+          avatar_source?: string;
+          google_avatar_url?: string | null;
+          custom_avatar_data?: string | null;
+        };
+        state = {
+          avatarSource: r.avatar_source === "custom" ? "custom" : "google",
+          googleAvatarUrl: freshGoogleAvatarUrl?.trim() || r.google_avatar_url || null,
+          customAvatarData: r.custom_avatar_data || null,
+          effectivePhotoUrl: null,
+        };
+      }
+    } catch {
+      /* fallback cleanly */
     }
-  } catch {
-    /* fallback cleanly */
   }
 
   if (!foundInTable) {
@@ -105,15 +113,21 @@ export async function getUserAvatarStateServer(
 async function syncGoogleAvatarUrlServer(ownerId: string, googleUrl: string): Promise<void> {
   if (!supabaseServer || !ownerId || !googleUrl) return;
   const nowIso = new Date().toISOString();
-  const { error } = await supabaseServer.from("user_auth_profiles").upsert(
-    {
-      owner_id: ownerId,
-      google_avatar_url: googleUrl,
-      updated_at: nowIso,
-    } as never,
-    { onConflict: "owner_id" },
-  );
-  if (error) {
+  let tableUnavailable = isOptionalTableMissing("user_auth_profiles");
+  if (!tableUnavailable) {
+    const { error } = await supabaseServer.from("user_auth_profiles").upsert(
+      {
+        owner_id: ownerId,
+        google_avatar_url: googleUrl,
+        updated_at: nowIso,
+      } as never,
+      { onConflict: "owner_id" },
+    );
+    if (!error) return;
+    markOptionalTableMissingIfApplicable("user_auth_profiles", error);
+    tableUnavailable = true;
+  }
+  if (tableUnavailable) {
     const existing = await getUserAvatarStateServer(ownerId, null).catch(() => null);
     await supabaseServer.from("knowledge").upsert(
       {
@@ -150,17 +164,25 @@ export async function updateCustomAvatarServer(input: {
       throw new Error("Please upload a valid PNG, JPG, or WebP image under 500 KB.");
     }
 
-    const { error } = await supabaseServer.from("user_auth_profiles").upsert(
-      {
-        owner_id: input.ownerId,
-        email: input.email.trim().toLowerCase(),
-        avatar_source: "custom",
-        custom_avatar_data: clean,
-        updated_at: nowIso,
-      } as never,
-      { onConflict: "owner_id" },
-    );
-    if (error) {
+    let wroteSql = false;
+    if (!isOptionalTableMissing("user_auth_profiles")) {
+      const { error } = await supabaseServer.from("user_auth_profiles").upsert(
+        {
+          owner_id: input.ownerId,
+          email: input.email.trim().toLowerCase(),
+          avatar_source: "custom",
+          custom_avatar_data: clean,
+          updated_at: nowIso,
+        } as never,
+        { onConflict: "owner_id" },
+      );
+      if (!error) {
+        wroteSql = true;
+      } else {
+        markOptionalTableMissingIfApplicable("user_auth_profiles", error);
+      }
+    }
+    if (!wroteSql) {
       const existing = await getUserAvatarStateServer(input.ownerId, null);
       await supabaseServer.from("knowledge").upsert(
         {
@@ -184,16 +206,24 @@ export async function updateCustomAvatarServer(input: {
   }
 
   // reset_google
-  const { error } = await supabaseServer.from("user_auth_profiles").upsert(
-    {
-      owner_id: input.ownerId,
-      email: input.email.trim().toLowerCase(),
-      avatar_source: "google",
-      updated_at: nowIso,
-    } as never,
-    { onConflict: "owner_id" },
-  );
-  if (error) {
+  let resetSql = false;
+  if (!isOptionalTableMissing("user_auth_profiles")) {
+    const { error } = await supabaseServer.from("user_auth_profiles").upsert(
+      {
+        owner_id: input.ownerId,
+        email: input.email.trim().toLowerCase(),
+        avatar_source: "google",
+        updated_at: nowIso,
+      } as never,
+      { onConflict: "owner_id" },
+    );
+    if (!error) {
+      resetSql = true;
+    } else {
+      markOptionalTableMissingIfApplicable("user_auth_profiles", error);
+    }
+  }
+  if (!resetSql) {
     const existing = await getUserAvatarStateServer(input.ownerId, null);
     await supabaseServer.from("knowledge").upsert(
       {

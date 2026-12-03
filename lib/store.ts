@@ -32,6 +32,7 @@ import { randomId } from "./crypto";
 import { bestSendTimeInsight, evaluateSendTiming } from "./send-timing";
 import { buildFollowupBoard } from "./followups";
 import { sanitizeId, stripUnresolvedPlaceholders, clampReqStr, clampStr, computeAnalyticsMetrics, computeDashboardStats, defaultCampaignConfig, findFollowupCandidatesFromData, getLocalSendParts } from "./outreach-utils";
+import { INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES } from "./data-write";
 import { classifySendFailure, mergeDiagnosisIntoGatekeeperReport } from "./send-failure";
 import { authedPost } from "./client";
 import {
@@ -259,83 +260,135 @@ export async function saveSettings(uid: string, patch: Partial<Settings>): Promi
 // Knowledge & Sources
 // ---------------------------------------------------------------------------
 
-export async function getKnowledgeBundle(uid: string): Promise<{
+const KNOWLEDGE_BUNDLE_TTL_MS = 60_000;
+const knowledgeBundleCache = new Map<
+  string,
+  {
+    at: number;
+    value: { master: string; entries: KnowledgeEntry[]; sources: KnowledgeSource[] };
+  }
+>();
+const pendingKnowledgeBundles = new Map<
+  string,
+  Promise<{ master: string; entries: KnowledgeEntry[]; sources: KnowledgeSource[] }>
+>();
+
+export function invalidateKnowledgeBundleCache(uid?: string): void {
+  if (uid) {
+    knowledgeBundleCache.delete(uid);
+    pendingKnowledgeBundles.delete(uid);
+  } else {
+    knowledgeBundleCache.clear();
+    pendingKnowledgeBundles.clear();
+  }
+}
+
+export async function getKnowledgeBundle(
+  uid: string,
+  options?: { force?: boolean },
+): Promise<{
   master: string;
   entries: KnowledgeEntry[];
   sources: KnowledgeSource[];
 }> {
-  const kPath = `users/${uid}/knowledge`;
-  const sPath = `users/${uid}/knowledgeSources`;
-  let kSnap;
-  let sSnap;
-  try {
-    kSnap = await getDocs(query(collection(db, kPath), where("ownerId", "==", uid)));
-  } catch (err) {
-    handleDataError(err, OperationType.LIST, kPath);
+  const cached = knowledgeBundleCache.get(uid);
+  if (!options?.force && cached && Date.now() - cached.at < KNOWLEDGE_BUNDLE_TTL_MS) {
+    return cached.value;
   }
-  try {
-    sSnap = await getDocs(query(collection(db, sPath), where("ownerId", "==", uid)));
-  } catch (err) {
-    handleDataError(err, OperationType.LIST, sPath);
+  const inflight = pendingKnowledgeBundles.get(uid);
+  if (!options?.force && inflight) {
+    return inflight;
   }
 
-  let master = "";
-  const entries: KnowledgeEntry[] = [];
-  for (const d of kSnap.docs) {
-    const data = d.data();
-    const category = String(data.category ?? "custom");
-    if (
-      category.startsWith("growth_advisor_") ||
-      category.startsWith("system_onboarding_") ||
-      category.startsWith("system_kb_")
-    ) {
-      continue;
-    }
-    if (d.id === "master" || d.id === `master_${uid}` || data.is_master === true || category === "master") {
-      const text = String(data.content ?? "");
-      if (text.trim() || !master) {
-        master = text;
-      }
-    } else {
-      entries.push({
-        id: d.id,
-        ownerId: String(data.ownerId ?? uid),
-        category,
-        title: String(data.title ?? ""),
-        content: String(data.content ?? ""),
-        sort: Number(data.sort ?? 50),
-        is_master: Boolean(data.is_master),
-        created_at: tsToIso(data.createdAt),
-        updated_at: tsToIso(data.updatedAt),
+  const runner = (async () => {
+    const kPath = `users/${uid}/knowledge`;
+    const sPath = `users/${uid}/knowledgeSources`;
+    let kSnap;
+    let sSnap;
+    try {
+      kSnap = await getDocs(query(collection(db, kPath), where("ownerId", "==", uid)), {
+        excludeCategoryPrefixes: INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES,
+        force: options?.force,
       });
+    } catch (err) {
+      handleDataError(err, OperationType.LIST, kPath);
     }
-  }
-  entries.sort((a, b) => a.sort - b.sort || a.title.localeCompare(b.title));
+    try {
+      sSnap = await getDocs(query(collection(db, sPath), where("ownerId", "==", uid)), {
+        force: options?.force,
+      });
+    } catch (err) {
+      handleDataError(err, OperationType.LIST, sPath);
+    }
 
-  const sources: KnowledgeSource[] = sSnap.docs
-    .map((d) => {
+    let master = "";
+    const entries: KnowledgeEntry[] = [];
+    for (const d of kSnap.docs) {
       const data = d.data();
-      return {
-        id: d.id,
-        ownerId: String(data.ownerId ?? uid),
-        label: String(data.label ?? ""),
-        kind: (data.kind as KnowledgeSource["kind"]) ?? "url",
-        url: data.url ? String(data.url) : null,
-        content: data.content ? String(data.content) : null,
-        created_at: tsToIso(data.createdAt),
-        updated_at: tsToIso(data.updatedAt),
-      };
-    })
-    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+      const category = String(data.category ?? "custom");
+      if (
+        category.startsWith("growth_advisor_") ||
+        category.startsWith("system_") ||
+        d.id.startsWith("system_") ||
+        d.id.startsWith("growth_advisor_")
+      ) {
+        continue;
+      }
+      if (d.id === "master" || d.id === `master_${uid}` || data.is_master === true || category === "master") {
+        const text = String(data.content ?? "");
+        if (text.trim() || !master) {
+          master = text;
+        }
+      } else {
+        entries.push({
+          id: d.id,
+          ownerId: String(data.ownerId ?? uid),
+          category,
+          title: String(data.title ?? ""),
+          content: String(data.content ?? ""),
+          sort: Number(data.sort ?? 50),
+          is_master: Boolean(data.is_master),
+          created_at: tsToIso(data.createdAt),
+          updated_at: tsToIso(data.updatedAt),
+        });
+      }
+    }
+    entries.sort((a, b) => a.sort - b.sort || a.title.localeCompare(b.title));
 
-  return { master, entries, sources };
+    const sources: KnowledgeSource[] = sSnap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          ownerId: String(data.ownerId ?? uid),
+          label: String(data.label ?? ""),
+          kind: (data.kind as KnowledgeSource["kind"]) ?? "url",
+          url: data.url ? String(data.url) : null,
+          content: data.content ? String(data.content) : null,
+          created_at: tsToIso(data.createdAt),
+          updated_at: tsToIso(data.updatedAt),
+        };
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+    const value = { master, entries, sources };
+    knowledgeBundleCache.set(uid, { at: Date.now(), value });
+    return value;
+  })().finally(() => {
+    pendingKnowledgeBundles.delete(uid);
+  });
+
+  pendingKnowledgeBundles.set(uid, runner);
+  return runner;
 }
 
 export async function saveMasterKnowledge(uid: string, content: string): Promise<void> {
   const path = `users/${uid}/knowledge`;
   try {
     const trimmed = String(content ?? "").slice(0, 700_000);
-    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)));
+    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
+      columns: ["id", "category", "is_master"],
+    });
     const masterDocs = snap.docs.filter(
       (d) => d.id === "master" || d.id === `master_${uid}` || d.data().is_master === true || d.data().category === "master",
     );
@@ -351,6 +404,7 @@ export async function saveMasterKnowledge(uid: string, content: string): Promise
           updatedAt: serverTimestamp(),
         });
       }
+      invalidateKnowledgeBundleCache(uid);
       return;
     }
 
@@ -365,6 +419,7 @@ export async function saveMasterKnowledge(uid: string, content: string): Promise
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    invalidateKnowledgeBundleCache(uid);
   } catch (err) {
     handleDataError(err, OperationType.WRITE, path);
   }
@@ -397,6 +452,7 @@ export async function upsertKnowledgeEntry(
     } else {
       await updateDoc(ref, { category, title, content, sort, updatedAt: serverTimestamp() });
     }
+    invalidateKnowledgeBundleCache(uid);
     return id;
   } catch (err) {
     handleDataError(err, OperationType.WRITE, path);
@@ -408,6 +464,7 @@ export async function deleteKnowledgeEntry(uid: string, id: string): Promise<voi
   const path = `users/${uid}/knowledge/${id}`;
   try {
     await deleteDoc(doc(db, "users", uid, "knowledge", id));
+    invalidateKnowledgeBundleCache(uid);
   } catch (err) {
     handleDataError(err, OperationType.DELETE, path);
   }
@@ -429,6 +486,7 @@ export async function addKnowledgeSource(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    invalidateKnowledgeBundleCache(uid);
     return id;
   } catch (err) {
     handleDataError(err, OperationType.CREATE, path);
@@ -439,6 +497,7 @@ export async function deleteKnowledgeSource(uid: string, id: string): Promise<vo
   const path = `users/${uid}/knowledgeSources/${id}`;
   try {
     await deleteDoc(doc(db, "users", uid, "knowledgeSources", id));
+    invalidateKnowledgeBundleCache(uid);
   } catch (err) {
     handleDataError(err, OperationType.DELETE, path);
   }
@@ -729,6 +788,22 @@ export async function listLeads(uid: string, options?: { force?: boolean }): Pro
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   } catch (err) {
     handleDataError(err, OperationType.LIST, path);
+  }
+}
+
+/**
+ * Fetch a single lead's full record (including `research` and `manual_research`)
+ * strictly on demand when opening the detail or research drawer.
+ */
+export async function getLeadDetail(uid: string, leadId: string): Promise<Lead | null> {
+  if (!uid || !leadId) return null;
+  const path = `users/${uid}/leads/${leadId}`;
+  try {
+    const snap = await getDoc(doc(db, "users", uid, "leads", leadId));
+    if (!snap.exists()) return null;
+    return mapLead(snap.id, snap.data());
+  } catch (err) {
+    handleDataError(err, OperationType.GET, path);
   }
 }
 
@@ -2917,9 +2992,12 @@ export async function saveStructuredKnowledgeBase(
 
 export async function deleteAllUserProfileAndKnowledgeData(uid: string): Promise<void> {
   const [kSnap, sSnap] = await Promise.all([
-    getDocs(query(collection(db, `users/${uid}/knowledge`), where("ownerId", "==", uid))),
+    getDocs(query(collection(db, `users/${uid}/knowledge`), where("ownerId", "==", uid)), {
+      includeInternal: true,
+    }),
     getDocs(query(collection(db, `users/${uid}/knowledgeSources`), where("ownerId", "==", uid))),
   ]);
+  invalidateKnowledgeBundleCache(uid);
 
   const batch = writeBatch(db);
   for (const d of kSnap.docs) {

@@ -57,6 +57,7 @@ import {
   BulkApproveError,
   deleteMessage,
   deleteMessages,
+  getLeadDetail,
   getSettings,
   listCampaigns,
   listLeads,
@@ -294,6 +295,21 @@ export default function ReviewPage() {
       active = false;
     };
   }, [user.uid]);
+
+  // Hydrate full research on demand for the single lead open in LeadResearchModal.
+  useEffect(() => {
+    if (!researchLead || researchLead.research) return;
+    let active = true;
+    void getLeadDetail(user.uid, researchLead.id)
+      .then((full) => {
+        if (!active || !full) return;
+        setResearchLead((prev) => (prev && prev.id === full.id ? full : prev));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [researchLead, user.uid]);
 
   // Reconcile Sent vs Failed strictly against Gmail once when viewing Sent/Failed tabs
   // (server-throttled at 90s to protect Vercel bandwidth).

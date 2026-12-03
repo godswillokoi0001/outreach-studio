@@ -69,7 +69,8 @@ export function LeadResearchModal({
   onClose: () => void;
   onReResearch?: (lead: Lead) => Promise<ReResearchResponse>;
 }) {
-  const [research, setResearch] = useState<ResearchResult | null>(lead.research);
+  const [reResearched, setReResearched] = useState<ResearchResult | null>(null);
+  const research = reResearched ?? lead.research;
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -93,7 +94,7 @@ export function LeadResearchModal({
     }, 1800);
     try {
       const result = await onReResearch(lead);
-      setResearch(result.research);
+      setReResearched(result.research);
       setStep(2);
     } catch (err) {
       setError(errorMessage(err));

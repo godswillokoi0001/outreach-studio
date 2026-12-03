@@ -1,4 +1,8 @@
 import { randomBytes } from "node:crypto";
+import {
+  isOptionalTableMissing,
+  markOptionalTableMissingIfApplicable,
+} from "../optional-table-guard";
 import { supabaseServer } from "../supabase-server";
 
 export type AdminNotificationType =
@@ -96,19 +100,24 @@ async function readAllNotificationsRaw(): Promise<{
   useSql: boolean;
 }> {
   if (!supabaseServer) return { items: [], useSql: false };
-  const { data, error } = await supabaseServer
-    .from("admin_notifications")
-    .select("*")
-    .eq("owner_id", PLATFORM_ADMIN_OWNER)
-    .is("dismissed_at", null)
-    .order("updated_at", { ascending: false })
-    .limit(400);
+  if (!isOptionalTableMissing("admin_notifications")) {
+    const { data, error } = await supabaseServer
+      .from("admin_notifications")
+      .select("*")
+      .eq("owner_id", PLATFORM_ADMIN_OWNER)
+      .is("dismissed_at", null)
+      .order("updated_at", { ascending: false })
+      .limit(400);
 
-  if (!error && Array.isArray(data)) {
-    return {
-      items: data.map((row) => mapSqlNotificationRow(row as Record<string, unknown>)),
-      useSql: true,
-    };
+    if (!error && Array.isArray(data)) {
+      return {
+        items: data.map((row) => mapSqlNotificationRow(row as Record<string, unknown>)),
+        useSql: true,
+      };
+    }
+    if (error) {
+      markOptionalTableMissingIfApplicable("admin_notifications", error);
+    }
   }
   const fallback = (await readFallbackNotifications()).filter((n) => !n.dismissedAt);
   fallback.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -187,7 +196,7 @@ export async function recordAdminNotification(input: {
     updatedAt: nowIso,
   };
 
-  if (useSql) {
+  if (useSql && !isOptionalTableMissing("admin_notifications")) {
     const { error } = await supabaseServer.from("admin_notifications").insert({
       id: created.id,
       owner_id: created.ownerId,
@@ -203,6 +212,7 @@ export async function recordAdminNotification(input: {
       updated_at: created.updatedAt,
     } as never);
     if (!error) return created;
+    markOptionalTableMissingIfApplicable("admin_notifications", error);
   }
 
   await writeFallbackNotifications([created, ...items]);

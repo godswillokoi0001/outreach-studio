@@ -17,6 +17,7 @@ import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import {
   createLead,
   deleteLeadCascade,
+  getLeadDetail,
   listCampaigns,
   listLeads,
   moveLeadsToCampaign,
@@ -1283,6 +1284,7 @@ export default function LeadsPage() {
 
       <LeadDetail
         key={selected?.id ?? "none"}
+        ownerId={user.uid}
         lead={selected}
         campaigns={campaigns}
         busy={busy === selected?.id || busy === "move"}
@@ -1382,6 +1384,7 @@ export default function LeadsPage() {
 }
 
 function LeadDetail({
+  ownerId,
   lead,
   campaigns,
   busy,
@@ -1390,6 +1393,7 @@ function LeadDetail({
   onMove,
   onDelete,
 }: {
+  ownerId: string;
   lead: Lead | null;
   campaigns: Campaign[];
   busy: boolean;
@@ -1398,23 +1402,40 @@ function LeadDetail({
   onMove: (campaignId: string | null) => Promise<void>;
   onDelete: () => void;
 }) {
-  const [manual, setManual] = useState(lead?.manual_research ?? "");
+  const [hydratedLead, setHydratedLead] = useState<Lead | null>(lead);
+  const [manualOverride, setManualOverride] = useState<string | null>(null);
   const [askAiOpen, setAskAiOpen] = useState(false);
 
-  if (!lead) return null;
+  useEffect(() => {
+    if (!lead || lead.research) return;
+    let active = true;
+    void getLeadDetail(ownerId, lead.id)
+      .then((full) => {
+        if (!active || !full) return;
+        setHydratedLead(full);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [ownerId, lead]);
 
-  const research = lead.research;
-  const qualification = lead.score_reason;
+  const activeLead = hydratedLead?.id === lead?.id ? hydratedLead : lead;
+  const manual = manualOverride ?? activeLead?.manual_research ?? "";
+  if (!activeLead) return null;
 
-  const narrative = `${lead.business || "Prospect"} in ${lead.location || "unspecified location"}. Status: ${label(lead.status)}. ${research?.summary ? `Research summary: ${research.summary}.` : "No research summary stored."} ${qualification?.opportunity ? `Observed opportunity: ${qualification.opportunity}.` : ""} ${qualification?.reasons?.length ? `Qualification reasons: ${qualification.reasons.join(". ")}.` : ""} ${qualification?.disqualify_reason ? `Disqualification reason: ${qualification.disqualify_reason}.` : ""}`;
+  const research = activeLead.research;
+  const qualification = activeLead.score_reason;
+
+  const narrative = `${activeLead.business || "Prospect"} in ${activeLead.location || "unspecified location"}. Status: ${label(activeLead.status)}. ${research?.summary ? `Research summary: ${research.summary}.` : "No research summary stored."} ${qualification?.opportunity ? `Observed opportunity: ${qualification.opportunity}.` : ""} ${qualification?.reasons?.length ? `Qualification reasons: ${qualification.reasons.join(". ")}.` : ""} ${qualification?.disqualify_reason ? `Disqualification reason: ${qualification.disqualify_reason}.` : ""}`;
 
   return (
     <>
-      <Modal open={Boolean(lead)} onClose={onClose} title={lead.business ?? "Prospect"} large>
+      <Modal open={Boolean(activeLead)} onClose={onClose} title={activeLead.business ?? "Prospect"} large>
         <div className="row" style={{ marginBottom: 12, alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <Badge tone={statusTone(lead.status)}>{label(lead.status)}</Badge>
-          {lead.priority && <Badge tone={priorityTone(lead.priority)}>{label(lead.priority)} priority</Badge>}
-          {lead.score !== null && <Badge tone="info">Score {lead.score}</Badge>}
+          <Badge tone={statusTone(activeLead.status)}>{label(activeLead.status)}</Badge>
+          {activeLead.priority && <Badge tone={priorityTone(activeLead.priority)}>{label(activeLead.priority)} priority</Badge>}
+          {activeLead.score !== null && <Badge tone="info">Score {activeLead.score}</Badge>}
 
           <NarratorControl text={narrative} />
 
@@ -1439,28 +1460,28 @@ function LeadDetail({
       <dl className="kv" style={{ marginBottom: 16 }}>
         <dt>Email</dt>
         <dd className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-          <span>{lead.email ?? "—"}</span>
-          {lead.research?.email_type && (
-            <Badge tone={lead.research.email_type === "direct" ? "ok" : "info"}>
-              {lead.research.email_type === "direct" ? "Direct inbox" : "Role inbox"}
+          <span>{activeLead.email ?? "—"}</span>
+          {activeLead.research?.email_type && (
+            <Badge tone={activeLead.research.email_type === "direct" ? "ok" : "info"}>
+              {activeLead.research.email_type === "direct" ? "Direct inbox" : "Role inbox"}
             </Badge>
           )}
-          {lead.research?.mx_verified && <Badge tone="ok">MX verified</Badge>}
-          {isLeadMissingVerifiedContact(lead).needsVerification && (
+          {activeLead.research?.mx_verified && <Badge tone="ok">MX verified</Badge>}
+          {isLeadMissingVerifiedContact(activeLead).needsVerification && (
             <Badge tone="warn">Needs Contact Verification</Badge>
           )}
         </dd>
         <dt>Phone</dt>
-        <dd>{lead.phone ? <a href={`tel:${lead.phone}`}>{lead.phone}</a> : "—"}</dd>
+        <dd>{activeLead.phone ? <a href={`tel:${activeLead.phone}`}>{activeLead.phone}</a> : "—"}</dd>
         <dt>Contact</dt>
         <dd>
-          {lead.contact_name ?? "—"} {lead.role ? `· ${lead.role}` : ""}
+          {activeLead.contact_name ?? "—"} {activeLead.role ? `· ${activeLead.role}` : ""}
         </dd>
-        {(lead.research?.socials?.length ?? 0) > 0 && (
+        {(activeLead.research?.socials?.length ?? 0) > 0 && (
           <>
             <dt>Socials</dt>
             <dd className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-              {lead.research!.socials!.map((soc, idx) => (
+              {activeLead.research!.socials!.map((soc, idx) => (
                 <a key={idx} href={soc.url} target="_blank" rel="noreferrer" className="tiny">
                   {soc.platform}
                 </a>
@@ -1468,11 +1489,11 @@ function LeadDetail({
             </dd>
           </>
         )}
-        {(lead.research?.contact_source_urls?.length ?? 0) > 0 && (
+        {(activeLead.research?.contact_source_urls?.length ?? 0) > 0 && (
           <>
             <dt>Contact proof</dt>
             <dd className="stack" style={{ gap: 2 }}>
-              {lead.research!.contact_source_urls!.slice(0, 4).map((src, idx) => (
+              {activeLead.research!.contact_source_urls!.slice(0, 4).map((src, idx) => (
                 <a key={idx} href={src.sourceUrl} target="_blank" rel="noreferrer" className="tiny">
                   [{src.channel}] {src.sourceUrl}
                 </a>
@@ -1482,9 +1503,9 @@ function LeadDetail({
         )}
         <dt>Website</dt>
         <dd>
-          {lead.website ? (
-            <a href={lead.website} target="_blank" rel="noreferrer">
-              {lead.website}
+          {activeLead.website ? (
+            <a href={activeLead.website} target="_blank" rel="noreferrer">
+              {activeLead.website}
             </a>
           ) : (
             "—"
@@ -1492,14 +1513,14 @@ function LeadDetail({
         </dd>
         <dt>Location / industry</dt>
         <dd>
-          {lead.location ?? "—"} · {lead.industry ?? "—"}
+          {activeLead.location ?? "—"} · {activeLead.industry ?? "—"}
         </dd>
         <dt>Source</dt>
         <dd>
-          {lead.source ?? "—"} {lead.sheet_row ? `· row ${lead.sheet_row}` : ""}
+          {activeLead.source ?? "—"} {activeLead.sheet_row ? `· row ${activeLead.sheet_row}` : ""}
         </dd>
         <dt>Research date</dt>
-        <dd>{lead.research_at ? fmtDate(lead.research_at) : "Not researched"}</dd>
+        <dd>{activeLead.research_at ? fmtDate(activeLead.research_at) : "Not researched"}</dd>
       </dl>
 
       <div className="grid grid-2">
@@ -1551,7 +1572,7 @@ function LeadDetail({
                         // eslint-disable-next-line @next/next/no-img-element
                         <img
                           src={research.mobile_screenshot_url}
-                          alt={`Mobile view of ${lead.business || "website"}`}
+                          alt={`Mobile view of ${activeLead.business || "website"}`}
                           style={{
                             width: 104,
                             height: "auto",
@@ -1630,7 +1651,7 @@ function LeadDetail({
             <textarea
               className="textarea"
               value={manual}
-              onChange={(e) => setManual(e.target.value)}
+              onChange={(e) => setManualOverride(e.target.value)}
               placeholder="Anything you know about this business: observations, conversations, site issues, extra instructions for the email."
             />
             <div className="row" style={{ marginTop: 8 }}>
@@ -1660,7 +1681,7 @@ function LeadDetail({
           <Field label="Status">
             <select
               className="select"
-              value={lead.status}
+              value={activeLead.status}
               onChange={(e) => void onSave({ status: e.target.value as LeadStatus })}
             >
               {[
@@ -1683,7 +1704,7 @@ function LeadDetail({
           <Field label="Campaign">
             <select
               className="select"
-              value={lead.campaign_id ?? ""}
+              value={activeLead.campaign_id ?? ""}
               disabled={busy}
               onChange={(e) => void onMove(e.target.value || null)}
             >
@@ -1691,7 +1712,7 @@ function LeadDetail({
               {campaigns.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
-                  {c.id === lead.campaign_id ? " (current)" : ""}
+                  {c.id === activeLead.campaign_id ? " (current)" : ""}
                 </option>
               ))}
             </select>
@@ -1701,12 +1722,12 @@ function LeadDetail({
             </p>
           </Field>
 
-          {lead.extra && (
+          {activeLead.extra && (
             <div>
               <div className="label" style={{ marginBottom: 4 }}>
                 Extra sheet data
               </div>
-              <p className="tiny">{lead.extra}</p>
+              <p className="tiny">{activeLead.extra}</p>
             </div>
           )}
         </div>
@@ -1717,8 +1738,8 @@ function LeadDetail({
       <AskAiResearchModal
         open={askAiOpen}
         onClose={() => setAskAiOpen(false)}
-        prospectName={lead.business || lead.email || "Prospect"}
-        prospectData={lead as unknown as Record<string, unknown>}
+        prospectName={activeLead.business || activeLead.email || "Prospect"}
+        prospectData={activeLead as unknown as Record<string, unknown>}
       />
     )}
   </>

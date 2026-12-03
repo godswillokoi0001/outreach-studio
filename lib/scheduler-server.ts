@@ -250,18 +250,175 @@ export interface OwnerContext {
   sentToday: number;
 }
 
+/** Lightweight column projections for bulk scheduler reads (zero research/body blobs). */
+export const SCHEDULER_LEAD_COLUMNS = [
+  "id",
+  "owner_id",
+  "campaign_id",
+  "business",
+  "contact_name",
+  "role",
+  "email",
+  "email_norm",
+  "website",
+  "phone",
+  "location",
+  "industry",
+  "source",
+  "status",
+  "score",
+  "priority",
+  "score_reason",
+  "email_source",
+  "email_verified",
+  "email_evidence_url",
+  "email_verified_at",
+  "do_not_contact",
+  "last_contacted_at",
+  "created_at",
+  "updated_at",
+].join(", ");
+
+export const SCHEDULER_CAMPAIGN_COLUMNS = [
+  "id",
+  "owner_id",
+  "name",
+  "instruction",
+  "config",
+  "status",
+  "sheet_source",
+  "approved_at",
+  "created_at",
+  "updated_at",
+].join(", ");
+
+export const SCHEDULER_MESSAGE_COLUMNS = [
+  "id",
+  "owner_id",
+  "lead_id",
+  "campaign_id",
+  "step",
+  "kind",
+  "subject",
+  "status",
+  "gmail_id",
+  "thread_id",
+  "rfc_message_id",
+  "sent_at",
+  "error",
+  "approved_at",
+  "scheduled_for",
+  "schedule_timezone",
+  "schedule_reason",
+  "processing_started_at",
+  "send_attempts",
+  "last_send_error",
+  "to_email",
+  "tracking_id",
+  "opened_at",
+  "last_opened_at",
+  "open_count",
+  "gatekeeper_status",
+  "gatekeeper_score",
+  "gatekeeper_checked_at",
+  "created_at",
+  "updated_at",
+].join(", ");
+
+/** Hydrate `lead.research` strictly on-demand for a small set of claimed/target leads. */
+async function hydrateLeadResearchByIds(ownerId: string, leadIds: string[], leads: Lead[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(leadIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
+  if (!supabaseServer || uniqueIds.length === 0) return;
+  const leadMap = new Map(leads.map((l) => [l.id, l]));
+  const missingIds = uniqueIds.filter((id) => {
+    const lead = leadMap.get(id);
+    return Boolean(lead && !lead.research);
+  });
+  if (missingIds.length === 0) return;
+
+  for (let i = 0; i < missingIds.length; i += 100) {
+    const chunk = missingIds.slice(i, i + 100);
+    try {
+      const { data, error } = await supabaseServer
+        .from("leads")
+        .select("id, research")
+        .eq("owner_id", ownerId)
+        .in("id", chunk);
+      if (error || !Array.isArray(data)) continue;
+      for (const row of data as Row[]) {
+        const lead = leadMap.get(str(row.id));
+        if (lead && row.research && typeof row.research === "object") {
+          lead.research = row.research as Lead["research"];
+        }
+      }
+    } catch {
+      /* non-blocking: proceed with available lightweight fields */
+    }
+  }
+}
+
+/** Hydrate `body`, `gatekeeper_report`, and optional copy metadata only for target messages being repaired. */
+async function hydrateMessagesForRepair(
+  ownerId: string,
+  messageIds: string[],
+  messages: Message[],
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
+  if (!supabaseServer || uniqueIds.length === 0) return;
+  const msgMap = new Map(messages.map((m) => [m.id, m]));
+  const neededIds = uniqueIds.filter((id) => {
+    const m = msgMap.get(id);
+    return Boolean(m && (m.body === null || m.body === undefined));
+  });
+  if (neededIds.length === 0) return;
+
+  for (let i = 0; i < neededIds.length; i += 100) {
+    const chunk = neededIds.slice(i, i + 100);
+    try {
+      const { data, error } = await supabaseServer
+        .from("messages")
+        .select("id, body, angle, rationale, service, gatekeeper_report")
+        .eq("owner_id", ownerId)
+        .in("id", chunk);
+      if (error || !Array.isArray(data)) continue;
+      for (const row of data as Row[]) {
+        const msg = msgMap.get(str(row.id));
+        if (!msg) continue;
+        if (row.body !== undefined) msg.body = row.body ? str(row.body) : null;
+        if (row.angle !== undefined) msg.angle = row.angle ? str(row.angle) : null;
+        if (row.rationale !== undefined) msg.rationale = row.rationale ? str(row.rationale) : null;
+        if (row.service !== undefined) msg.service = row.service ? str(row.service) : null;
+        if (row.gatekeeper_report !== undefined) {
+          msg.gatekeeper_report = (row.gatekeeper_report as Message["gatekeeper_report"]) ?? null;
+        }
+      }
+    } catch {
+      /* non-blocking */
+    }
+  }
+}
+
 export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   const client = requireClient();
   const [leadsRes, campaignsRes, messagesRes, suppressionsRes, repliesRes, remoteSettings, autoFollowUpSettings] =
     await Promise.all([
-      client.from("leads").select("*").eq("owner_id", ownerId).limit(5000),
-      client.from("campaigns").select("*").eq("owner_id", ownerId).limit(500),
-      client.from("messages").select("*").eq("owner_id", ownerId).limit(5000),
+      client.from("leads").select(SCHEDULER_LEAD_COLUMNS).eq("owner_id", ownerId).limit(5000),
+      client.from("campaigns").select(SCHEDULER_CAMPAIGN_COLUMNS).eq("owner_id", ownerId).limit(500),
+      client
+        .from("messages")
+        .select(SCHEDULER_MESSAGE_COLUMNS)
+        .eq("owner_id", ownerId)
+        .order("updated_at", { ascending: false })
+        .limit(2000),
       client.from("suppressions").select("email").eq("owner_id", ownerId).limit(5000),
       client.from("replies").select("lead_id, thread_id, received_at, classification").eq("owner_id", ownerId).limit(5000),
       getSupabaseSettingsServer(ownerId).catch(() => null),
       getAutoFollowUpSettings(ownerId).catch(() => undefined),
     ]);
+
+  if (leadsRes.error) throw new Error(`Failed to load leads: ${leadsRes.error.message}`);
+  if (campaignsRes.error) throw new Error(`Failed to load campaigns: ${campaignsRes.error.message}`);
+  if (messagesRes.error) throw new Error(`Failed to load messages: ${messagesRes.error.message}`);
 
   const settings = remoteSettings ?? { ...DEFAULT_SETTINGS };
   const now = new Date();
@@ -380,6 +537,18 @@ export async function scheduleEmailsForBestWindows(
   // mentions is the exact class that bounced as "Address not found". It is held
   // before it can ever be queued, and the reason is stored on the row.
   const deliverabilityById = new Map<string, VerifyRecoverResult | null>();
+  await Promise.all([
+    hydrateLeadResearchByIds(
+      ownerId,
+      effectiveTargets.map((m) => m.lead_id),
+      context.leads,
+    ),
+    hydrateMessagesForRepair(
+      ownerId,
+      effectiveTargets.map((m) => m.id),
+      context.messages,
+    ),
+  ]);
   const deliverabilityQueue = [...effectiveTargets];
   await Promise.all(
     Array.from({ length: Math.min(5, deliverabilityQueue.length) }, async () => {
@@ -1097,6 +1266,12 @@ export async function processScheduledBatch(
     summary.claimed += claimed.length;
     remaining -= claimed.length;
 
+    await hydrateLeadResearchByIds(
+      ownerId,
+      claimed.map((m) => m.lead_id),
+      context.leads,
+    );
+
     let accessToken: string | null = null;
     let authLoadError = "";
     try {
@@ -1426,6 +1601,19 @@ export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSumm
       (message.status === "failed" && (num(message.send_attempts, 0) === 0 || !message.last_send_error)) ||
       (message.gatekeeper_status === "held" && message.status === "approved"),
   );
+
+  await Promise.all([
+    hydrateLeadResearchByIds(
+      ownerId,
+      targets.map((m) => m.lead_id),
+      context.leads,
+    ),
+    hydrateMessagesForRepair(
+      ownerId,
+      targets.map((m) => m.id),
+      context.messages,
+    ),
+  ]);
 
   const repairedIds: string[] = [];
   let held = 0;
@@ -1760,6 +1948,10 @@ async function recordBounceOnLeadAndMessage(input: {
     } catch {
       /* non-blocking */
     }
+  }
+
+  if (affectedLeadIds.size > 0) {
+    await hydrateLeadResearchByIds(ownerId, Array.from(affectedLeadIds), context.leads);
   }
 
   for (const leadId of affectedLeadIds) {

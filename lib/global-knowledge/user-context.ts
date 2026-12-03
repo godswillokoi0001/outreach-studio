@@ -262,6 +262,11 @@ export async function loadUserContextServer(
         .from("knowledge")
         .select("id, owner_id, category, title, content, sort, is_master, created_at, updated_at")
         .eq("owner_id", ownerId)
+        .not("id", "like", "system_job_%")
+        .not("id", "like", "system_email_rewrites_%")
+        .not("id", "like", "system_user_%")
+        .not("id", "like", "system_admin_%")
+        .not("id", "like", "growth_advisor_%")
         .order("sort", { ascending: true }),
       supabaseServer
         .from("knowledge_sources")

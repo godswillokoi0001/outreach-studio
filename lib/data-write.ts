@@ -108,9 +108,45 @@ export function resolveColumns(table: string, raw: string | null): string {
  * with every poll of every screen.
  */
 export const LIST_OMITTED_COLUMNS: Record<string, string[]> = {
-  // Nothing is dropped outright: the drawers and filters read these fields.
-  // The weight is removed inside the values by `slimListRow` instead.
+  // Omit multi-megabyte research blobs from leads list queries at the SQL SELECT level.
+  // Single-row reads (?id=…) still return the full row on demand.
+  leads: ["research", "manual_research"],
 };
+
+/** Internal system/state categories stored in `public.knowledge` that list views must exclude at the SQL level. */
+export const INTERNAL_KNOWLEDGE_CATEGORIES = [
+  "system_email_rewrites",
+  "system_background_jobs",
+  "system_onboarding_state",
+  "system_kb_structured",
+  "system_growth_run",
+  "system_growth_report",
+  "system_followup_settings",
+  "system_alerts_read",
+  "system_user_avatar",
+  "system_user_password",
+  "system_user_settings",
+  "system_business_profile",
+  "system_sender_ips",
+  "system_platform_notifications",
+  "system_platform_checks",
+  "system_platform_cleanup",
+  "system_platform_admin_auth",
+  "system_platform_admin_chat",
+  "growth_advisor_profile",
+  "growth_advisor_report",
+] as const;
+
+export const INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES = ["system_", "growth_advisor_"] as const;
+export const INTERNAL_KNOWLEDGE_ID_PREFIXES = ["system_", "growth_advisor_", "adm_log_"] as const;
+
+/** True when PostgREST/Postgres failed with a 57014 statement timeout — never retry full-table scans on it. */
+export function isStatementTimeoutError(error: { code?: unknown; message?: unknown } | null | undefined): boolean {
+  if (!error) return false;
+  const code = String(error.code ?? "").trim();
+  const msg = String(error.message ?? "");
+  return code === "57014" || /statement timeout|canceling statement/i.test(msg);
+}
 
 /**
  * The explicit column list a list request gets when it does not name one.

@@ -236,6 +236,10 @@ export interface ReadOptions {
   force?: boolean;
   /** How often an `onSnapshot` listener re-reads, in milliseconds. */
   pollMs?: number;
+  /** Exclude internal system/prefix categories on `knowledge` list reads at SQL level. */
+  excludeCategoryPrefixes?: readonly string[];
+  /** Explicitly include internal system rows (e.g. account deletion cleanup). */
+  includeInternal?: boolean;
 }
 
 interface CacheEntry {
@@ -254,7 +258,12 @@ function cacheKey(table: string, path: string, options?: ReadOptions): string {
   // The owner is part of the key: two accounts in the same browser must never
   // see each other's cached rows.
   const owner = path.startsWith("users/") ? path.split("/")[1] ?? "" : "shared";
-  return `${owner}|${table}|${options?.columns?.join(",") ?? "*"}|${options?.order ?? ""}|${options?.limit ?? ""}`;
+  const filterFlag = options?.includeInternal
+    ? "all"
+    : options?.excludeCategoryPrefixes?.length
+      ? options.excludeCategoryPrefixes.join(",")
+      : "default";
+  return `${owner}|${table}|${options?.columns?.join(",") ?? "*"}|${options?.order ?? ""}|${options?.limit ?? ""}|${filterFlag}`;
 }
 
 /** Drops cached rows for a table (all column variants). */
@@ -296,6 +305,10 @@ async function readRows(table: string, options?: ReadOptions): Promise<Record<st
   if (options?.columns?.length) params.set("columns", options.columns.join(","));
   if (options?.order) params.set("order", options.order);
   if (options?.limit && options.limit > 0) params.set("limit", String(options.limit));
+  if (options?.excludeCategoryPrefixes?.length) {
+    params.set("exclude_category_prefix", options.excludeCategoryPrefixes.join(","));
+  }
+  if (options?.includeInternal) params.set("include_internal", "1");
   const data = await api<{ rows?: Record<string, unknown>[] }>(`/api/data?${params.toString()}`);
   return data.rows ?? [];
 }

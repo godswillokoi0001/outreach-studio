@@ -6,6 +6,7 @@ import {
   DataTableError,
   cleanRowValues,
   dropUnsupportedColumn,
+  isStatementTimeoutError,
   normalizeWritePayload,
   resolveColumns,
   resolveDataTable,
@@ -120,14 +121,28 @@ export async function GET(req: NextRequest) {
 
     if (id) assertSafeClientRecordId(id);
 
+    const includeInternal = params.get("include_internal") === "1";
+
     let rows: Row[] = [];
     let activeColumns = columns;
-    let lastReadError: { message: string } | null = null;
+    let lastReadError: { code?: string; message: string } | null = null;
     for (let attempt = 0; attempt < 6; attempt += 1) {
       let scoped = supabaseServer.from(table as never).select(activeColumns);
       scoped = id
         ? scoped.eq("id", id).eq("owner_id", user.ownerId)
         : scoped.eq("owner_id", user.ownerId);
+
+      // Push internal state exclusions directly into Supabase SQL for knowledge list queries
+      // so multi-MB rewrite workspaces (~1.16 MB), background jobs (~360 KB), and onboarding state (~154 KB)
+      // never cross the network on ordinary Knowledge Bundle reads.
+      if (!id && table === "knowledge" && !includeInternal) {
+        scoped = scoped
+          .not("id", "like", "system_%")
+          .not("id", "like", "growth_advisor_%")
+          .not("id", "like", "adm_log_%")
+          .or("category.is.null,and(category.not.like.system_*,category.not.like.growth_advisor_*)");
+      }
+
       if (order) scoped = scoped.order(order.column, { ascending: order.ascending });
       if (limit) scoped = scoped.limit(limit);
 
@@ -138,6 +153,9 @@ export async function GET(req: NextRequest) {
         break;
       }
       lastReadError = error;
+      if (isStatementTimeoutError(error)) {
+        break;
+      }
       const missing = unsupportedColumnFromError(error.message);
       if (missing && activeColumns !== "*") {
         const nextCols = activeColumns
@@ -152,7 +170,12 @@ export async function GET(req: NextRequest) {
       break;
     }
 
-    if (lastReadError) throw new Error(`Could not read ${table}: ${lastReadError.message}`);
+    if (lastReadError) {
+      if (isStatementTimeoutError(lastReadError)) {
+        throw new AuthError(`Query timed out while reading ${table}. Try again in a moment.`, 504);
+      }
+      throw new Error(`Could not read ${table}: ${lastReadError.message}`);
+    }
 
     rows = rows.filter((row) => {
       const rowId = String(row.id ?? "");

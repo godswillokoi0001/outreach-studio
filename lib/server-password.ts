@@ -1,5 +1,9 @@
 import bcrypt from "bcryptjs";
 import { evaluatePasswordStrength } from "./password-policy";
+import {
+  isOptionalTableMissing,
+  markOptionalTableMissingIfApplicable,
+} from "./optional-table-guard";
 import { supabaseServer } from "./supabase-server";
 
 const BCRYPT_COST = 12;
@@ -40,30 +44,34 @@ export async function userHasPasswordServer(ownerId: string): Promise<boolean> {
 
 export async function readUserPasswordRecordServer(ownerId: string): Promise<UserPasswordRecord | null> {
   if (!supabaseServer || !ownerId) return null;
-  try {
-    const { data, error } = await supabaseServer
-      .from("user_auth_profiles")
-      .select("owner_id, password_hash, password_set_at, updated_at")
-      .eq("owner_id", ownerId)
-      .maybeSingle();
-    if (!error && data) {
-      const r = data as {
-        owner_id?: string;
-        password_hash?: string | null;
-        password_set_at?: string | null;
-        updated_at?: string | null;
-      };
-      if (r.password_hash) {
-        return {
-          ownerId: String(r.owner_id ?? ownerId),
-          passwordHash: String(r.password_hash),
-          setAt: String(r.password_set_at ?? r.updated_at ?? new Date().toISOString()),
-          updatedAt: String(r.updated_at ?? new Date().toISOString()),
+  if (!isOptionalTableMissing("user_auth_profiles")) {
+    try {
+      const { data, error } = await supabaseServer
+        .from("user_auth_profiles")
+        .select("owner_id, password_hash, password_set_at, updated_at")
+        .eq("owner_id", ownerId)
+        .maybeSingle();
+      if (error) {
+        markOptionalTableMissingIfApplicable("user_auth_profiles", error);
+      } else if (data) {
+        const r = data as {
+          owner_id?: string;
+          password_hash?: string | null;
+          password_set_at?: string | null;
+          updated_at?: string | null;
         };
+        if (r.password_hash) {
+          return {
+            ownerId: String(r.owner_id ?? ownerId),
+            passwordHash: String(r.password_hash),
+            setAt: String(r.password_set_at ?? r.updated_at ?? new Date().toISOString()),
+            updatedAt: String(r.updated_at ?? new Date().toISOString()),
+          };
+        }
       }
+    } catch {
+      /* fallback cleanly */
     }
-  } catch {
-    /* fallback cleanly */
   }
 
   try {
@@ -106,18 +114,26 @@ export async function saveUserPasswordServer(input: {
   }
 
   // Persist bcrypt hash strictly in server-only store (RLS revoked from anon/authenticated)
-  const { error: tableErr } = await supabaseServer.from("user_auth_profiles").upsert(
-    {
-      owner_id: input.ownerId,
-      email: input.email.trim().toLowerCase(),
-      password_hash: hash,
-      password_set_at: nowIso,
-      updated_at: nowIso,
-    } as never,
-    { onConflict: "owner_id" },
-  );
+  let savedSql = false;
+  if (!isOptionalTableMissing("user_auth_profiles")) {
+    const { error: tableErr } = await supabaseServer.from("user_auth_profiles").upsert(
+      {
+        owner_id: input.ownerId,
+        email: input.email.trim().toLowerCase(),
+        password_hash: hash,
+        password_set_at: nowIso,
+        updated_at: nowIso,
+      } as never,
+      { onConflict: "owner_id" },
+    );
+    if (!tableErr) {
+      savedSql = true;
+    } else {
+      markOptionalTableMissingIfApplicable("user_auth_profiles", tableErr);
+    }
+  }
 
-  if (tableErr) {
+  if (!savedSql) {
     const record: UserPasswordRecord = {
       ownerId: input.ownerId,
       passwordHash: hash,

@@ -15829,3 +15829,133 @@ test("regenerate auto-fixes Re: + @gmail.com into Ready and routes genuinely unf
     clearRouterStateForTests();
   }
 });
+
+test("scheduler-server loadOwnerContext uses explicit lightweight projections without SELECT * or leads.research", async () => {
+  const {
+    SCHEDULER_CAMPAIGN_COLUMNS,
+    SCHEDULER_LEAD_COLUMNS,
+    SCHEDULER_MESSAGE_COLUMNS,
+  } = await import("./scheduler-server");
+
+  const leadCols = SCHEDULER_LEAD_COLUMNS.split(",").map((c) => c.trim());
+  assert.ok(leadCols.includes("id"));
+  assert.ok(leadCols.includes("business"));
+  assert.ok(leadCols.includes("email"));
+  assert.equal(leadCols.includes("research"), false);
+  assert.equal(leadCols.includes("manual_research"), false);
+
+  const msgCols = SCHEDULER_MESSAGE_COLUMNS.split(",").map((c) => c.trim());
+  assert.ok(msgCols.includes("id"));
+  assert.ok(msgCols.includes("status"));
+  assert.ok(msgCols.includes("scheduled_for"));
+  assert.equal(msgCols.includes("body"), false);
+  assert.equal(msgCols.includes("gatekeeper_report"), false);
+
+  const campCols = SCHEDULER_CAMPAIGN_COLUMNS.split(",").map((c) => c.trim());
+  assert.ok(campCols.includes("id"));
+  assert.ok(campCols.includes("config"));
+
+  const src = readFileSync("lib/scheduler-server.ts", "utf8");
+  const loadCtxBlock = src.slice(src.indexOf("export async function loadOwnerContext"), src.indexOf("/* ---", src.indexOf("export async function loadOwnerContext")));
+  assert.equal(/\.select\(\s*["']\*["']\s*\)/.test(loadCtxBlock), false);
+  assert.ok(loadCtxBlock.includes("select(SCHEDULER_LEAD_COLUMNS)"));
+  assert.ok(loadCtxBlock.includes("select(SCHEDULER_CAMPAIGN_COLUMNS)"));
+  assert.ok(loadCtxBlock.includes("select(SCHEDULER_MESSAGE_COLUMNS)"));
+});
+
+test("leads SQL list projection omits research and manual_research while single-row reads keep research on demand", async () => {
+  const {
+    DATA_COLUMNS,
+    LIST_OMITTED_COLUMNS,
+    isStatementTimeoutError,
+    resolveColumns,
+    slimListColumns,
+  } = await import("./data-write");
+
+  assert.deepEqual(LIST_OMITTED_COLUMNS.leads, ["research", "manual_research"]);
+  const listCols = slimListColumns("leads", null).split(",");
+  assert.ok(listCols.includes("id"));
+  assert.ok(listCols.includes("business"));
+  assert.ok(listCols.includes("email"));
+  assert.equal(listCols.includes("research"), false);
+  assert.equal(listCols.includes("manual_research"), false);
+
+  // Single-lead detail fetch (?id=...) uses resolveColumns and preserves all research fields
+  const detailCols = resolveColumns("leads", null);
+  assert.equal(detailCols, "*");
+  assert.ok(DATA_COLUMNS.leads.includes("research"));
+  assert.equal(slimListColumns("leads", "business,research"), "id,business,research");
+
+  // 57014 statement timeouts are detected so routes never loop-retry full-table scans
+  assert.equal(isStatementTimeoutError({ code: "57014", message: "canceling statement due to statement timeout" }), true);
+  assert.equal(isStatementTimeoutError({ code: "42P01", message: "missing table" }), false);
+});
+
+test("getKnowledgeBundle excludes internal rewrite/job/onboarding categories at SQL query level", async () => {
+  const { INTERNAL_KNOWLEDGE_CATEGORIES } = await import("./data-write");
+  assert.ok((INTERNAL_KNOWLEDGE_CATEGORIES as readonly string[]).includes("system_email_rewrites"));
+  assert.ok((INTERNAL_KNOWLEDGE_CATEGORIES as readonly string[]).includes("system_background_jobs"));
+  assert.ok((INTERNAL_KNOWLEDGE_CATEGORIES as readonly string[]).includes("system_onboarding_state"));
+
+  const storeSrc = readFileSync("lib/store.ts", "utf8");
+  assert.ok(storeSrc.includes("excludeCategoryPrefixes: INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES"));
+  assert.ok(storeSrc.includes("exclude_category_prefix") || readFileSync("lib/db-client.ts", "utf8").includes("exclude_category_prefix"));
+
+  const dataRouteSrc = readFileSync("app/api/data/route.ts", "utf8");
+  assert.ok(dataRouteSrc.includes(`table === "knowledge" && !includeInternal`));
+  assert.ok(dataRouteSrc.includes(`.not("id", "like", "system_%")`));
+  assert.ok(dataRouteSrc.includes("category.not.like.system_*"));
+  assert.ok(dataRouteSrc.includes("isStatementTimeoutError"));
+});
+
+test("optional missing tables (user_auth_profiles, admin_notifications) short-circuit 404/PGRST205 loops for 10 minutes", async () => {
+  const {
+    __resetMissingOptionalTablesForTests,
+    isMissingOptionalTableError,
+    isOptionalTableMissing,
+    markOptionalTableMissingIfApplicable,
+  } = await import("./optional-table-guard");
+
+  __resetMissingOptionalTablesForTests();
+  const baseNow = 1_700_000_000_000;
+
+  assert.equal(isOptionalTableMissing("user_auth_profiles", baseNow), false);
+  assert.equal(isOptionalTableMissing("admin_notifications", baseNow), false);
+
+  assert.equal(
+    isMissingOptionalTableError({
+      code: "PGRST205",
+      status: 404,
+      message: "Could not find the table 'public.user_auth_profiles' in the schema cache",
+    }),
+    true,
+  );
+  assert.equal(
+    isMissingOptionalTableError({ code: "23505", status: 409, message: "duplicate key" }),
+    false,
+  );
+
+  // Non-404 errors do not trigger short-circuit
+  assert.equal(
+    markOptionalTableMissingIfApplicable("user_auth_profiles", { code: "500", message: "timeout" }, undefined, baseNow),
+    false,
+  );
+  assert.equal(isOptionalTableMissing("user_auth_profiles", baseNow), false);
+
+  // 404 / PGRST205 short-circuits for 10 minutes, then expires cleanly
+  assert.equal(
+    markOptionalTableMissingIfApplicable(
+      "user_auth_profiles",
+      { code: "PGRST205", status: 404, message: "Could not find the table" },
+      10 * 60_000,
+      baseNow,
+    ),
+    true,
+  );
+  assert.equal(isOptionalTableMissing("user_auth_profiles", baseNow + 60_000), true);
+  assert.equal(isOptionalTableMissing("user_auth_profiles", baseNow + 10 * 60_000 + 1), false);
+
+  markOptionalTableMissingIfApplicable("admin_notifications", { status: 404, message: "Not Found" }, 10 * 60_000, baseNow);
+  assert.equal(isOptionalTableMissing("admin_notifications", baseNow + 5_000), true);
+  __resetMissingOptionalTablesForTests();
+});
