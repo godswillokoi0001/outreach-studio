@@ -210,6 +210,7 @@ export default function ReviewPage() {
   const [rewriteTrigger, setRewriteTrigger] = useState<{
     scope: RewriteScope;
     selectedIds?: string[];
+    campaignBatch?: boolean;
     nonce: number;
   } | null>(null);
 
@@ -639,8 +640,7 @@ export default function ReviewPage() {
     () =>
       inCampaign
         .filter((m) => m.status !== "sent" && m.status !== "sending" && m.status !== "scheduled")
-        .map((m) => m.id)
-        .slice(0, MAX_REWRITE_BATCH),
+        .map((m) => m.id),
     [inCampaign],
   );
 
@@ -683,12 +683,13 @@ export default function ReviewPage() {
   };
 
   const rewriteNonce = useRef(0);
-  const launchRewrite = (ids: string[]) => {
+  const launchRewrite = (ids: string[], options?: { campaignBatch?: boolean }) => {
     if (ids.length === 0) return;
     rewriteNonce.current += 1;
     setRewriteTrigger({
       scope: "selected",
-      selectedIds: ids.slice(0, MAX_REWRITE_BATCH),
+      selectedIds: options?.campaignBatch ? ids : ids.slice(0, MAX_REWRITE_BATCH),
+      campaignBatch: options?.campaignBatch,
       nonce: rewriteNonce.current,
     });
     setDrawerMode("rewrite");
@@ -1759,7 +1760,7 @@ export default function ReviewPage() {
                   type="button"
                   className="btn btn-sm btn-primary"
                   disabled={campaignAllRewriteIds.length === 0 || busy !== null}
-                  onClick={() => launchRewrite(campaignAllRewriteIds)}
+                  onClick={() => launchRewrite(campaignAllRewriteIds, { campaignBatch: true })}
                   title="Rewrite every eligible email in the selected campaign"
                 >
                   Rewrite all in campaign ({campaignAllRewriteIds.length})
@@ -1821,7 +1822,7 @@ export default function ReviewPage() {
               ? [
                   {
                     label: `Rewrite all in campaign (${campaignAllRewriteIds.length})`,
-                    onSelect: () => launchRewrite(campaignAllRewriteIds),
+                    onSelect: () => launchRewrite(campaignAllRewriteIds, { campaignBatch: true }),
                     disabled: campaignAllRewriteIds.length === 0 || busy !== null,
                   },
                 ]

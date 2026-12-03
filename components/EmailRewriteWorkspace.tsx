@@ -38,7 +38,12 @@ import { useToast } from "./Feedback";
 
 interface EmailRewriteWorkspaceProps {
   selectedIds: string[];
-  preflightTrigger?: { scope: RewriteScope; selectedIds?: string[]; nonce: number } | null;
+  preflightTrigger?: {
+    scope: RewriteScope;
+    selectedIds?: string[];
+    campaignBatch?: boolean;
+    nonce: number;
+  } | null;
   /** /review's "rewrite next N" ids, so the first batch needs no extra request. */
   nextBatchIds?: string[];
   onAcceptedChanges: () => Promise<void> | void;
@@ -358,7 +363,10 @@ export function EmailRewriteWorkspace({
    * transient failure once, then records that item as failed and continues.
    */
   const startQueue = useCallback(
-    async (targets: Array<{ messageId: string; label: string }>, opts?: { instruction?: string }) => {
+    async (
+      targets: Array<{ messageId: string; label: string }>,
+      opts?: { instruction?: string; autoDeleteUnfixable?: boolean; holdFailures?: boolean },
+    ) => {
       if (targets.length === 0) return;
       const runId = activeRunIdRef.current + 1;
       activeRunIdRef.current = runId;
@@ -367,6 +375,7 @@ export function EmailRewriteWorkspace({
       setItemFailures({});
       setBusyAction("queue");
       setQueue({ index: 0, total: targets.length, messageId: null, label: targets[0]?.label ?? "" });
+      const holdRequests: Promise<unknown>[] = [];
 
       const result = await runStudioQueue({
         items: targets.map((t) => ({ messageId: t.messageId })),
@@ -384,12 +393,20 @@ export function EmailRewriteWorkspace({
               action: "regenerate",
               messageId,
               instruction: opts?.instruction || undefined,
-              autoDeleteUnfixable,
+              autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
             },
             { retryTransient: false, signal },
           );
           if (activeRunIdRef.current !== runId) return;
           if (res.workspace) setWorkspace(res.workspace);
+          const rewritten = res.workspace?.itemsByMessageId[messageId];
+          if (opts?.holdFailures && rewritten?.status === "needs_attention") {
+            await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
+              action: "hold",
+              messageId,
+              reason: rewritten.statusReason || "Rewrite failed Gatekeeper verification.",
+            });
+          }
           setItemFailures((prev) => {
             if (!prev[messageId]) return prev;
             const next = { ...prev };
@@ -400,9 +417,20 @@ export function EmailRewriteWorkspace({
         onItemFailed: (messageId, reason) => {
           if (activeRunIdRef.current !== runId) return;
           setItemFailures((prev) => ({ ...prev, [messageId]: reason }));
+          if (opts?.holdFailures) {
+            holdRequests.push(authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
+              action: "hold",
+              messageId,
+              reason,
+            }).catch(() => undefined));
+          }
         },
       });
 
+      if (opts?.holdFailures) {
+        await Promise.allSettled(holdRequests);
+        await onAcceptedChanges();
+      }
       if (activeRunIdRef.current !== runId) return;
       setQueue(null);
       setBusyAction(null);
@@ -423,7 +451,7 @@ export function EmailRewriteWorkspace({
         );
       }
     },
-    [autoDeleteUnfixable, toast],
+    [autoDeleteUnfixable, onAcceptedChanges, toast],
   );
 
   const stopQueue = useCallback(() => {
@@ -435,7 +463,7 @@ export function EmailRewriteWorkspace({
    * the only rewrite entry: there is no scope/preflight modal in front of it.
    */
   const enqueueAndRun = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], opts?: { autoDeleteUnfixable?: boolean; holdFailures?: boolean }) => {
       const unique = Array.from(new Set(ids.filter(Boolean)));
       if (unique.length === 0) {
         setError("Select at least one email first.");
@@ -447,7 +475,7 @@ export function EmailRewriteWorkspace({
         const res = await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
           action: "enqueue",
           messageIds: unique,
-          autoDeleteUnfixable,
+          autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
         });
         setWorkspace(res.workspace);
         const items = res.workspace.itemsByMessageId;
@@ -465,7 +493,11 @@ export function EmailRewriteWorkspace({
           toast.info("Nothing left to rewrite", "Those emails already have a finished draft here.");
           return;
         }
-        await startQueue(targets, { instruction: batchInstruction.trim() || undefined });
+        await startQueue(targets, {
+          instruction: batchInstruction.trim() || undefined,
+          autoDeleteUnfixable: opts?.autoDeleteUnfixable,
+          holdFailures: opts?.holdFailures,
+        });
       } catch (err) {
         setError(errorMessage(err));
         setBusyAction(null);
@@ -507,7 +539,12 @@ export function EmailRewriteWorkspace({
     if (!preflightTrigger) return;
     const ids = preflightTrigger.selectedIds ?? selectedIds;
     const t = window.setTimeout(() => {
-      if (ids.length > 0) void enqueueAndRun(ids);
+      if (ids.length > 0) {
+        void enqueueAndRun(ids, {
+          autoDeleteUnfixable: preflightTrigger.campaignBatch ? false : undefined,
+          holdFailures: preflightTrigger.campaignBatch,
+        });
+      }
       else void loadNext(BATCH_SIZES[0]);
     }, 0);
     return () => window.clearTimeout(t);

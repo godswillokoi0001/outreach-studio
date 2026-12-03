@@ -2254,6 +2254,7 @@ export async function applyRewriteItemAction(input: {
     | "reject"
     | "regenerate"
     | "restore_version"
+    | "hold"
     | "remove"
     | "dismiss";
   messageId?: string;
@@ -2262,6 +2263,7 @@ export async function applyRewriteItemAction(input: {
   body?: string;
   instruction?: string;
   versionId?: string;
+  reason?: string;
   autoDeleteUnfixable?: boolean;
 }): Promise<RewriteActionResult> {
   if (input.action === "approve" || input.action === "approve_all") {
@@ -2368,6 +2370,49 @@ export async function applyRewriteItemAction(input: {
   const item = workspace.itemsByMessageId[msgId];
   if (!item && input.action !== "regenerate") {
     throw new Error("No AI rewrite entry found for this email yet.");
+  }
+
+  if (input.action === "hold" && item) {
+    const reason = (input.reason ?? item.statusReason ?? "Rewrite failed Gatekeeper verification.").trim();
+    const checkedAt = new Date().toISOString();
+    const report = {
+      checkedAt,
+      passed: false,
+      score: 0,
+      checks: [],
+      reasons: [reason],
+      fixable: "auto_fixable" as const,
+    };
+    if (supabaseServer) {
+      const { data: heldRow, error } = await supabaseServer
+        .from("messages")
+        .update({
+          gatekeeper_status: "held",
+          gatekeeper_score: 0,
+          gatekeeper_report: report,
+          gatekeeper_checked_at: checkedAt,
+          last_send_error: reason,
+          updated_at: checkedAt,
+        } as never)
+        .eq("owner_id", input.ownerId)
+        .eq("id", msgId)
+        .select("id, gatekeeper_status")
+        .maybeSingle();
+      if (error) throw new Error(`Could not move rewrite to Gatekeeper: ${error.message}`);
+      const confirmedHeld = heldRow as { id?: unknown; gatekeeper_status?: unknown } | null;
+      if (!confirmedHeld?.id || confirmedHeld.gatekeeper_status !== "held") {
+        throw new Error("Could not move rewrite to Gatekeeper: the message was not confirmed as held.");
+      }
+    }
+    workspace.itemsByMessageId[msgId] = {
+      ...item,
+      status: "needs_attention",
+      statusReason: reason,
+      updatedAt: checkedAt,
+    };
+    workspace.updatedAt = checkedAt;
+    await store.saveWorkspace(input.ownerId, workspace);
+    return { workspace, updatedCount: 1, ok: true, updatedIds: [msgId], message: "Moved to Gatekeeper." };
   }
 
   if (input.action === "accept" && item) {

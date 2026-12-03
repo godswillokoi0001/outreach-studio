@@ -25,6 +25,7 @@ export async function POST(req: NextRequest) {
         | "reject"
         | "regenerate"
         | "restore_version"
+        | "hold"
         | "remove"
         | "dismiss";
       messageId?: string;
@@ -35,6 +36,7 @@ export async function POST(req: NextRequest) {
       body?: string;
       instruction?: string;
       versionId?: string;
+      reason?: string;
       autoDeleteUnfixable?: boolean;
     };
 
@@ -49,6 +51,7 @@ export async function POST(req: NextRequest) {
       "reject",
       "regenerate",
       "restore_version",
+      "hold",
       "remove",
       "dismiss",
     ]);
@@ -107,6 +110,7 @@ export async function POST(req: NextRequest) {
       body: body.body,
       instruction: body.instruction,
       versionId: body.versionId,
+      reason: typeof body.reason === "string" ? body.reason.slice(0, 500) : undefined,
       autoDeleteUnfixable: body.autoDeleteUnfixable === true,
     });
 
