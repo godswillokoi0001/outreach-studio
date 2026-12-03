@@ -15,7 +15,9 @@
  */
 export function stripTrackingPixels(html: string): string {
   return (html ?? "")
-    .replace(/<img\b[^>]*\bsrc=["'][^"']*\/api\/track\/open[^"']*["'][^>]*>/gi, "")
+    .replace(/<img\b[^>]*\bsrc\s*=\s*(?:["'][^"']*\/api\/track\/open[^"']*["']|[^\s>]*\/api\/track\/open[^\s>]*)[^>]*>/gi, "")
+    .replace(/&lt;img\b[^&]*\/api\/track\/open[\s\S]*?&gt;/gi, "")
+    .replace(/!\[[^\]]*\]\([^)]*\/api\/track\/open[^)]*\)/gi, "")
     .replace(/<img\b[^>]*\bdata-tracking-pixel=["'][^"']*["'][^>]*>/gi, "")
     .replace(/<img\b[^>]*\bdata-tracking=["'][^"']*["'][^>]*>/gi, "");
 }

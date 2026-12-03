@@ -193,6 +193,23 @@ export default function SentPage() {
     }
   };
 
+  /** Clear accidental/self opens for a single message and dismiss its open alert. */
+  const resetMessageOpen = async (message: SentRow) => {
+    setBusy(`reset-open:${message.id}`);
+    try {
+      await authedPost("/api/emails/reset-open", { messageId: message.id });
+      await reload();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("os:data-refreshed"));
+      }
+      toast.success("Open reset", "Open status cleared for this email.");
+    } catch (err) {
+      toast.error("Could not reset open", errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   /** Delete every recorded open so the Opened column and signals start fresh. */
   const clearOpens = async () => {
     const ok = await confirmDialog({
@@ -229,8 +246,23 @@ export default function SentPage() {
         if (event.opened_at > current.last) current.last = event.opened_at;
       }
     }
+    for (const message of messages) {
+      const msgLast = message.last_opened_at || message.opened_at;
+      const msgCount = Math.max(0, Number(message.open_count ?? 0) || (msgLast ? 1 : 0));
+      if (!msgLast && msgCount === 0) continue;
+      const current = map.get(message.id);
+      if (!current) {
+        map.set(message.id, {
+          count: Math.max(1, msgCount),
+          last: msgLast || message.updated_at,
+        });
+      } else {
+        current.count = Math.max(current.count, msgCount);
+        if (msgLast && msgLast > current.last) current.last = msgLast;
+      }
+    }
     return map;
-  }, [opens]);
+  }, [opens, messages]);
 
   const counts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -595,6 +627,19 @@ export default function SentPage() {
                       statusTone={openStats.get(message.id) ? "ok" : isFailed ? "bad" : "info"}
                       onClick={() => setOpen(message)}
                     />
+                    {openStats.get(message.id) && (
+                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 4, gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel"
+                          disabled={busy !== null}
+                          onClick={() => void resetMessageOpen(message)}
+                        >
+                          {busy === `reset-open:${message.id}` ? "Resetting…" : "Reset open"}
+                        </button>
+                      </div>
+                    )}
                     {message.status === "cancelled" && (
                       <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
                         <button
@@ -707,7 +752,9 @@ export default function SentPage() {
                     <th>Subject</th>
                     <th>Type</th>
                     <th>Status</th>
-                    <th>Opened</th>
+                    <th title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel">
+                      Opened
+                    </th>
                     <th>Sent</th>
                   </tr>
                 </thead>
@@ -855,13 +902,30 @@ export default function SentPage() {
                       </td>
                       <td>
                         {openStats.get(message.id) ? (
-                          <Badge tone="ok">
-                            Opened ·{" "}
-                            {new Date(openStats.get(message.id)!.last).toLocaleTimeString([], {
-                              hour: "numeric",
-                              minute: "2-digit",
-                            })}
-                          </Badge>
+                          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            <span title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel">
+                              <Badge tone="ok">
+                                Opened ·{" "}
+                                {new Date(openStats.get(message.id)!.last).toLocaleTimeString([], {
+                                  hour: "numeric",
+                                  minute: "2-digit",
+                                })}
+                              </Badge>
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ padding: "2px 6px", fontSize: 11.5 }}
+                              title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel"
+                              disabled={busy !== null}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void resetMessageOpen(message);
+                              }}
+                            >
+                              {busy === `reset-open:${message.id}` ? "…" : "Reset open"}
+                            </button>
+                          </div>
                         ) : message.status === "sent" ? (
                           <span className="tiny">Sent · Not opened yet</span>
                         ) : (
@@ -1041,13 +1105,24 @@ export default function SentPage() {
             <div className="open-summary" data-open={openStats.get(open.id) ? "true" : "false"}>
               <span className="open-summary-dot" />
               {openStats.get(open.id) ? (
-                <span>
-                  <strong>
-                    Opened {openStats.get(open.id)!.count} time
-                    {openStats.get(open.id)!.count === 1 ? "" : "s"}
-                  </strong>{" "}
-                  · last {fmtDate(openStats.get(open.id)!.last)}
-                </span>
+                <div className="row" style={{ flex: 1, justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <span>
+                    <strong>
+                      Opened {openStats.get(open.id)!.count} time
+                      {openStats.get(open.id)!.count === 1 ? "" : "s"}
+                    </strong>{" "}
+                    · last {fmtDate(openStats.get(open.id)!.last)}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel"
+                    disabled={busy !== null}
+                    onClick={() => void resetMessageOpen(open)}
+                  >
+                    {busy === `reset-open:${open.id}` ? "Resetting…" : "Reset open"}
+                  </button>
+                </div>
               ) : (
                 <span>
                   <strong>No open recorded</strong> — either it has not been read yet, or the recipient&apos;s mail

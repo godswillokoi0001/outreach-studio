@@ -73,12 +73,12 @@ import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-r
 import { scheduleApprovedWithAutoFix, type ScheduleApprovedLiveState } from "@/lib/schedule-approved-client";
 import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
 import { startGoogleConnection } from "@/lib/workspace";
-import { formatEmailHtml } from "@/lib/email-format";
+import { formatEmailHtml, stripTrackingPixels } from "@/lib/email-format";
 import {
   buildLiveKnowledgeDigest,
   cancelScheduledMessages,
   drainSendQueue,
-  flushDueScheduledSends,
+  processDueScheduledSends,
   sendMessageNow,
 } from "@/lib/pipeline-client";
 import {
@@ -486,7 +486,7 @@ export default function ReviewPage() {
       return inCampaign.filter((m) => m.gatekeeper_status === "held");
     }
     const allowed = tab === "all" ? null : new Set(tab.split(","));
-    return inCampaign.filter((m) => {
+    const result = inCampaign.filter((m) => {
       // An email without an address can never be sent: keep it out of the
       // approval queue so review time is never spent on it.
       if (!hasSendableEmail(m.lead_email) && m.status === "pending_approval") return false;
@@ -494,6 +494,14 @@ export default function ReviewPage() {
       if (allowed && !allowed.has(m.status)) return false;
       return true;
     });
+    if (tab === "scheduled") {
+      result.sort((a, b) => {
+        const aTime = a.scheduled_for ? new Date(a.scheduled_for).getTime() : Number.POSITIVE_INFINITY;
+        const bTime = b.scheduled_for ? new Date(b.scheduled_for).getTime() : Number.POSITIVE_INFINITY;
+        return aTime - bTime;
+      });
+    }
+    return result;
   }, [inCampaign, tab]);
 
   // One search box over the active view: prospect, address and subject.
@@ -597,16 +605,27 @@ export default function ReviewPage() {
     offWindow: drawerTiming.status === "avoid" ? 1 : 0,
   });
 
-  // One small fallback flush when the page opens, in case the external cron is
-  // not configured yet. It never blocks the page and reloads if anything sent.
-  const flushedDue = useRef(false);
+  const [clockMs, setClockMs] = useState(0);
   useEffect(() => {
-    if (loading || flushedDue.current) return;
-    flushedDue.current = true;
-    void flushDueScheduledSends(user.uid, { limit: 1 }).then((result) => {
-      if (result.processed > 0) void reload();
-    });
-  }, [loading, reload, user.uid]);
+    const initial = window.setTimeout(() => setClockMs(Date.now()), 0);
+    const timer = window.setInterval(() => setClockMs(Date.now()), 30_000);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
+  }, []);
+  const dueScheduled = useMemo(
+    () => inCampaign.filter((m) => clockMs > 0 && m.status === "scheduled" && m.scheduled_for && new Date(m.scheduled_for).getTime() <= clockMs),
+    [clockMs, inCampaign],
+  );
+  const lastDueFlushAt = useRef(0);
+  useEffect(() => {
+    if (loading || dueScheduled.length === 0 || document.visibilityState !== "visible") return;
+    const now = Date.now();
+    if (now - lastDueFlushAt.current < 90_000) return;
+    lastDueFlushAt.current = now;
+    void processDueScheduledSends(user.uid, { limit: 6 }).then(() => void reload()).catch((err) => setError(errorMessage(err)));
+  }, [dueScheduled.length, loading, reload, user.uid]);
 
   const nextBatchIds = useMemo(
     () =>
@@ -650,7 +669,7 @@ export default function ReviewPage() {
     setDrawerPane("draft");
     setOpenEmailId(message.id);
     setSubject(draft?.subject ?? message.subject ?? "");
-    setBody(draft?.body ?? message.body ?? "");
+    setBody(stripTrackingPixels(draft?.body ?? message.body ?? ""));
     setSubjectIdeas([]);
     setError(null);
   };
@@ -1951,6 +1970,26 @@ export default function ReviewPage() {
               scheduled={messages.filter((message) => message.status === "scheduled")}
             />
             <div className="filter-strip">
+            {tab === "scheduled" && dueScheduled.length > 0 && (
+              <div className="row" style={{ justifyContent: "space-between", gap: 10, padding: "8px 0 12px", color: "var(--bad, #b91c1c)" }}>
+                <span className="tiny strong">{dueScheduled.length} email{dueScheduled.length === 1 ? "" : "s"} due now</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy !== null}
+                  onClick={() => {
+                    lastDueFlushAt.current = Date.now();
+                    void processDueScheduledSends(user.uid, { limit: 6 }).then((result) => {
+                      if (!result.ok && result.skippedReason) setError(result.skippedReason);
+                      void reload();
+                    }).catch((err) => setError(errorMessage(err)));
+                  }}
+                >
+                  Send Due Now ({dueScheduled.length})
+                </button>
+              </div>
+            )}
+            <div className="row" style={{ paddingBottom: 14 }}>
               <select
                 className="select"
                 style={{ maxWidth: 320 }}
@@ -2222,6 +2261,8 @@ export default function ReviewPage() {
                 />
               </>
             )}
+          </div>
+
           </div>
 
           {loading && messages.length === 0 ? (

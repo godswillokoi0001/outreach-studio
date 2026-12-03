@@ -51,11 +51,21 @@ export function isPrefetchRequest(headers: { get(name: string): string | null })
 }
 
 const BOT_PATTERN =
-  /googleimageproxy|ggpht|google-?proxy|googlebot|bingpreview|bingbot|yahoo!?\s?slurp|outlook-?image|microsoft\s?preview|barracuda|proofpoint|mimecast|symantec|messagelabs|sophos|forcepoint|fireeye|cloudmark|spamhaus|bitdefender|kaspersky|mailchimp|sendgrid|postmark|mandrill|amazonses|headlesschrome|phantomjs|puppeteer|playwright|python-requests|python-urllib|go-http-client|axios\/|curl\/|wget\/|slackbot|slack-imgproxy|discordbot|telegrambot|whatsapp|facebookexternalhit|linkedinbot|twitterbot|bot\b|spider|crawler|scanner|preview/i;
+  /googlebot|bingpreview|bingbot|yahoo!?\s?slurp|outlook-?image|microsoft\s?preview|barracuda|proofpoint|mimecast|symantec|messagelabs|sophos|forcepoint|fireeye|cloudmark|spamhaus|bitdefender|kaspersky|mailchimp|sendgrid|postmark|mandrill|amazonses|headlesschrome|phantomjs|puppeteer|playwright|python-requests|python-urllib|go-http-client|axios\/|curl\/|wget\/|slackbot|slack-imgproxy|discordbot|telegrambot|whatsapp|facebookexternalhit|linkedinbot|twitterbot|bot\b|spider|crawler|scanner|preview/i;
+
+const MAIL_IMAGE_PROXY_PATTERN =
+  /googleimageproxy|ggpht|googleusercontent|apple.*image.*proxy/i;
+
+export function isMailImageProxyUserAgent(userAgent: string | null | undefined): boolean {
+  const ua = (userAgent ?? "").trim();
+  if (!ua) return false;
+  return MAIL_IMAGE_PROXY_PATTERN.test(ua);
+}
 
 export function isScannerUserAgent(userAgent: string | null | undefined): boolean {
   const ua = (userAgent ?? "").trim();
   if (!ua) return false;
+  if (isMailImageProxyUserAgent(ua)) return false;
   return BOT_PATTERN.test(ua);
 }
 
@@ -76,33 +86,114 @@ export function clientIpFromHeaders(headers: { get(name: string): string | null 
 }
 
 /**
- * Nothing counts as an open in the first minute after send.
+ * Nothing counts as an open in the first 60 seconds after send.
  *
- * The sender's own Sent-folder render, Gmail's instant image proxy and every
- * link-protection scanner pre-fetch the pixel within seconds of delivery. A
- * real prospect reading an email takes longer than this.
+ * The sender's own Sent-folder render and immediate send-time security
+ * pre-fetchers hit within seconds of delivery. A real prospect opening an
+ * email arrives after this grace window.
  */
 export const IMMEDIATE_OPEN_GRACE_MS = 60_000;
 
+export const SENDER_IP_TTL_MS = 24 * 60 * 60 * 1000;
+
+const activeSenderIpStore = new Map<string, Map<string, number>>();
+
+/** Record the owner's active hashed IP in memory for 24h anti-self-open checks. */
+export function recordActiveSenderIpHash(
+  ownerId: string | null | undefined,
+  ipHash: string | null | undefined,
+  nowMs = Date.now(),
+): void {
+  const owner = (ownerId ?? "").trim();
+  const hash = (ipHash ?? "").trim();
+  if (!owner || !hash) return;
+  let bucket = activeSenderIpStore.get(owner);
+  if (!bucket) {
+    bucket = new Map<string, number>();
+    activeSenderIpStore.set(owner, bucket);
+  }
+  bucket.set(hash, nowMs + SENDER_IP_TTL_MS);
+  // Keep per-owner bucket bounded to recent IPs and prune expired entries.
+  for (const [key, exp] of bucket.entries()) {
+    if (exp <= nowMs) bucket.delete(key);
+  }
+  while (bucket.size > 10) {
+    const oldest = bucket.keys().next().value;
+    if (!oldest) break;
+    bucket.delete(oldest);
+  }
+}
+
+export function getActiveSenderIpHashes(ownerId: string | null | undefined, nowMs = Date.now()): string[] {
+  const owner = (ownerId ?? "").trim();
+  if (!owner) return [];
+  const bucket = activeSenderIpStore.get(owner);
+  if (!bucket) return [];
+  const valid: string[] = [];
+  for (const [hash, exp] of bucket.entries()) {
+    if (exp > nowMs) valid.push(hash);
+    else bucket.delete(hash);
+  }
+  return valid;
+}
+
+export function isAppRefererOrOrigin(headers: { get(name: string): string | null }): boolean {
+  const candidates = [headers.get("referer"), headers.get("origin")];
+  for (const raw of candidates) {
+    const value = (raw ?? "").trim().toLowerCase();
+    if (!value) continue;
+    try {
+      const host = new URL(value).hostname.toLowerCase();
+      if (
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "knowrevo.site" ||
+        host.endsWith(".knowrevo.site")
+      ) {
+        return true;
+      }
+    } catch {
+      if (/(?:^|[/.])knowrevo\.site\b|\blocalhost\b|\b127\.0\.0\.1\b/i.test(value)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export interface OpenDecisionInput {
   cookieNames: string[];
+  /** Verified ownerId resolved from the request's auth cookie, when available. */
+  cookieOwnerId?: string | null;
+  /** Message ownerId, used alongside `cookieOwnerId` to confirm the hit came from the sender. */
+  ownerId?: string | null;
   headers: { get(name: string): string | null };
   userAgent?: string | null;
   sentAt?: string | null;
   senderIpHash?: string | null;
+  /** Recent active hashed IPs recorded for the sender in the last 24 hours. */
+  senderIpHashes?: string[];
   requestIpHash?: string | null;
   now?: number;
 }
 
 export interface OpenDecision {
   record: boolean;
-  reason?: "sender_session" | "prefetch" | "scanner" | "too_soon" | "same_ip";
+  reason?: "sender_session" | "app_referer" | "prefetch" | "scanner" | "too_soon" | "same_ip";
 }
 
 /** Single source of truth for "is this a real open?". */
 export function decideOpen(input: OpenDecisionInput): OpenDecision {
-  if (hasSenderSessionCookie(input.cookieNames)) {
+  if (input.cookieOwnerId && input.ownerId) {
+    if (input.cookieOwnerId === input.ownerId) {
+      return { record: false, reason: "sender_session" };
+    }
+  } else if (hasSenderSessionCookie(input.cookieNames)) {
     return { record: false, reason: "sender_session" };
+  }
+
+  if (isAppRefererOrOrigin(input.headers)) {
+    return { record: false, reason: "app_referer" };
   }
   if (isPrefetchRequest(input.headers)) {
     return { record: false, reason: "prefetch" };
@@ -116,7 +207,13 @@ export function decideOpen(input: OpenDecisionInput): OpenDecision {
       return { record: false, reason: "too_soon" };
     }
   }
-  if (input.senderIpHash && input.requestIpHash && input.senderIpHash === input.requestIpHash) {
+  const knownSenderIps = new Set<string>(input.senderIpHashes ?? []);
+  if (input.senderIpHash) knownSenderIps.add(input.senderIpHash);
+  if (
+    !isMailImageProxyUserAgent(input.userAgent) &&
+    input.requestIpHash &&
+    knownSenderIps.has(input.requestIpHash)
+  ) {
     return { record: false, reason: "same_ip" };
   }
   return { record: true };

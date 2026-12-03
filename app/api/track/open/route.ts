@@ -1,9 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { findTrackedMessage, recordTrackedOpen } from "@/lib/open-tracking";
+import {
+  findTrackedMessage,
+  loadActiveSenderIpHashes,
+  recordTrackedOpen,
+} from "@/lib/open-tracking";
+import { resolveOwnerIdFromCookies } from "@/lib/server-auth";
 import {
   clientIpFromHeaders,
   decideOpen,
   hashSenderIp,
+  hasSenderSessionCookie,
+  isMailImageProxyUserAgent,
   openPixelBytes,
   OPEN_PIXEL_HEADERS,
 } from "@/lib/tracking-guard";
@@ -13,8 +20,8 @@ import {
  *
  * Pixels already sitting in inboxes use this query form. It applies the exact
  * same guard as the path route and returns the same 43-byte GIF: nothing is
- * recorded inside the 60-second grace window, for the sender's own session, or
- * for a scanner.
+ * recorded inside the 60-second grace window, for the sender's own session,
+ * app Referer/Origin, active sender IP, or a security scanner.
  */
 
 function safeId(value: string | null): string | null {
@@ -37,13 +44,26 @@ export async function GET(req: NextRequest) {
         trackingId: trackingId ?? messageId,
       });
       if (message) {
+        const cookies = req.cookies.getAll();
+        const cookieNames = cookies.map((cookie) => cookie.name);
+        const requestIpHash = hashSenderIp(clientIpFromHeaders(req.headers));
+        const cookieOwnerId = hasSenderSessionCookie(cookieNames)
+          ? await resolveOwnerIdFromCookies(cookies)
+          : null;
+        const senderIpHashes =
+          !isMailImageProxyUserAgent(userAgent) && requestIpHash
+            ? await loadActiveSenderIpHashes(message.owner_id)
+            : [];
         const decision = decideOpen({
-          cookieNames: req.cookies.getAll().map((cookie) => cookie.name),
+          cookieNames,
+          cookieOwnerId,
+          ownerId: message.owner_id,
           headers: req.headers,
           userAgent,
           sentAt: message.sent_at,
           senderIpHash: message.sender_ip_hash,
-          requestIpHash: hashSenderIp(clientIpFromHeaders(req.headers)),
+          senderIpHashes,
+          requestIpHash,
         });
         if (decision.record) await recordTrackedOpen(message, userAgent);
       }

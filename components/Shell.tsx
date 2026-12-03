@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -14,15 +15,17 @@ import {
   Bell,
   Bot,
   BookOpen,
+  CheckCircle2,
   CheckSquare,
   Clock,
+  Eye,
   FileSpreadsheet,
   Flag,
   LayoutGrid,
   LogOut,
   Menu as MenuIcon,
   MessageSquare,
-  MousePointerClick,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
@@ -30,32 +33,30 @@ import {
   Search,
   Send,
   Settings,
-  ShieldCheck,
   TrendingUp,
   Users,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { initAiConfig } from "@/lib/ai-client";
-import { errorMessage, authedGet } from "@/lib/client";
+import { errorMessage, authedGet, authedPost } from "@/lib/client";
 import type { OnboardingState } from "@/lib/onboarding";
-import { getOnboardingState, subscribeBadgeCounts, subscribeOpenEvents } from "@/lib/store";
+import { getOnboardingState, subscribeBadgeCounts } from "@/lib/store";
 import {
   emptySignalMarks,
-  getSignalMarks,
-  isSignalNew,
   markSignal,
   readSignalMarks,
-  subscribeSignalMarks,
   writeSignalMarks,
   type SignalKind,
 } from "@/lib/signals";
+import type { AlertsFeedPayload, UserAlertItem } from "@/lib/notifications-server";
 import { runSendBatch, runSyncBatch } from "@/lib/pipeline-client";
 import { useAuth } from "./AuthProvider";
 import type { ClientAnnouncement } from "@/lib/auth";
 import { BrandLoader } from "./BrandLoader";
 import { BrandLockup, BrandMark } from "./BrandMark";
 import { Menu, MenuItem, MenuSeparator } from "./Menu";
+import { Badge } from "./ui";
 import { ThemeToggle } from "./ThemeToggle";
 import { UserAvatar } from "./UserAvatar";
 import { DashboardChat } from "./DashboardChat";
@@ -72,36 +73,36 @@ import { MobileMenuSheet } from "./mobile/MobileMenuSheet";
 const NAV_STATE_KEY = "os:nav:collapsed";
 
 const NAV = [
+  { group: "Overview", items: [{ href: "/", label: "Dashboard", icon: LayoutGrid }] },
   {
-    group: "Core",
+    group: "Prospect engine",
     items: [
-      { href: "/", label: "Dashboard", icon: LayoutGrid },
       { href: "/leads", label: "Leads", icon: Users },
+      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
+      { href: "/research", label: "Prospect research", icon: Search },
       { href: "/campaigns", label: "Campaigns", icon: Flag },
     ],
   },
   {
     group: "Outreach",
     items: [
-      { href: "/review", label: "Review queue", icon: CheckSquare },
+      { href: "/review", label: "Email review", icon: CheckSquare },
+      { href: "/sent", label: "Sent emails", icon: Send },
+      { href: "/conversations", label: "Conversations", icon: MessageSquare },
       { href: "/followups", label: "Follow-ups", icon: Clock },
-      { href: "/sent", label: "Sent", icon: Send },
-      { href: "/conversations", label: "Inbox", icon: MessageSquare },
     ],
   },
   {
-    group: "Strategy",
+    group: "Intelligence",
     items: [
-      { href: "/research", label: "Research", icon: Search },
       { href: "/growth-advisor", label: "Growth Advisor", icon: TrendingUp },
       { href: "/analytics", label: "Analytics", icon: BarChart3 },
       { href: "/knowledge", label: "Knowledge base", icon: BookOpen },
     ],
   },
   {
-    group: "Setup",
+    group: "Configuration",
     items: [
-      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
       { href: "/integrations", label: "Integrations", icon: Plug },
       { href: "/settings", label: "Settings", icon: Settings },
     ],
@@ -113,6 +114,20 @@ interface SignalToast {
   kind: "open" | "reply";
   title: string;
   detail: string;
+  href: string;
+}
+
+function relativeTimeLabel(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
 }
 
 export function Shell({ children }: { children: ReactNode }) {
@@ -155,6 +170,9 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [syncing, setSyncing] = useState(false);
   const [syncNote, setSyncNote] = useState<string | null>(null);
   const [signals, setSignals] = useState<SignalToast[]>([]);
+  const [alertsFeed, setAlertsFeed] = useState<AlertsFeedPayload | null>(null);
+  const alertsBaselineReadyRef = useRef(false);
+  const knownAlertKeysRef = useRef<Set<string>>(new Set());
   const [latest, setLatest] = useState<{ open: string; reply: string }>({ open: "", reply: "" });
   const [onboardingChecked, setOnboardingChecked] = useState(() => Boolean(user.onboardingStatus));
   // Completion of the onboarding form is the only requirement. A password is an
@@ -219,31 +237,8 @@ function ShellInner({ children }: { children: ReactNode }) {
     window.addEventListener("knowrevo:onboarding-completed", onDone);
     return () => window.removeEventListener("knowrevo:onboarding-completed", onDone);
   }, []);
-  // What this browser has already announced and already looked at, so a
-  // notification appears once and stays marked seen until something new lands.
-  const marks = useSyncExternalStore(
-    useCallback((onChange: () => void) => subscribeSignalMarks(uid, onChange), [uid]),
-    useCallback(() => getSignalMarks(uid), [uid]),
-    () => null,
-  );
-
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      setCollapsed(window.localStorage.getItem(NAV_STATE_KEY) === "collapsed");
-    });
-    return () => cancelAnimationFrame(frame);
-  }, []);
-
-  const toggleNav = () => {
-    setCollapsed((current) => {
-      const next = !current;
-      window.localStorage.setItem(NAV_STATE_KEY, next ? "collapsed" : "expanded");
-      return next;
-    });
-  };
-
   const pushSignal = useCallback((signal: Omit<SignalToast, "id">) => {
-    const id = `${signal.kind}_${Date.now()}`;
+    const id = `${signal.kind}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setSignals((current) => [...current.slice(-2), { ...signal, id }]);
     window.setTimeout(() => {
       setSignals((current) => current.filter((item) => item.id !== id));
@@ -253,14 +248,19 @@ function ShellInner({ children }: { children: ReactNode }) {
   // Each signal is announced once. `at` is the newest event we know about; if a
   // toast was already shown for that moment or later, this call stays quiet.
   const announce = useCallback(
-    (kind: SignalKind, at: string, title: string, detail: string) => {
+    (kind: SignalKind, at: string, title: string, detail: string, href?: string) => {
       if (!uid || !at) return;
       setLatest((current) => (at > current[kind] ? { ...current, [kind]: at } : current));
-      const current = getSignalMarks(uid);
+      const current = readSignalMarks(uid);
       if (!current) return;
       const field = kind === "open" ? "open_notified" : "reply_notified";
       if (at <= current[field]) return;
-      pushSignal({ kind, title, detail });
+      pushSignal({
+        kind,
+        title,
+        detail,
+        href: href ?? (kind === "open" ? "/sent" : "/conversations"),
+      });
       markSignal(uid, kind, "notified", at);
     },
     [uid, pushSignal],
@@ -277,33 +277,168 @@ function ShellInner({ children }: { children: ReactNode }) {
     if (!user?.uid) return;
     const unsub = subscribeBadgeCounts(user.uid, (next) => {
       setCounts({ review: next.review, replies: next.replies, followups: next.followups });
-      announce(
-        "reply",
-        next.latestReplyAt,
-        "A prospect replied",
-        "Open Conversations to read it and send the suggested answer.",
-      );
     });
     return () => unsub();
-  }, [user?.uid, announce]);
+  }, [user?.uid]);
 
-  // Open tracking: tell the operator once, the first time an email is read.
+  const fetchAlerts = useCallback(async () => {
+    if (!uid) return;
+    try {
+      const feed = await authedGet<AlertsFeedPayload>("/api/notifications/alerts");
+      setAlertsFeed(feed);
+      if (feed.latestOpenAt || feed.latestReplyAt) {
+        setLatest((prev) => ({
+          open: feed.latestOpenAt && feed.latestOpenAt > prev.open ? feed.latestOpenAt : prev.open,
+          reply: feed.latestReplyAt && feed.latestReplyAt > prev.reply ? feed.latestReplyAt : prev.reply,
+        }));
+      }
+      if (!alertsBaselineReadyRef.current) {
+        alertsBaselineReadyRef.current = true;
+        for (const item of feed.alerts) {
+          knownAlertKeysRef.current.add(`${item.id}:${item.openCount}`);
+        }
+        if (feed.latestOpenAt) markSignal(uid, "open", "notified", feed.latestOpenAt);
+        if (feed.latestReplyAt) markSignal(uid, "reply", "notified", feed.latestReplyAt);
+        return;
+      }
+
+      for (const item of feed.alerts) {
+        const key = `${item.id}:${item.openCount}`;
+        if (knownAlertKeysRef.current.has(key)) continue;
+        knownAlertKeysRef.current.add(key);
+        if (item.read) continue;
+        if (item.type === "email_opened") {
+          announce(
+            "open",
+            item.timestamp,
+            `${item.prospectName} just opened your email`,
+            `"${item.subject}"${item.openCount > 1 ? ` · ${item.openCount}×` : ""}`,
+            item.href,
+          );
+        } else {
+          announce(
+            "reply",
+            item.timestamp,
+            `New reply from ${item.prospectName}`,
+            item.snippet || item.subject,
+            item.href,
+          );
+        }
+      }
+    } catch {
+      /* non-blocking: alerts polling retries on next visible tick */
+    }
+  }, [uid, announce]);
+
+  // Poll /api/notifications/alerts every 30s only when the tab is visible.
   useEffect(() => {
-    if (!user?.uid) return;
-    const unsub = subscribeOpenEvents(user.uid, (_events, latestOpen) => {
-      if (!latestOpen) return;
-      announce(
-        "open",
-        latestOpen.opened_at,
-        "An email was just opened",
-        `${new Date(latestOpen.opened_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · see which send in Sent emails.`,
-      );
-    });
-    return () => unsub();
-  }, [user?.uid, announce]);
+    if (!uid) return;
+    alertsBaselineReadyRef.current = false;
+    knownAlertKeysRef.current = new Set();
 
-  // Opening the screen that lists an activity marks it seen. A later event
-  // moves the "new" mark again, so it is flagged once more.
+    const tick = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void fetchAlerts();
+    };
+    tick();
+    const timer = window.setInterval(tick, 30_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void fetchAlerts();
+    };
+    const onRefreshed = () => void fetchAlerts();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("os:data-refreshed", onRefreshed);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("os:data-refreshed", onRefreshed);
+    };
+  }, [uid, fetchAlerts]);
+
+  // Throttled (>= 90s) visible-tab Gmail reply sync so genuine prospect replies
+  // appear reliably without requiring manual clicks.
+  useEffect(() => {
+    if (!uid) return;
+    const syncReplies = async () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      try {
+        const res = await authedPost<{ newReplies?: number; bouncesDetected?: number }>(
+          "/api/notifications/sync",
+          {},
+          { silent: true, attachWorkspace: true },
+        );
+        if ((res.newReplies ?? 0) > 0 || (res.bouncesDetected ?? 0) > 0) {
+          void fetchAlerts();
+          setRefreshKey((k) => k + 1);
+          window.dispatchEvent(new Event("os:data-refreshed"));
+        }
+      } catch {
+        /* non-blocking */
+      }
+    };
+    const initialTimer = window.setTimeout(() => void syncReplies(), 4_000);
+    const interval = window.setInterval(() => void syncReplies(), 90_000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [uid, fetchAlerts]);
+
+  const markAlertRead = useCallback(
+    async (alert: UserAlertItem) => {
+      setAlertsFeed((prev) =>
+        prev
+          ? {
+              ...prev,
+              alerts: prev.alerts.map((a) => (a.id === alert.id ? { ...a, read: true } : a)),
+              unreadCount: Math.max(0, prev.unreadCount - (alert.read ? 0 : 1)),
+            }
+          : prev,
+      );
+      try {
+        await authedPost("/api/notifications/alerts", { action: "mark_read", alertId: alert.id }, { silent: true });
+      } catch {
+        /* optimistic UI */
+      }
+    },
+    [],
+  );
+
+  const markAllAlertsRead = useCallback(async () => {
+    setAlertsFeed((prev) =>
+      prev
+        ? {
+            ...prev,
+            alerts: prev.alerts.map((a) => ({ ...a, read: true })),
+            unreadCount: 0,
+            lastReadAt: new Date().toISOString(),
+          }
+        : prev,
+    );
+    try {
+      await authedPost("/api/notifications/alerts", { action: "mark_all_read" }, { silent: true });
+    } catch {
+      /* optimistic UI */
+    }
+  }, []);
+
+  // Re-read collapsed nav preference on mount.
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      setCollapsed(window.localStorage.getItem(NAV_STATE_KEY) === "collapsed");
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const toggleNav = () => {
+    setCollapsed((current) => {
+      const next = !current;
+      window.localStorage.setItem(NAV_STATE_KEY, next ? "collapsed" : "expanded");
+      return next;
+    });
+  };
+
+  // Opening the screen that lists an activity marks it seen.
   useEffect(() => {
     if (!uid) return;
     const kind: SignalKind | null = pathname.startsWith("/sent")
@@ -397,13 +532,6 @@ function ShellInner({ children }: { children: ReactNode }) {
     };
   }, [user?.uid, workspaceToken]);
 
-  // The bell counts real-time alerts that have not been read yet — an opened
-  // email or a genuine reply. Pending drafts and review items live in the menu
-  // below it; they must never inflate this badge.
-  const unreadAlerts =
-    (marks && isSignalNew(marks, "open", latest.open) ? 1 : 0) +
-    (marks && isSignalNew(marks, "reply", latest.reply) ? 1 : 0);
-
   const badgeFor = (href: string): number | null => {
     if (href === "/review") return counts.review || null;
     if (href === "/conversations") return counts.replies || null;
@@ -411,14 +539,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     return null;
   };
 
-  // "new" while activity is unread, otherwise "seen" — with the work count
-  // kept for replies, because those still need an answer.
-  const signalHint = (kind: SignalKind, count = 0): string => {
-    const fresh = isSignalNew(marks, kind, kind === "open" ? latest.open : latest.reply);
-    if (fresh) return "new";
-    if (count > 0) return `${count} · seen`;
-    return "seen";
-  };
+  const unreadAlertsCount = alertsFeed?.unreadCount ?? 0;
 
   const displayName = user.displayName || user.email || "Signed in";
   const currentSection = NAV.flatMap((group) => group.items).find((item) =>
@@ -490,7 +611,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           {collapsed ? (
             <BrandMark tone="dark" size={22} className="brand-collapsed-mark" />
           ) : (
-            <BrandLockup tone="brand" size={24} />
+            <BrandLockup tone="dark" size={24} subtitle="Knowledge-powered outreach" />
           )}
           <button
             className="sidebar-close"
@@ -554,33 +675,16 @@ function ShellInner({ children }: { children: ReactNode }) {
           ))}
         </nav>
         <div className="sidebar-foot">
-          <button
-            type="button"
-            className="gmail-status"
-            data-connected={workspaceToken && workspaceReady ? "true" : "false"}
-            onClick={() =>
-              void (workspaceToken ? router.push("/integrations") : reconnectWorkspace())
-            }
-            title={
-              workspaceToken
-                ? `${workspaceEmail ?? "Gmail"} connected${
-                    workspacePersistent ? " · stays connected" : " · this session"
-                  }`
-                : "Connect Gmail and Google Sheets"
-            }
-          >
-            <span className="dot" aria-hidden="true" />
-            <span>
-              {workspaceToken ? (workspaceEmail ?? "Gmail connected") : "Connect Gmail"}
-            </span>
-          </button>
           <Link
             href="/settings"
             className="nav-link"
             title={collapsed ? `${displayName} · Profile & Settings` : undefined}
+            style={{ width: "100%" }}
           >
-            <UserAvatar photoURL={user.photoURL} name={displayName} email={user.email} size={22} />
-            <span className="nav-text">{displayName}</span>
+            <UserAvatar photoURL={user.photoURL} name={displayName} email={user.email} size={28} />
+            <span className="nav-text" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {displayName}
+            </span>
           </Link>
         </div>
       </aside>
@@ -639,6 +743,8 @@ function ShellInner({ children }: { children: ReactNode }) {
             <MenuIcon size={17} />
           </button>
           <div className="topbar-crumb">
+            <span className="topbar-crumb-muted">Knowrevo</span>
+            <span className="topbar-crumb-sep">/</span>
             <span className="topbar-title">{currentSection?.label ?? "Dashboard"}</span>
           </div>
           <div className="topbar-spacer" />
@@ -650,15 +756,42 @@ function ShellInner({ children }: { children: ReactNode }) {
             ) : null}
 
             <div className="topbar-group" aria-label="Workspace actions">
+            {!workspaceReady ? null : workspaceToken ? (
+              <span
+                className="badge"
+                data-tone="ok"
+                title={
+                  workspacePersistent
+                    ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} - stays connected across reloads`
+                    : `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} for this session`
+                }
+              >
+                <CheckCircle2 size={12} aria-hidden="true" />
+                <span className="nowrap topbar-collapse">
+                  {workspaceEmail ? workspaceEmail.split("@")[0] : "Google"} connected
+                </span>
+              </span>
+            ) : (
               <button
-                className="icon-btn"
+                className="btn btn-sm btn-primary"
+                onClick={() => void reconnectWorkspace()}
+                type="button"
+                title="Grant Google Sheets and Gmail access"
+              >
+                <Plug size={13} aria-hidden="true" />
+                <span className="topbar-collapse">Connect Google</span>
+              </button>
+            )}
+              <button
+                className="btn btn-sm"
                 onClick={() => void runSync()}
                 disabled={syncing}
                 type="button"
                 aria-label={syncing ? "Syncing replies" : "Sync replies"}
-                title={syncNote ?? (syncing ? "Syncing replies" : "Sync replies from Gmail")}
+                title="Sync replies from Gmail"
               >
-                <RefreshCw size={15} aria-hidden="true" className={syncing ? "spin" : undefined} />
+                <RefreshCw size={13} aria-hidden="true" />
+                <span className="topbar-collapse">{syncing ? "Syncing…" : "Sync"}</span>
               </button>
             </div>
 
@@ -668,37 +801,138 @@ function ShellInner({ children }: { children: ReactNode }) {
               <BackgroundJobsBar uid={uid} />
 
               <Menu
-                label={`Notifications${unreadAlerts > 0 ? ` (${unreadAlerts})` : ""}`}
+                label={`Notifications${unreadAlertsCount > 0 ? ` (${unreadAlertsCount})` : ""}`}
+                panelClassName="menu-panel-notifications"
                 trigger={
                   <>
                     <Bell size={16} aria-hidden="true" />
-                    {unreadAlerts > 0 ? (
-                      <span className="menu-count">{unreadAlerts}</span>
+                    {unreadAlertsCount > 0 ? (
+                      <span className="menu-count">{unreadAlertsCount > 99 ? "99+" : unreadAlertsCount}</span>
                     ) : null}
                   </>
                 }
               >
                 {(close) => (
                   <>
-                    <div className="menu-heading">Needs attention</div>
+                    <div className="notif-head">
+                      <span className="menu-heading" style={{ padding: 0 }}>
+                        Notifications{unreadAlertsCount > 0 ? ` (${unreadAlertsCount})` : ""}
+                      </span>
+                      {unreadAlertsCount > 0 ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ fontSize: 11, padding: "2px 6px" }}
+                          onClick={() => void markAllAlertsRead()}
+                        >
+                          Mark all read
+                        </button>
+                      ) : null}
+                    </div>
+                    <MenuSeparator />
+                    {(alertsFeed?.alerts.length ?? 0) === 0 ? (
+                      <div className="tiny muted" style={{ padding: "10px 10px" }}>
+                        No opens or replies in the last 7 days yet.
+                      </div>
+                    ) : (
+                      alertsFeed!.alerts.slice(0, 12).map((alert) => (
+                        <button
+                          key={alert.id}
+                          type="button"
+                          className="notif-row"
+                          data-unread={!alert.read ? "true" : "false"}
+                          role="menuitem"
+                          onClick={() => {
+                            void markAlertRead(alert);
+                            close();
+                            router.push(alert.href);
+                          }}
+                        >
+                          <span style={{ marginTop: 2, color: alert.type === "email_replied" ? "var(--ok)" : "var(--accent)" }}>
+                            {alert.type === "email_opened" ? (
+                              <Eye size={14} aria-hidden="true" />
+                            ) : (
+                              <MessageSquare size={14} aria-hidden="true" />
+                            )}
+                          </span>
+                          <span style={{ minWidth: 0 }}>
+                            <span className="notif-row-title" style={{ display: "block" }}>
+                              <Badge tone={alert.type === "email_replied" ? "ok" : "info"}>
+                                {alert.type === "email_opened" ? "Opened" : "Replied"}
+                              </Badge>{" "}
+                              {alert.type === "email_opened" ? (
+                                <>
+                                  <strong>{alert.prospectName}</strong> opened &lsquo;{alert.subject}&rsquo;
+                                </>
+                              ) : (
+                                <>
+                                  <strong>{alert.prospectName}</strong> replied:{" "}
+                                  &lsquo;{(alert.snippet || alert.subject).slice(0, 65)}&rsquo;
+                                </>
+                              )}
+                            </span>
+                            <span className="notif-row-meta" style={{ display: "block" }}>
+                              {relativeTimeLabel(alert.timestamp)}
+                              {alert.type === "email_opened" && alert.openCount > 1 ? ` (${alert.openCount}×)` : ""}
+                            </span>
+                          </span>
+                        </button>
+                      ))
+                    )}
+                    <MenuSeparator />
+                    <div className="menu-heading">Quick counts</div>
                     <MenuItem href="/review" onClick={close} hint={counts.review ? String(counts.review) : "—"}>
                       <CheckSquare size={14} aria-hidden="true" /> Emails to review
                     </MenuItem>
-                    <MenuItem
-                      href="/conversations"
-                      onClick={close}
-                      hint={signalHint("reply", counts.replies)}
-                    >
-                      <MessageSquare size={14} aria-hidden="true" /> Replies
-                    </MenuItem>
                     <MenuItem href="/followups" onClick={close} hint={counts.followups ? String(counts.followups) : "—"}>
-                      <Clock size={14} aria-hidden="true" /> Follow-ups due
+                      <Clock size={14} aria-hidden="true" /> Follow-ups
+                    </MenuItem>
+                  </>
+                )}
+              </Menu>
+
+              <Menu label="More actions" trigger={<MoreHorizontal size={17} aria-hidden="true" />}>
+                {(close) => (
+                  <>
+                    <MenuItem href="/integrations" onClick={close}>
+                      <Plug size={14} aria-hidden="true" /> Integrations
+                    </MenuItem>
+                    <MenuItem href="/settings" onClick={close}>
+                      <Settings size={14} aria-hidden="true" /> Settings
                     </MenuItem>
                     <MenuSeparator />
-                    <div className="menu-heading">Activity</div>
-                    <MenuItem href="/sent" onClick={close} hint={signalHint("open")}>
-                      <MousePointerClick size={14} aria-hidden="true" /> Email opens
+                    <MenuItem
+                      onClick={() => {
+                        close();
+                        void runSync();
+                      }}
+                    >
+                      <RefreshCw size={14} aria-hidden="true" /> Sync replies
                     </MenuItem>
+                    <MenuItem
+                      onClick={() => {
+                        close();
+                        void reconnectWorkspace().then((ok) => {
+                          if (ok) toast.success("Google reconnected", "Gmail and Sheets are ready again.");
+                        });
+                      }}
+                    >
+                      <Plug size={14} aria-hidden="true" />
+                      {workspaceToken ? "Reconnect Google" : "Connect Google"}
+                    </MenuItem>
+                    {workspaceToken ? (
+                      <MenuItem
+                        tone="danger"
+                        onClick={() => {
+                          close();
+                          void disconnectWorkspace().then(() => {
+                            toast.info("Google disconnected", "Gmail and Sheets access was removed.");
+                          });
+                        }}
+                      >
+                        <LogOut size={14} aria-hidden="true" /> Disconnect Google
+                      </MenuItem>
+                    ) : null}
                   </>
                 )}
               </Menu>
@@ -737,38 +971,6 @@ function ShellInner({ children }: { children: ReactNode }) {
                     <MenuItem href="/settings" onClick={close}>
                       <Settings size={14} aria-hidden="true" /> Settings
                     </MenuItem>
-                    <MenuItem href="/integrations" onClick={close}>
-                      <Plug size={14} aria-hidden="true" /> Integrations
-                    </MenuItem>
-                    <MenuItem href="/admin" onClick={close}>
-                      <ShieldCheck size={14} aria-hidden="true" /> Admin console
-                    </MenuItem>
-                    <MenuSeparator />
-                    <MenuItem
-                      onClick={() => {
-                        close();
-                        void reconnectWorkspace().then((ok) => {
-                          if (ok) toast.success("Google reconnected", "Gmail and Sheets are ready again.");
-                        });
-                      }}
-                    >
-                      <Plug size={14} aria-hidden="true" />
-                      {workspaceToken ? "Reconnect Google" : "Connect Google"}
-                    </MenuItem>
-                    {workspaceToken ? (
-                      <MenuItem
-                        tone="danger"
-                        onClick={() => {
-                          close();
-                          void disconnectWorkspace().then(() => {
-                            toast.info("Google disconnected", "Gmail and Sheets access was removed.");
-                          });
-                        }}
-                      >
-                        <LogOut size={14} aria-hidden="true" /> Disconnect Google
-                      </MenuItem>
-                    ) : null}
-                    <MenuSeparator />
                     <MenuItem
                       tone="danger"
                       onClick={() => {
@@ -838,7 +1040,6 @@ function ShellInner({ children }: { children: ReactNode }) {
 
       <MobileTabBar
         reviewCount={counts.review}
-        inboxCount={counts.replies}
         menuOpen={menuOpen}
         onMenu={() => setMenuOpen((value) => !value)}
       />
@@ -862,9 +1063,15 @@ function ShellInner({ children }: { children: ReactNode }) {
           {signals.map((signal) => (
             <div key={signal.id} className="signal-toast" data-kind={signal.kind}>
               <span className="signal-toast-icon">
-                {signal.kind === "open" ? <MousePointerClick size={14} /> : <MessageSquare size={14} />}
+                {signal.kind === "open" ? <Eye size={14} /> : <MessageSquare size={14} />}
               </span>
-              <div>
+              <div
+                style={{ cursor: "pointer" }}
+                onClick={() => {
+                  setSignals((current) => current.filter((item) => item.id !== signal.id));
+                  router.push(signal.href);
+                }}
+              >
                 <strong>{signal.title}</strong>
                 <span>{signal.detail}</span>
               </div>

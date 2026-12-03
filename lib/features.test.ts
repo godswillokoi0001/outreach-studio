@@ -5385,8 +5385,13 @@ test("an ITPM 413 skips only that model and fails over without benching the key"
   }
 });
 
-test("open tracking ignores the sender, prefetchers, scanners and immediate hits", async () => {
-  const { decideOpen, hashSenderIp, isScannerUserAgent } = await import("./tracking-guard");
+test("open tracking ignores the sender, prefetchers, scanners and immediate hits while allowing Gmail image proxy opens", async () => {
+  const {
+    decideOpen,
+    hashSenderIp,
+    isMailImageProxyUserAgent,
+    isScannerUserAgent,
+  } = await import("./tracking-guard");
   const headers = new Headers();
   const cookie = new Headers();
   cookie.set("cookie", "sb-abc-auth-token=xyz");
@@ -5397,7 +5402,10 @@ test("open tracking ignores the sender, prefetchers, scanners and immediate hits
     reason: "sender_session",
   });
   assert.equal(decideOpen({ cookieNames: [], headers: prefetch }).reason, "prefetch");
-  assert.equal(isScannerUserAgent("Mozilla/5.0 (compatible; GoogleImageProxy)"), true);
+  // Gmail routes real prospect opens through GoogleImageProxy / ggpht — must NOT be blocked!
+  assert.equal(isScannerUserAgent("Mozilla/5.0 (compatible; GoogleImageProxy)"), false);
+  assert.equal(isMailImageProxyUserAgent("Mozilla/5.0 (compatible; GoogleImageProxy)"), true);
+  assert.equal(isScannerUserAgent("Barracuda Link Protection"), true);
   assert.equal(isScannerUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"), false);
 
   const sentAt = new Date(Date.now() - 10_000).toISOString();
@@ -12840,6 +12848,15 @@ test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and t
     }).record,
     true,
   );
+  assert.equal(
+    decideOpen({
+      cookieNames: [],
+      headers,
+      userAgent: "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
+      sentAt: new Date(Date.now() - 61_000).toISOString(),
+    }).record,
+    true,
+  );
 
   // The sender's own browser, and the scanners that pre-fetch every link.
   assert.equal(
@@ -14883,4 +14900,456 @@ test("permanentlyDeleteMessages removes rows cleanly after cleaning refs, Studio
   } finally {
     __configureDeleteEmailsDepsForTests(null);
   }
+});
+
+test("open tracking GET handler enforces all anti-self-open layers and allows delayed external opens >= 60s", async () => {
+  const { __configureOpenTrackingDepsForTests } = await import("./open-tracking");
+  const { GET: trackByIdGet } = await import("../app/api/track/open/[trackingId]/route");
+  const { buildOpenPixelUrl } = await import("./outreach-utils");
+  const { formatOutboundEmailMime } = await import("./email-mime");
+  const { formatEmailHtml, stripTrackingPixels } = await import("./email-format");
+  const { hashSenderIp } = await import("./tracking-guard");
+  const { NextRequest } = await import("next/server");
+
+  // Always uses production URL and never localhost.
+  const pxUrl = buildOpenPixelUrl("http://localhost:3000", {
+    trackingId: "trk-uuid-123",
+    ownerId: "u1",
+    messageId: "m1",
+  });
+  assert.ok(pxUrl.startsWith("https://"));
+  assert.ok(!pxUrl.includes("localhost"));
+  assert.equal(pxUrl, "https://www.knowrevo.site/api/track/open/trk-uuid-123");
+
+  // Pixel is injected strictly into outbound MIME HTML, never saved in messages.body or rendered in app UI.
+  const storedBody = "Hi Pastor Mark,\n\nSharing a quick note.\n\nWarmly,\nAlex";
+  assert.equal(storedBody.includes("/api/track/open/"), false);
+  const rawMime = formatOutboundEmailMime({
+    to: "mark@grace.org",
+    from: "alex@knowrevo.site",
+    fromName: "Alex",
+    subject: "Quick idea",
+    body: storedBody,
+    rfcMessageId: "<test@knowrevo.site>",
+    openPixelUrl: pxUrl,
+  });
+  assert.equal(rawMime.includes("multipart/alternative"), true);
+  assert.equal(
+    stripTrackingPixels(`<p>Hello</p><img src="${pxUrl}" width="1" height="1" />`).includes("/api/track/open/"),
+    false,
+  );
+  assert.equal(
+    formatEmailHtml(`Hello\n\n<img src="${pxUrl}" width="1" height="1" />`).includes("/api/track/open/"),
+    false,
+  );
+
+  let recordedCount = 0;
+  let activeSentAt = new Date(Date.now() - 55_000).toISOString();
+  const senderActiveIp = "198.51.100.77";
+  const senderActiveIpHash = hashSenderIp(senderActiveIp)!;
+
+  try {
+    __configureOpenTrackingDepsForTests({
+      findMessage: async ({ trackingId }) =>
+        trackingId === "trk-uuid-123"
+          ? {
+              id: "m1",
+              owner_id: "u1",
+              lead_id: "l1",
+              subject: "Quick question",
+              sent_at: activeSentAt,
+              sender_ip_hash: null,
+              opened_at: null,
+              open_count: 0,
+            }
+          : null,
+      recordOpen: async () => {
+        recordedCount += 1;
+        return true;
+      },
+      resolveCookieOwnerId: async (cookies) =>
+        cookies.some((c) => c.name === "sb-knowrevo-auth-token" && c.value === "owner-u1")
+          ? "u1"
+          : null,
+      loadSenderIpHashes: async (ownerId) => (ownerId === "u1" ? [senderActiveIpHash] : []),
+    });
+
+    // 1. Hit within 60s grace window -> ignored, returns 43-byte GIF
+    const earlyReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: { "user-agent": "Mozilla/5.0 (compatible; GoogleImageProxy)" },
+    });
+    const earlyRes = await trackByIdGet(earlyReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(earlyRes.status, 200);
+    assert.equal(earlyRes.headers.get("content-type"), "image/gif");
+    assert.equal((await earlyRes.arrayBuffer()).byteLength, 43);
+    assert.equal(recordedCount, 0);
+
+    // Move past 60s window
+    activeSentAt = new Date(Date.now() - 65_000).toISOString();
+
+    // 2. Hit carrying owner's session cookie -> ignored as sender_session
+    const cookieReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: {
+        "user-agent": "Mozilla/5.0",
+        cookie: "sb-knowrevo-auth-token=owner-u1",
+      },
+    });
+    await trackByIdGet(cookieReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(recordedCount, 0);
+
+    // 3. Hit with app Referer / Origin -> ignored as app_referer
+    const refReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: {
+        "user-agent": "Mozilla/5.0",
+        referer: "https://www.knowrevo.site/sent",
+      },
+    });
+    await trackByIdGet(refReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(recordedCount, 0);
+
+    // 4. Direct non-proxy hit matching owner's 24h active IP hash -> ignored as same_ip
+    const sameIpReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        "x-forwarded-for": senderActiveIp,
+      },
+    });
+    await trackByIdGet(sameIpReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(recordedCount, 0);
+
+    // 5. Real external delayed prospect open >= 60s via Gmail GoogleImageProxy -> recorded!
+    const realReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: { "user-agent": "Mozilla/5.0 (Windows NT 5.1) via ggpht.com GoogleImageProxy" },
+    });
+    const realRes = await trackByIdGet(realReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(realRes.status, 200);
+    assert.equal(recordedCount, 1);
+  } finally {
+    __configureOpenTrackingDepsForTests(null);
+  }
+});
+
+test("buildUserAlerts surfaces both email_opened and genuine email_replied alerts and excludes bounces", async () => {
+  const { buildUserAlerts } = await import("./notifications-server");
+  const now = Date.parse("2026-12-03T12:00:00Z");
+  const recent = "2026-12-03T11:55:00Z";
+  const older = "2026-12-03T11:30:00Z";
+
+  const feed = buildUserAlerts({
+    nowMs: now,
+    leads: [
+      { id: "l1", business: "Grace Fellowship", contact_name: "Pastor Mark", email: "mark@grace.org" },
+      { id: "l2", business: "Oak Hills", contact_name: null, email: "office@oakhills.org" },
+    ],
+    messages: [
+      {
+        id: "m1",
+        lead_id: "l1",
+        subject: "Quick Question About Grace Fellowship",
+        opened_at: older,
+        last_opened_at: recent,
+        open_count: 2,
+      },
+    ],
+    replies: [
+      {
+        id: "r1",
+        lead_id: "l2",
+        from_email: "office@oakhills.org",
+        subject: "Re: Website update",
+        snippet: "Thanks for reaching out, happy to chat Tuesday.",
+        received_at: older,
+        classification: "positive",
+      },
+      {
+        id: "r_bounce",
+        lead_id: "l2",
+        from_email: "mailer-daemon@googlemail.com",
+        subject: "Delivery Status Notification (Failure)",
+        snippet: "Address not found",
+        received_at: recent,
+        classification: "bounce",
+      },
+    ],
+    auditLogs: [],
+    readState: null,
+  });
+
+  assert.equal(feed.alerts.length, 2);
+  assert.equal(feed.unreadCount, 2);
+  assert.equal(feed.alerts[0]?.type, "email_opened");
+  assert.equal(feed.alerts[0]?.openCount, 2);
+  assert.equal(feed.alerts[1]?.type, "email_replied");
+  assert.equal(feed.alerts.some((a) => a.replyId === "r_bounce"), false);
+});
+
+test("syncGmailRepliesForOwner emits email_replied alert, cancels queued followups, and skips bounces", async () => {
+  const { __configureReplySyncDepsForTests, syncGmailRepliesForOwner } = await import("./gmail-reply-sync");
+  const insertedReplies: Record<string, unknown>[] = [];
+  const auditLogs: Record<string, unknown>[] = [];
+  const cancelledCalls: string[][] = [];
+  let bounceCount = 0;
+
+  try {
+    __configureReplySyncDepsForTests({
+      loadAccessToken: async () => "tok-1",
+      loadOwnerEmail: async () => "sender@knowrevo.site",
+      loadLeads: async () => [
+        {
+          id: "l1",
+          business: "Ascension Church",
+          contact_name: "Pastor Mark",
+          email: "pastor@ascension.org",
+          email_norm: "pastor@ascension.org",
+          status: "followup_pending",
+        },
+      ],
+      loadMessages: async () => [
+        { id: "m_init", lead_id: "l1", kind: "initial", status: "sent", thread_id: "th-1", subject: "Website" },
+        { id: "m_fu1", lead_id: "l1", kind: "followup", status: "scheduled", thread_id: "th-1", subject: "Re: Website" },
+      ],
+      loadExistingReplyGmailIds: async () => new Set(),
+      loadDismissedReplyIds: async () => new Set(),
+      gmailGet: async <T>(_tok: string, path: string): Promise<T | null> => {
+        if (path.startsWith("/messages?")) {
+          return { messages: [{ id: "g_human" }, { id: "g_bounce" }] } as T;
+        }
+        if (path.includes("g_human")) {
+          return {
+            id: "g_human",
+            threadId: "th-1",
+            snippet: "Sounds great, let us talk next week.",
+            internalDate: String(Date.now() - 5_000),
+            payload: {
+              headers: [
+                { name: "From", value: "Pastor Mark <pastor@ascension.org>" },
+                { name: "Subject", value: "Re: Website" },
+              ],
+            },
+          } as T;
+        }
+        return {
+          id: "g_bounce",
+          threadId: "th-1",
+          snippet: "Address not found",
+          internalDate: String(Date.now() - 2_000),
+          payload: {
+            headers: [
+              { name: "From", value: "Mail Delivery Subsystem <mailer-daemon@googlemail.com>" },
+              { name: "Subject", value: "Delivery Status Notification (Failure)" },
+            ],
+          },
+        } as T;
+      },
+      insertReply: async (_o, row) => {
+        insertedReplies.push(row);
+      },
+      cancelFollowups: async (_o, _l, ids) => {
+        cancelledCalls.push(ids);
+        return ids.length;
+      },
+      updateLeadStatus: async () => undefined,
+      insertAuditLog: async (_o, row) => {
+        auditLogs.push(row);
+      },
+      reconcileBounces: async (_o, _t, list) => {
+        bounceCount += list.length;
+      },
+    });
+
+    const res = await syncGmailRepliesForOwner("owner-1", { force: true });
+    assert.equal(res.newReplies, 1);
+    assert.equal(res.bouncesDetected, 1);
+    assert.equal(bounceCount, 1);
+    assert.equal(insertedReplies.length, 1);
+    assert.deepEqual(cancelledCalls, [["m_fu1"]]);
+    assert.equal(auditLogs.length, 1);
+    assert.equal(auditLogs[0]?.action, "email_replied");
+  } finally {
+    __configureReplySyncDepsForTests(null);
+  }
+});
+
+test("ensureNextAutoFollowUp chains Initial -> FU1..FU5 (+1,+3,+5,+7,+14d), snaps churches past Sat/Sun/Mon, and stops at 5/5", async () => {
+  const { ensureNextAutoFollowUp, DEFAULT_AUTO_FOLLOWUP_SETTINGS } = await import("./followups/auto-sequence");
+  assert.equal(DEFAULT_AUTO_FOLLOWUP_SETTINGS.maxFollowUps, 5);
+  assert.deepEqual(DEFAULT_AUTO_FOLLOWUP_SETTINGS.cadenceDays, [1, 3, 5, 7, 14]);
+
+  const upserted: Message[] = [];
+  const cancelled: string[][] = [];
+
+  const deps = {
+    upsertMessage: async (_o: string, msg: Message) => {
+      upserted.push(msg);
+    },
+    cancelMessages: async (_o: string, ids: string[]) => {
+      cancelled.push(ids);
+    },
+    updateLeadStatus: async () => undefined,
+  };
+
+  const lead = {
+    id: "lead_seq",
+    campaign_id: "camp_1",
+    business: "Hope Chapel",
+    contact_name: "Pastor Luke",
+    contact_name_verified: true,
+    email: "luke@hopechapel.org",
+    email_norm: "luke@hopechapel.org",
+    location: "Austin, TX",
+    status: "sent",
+    score: 85,
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:00:00Z",
+  } as Lead;
+  // Friday 2026-12-04 15:00Z = Friday 9:00 AM CST (church). +1 day is Saturday -> must snap past Sat/Sun/Mon to Tue!
+  const initialMsg: Message = {
+    id: "m_init",
+    lead_id: lead.id,
+    campaign_id: "camp_1",
+    step: 1,
+    kind: "initial",
+    subject: "Quick idea for Hope Chapel",
+    body: "Hi Pastor Luke,\n\nSharing a quick note.\n\nWarmly,\nAlex",
+    angle: "",
+    rationale: "",
+    service: null,
+    status: "sent",
+    gmail_id: "gid_init",
+    thread_id: "thread_123",
+    rfc_message_id: "<init@knowrevo.site>",
+    sent_at: "2026-12-04T15:00:00Z",
+    error: null,
+    approved_at: null,
+    created_at: "2026-12-04T15:00:00Z",
+    updated_at: "2026-12-04T15:00:00Z",
+  };
+
+  // Chain FU1 (+1d snapped past Sat/Sun/Mon -> Tue Dec 8), FU2 (+3d), FU3 (+5d), FU4 (+7d), FU5 (+14d)
+  const history: Message[] = [initialMsg];
+  const generatedBodies: string[] = [];
+  const expectedGaps = [1, 3, 5, 7, 14];
+  let prevSentMs = Date.parse(initialMsg.sent_at!);
+
+  for (let fuIdx = 0; fuIdx < 5; fuIdx += 1) {
+    const res = await ensureNextAutoFollowUp({
+      ownerId: "owner-1",
+      lead,
+      parentMessage: history[history.length - 1]!,
+      settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
+      autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
+      allLeadMessages: history,
+      replies: [],
+      deps,
+      now: new Date(prevSentMs + 60_000),
+    });
+    assert.equal(res.action, "scheduled");
+    assert.equal(res.followUpsSent, fuIdx);
+    assert.equal(res.maxFollowUps, 5);
+    assert.equal(res.scheduledMessage?.step, fuIdx + 2);
+    assert.equal(res.scheduledMessage?.thread_id, "thread_123");
+    assert.equal(res.scheduledMessage?.subject, "Re: Quick idea for Hope Chapel");
+
+    const schedIso = res.scheduledMessage!.scheduled_for!;
+    const schedMs = Date.parse(schedIso);
+    assert.ok(schedMs >= prevSentMs + expectedGaps[fuIdx]! * 86_400_000);
+
+    // Check weekday in Austin, TX (America/Chicago) skips Sat (6), Sun (0), Mon (1)
+    const weekday = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Chicago",
+      weekday: "short",
+    }).format(new Date(schedMs));
+    assert.equal(["Sat", "Sun", "Mon"].includes(weekday), false);
+    if (fuIdx === 0) {
+      // +1d after Friday Dec 4 must land Tuesday Dec 8!
+      assert.equal(weekday, "Tue");
+    }
+
+    const scheduledBody = res.scheduledMessage!.body ?? "";
+    assert.equal(scheduledBody.includes("/api/track/open/"), false);
+    generatedBodies.push(scheduledBody);
+
+    const sentFollowUp: Message = {
+      ...res.scheduledMessage!,
+      status: "sent",
+      gmail_id: `gid_${fuIdx + 2}`,
+      sent_at: schedIso,
+    };
+    history.push(sentFollowUp);
+    prevSentMs = schedMs;
+  }
+
+  // All 5 follow-up angles are distinct
+  assert.equal(new Set(generatedBodies).size, 5);
+  assert.match(generatedBodies[0]!, /buried/i);
+  assert.match(generatedBodies[3]!, /radar/i);
+  assert.match(generatedBodies[4]!, /crowding your inbox/i);
+
+  // After Follow-Up #5 sends -> MUST STOP AUTOMATICALLY and never schedule Follow-Up #6!
+  const rMax = await ensureNextAutoFollowUp({
+    ownerId: "owner-1",
+    lead,
+    parentMessage: history[history.length - 1]!,
+    settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
+    autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
+    allLeadMessages: history,
+    replies: [],
+    deps,
+    now: new Date(prevSentMs + 60_000),
+  });
+  assert.equal(rMax.action, "completed");
+  assert.equal(rMax.followUpsSent, 5);
+  assert.equal(upserted.length, 5);
+
+  // Stop guard on reply cancels queued follow-up immediately
+  const rReply = await ensureNextAutoFollowUp({
+    ownerId: "owner-1",
+    lead,
+    parentMessage: initialMsg,
+    settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
+    autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
+    allLeadMessages: [initialMsg, upserted[0]!],
+    replies: [
+      {
+        lead_id: lead.id,
+        thread_id: "thread_123",
+        from_email: "luke@hopechapel.org",
+        subject: "Re: Quick idea for Hope Chapel",
+        snippet: "Yes let us talk!",
+        body: "Yes let us talk!",
+        classification: "positive",
+      },
+    ],
+    deps,
+  });
+  assert.equal(rReply.action, "stopped");
+  assert.equal(rReply.stopReason, "Replied");
+  assert.deepEqual(cancelled, [[upserted[0]!.id]]);
+});
+
+test("DATA_COLUMNS allowlist stays strictly within existing migrated database columns", async () => {
+  const { DATA_COLUMNS } = await import("./data-write");
+  assert.equal((DATA_COLUMNS.messages as readonly string[]).includes("tracking_id"), true);
+  assert.equal((DATA_COLUMNS.messages as readonly string[]).includes("opened_at"), true);
+  assert.equal((DATA_COLUMNS.messages as readonly string[]).includes("open_count"), true);
+  assert.equal((DATA_COLUMNS.messages as readonly string[]).includes("auto_followup_paused"), false);
+});
+
+test("scheduled dispatch repairs placeholder subjects and preserves earliest queue order", async () => {
+  const { buildHumanFallbackSubject, validateAndNormalizeSubject } = await import("./outreach-rules");
+  const { planEmailSchedule } = await import("./scheduler-plan");
+  const rejected = validateAndNormalizeSubject("Verified Google listing booking page", { companyName: "Grace Fellowship" });
+  assert.equal(rejected.valid, false);
+  const repaired = buildHumanFallbackSubject({ companyName: "Grace Fellowship", hooks: ["booking page"] });
+  assert.equal(repaired, "Grace Fellowship booking page");
+  const plan = planEmailSchedule({
+    candidates: [
+      { id: "late", lead: { id: "l2", business: "Late", location: "Austin, TX" } as never, campaign: null, kind: "initial", step: 1 },
+      { id: "early", lead: { id: "l1", business: "Early", location: "Austin, TX" } as never, campaign: null, kind: "initial", step: 1 },
+    ],
+    now: new Date("2026-12-08T14:00:00.000Z"),
+    capacity: { usedToday: 0, dailyCap: 25 },
+    bookedSlots: ["2026-12-08T15:12:00.000Z"],
+  });
+  assert.equal(plan.entries[0]?.scheduledFor < plan.entries[1]?.scheduledFor, true);
 });

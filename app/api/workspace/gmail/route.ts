@@ -8,7 +8,13 @@ import {
   resolveUserSendingTier,
 } from "@/lib/guardrails";
 import { verifyRequest } from "@/lib/server-auth";
-import { buildOpenPixelUrl, buildRawEmail, encodeBase64Url, type RawEmailInput } from "@/lib/outreach-utils";
+import {
+  buildOpenPixelUrl,
+  buildRawEmail,
+  encodeBase64Url,
+  resolveProductionAppUrl,
+  type RawEmailInput,
+} from "@/lib/outreach-utils";
 import { enforceSingleCanonicalSignOff } from "@/lib/outreach-rules";
 import { receiptReasons, runProtocol, type ProtocolLead } from "@/lib/protocol/pipeline";
 import { getSupabaseSettingsServer, supabaseServer } from "@/lib/supabase-server";
@@ -224,6 +230,7 @@ export async function POST(req: NextRequest) {
       let linkedKind: "initial" | "followup" | "reply" = "initial";
       let gateLead: Parameters<typeof gateScheduledSend>[0]["lead"] = null;
       let existingGatekeeperReport: unknown = null;
+      let existingTrackingId: string | null = null;
       let resolvedRecipientInput = body.email.to;
       if (supabaseServer && (tracking?.leadId || tracking?.messageId)) {
         let leadRow: Partial<Lead> | null = null;
@@ -233,7 +240,7 @@ export async function POST(req: NextRequest) {
         if (tracking.messageId) {
           const { data: msgData } = await supabaseServer
             .from("messages")
-            .select("lead_id, campaign_id, kind, to_email, gatekeeper_report")
+            .select("lead_id, campaign_id, kind, to_email, gatekeeper_report, tracking_id")
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId)
             .maybeSingle();
@@ -243,10 +250,12 @@ export async function POST(req: NextRequest) {
             kind?: string;
             to_email?: string | null;
             gatekeeper_report?: unknown;
+            tracking_id?: string | null;
           } | null;
           if (msgObj?.kind) msgKind = msgObj.kind;
           if (msgKind === "followup" || msgKind === "reply") linkedKind = msgKind;
           existingGatekeeperReport = msgObj?.gatekeeper_report ?? null;
+          existingTrackingId = msgObj?.tracking_id?.trim() || null;
           if (msgObj?.to_email && !resolvedRecipientInput) resolvedRecipientInput = msgObj.to_email;
           const targetLeadId = tracking.leadId ?? msgObj?.lead_id;
           if (targetLeadId) {
@@ -368,17 +377,31 @@ export async function POST(req: NextRequest) {
       const enforcePlainText =
         Boolean(body.email.plainTextOnly) || (delivCheck.preferPlainText && isColdTouch);
 
-      // The pixel has to point at a public origin. A leftover localhost value
-      // in NEXT_PUBLIC_APP_URL (common when copying .env.example) would embed
-      // an unreachable URL in every email and no open would ever be recorded.
-      const configuredOrigin = (process.env.NEXT_PUBLIC_APP_URL ?? "").trim().replace(/\/$/, "");
-      const usableOrigin = /^https?:\/\//i.test(configuredOrigin) && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(configuredOrigin);
-      const publicOrigin = (usableOrigin ? configuredOrigin : req.nextUrl.origin).replace(/\/$/, "");
+      // Always embed the open-tracking pixel on initial and follow-up emails using
+      // the production origin (never localhost) and a UUID tracking_id saved BEFORE send.
+      const publicOrigin = resolveProductionAppUrl(req.nextUrl.origin);
+      const shouldTrackOpen = tracking?.enabled !== false && linkedKind !== "reply" && Boolean(tracking?.messageId);
+      const trackingId = shouldTrackOpen ? existingTrackingId || crypto.randomUUID() : null;
+      if (shouldTrackOpen && trackingId && tracking?.messageId && supabaseServer) {
+        try {
+          await supabaseServer
+            .from("messages")
+            .update({
+              tracking_id: trackingId,
+              sender_ip_hash: hashSenderIp(clientIpFromHeaders(req.headers)),
+            } as never)
+            .eq("owner_id", user.ownerId)
+            .eq("id", tracking.messageId);
+        } catch {
+          /* non-blocking */
+        }
+      }
       const pixelUrl =
-        !enforcePlainText && tracking?.enabled !== false && tracking?.messageId
+        shouldTrackOpen && trackingId && tracking?.messageId
           ? buildOpenPixelUrl(publicOrigin, {
               ownerId: user.ownerId,
               messageId: tracking.messageId,
+              trackingId,
               leadId: tracking.leadId ?? null,
             })
           : null;
@@ -544,17 +567,14 @@ export async function POST(req: NextRequest) {
         throw err;
       }
 
-      // Remember the sender's hashed IP so the tracking route can ignore an
-      // immediate self-open from the same machine. Best-effort: a missing
-      // column or failed update must never block the send.
+      // Ensure tracking_id + sender_ip_hash remain persisted post-send.
       if (tracking?.messageId && supabaseServer) {
         try {
           await supabaseServer
             .from("messages")
             .update({
               sender_ip_hash: hashSenderIp(clientIpFromHeaders(req.headers)),
-              // The pixel path uses this id to find the row without a scan.
-              tracking_id: tracking.messageId,
+              ...(trackingId ? { tracking_id: trackingId } : {}),
             } as never)
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId);

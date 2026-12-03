@@ -21,6 +21,7 @@ import { sanitizeGatekeeperCopy, verifyGatekeeperCopy } from "./gatekeeper/repai
 import { gateScheduledSend, type DeterministicInspectionInput } from "./gatekeeper/inspect";
 import type { GatekeeperLead, GatekeeperReport } from "./gatekeeper/types";
 import { receiptReasons, runProtocol } from "./protocol/pipeline";
+import { buildHumanFallbackSubject, humanTitleCase, validateAndNormalizeSubject } from "./outreach-rules";
 
 export const FAST_SELF_HEAL_TIMEOUT_MS = 12_000;
 
@@ -105,6 +106,20 @@ export function repairScheduledCopy(context: ScheduledRepairContext): ScheduledR
 
   let body = cleaned.body;
   let subject = cleaned.subject;
+  const subjectCheck = validateAndNormalizeSubject(subject, {
+    companyName: context.lead?.business,
+    contactName: context.lead?.contact_name,
+  });
+  if (subjectCheck.soundsGenerated) {
+    subject = buildHumanFallbackSubject({
+      companyName: context.lead?.business,
+      contactName: context.lead?.contact_name,
+      kind: context.message.kind,
+      issues: [body],
+    });
+  } else if (subjectCheck.onlyCaseFixed) {
+    subject = humanTitleCase(subjectCheck.normalizedSubject);
+  }
   const reasons: string[] = [];
   let gate = gateScheduledSend(inspectionInput(context, subject, body));
   if (!gate.allowed && gate.report?.suggestedBody) {

@@ -367,9 +367,10 @@ export function sanitizeResearchForWriter(research: ProtocolLead["research"]): W
 }
 
 function stage2(input: ProtocolInput): ProtocolStage {
-  // Replies and explicit manual refinements are not cold outreach: their facts
-  // come from the thread, and the send guard still blocks a stopped contact.
-  if (input.message.kind === "reply" || input.intent === "refine") {
+  // Replies, same-thread follow-ups, and explicit manual refinements are not
+  // cold Touch 1 outreach: their context comes from the thread, and the send
+  // guard still blocks any stopped contact.
+  if (input.message.kind === "reply" || input.message.kind === "followup" || input.intent === "refine") {
     return { stage: 2, name: "Research integrity", passed: true, reasons: [] };
   }
   const research = input.lead?.research ?? null;
@@ -467,11 +468,14 @@ function stage4(input: ProtocolInput, body: string, subject: string): { stage: P
     role: input.senderRole ?? "",
   });
   let finalSubject = subject;
+  const isThreadReplySubject = input.message.kind === "followup" && /^re:\s+\S/i.test(subject);
   const subjectCheck = validateAndNormalizeSubject(subject, {
     companyName: input.lead?.business,
     contactName: input.lead?.contact_name,
   });
-  if (subjectCheck.onlyCaseFixed && subjectCheck.normalizedSubject) {
+  if (isThreadReplySubject) {
+    finalSubject = subject.trim();
+  } else if (subjectCheck.onlyCaseFixed && subjectCheck.normalizedSubject) {
     finalSubject = subjectCheck.normalizedSubject;
   } else if (subjectCheck.soundsGenerated) {
     reasons.push(`subject_sounds_generated: ${subjectCheck.reasons[0] ?? "Write a short, natural human subject line."}`);

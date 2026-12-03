@@ -243,19 +243,44 @@ export interface RawEmailInput {
 }
 
 
+export const PRODUCTION_APP_ORIGIN = "https://www.knowrevo.site";
+
+/**
+ * Resolve the public non-localhost origin for tracking pixels and links.
+ * Never embeds localhost / 127.0.0.1 in an outbound email.
+ */
+export function resolveProductionAppUrl(origin?: string | null): string {
+  const candidates = [
+    origin,
+    process.env.APP_URL,
+    process.env.NEXT_PUBLIC_APP_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "",
+  ];
+  for (const raw of candidates) {
+    const clean = String(raw ?? "").trim().replace(/\/$/, "");
+    if (
+      /^https?:\/\//i.test(clean) &&
+      !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(clean)
+    ) {
+      return clean;
+    }
+  }
+  return PRODUCTION_APP_ORIGIN;
+}
+
 /**
  * The tracking pixel URL for one sent message.
  *
- * Path form: the tracking id is the message id, which the pixel route resolves
- * against `messages.tracking_id` (falling back to the row id for old sends).
- * Kept short because it is repeated in every HTML part.
+ * Path form: prefers the unique `trackingId` (UUID saved before send),
+ * falling back to `messageId` for legacy sends. Never uses localhost.
  */
 export function buildOpenPixelUrl(
-  origin: string,
-  params: { ownerId: string; messageId: string; leadId?: string | null },
+  origin: string | null | undefined,
+  params: { ownerId: string; messageId: string; trackingId?: string | null; leadId?: string | null },
 ): string {
-  const base = origin.replace(/\/$/, "");
-  return `${base}/api/track/open/${encodeURIComponent(params.messageId)}`;
+  const base = resolveProductionAppUrl(origin);
+  const token = (params.trackingId ?? params.messageId).trim();
+  return `${base}/api/track/open/${encodeURIComponent(token)}`;
 }
 
 /**

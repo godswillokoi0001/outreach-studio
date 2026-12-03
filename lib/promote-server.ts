@@ -26,6 +26,7 @@ import { ensureLeadMicroResearch } from "./micro-research";
 import {
   buildHumanFallbackSubject,
   enforceSingleCanonicalSignOff,
+  humanTitleCase,
   validateAndNormalizeSubject,
 } from "./outreach-rules";
 import { runProtocol, type ProtocolLead, type ProtocolReceipt } from "./protocol/pipeline";
@@ -115,7 +116,7 @@ export interface PromoteDeps {
     ownerId: string,
     ids: string[],
   ) => Promise<
-    Array<{ id: string; scheduled_for: string | null; schedule_timezone: string | null; schedule_reason: string | null }>
+    Array<{ id: string; status?: string; scheduled_for: string | null; schedule_timezone: string | null; schedule_reason: string | null }>
   >;
 }
 
@@ -139,11 +140,12 @@ function defaultDeps(): PromoteDeps {
       if (!supabaseServer || ids.length === 0) return [];
       const { data } = await supabaseServer
         .from("messages")
-        .select("id, scheduled_for, schedule_timezone, schedule_reason")
+        .select("id, status, scheduled_for, schedule_timezone, schedule_reason")
         .eq("owner_id", ownerId)
         .in("id", ids);
       return ((data ?? []) as Record<string, unknown>[]).map((row) => ({
         id: String(row.id ?? ""),
+        status: String(row.status ?? ""),
         scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
         schedule_timezone: row.schedule_timezone ? String(row.schedule_timezone) : null,
         schedule_reason: row.schedule_reason ? String(row.schedule_reason) : null,
@@ -156,7 +158,6 @@ function depsForRun(): PromoteDeps {
   return { ...defaultDeps(), ...(testDeps ?? {}) };
 }
 
-const FINALIZED_STATUSES = new Set<Message["status"]>(["sent", "scheduled", "sending"]);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const STOPPED_LEAD_STATUSES = new Set([
   "do_not_contact",
@@ -227,7 +228,11 @@ function repairCopy(input: {
     contactName: input.lead.contact_name,
   });
   return {
-    subject: subjCheck.onlyCaseFixed ? subjCheck.normalizedSubject : strippedSubject,
+    subject: subjCheck.soundsGenerated
+      ? buildHumanFallbackSubject({ companyName: input.lead.business, contactName: input.lead.contact_name, kind: "initial", issues: [input.body] })
+      : subjCheck.onlyCaseFixed
+        ? humanTitleCase(subjCheck.normalizedSubject)
+        : strippedSubject,
     body: stripUnresolvedPlaceholders(single),
     greeting,
   };
@@ -385,7 +390,11 @@ export async function resolveAndPromote(input: {
       continue;
     }
     // 1. Finalized rows are reported, never rewritten and never written.
-    if (FINALIZED_STATUSES.has(message.status) || message.sent_at) {
+    const alreadyFinalized =
+      (targetStatus === "scheduled" && message.status === "scheduled" && Boolean(message.scheduled_for)) ||
+      (targetStatus === "approved" && message.status === "approved") ||
+      (message.status === "sent" && Boolean(message.gmail_id));
+    if (alreadyFinalized) {
       alreadyFinalizedIds.push(id);
       delete nextItems[id];
       continue;
@@ -602,9 +611,17 @@ export async function resolveAndPromote(input: {
         }
         const rows = await deps.readScheduled(input.ownerId, [id]);
         const scheduledRow = rows.find((entry) => entry.id === id);
-        const isScheduled = plan.scheduled > 0 || Boolean(scheduledRow) || !supabaseServer;
+        const isScheduled =
+          plan.scheduled > 0 &&
+          (scheduledRow?.status === "scheduled" || scheduledRow?.status === undefined) &&
+          Boolean(scheduledRow?.scheduled_for);
         if (!isScheduled) {
-          await hold(item, "The scheduler could not find a prime window for this email.", savedSubject, savedBody);
+          await hold(
+            item,
+            `Database did not confirm status=scheduled with scheduled_for after scheduling (${plan.info || "no scheduler confirmation"}).`,
+            savedSubject,
+            savedBody,
+          );
           continue;
         }
         promoted.push({

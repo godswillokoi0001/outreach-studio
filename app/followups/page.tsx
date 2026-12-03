@@ -1,651 +1,884 @@
 "use client";
 
-import { BrandLoader } from "@/components/BrandLoader";
-
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { Check, Clock, Mail, PauseCircle, Send, Settings2 } from "lucide-react";
+import {
+  CheckCircle2,
+  Clock,
+  Eye,
+  Pause,
+  Play,
+  RefreshCw,
+  Send,
+  Settings2,
+  SlidersHorizontal,
+  Square,
+  X,
+} from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { useLeadTiming } from "@/components/SendTimingPanel";
-import { BatchRunner } from "@/components/Runner";
-import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
-import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
-import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
-import { confirmDialog, useToast } from "@/components/Feedback";
-import { errorMessage } from "@/lib/client";
-import { scheduleApprovedMessages, sendMessageNow } from "@/lib/pipeline-client";
-import { decideSendCta } from "@/lib/scheduler-plan";
-import { listCampaigns, listLeads, listMessages, loadFollowupBoard, updateLeadFields } from "@/lib/store";
-import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
-import type { Campaign, Lead } from "@/lib/types";
-import { snoozeLastContactedAt, type FollowupBoard } from "@/lib/followups";
-import { fmtDate } from "@/lib/format";
-import { usePersistedPageState } from "@/lib/usePersistedPageState";
+import { Badge, Banner, Empty, Modal, Stat } from "@/components/ui";
+import { toast } from "@/components/Feedback";
+import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
+import { stripTrackingPixels } from "@/lib/email-format";
+import { sendMessageNow } from "@/lib/pipeline-client";
+import { scheduleLabel } from "@/lib/scheduler-plan";
+import type {
+  AutoFollowUpActiveRow,
+  AutoFollowUpCompletedRow,
+  AutoFollowUpSettings,
+  AutoFollowUpStoppedRow,
+  AutoFollowUpsViewPayload,
+} from "@/lib/followups/auto-sequence";
 
-type TabKey = "active" | "sent" | "stopped";
+type TabKey = "active" | "completed" | "stopped";
 
-function StepProgress({ step, total }: { step: number; total: number }) {
-  const steps = Math.max(1, total);
+const DEFAULT_LOCAL_SETTINGS: AutoFollowUpSettings = {
+  autoFollowUpEnabled: true,
+  maxFollowUps: 5,
+  cadenceDays: [1, 3, 5, 7, 14],
+};
+
+function formatExactDateTime(iso: string | null, timeZone?: string | null): string {
+  if (!iso) return "Not scheduled";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "Not scheduled";
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      timeZone: timeZone || undefined,
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(d);
+  } catch {
+    return d.toLocaleString();
+  }
+}
+
+function formatStopReasonLabel(reason: AutoFollowUpStoppedRow["reason"]): { label: string; tone: string } {
+  switch (reason) {
+    case "Replied":
+      return { label: "Replied", tone: "ok" };
+    case "Bounced":
+      return { label: "Bounced", tone: "bad" };
+    case "Opted out":
+      return { label: "Opted Out", tone: "warn" };
+    case "Do not contact":
+      return { label: "Do Not Contact", tone: "warn" };
+    default:
+      return { label: "Stopped Manually", tone: "muted" };
+  }
+}
+
+function StepDots({ sent, total }: { sent: number; total: number }) {
   return (
-    <span className="step-dots" aria-label={`Step ${step} of ${steps}`}>
-      {Array.from({ length: steps }).map((_, index) => (
-        <span
-          key={index}
-          className="step-dot"
-          data-done={index + 1 < step ? "true" : undefined}
-          data-current={index + 1 === step ? "true" : undefined}
-        />
-      ))}
-      <span className="step-label" style={{ marginLeft: 6 }}>
-        {step} of {steps}
-      </span>
+    <span
+      className="inline-flex items-center gap-1"
+      title={`${sent} of ${total} automatic follow-ups sent`}
+      style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+    >
+      {Array.from({ length: total }).map((_, idx) => {
+        const isDone = idx < sent;
+        const isNext = idx === sent;
+        return (
+          <span
+            key={idx}
+            aria-hidden
+            style={{
+              width: 9,
+              height: 9,
+              borderRadius: "999px",
+              display: "inline-block",
+              background: isDone
+                ? "var(--ok, #16a34a)"
+                : isNext
+                  ? "var(--brand, #2563eb)"
+                  : "var(--border, #d4d4d8)",
+              boxShadow: isNext ? "0 0 0 2px rgba(37, 99, 235, 0.2)" : undefined,
+            }}
+          />
+        );
+      })}
     </span>
   );
 }
 
 export default function FollowupsPage() {
   const { user } = useAuth();
-  const router = useRouter();
-  const toast = useToast();
-  const [board, setBoard] = useState<FollowupBoard | null>(null);
+  const [view, setView] = useState<AutoFollowUpsViewPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [tab, setTab] = usePersistedPageState<TabKey>("followups:tab", "active");
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  // Older builds persisted "due"/"upcoming"; both live inside Active now.
-  const activeTab: TabKey = tab === "sent" || tab === "stopped" ? tab : "active";
-  const [leads, setLeads] = useState<Lead[]>([]);
-  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
-  const [gatekeeperRun, setGatekeeperRun] = useState<GatekeeperRun | null>(null);
+  const [tab, setTab] = useState<TabKey>("active");
+  const [busyLeadId, setBusyLeadId] = useState<string | null>(null);
 
-  const reload = useCallback(async () => {
-    setLoading(true);
+  // Settings popover / modal state
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [draftSettings, setDraftSettings] = useState<AutoFollowUpSettings>(DEFAULT_LOCAL_SETTINGS);
+  const [savingSettings, setSavingSettings] = useState(false);
+
+  // Preview / Edit slide-over drawer state
+  const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
+  const [editSubject, setEditSubject] = useState("");
+  const [editBody, setEditBody] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [sendingNow, setSendingNow] = useState(false);
+
+  const userTimeZone = useMemo(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    } catch {
+      return "UTC";
+    }
+  }, []);
+
+  const loadView = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true);
     setError(null);
     try {
-      const [nextBoard, nextLeads, nextCampaigns] = await Promise.all([
-        loadFollowupBoard(user.uid),
-        listLeads(user.uid),
-        listCampaigns(user.uid),
-      ]);
-      setBoard(nextBoard);
-      setLeads(nextLeads);
-      setCampaigns(nextCampaigns);
+      const data = await authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups");
+      setView(data);
+      setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (!quiet) setLoading(false);
     }
-  }, [user.uid]);
+  }, []);
 
   useEffect(() => {
-    const onRefresh = () => void reload();
-    window.addEventListener("os:data-refreshed", onRefresh);
-    return () => window.removeEventListener("os:data-refreshed", onRefresh);
-  }, [reload]);
-
-  useEffect(() => {
+    if (!user?.uid) return;
     let active = true;
-    Promise.all([loadFollowupBoard(user.uid), listLeads(user.uid), listCampaigns(user.uid)]).then(
-      ([res, nextLeads, nextCampaigns]) => {
+    authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups")
+      .then((data) => {
         if (!active) return;
-        setBoard(res);
-        setLeads(nextLeads);
-        setCampaigns(nextCampaigns);
-        setLoading(false);
-      },
-      (err) => {
+        setView(data);
+        setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
+        setError(null);
+      })
+      .catch((err) => {
         if (!active) return;
         setError(errorMessage(err));
-        setLoading(false);
-      },
-    );
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [user.uid]);
+  }, [user?.uid]);
 
-  const snooze = async (leadId: string, lastContactedAt: string | null, gapDays: number) => {
-    if (!lastContactedAt) return;
-    setBusy(leadId);
+  const selectedRow: AutoFollowUpActiveRow | null = useMemo(() => {
+    if (!selectedLeadId || !view) return null;
+    return view.active.find((r) => r.leadId === selectedLeadId) ?? null;
+  }, [selectedLeadId, view]);
+
+  function openPreviewDrawer(row: AutoFollowUpActiveRow) {
+    setSelectedLeadId(row.leadId);
+    setEditSubject(row.subject);
+    setEditBody(stripTrackingPixels(row.body));
+  }
+
+  async function handleAction(
+    action: "pause" | "resume" | "stop",
+    row: AutoFollowUpActiveRow,
+  ) {
+    if (action === "stop") {
+      const label = row.business || row.email || "this prospect";
+      if (!window.confirm(`Stop automatic follow-ups permanently for ${label}?`)) return;
+    }
+    setBusyLeadId(row.leadId);
     try {
-      await updateLeadFields(user.uid, leadId, {
-        last_contacted_at: snoozeLastContactedAt({ lastContactedAt, gapDays }),
+      const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+        action,
+        messageId: row.nextMessageId,
+        leadId: row.leadId,
       });
-      toast.success("Snoozed +2 days", "This follow-up will reappear in two days.");
-      await reload();
+      setView(next);
+      if (action === "stop" && selectedLeadId === row.leadId) {
+        setSelectedLeadId(null);
+      }
+      const actionMsg =
+        action === "pause"
+          ? "Follow-up paused."
+          : action === "resume"
+            ? "Follow-up resumed in automatic schedule."
+            : "Automatic follow-ups stopped for this prospect.";
+      toast({ tone: "ok", title: actionMsg });
     } catch (err) {
-      toast.error("Could not snooze", errorMessage(err));
+      toast({ tone: "bad", title: "Could not update follow-up", message: errorMessage(err) });
     } finally {
-      setBusy(null);
+      setBusyLeadId(null);
     }
-  };
+  }
 
-  const stop = async (leadId: string, name: string | null) => {
-    const ok = await confirmDialog({
-      title: `Stop follow-ups for ${name ?? "this prospect"}?`,
-      message:
-        "The prospect is marked Suppressed, so no further follow-up will be scheduled or sent. You can change the status again from Leads.",
-      confirmLabel: "Stop follow-ups",
-      tone: "bad",
-    });
-    if (!ok) return;
-    setBusy(leadId);
+  async function handleSaveMessageEdit() {
+    if (!selectedRow || !editBody.trim()) {
+      toast({ tone: "bad", title: "Message body cannot be empty." });
+      return;
+    }
+    setSavingEdit(true);
     try {
-      await updateLeadFields(user.uid, leadId, { status: "suppressed" });
-      toast.success("Follow-ups stopped", "This prospect will not receive more automated emails.");
-      await reload();
+      const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+        action: "update_message",
+        messageId: selectedRow.nextMessageId,
+        subject: editSubject.trim(),
+        body: editBody.trim(),
+      });
+      setView(next);
+      toast({ tone: "ok", title: "Next follow-up message updated." });
     } catch (err) {
-      toast.error("Could not stop follow-ups", errorMessage(err));
+      toast({ tone: "bad", title: "Could not save message", message: errorMessage(err) });
     } finally {
-      setBusy(null);
+      setSavingEdit(false);
     }
-  };
+  }
 
-  const tabs = useMemo(
-    () => [
-      {
-        key: "active" as const,
-        label: "Active sequence",
-        count: (board?.due.length ?? 0) + (board?.upcoming.length ?? 0),
-      },
-      { key: "sent" as const, label: "Completed", count: board?.sent.length ?? 0 },
-      { key: "stopped" as const, label: "Stopped", count: board?.stopped.length ?? 0 },
-    ],
-    [board],
-  );
-
-  useEffect(() => {
-    if (!settingsOpen) return undefined;
-    const onDown = (event: MouseEvent) => {
-      if (!(event.target as HTMLElement).closest(".popover")) setSettingsOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [settingsOpen]);
-
-  const dueRows = useMemo(() => board?.due ?? [], [board]);
-  const upcomingRows = useMemo(() => board?.upcoming ?? [], [board]);
-
-  const dueLeads = useMemo(() => {
-    const ids = new Set(dueRows.map((item) => item.leadId));
-    return leads.filter((lead) => ids.has(lead.id));
-  }, [dueRows, leads]);
-  const dueTiming = useLeadTiming(dueLeads, campaigns);
-  const cta = decideSendCta({
-    ready: dueTiming.perLead.filter((item) => item.timeZone && item.status !== "avoid").length,
-    offWindow: dueTiming.perLead.filter((item) => item.timeZone && item.status === "avoid").length,
-    unknown: dueTiming.perLead.filter((item) => !item.timeZone).length,
-  });
-
-  /**
-   * Follow-up sends and schedules are gated too: only emails that pass the
-   * Gatekeeper are sent or queued, and the rest are held with a fix.
-   */
-  const gateApproved = async (intent: "send" | "schedule") => {
+  async function handleSendNowFromDrawer() {
+    if (!user || !selectedRow) return;
+    setSendingNow(true);
     try {
-      const messages = await listMessages(user.uid);
-      const approved = messages.filter(
-        (message) => message.status === "approved" && message.kind === "followup",
+      if (editBody.trim() !== selectedRow.body.trim() || editSubject.trim() !== selectedRow.subject.trim()) {
+        await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+          action: "update_message",
+          messageId: selectedRow.nextMessageId,
+          subject: editSubject.trim(),
+          body: editBody.trim(),
+        });
+      }
+      const res = await sendMessageNow(user.uid, selectedRow.nextMessageId);
+      toast({ tone: "ok", title: "Follow-up sent", message: res.info ?? undefined });
+      setSelectedLeadId(null);
+      await loadView(true);
+    } catch (err) {
+      toast({ tone: "bad", title: "Send failed", message: errorMessage(err) });
+    } finally {
+      setSendingNow(false);
+    }
+  }
+
+  async function handleSaveSettings() {
+    setSavingSettings(true);
+    try {
+      const res = await authedPut<{ settings: AutoFollowUpSettings; view: AutoFollowUpsViewPayload }>(
+        "/api/follow-ups/settings",
+        draftSettings,
       );
-      if (approved.length === 0) {
-        toast.info("Nothing ready", "Prepare the due follow-ups first, then send or schedule them.");
-        return;
-      }
-      setGatekeeperRun({
-        ids: approved.map((message) => message.id),
-        intent,
-        onProceed: async (passing) => {
-          if (intent === "schedule") await performSchedule(passing);
-          else await performSend(passing);
-        },
-        labelFor: (id) => {
-          const message = approved.find((item) => item.id === id);
-          const lead = message ? leads.find((item) => item.id === message.lead_id) : null;
-          return lead?.business || lead?.email || "This follow-up";
-        },
-      });
+      if (res.view) setView(res.view);
+      setDraftSettings(res.settings ?? draftSettings);
+      setSettingsOpen(false);
+      toast({ tone: "ok", title: "Automatic follow-up settings saved." });
     } catch (err) {
-      toast.error("Could not check these emails", errorMessage(err));
-    }
-  };
-
-  const performSend = async (ids: string[]) => {
-    setBusy("send");
-    try {
-      let sent = 0;
-      const failures: string[] = [];
-      for (const id of ids) {
-        try {
-          await sendMessageNow(user.uid, id);
-          sent += 1;
-        } catch (err) {
-          failures.push(errorMessage(err));
-        }
-      }
-      if (sent > 0) {
-        toast.success(
-          `Sent ${sent} email${sent === 1 ? "" : "s"}`,
-          failures[0] ?? "Gmail confirmed every send.",
-        );
-      } else {
-        toast.info("Nothing sent", failures[0] ?? "Nothing was sent.");
-      }
-      await reload();
-    } catch (err) {
-      toast.error("Could not send", errorMessage(err));
+      toast({ tone: "bad", title: "Could not save settings", message: errorMessage(err) });
     } finally {
-      setBusy(null);
+      setSavingSettings(false);
     }
-  };
+  }
 
-  const performSchedule = async (ids: string[]) => {
-    setBusy("schedule");
-    try {
-      const result = await scheduleApprovedMessages(user.uid, { ids, limit: ids.length });
-      if (result.scheduled > 0) {
-        toast.success(result.info, "Each one lands in its prospect's next local prime window.");
-      } else {
-        toast.info("Nothing to schedule", result.info);
-      }
-      await reload();
-    } catch (err) {
-      toast.error("Could not schedule", errorMessage(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const sendApproved = async () => {
-    await gateApproved("send");
-  };
-
-  const scheduleApproved = async () => {
-    await gateApproved("schedule");
-  };
+  const settings = view?.settings ?? draftSettings;
+  const activeRows = view?.active ?? [];
+  const completedRows = view?.completed ?? [];
+  const stoppedRows = view?.stopped ?? [];
 
   return (
     <main className="page">
-      <WorkspaceHeader
-        eyebrow="Outreach"
-        title="Follow-ups"
-        summary="The next touch, timed by your campaign. Every sequence stops on a reply, bounce or opt-out."
-        meta={
-          dueTiming.leadCount > 0 ? (
-            <>
-              <strong>{dueTiming.headline}</strong>
-              {dueTiming.detail ?? null}
-            </>
-          ) : null
-        }
-        primary={
-          cta.primaryAction === "send" ? (
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">Follow-ups</h1>
+          <p className="page-sub">
+            Follow-ups run automatically after every sent email unless a prospect replies, bounces, or reaches the max limit.
+          </p>
+        </div>
+        <div className="row-end row" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void loadView(false)}
+            disabled={loading}
+          >
+            <RefreshCw size={14} className={loading ? "spin" : undefined} />
+            Refresh
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => {
+              setDraftSettings(settings);
+              setSettingsOpen(true);
+            }}
+          >
+            <SlidersHorizontal size={14} />
+            Sequence Settings
+          </button>
+        </div>
+      </div>
+      {error && (
+        <Banner tone="bad">
+          {error}
+        </Banner>
+      )}
+
+      {!settings.autoFollowUpEnabled && (
+        <Banner tone="warn">
+          <strong>Automatic Follow-Ups are turned OFF.</strong> New sent emails won&apos;t queue follow-ups until you turn Auto Follow-Ups back ON in Sequence Settings.
+        </Banner>
+      )}
+
+      {/* Summary bar */}
+      <div className="grid grid-3">
+        <Stat
+          label="Auto-Queued"
+          value={view?.stats.activeCount ?? 0}
+          note={`Up to ${settings.maxFollowUps} automatic follow-ups per email`}
+          accent
+        />
+        <Stat
+          label="Completed Max"
+          value={view?.stats.completedCount ?? 0}
+          note={`Reached ${settings.maxFollowUps} / ${settings.maxFollowUps} and stopped automatically`}
+        />
+        <Stat
+          label="Stopped"
+          value={view?.stats.stoppedCount ?? 0}
+          note="Replied, bounced, opted out, or stopped"
+        />
+      </div>
+
+      {/* Tabs + schedule legend */}
+      <div className="card">
+        <div
+          className="card-head"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            borderBottom: "1px solid var(--border)",
+            paddingBottom: 14,
+            marginBottom: 14,
+          }}
+        >
+          <div className="row" style={{ gap: 8 }}>
             <button
               type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => void sendApproved()}
-              disabled={busy !== null || (board?.due.length ?? 0) === 0}
+              className={`btn btn-sm${tab === "active" ? " btn-primary" : ""}`}
+              onClick={() => setTab("active")}
             >
-              {busy === "send" ? "Sending…" : cta.primaryLabel}
+              Active Auto-Sequence ({view?.stats.activeCount ?? 0})
             </button>
-          ) : (
             <button
               type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => void scheduleApproved()}
-              disabled={busy !== null}
+              className={`btn btn-sm${tab === "completed" ? " btn-primary" : ""}`}
+              onClick={() => setTab("completed")}
             >
-              {busy === "schedule" ? "Scheduling…" : "Schedule"}
+              Completed ({view?.stats.completedCount ?? 0})
             </button>
-          )
-        }
-        secondary={
-          <div className="popover">
             <button
               type="button"
-              className="btn btn-sm"
-              onClick={() => setSettingsOpen((value) => !value)}
-              aria-expanded={settingsOpen}
-              aria-haspopup="dialog"
+              className={`btn btn-sm${tab === "stopped" ? " btn-primary" : ""}`}
+              onClick={() => setTab("stopped")}
             >
-              <Settings2 size={13} aria-hidden="true" />
-              Sequence settings
+              Stopped ({view?.stats.stoppedCount ?? 0})
             </button>
-            {settingsOpen && (
-              <div className="popover-panel" role="dialog" aria-label="Sequence settings">
-                <div className="popover-title">Automatic follow-ups</div>
-                <div className="popover-row">
-                  <span>Status</span>
-                  <span>On</span>
-                </div>
-                <div className="popover-row">
-                  <span>Steps</span>
-                  <span>5</span>
-                </div>
-                <div className="popover-row">
-                  <span>Cadence</span>
-                  <span>+1, +3, +5, +7, +14 days</span>
-                </div>
-                <div className="popover-row">
-                  <span>Stops on</span>
-                  <span>Reply · Bounce · Opt-out · 5/5</span>
-                </div>
-              </div>
-            )}
           </div>
-        }
-        more={[
-          cta.secondaryAction === "force_send"
-            ? {
-                label: "Force send outside the window",
-                onSelect: () => void sendApproved(),
-                disabled: busy !== null,
-              }
-            : {
-                label: cta.primaryAction === "send" ? "Schedule instead" : "Send now",
-                onSelect: () =>
-                  void (cta.primaryAction === "send" ? scheduleApproved() : sendApproved()),
-                disabled: busy !== null,
-              },
-          { label: "Open the review queue", onSelect: () => router.push("/review") },
-        ]}
-      />
 
-      <div className="stack">
-        {error && <Banner tone="bad">{error}</Banner>}
-
-        <div className="grid grid-auto">
-          <Stat
-            label="Due now"
-            value={board?.due.length ?? 0}
-            accent
-            note={
-              board
-                ? `${board.overdueCount} overdue · ${board.dueTodayCount} due today`
-                : "No reply yet"
-            }
-          />
-          <Stat label="Upcoming" value={board?.upcoming.length ?? 0} note="Scheduled by campaign cadence" />
-          <Stat label="Follow-ups sent" value={board?.sent.length ?? 0} />
-          <Stat label="Stopped" value={board?.stopped.length ?? 0} note="Replied or opted out" />
+          <div className="row" style={{ gap: 8, fontSize: 12, color: "var(--muted)" }}>
+            <Clock size={13} />
+            <span>
+              Cadence: {settings.cadenceDays.slice(0, settings.maxFollowUps).map((d, i) => `FU${i + 1} +${d}d`).join(" · ")}
+            </span>
+          </div>
         </div>
 
-        <UnderlineTabs
-          ariaLabel="Follow-up queues"
-          value={activeTab}
-          onChange={setTab}
-          options={tabs.map((item) => ({ value: item.key, label: item.label, count: item.count }))}
-        />
-
-        {loading && !board ? (
-          <BrandLoader />
-        ) : activeTab === "active" ? (
-          <div className="stack">
-            <Card
-              title="Due now"
-              sub={board ? `${board.overdueCount} overdue · ${board.dueTodayCount} due today` : "Overdue first, then due today"}
-              actions={<BatchRunner type="followup" label="Prepare due" limit={2} onDone={reload} />}
-            >
-              {dueRows.length === 0 ? (
-                <Empty title="Nothing due right now">
-                  You&apos;re all caught up. A prospect becomes due once the campaign gap passes with no reply.
-                </Empty>
-              ) : (
-                <FollowupList items={dueRows} busy={busy} onSnooze={snooze} onStop={stop} />
-              )}
-            </Card>
-            <Card title="Upcoming" sub="Queued by campaign cadence, not due yet">
-              {upcomingRows.length === 0 ? (
-                <Empty title="Nothing queued yet">
-                  Approve a few drafts and the next touches will line up here.
-                </Empty>
-              ) : (
-                <FollowupList items={upcomingRows} busy={busy} onSnooze={snooze} onStop={stop} />
-              )}
-            </Card>
+        {loading && !view ? (
+          <div style={{ padding: "36px 12px", textAlign: "center", color: "var(--muted)" }}>
+            Loading automatic follow-up schedule…
           </div>
-        ) : activeTab === "sent" ? (
-          <Card title="Sent follow-ups" sub="Already delivered on the same thread">
-            {(board?.sent.length ?? 0) === 0 ? (
-              <Empty title="None sent yet">Delivered follow-ups appear here on the original thread.</Empty>
-            ) : (
-              <>
-              <div className="mobile-only stack" style={{ gap: 8 }}>
-                {board?.sent.map((item) => (
-                  <div
-                    key={item.messageId}
-                    className="card"
-                    style={{ padding: 12, borderRadius: 12, display: "grid", gap: 4, minWidth: 0 }}
-                  >
-                    <div className="strong truncate">{item.business ?? item.email ?? "—"}</div>
-                    <div className="tiny muted truncate">{item.subject ?? "No subject"}</div>
-                    <div className="tiny muted">
-                      Step {item.step} · {item.sentAt ? fmtDate(item.sentAt) : "—"}
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <div className="table-wrap desktop-only">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Prospect</th>
-                      <th>Subject</th>
-                      <th className="num">Step</th>
-                      <th>Sent</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {board?.sent.map((item) => (
-                      <tr key={item.messageId}>
-                        <td style={{ minWidth: 0 }}>
-                          <div className="strong truncate">{item.business ?? item.email ?? "—"}</div>
-                          <div className="tiny muted truncate">{item.email ?? ""}</div>
+        ) : tab === "active" ? (
+          activeRows.length === 0 ? (
+            <Empty title="No active automatic follow-ups">
+              <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
+                Once an initial email is sent, Follow-Up 1 through {settings.maxFollowUps} are scheduled automatically here with exact dates and previews.
+              </p>
+              <Link href="/sent" className="btn btn-sm" style={{ marginTop: 10 }}>
+                Open Sent Emails
+              </Link>
+            </Empty>
+          ) : (
+            <div className="table-wrap">
+              <table className="table" style={{ width: "100%" }}>
+                <thead>
+                  <tr>
+                    <th>Prospect</th>
+                    <th>Progress</th>
+                    <th>Next Auto-Send Date &amp; Time</th>
+                    <th>Next Follow-Up Message</th>
+                    <th style={{ textAlign: "right" }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeRows.map((row) => {
+                    const isBusy = busyLeadId === row.leadId;
+                    const userLocalExact = formatExactDateTime(row.scheduledFor, userTimeZone);
+                    const prospectLocalLabel = row.scheduledFor
+                      ? scheduleLabel(row.scheduledFor, userTimeZone, row.leadTimeZone, row.location)
+                      : null;
+                    return (
+                      <tr key={row.leadId}>
+                        <td style={{ minWidth: 200 }}>
+                          <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span>{row.business || row.contactName || row.email || "Prospect"}</span>
+                            {row.opened && (
+                              <Badge tone="ok">
+                                <Eye size={11} style={{ marginRight: 3 }} />
+                                Opened{row.openCount > 1 ? ` ${row.openCount}×` : ""}
+                              </Badge>
+                            )}
+                          </div>
+                          <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                            {row.email || "No email"}
+                          </div>
                         </td>
-                        <td className="truncate">{item.subject ?? "—"}</td>
-                        <td className="num">{item.step}</td>
-                        <td className="tiny nowrap">{item.sentAt ? fmtDate(item.sentAt) : "—"}</td>
+
+                        <td style={{ minWidth: 140 }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                            <span style={{ fontWeight: 600, fontSize: 13 }}>
+                              {row.followUpsSent} of {row.maxFollowUps} sent
+                            </span>
+                            <StepDots sent={row.followUpsSent} total={row.maxFollowUps} />
+                          </div>
+                        </td>
+
+                        <td style={{ minWidth: 220 }}>
+                          {row.paused ? (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                              <Badge tone="warn">Paused by user</Badge>
+                              <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                                Follow-Up #{row.nextFollowUpNumber} won&apos;t send until resumed
+                              </span>
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                              <span style={{ fontWeight: 600, fontSize: 13 }}>{userLocalExact}</span>
+                              {prospectLocalLabel && (
+                                <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                                  {prospectLocalLabel} · Sends automatically
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+
+                        <td style={{ maxWidth: 320 }}>
+                          <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>
+                            {row.subject}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: "var(--muted)",
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              maxWidth: 300,
+                            }}
+                          >
+                            {stripTrackingPixels(row.previewLine)}
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ marginTop: 6 }}
+                            onClick={() => openPreviewDrawer(row)}
+                          >
+                            Preview / Edit
+                          </button>
+                        </td>
+
+                        <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                          <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                            {row.paused ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={isBusy}
+                                onClick={() => void handleAction("resume", row)}
+                              >
+                                <Play size={12} />
+                                Resume
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={isBusy}
+                                onClick={() => void handleAction("pause", row)}
+                              >
+                                <Pause size={12} />
+                                Pause
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={isBusy}
+                              onClick={() => void handleAction("stop", row)}
+                            >
+                              <Square size={12} />
+                              Stop
+                            </button>
+                          </div>
+                        </td>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              </>
-            )}
-          </Card>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : tab === "completed" ? (
+          completedRows.length === 0 ? (
+            <Empty title="No completed sequences yet">
+              <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
+                Prospects who receive all {settings.maxFollowUps} automatic follow-ups appear here and stop automatically.
+              </p>
+            </Empty>
+          ) : (
+            <div className="table-wrap">
+              <table className="table" style={{ width: "100%" }}>
+                <thead>
+                  <tr>
+                    <th>Prospect</th>
+                    <th>Progress</th>
+                    <th>Last Follow-Up Sent</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {completedRows.map((row: AutoFollowUpCompletedRow) => (
+                    <tr key={row.leadId}>
+                      <td>
+                        <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                          <span>{row.business || row.email || "Prospect"}</span>
+                          {row.opened && <Badge tone="ok">Opened</Badge>}
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--muted)" }}>{row.email}</div>
+                      </td>
+                      <td>
+                        <span style={{ fontWeight: 600 }}>
+                          {row.followUpsSent} of {row.maxFollowUps} sent
+                        </span>
+                      </td>
+                      <td>{formatExactDateTime(row.lastSentAt, userTimeZone)}</td>
+                      <td>
+                        <Badge tone="muted">
+                          <CheckCircle2 size={12} style={{ marginRight: 4 }} />
+                          Stopped Automatically (Max Reached)
+                        </Badge>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : stoppedRows.length === 0 ? (
+          <Empty title="No stopped sequences">
+            <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
+              Prospects who reply, bounce, opt out, or are stopped manually appear here.
+            </p>
+          </Empty>
         ) : (
-          <Card title="Stopped" sub="Sequences ended by a reply, bounce or opt-out">
-            {(board?.stopped.length ?? 0) === 0 ? (
-              <Empty title="Nothing stopped">Every sequence is still running.</Empty>
-            ) : (
-              <div className="stack" style={{ gap: 8 }}>
-                {board?.stopped.map((item) => (
-                  <div
-                    key={item.leadId}
-                    className="row"
-                    style={{
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "10px 12px",
-                      border: "1px solid var(--line-soft)",
-                      borderRadius: 10,
-                      minWidth: 0,
-                    }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="strong truncate">{item.business ?? item.email ?? "—"}</div>
-                      <div className="tiny muted truncate">{item.email ?? ""}</div>
-                    </div>
-                    <Badge tone="info">{item.reason}</Badge>
-                  </div>
-                ))}
-              </div>
-            )}
-          </Card>
+          <div className="table-wrap">
+            <table className="table" style={{ width: "100%" }}>
+              <thead>
+                <tr>
+                  <th>Prospect</th>
+                  <th>Follow-Ups Sent</th>
+                  <th>Stop Reason</th>
+                  <th>Stopped At</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stoppedRows.map((row: AutoFollowUpStoppedRow) => {
+                  const meta = formatStopReasonLabel(row.reason);
+                  return (
+                    <tr key={row.leadId}>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{row.business || row.email || "Prospect"}</div>
+                        <div style={{ fontSize: 12, color: "var(--muted)" }}>{row.email}</div>
+                      </td>
+                      <td>
+                        {row.followUpsSent} / {row.maxFollowUps}
+                      </td>
+                      <td>
+                        <Badge tone={meta.tone}>{meta.label}</Badge>
+                      </td>
+                      <td>{formatExactDateTime(row.stoppedAt, userTimeZone)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
-      <GatekeeperCheckpoint
-        run={gatekeeperRun}
-        onClose={() => setGatekeeperRun(null)}
-        onHeld={() => void reload()}
-      />
-    </main>
-  );
-}
 
-function FollowupList({
-  items,
-  busy,
-  onSnooze,
-  onStop,
-}: {
-  items: FollowupBoard["due"];
-  busy: string | null;
-  onSnooze: (leadId: string, lastContactedAt: string | null, gapDays: number) => Promise<void>;
-  onStop: (leadId: string, name: string | null) => Promise<void>;
-}) {
-  return (
-    <>
-      <div className="mobile-only stack" style={{ gap: 10 }}>
-        {items.map((item) => (
-          <article
-            key={`${item.leadId}-${item.step}`}
-            className="card"
-            style={{ padding: 12, borderRadius: 12, display: "grid", gap: 8, minWidth: 0 }}
+      {/* Preview / Edit Slide-Over Drawer */}
+      {selectedRow && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Preview and edit next follow-up"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 80,
+            background: "rgba(15, 23, 42, 0.45)",
+            display: "flex",
+            justifyContent: "flex-end",
+          }}
+          onClick={() => setSelectedLeadId(null)}
+        >
+          <div
+            style={{
+              width: "min(560px, 100vw)",
+              height: "100%",
+              background: "var(--card, #ffffff)",
+              borderLeft: "1px solid var(--border)",
+              display: "flex",
+              flexDirection: "column",
+              boxShadow: "-12px 0 32px rgba(0, 0, 0, 0.14)",
+            }}
+            onClick={(e) => e.stopPropagation()}
           >
-            <div className="row" style={{ justifyContent: "space-between", gap: 8, minWidth: 0 }}>
-              <div className="strong truncate" style={{ minWidth: 0 }}>
-                {item.business ?? item.email ?? "Untitled prospect"}
+            <div
+              style={{
+                padding: "18px 20px",
+                borderBottom: "1px solid var(--border)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 16 }}>
+                  {selectedRow.business || selectedRow.contactName || selectedRow.email}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                  Follow-Up #{selectedRow.nextFollowUpNumber} of {selectedRow.maxFollowUps} ·{" "}
+                  {selectedRow.paused
+                    ? "Paused"
+                    : `Scheduled ${formatExactDateTime(selectedRow.scheduledFor, userTimeZone)}`}
+                </div>
               </div>
-              <Badge tone={item.urgency === "overdue" ? "bad" : "warn"}>
-                {item.urgency === "overdue" ? "Overdue" : "Due today"}
-              </Badge>
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label="Close preview"
+                onClick={() => setSelectedLeadId(null)}
+              >
+                <X size={15} />
+              </button>
             </div>
-            <div className="tiny muted truncate">{item.email ?? item.campaignName}</div>
-            <div className="row" style={{ gap: 10, justifyContent: "space-between" }}>
-              <StepProgress step={item.step} total={item.totalSteps} />
-              <span className="tiny muted nowrap">Next · {item.dueDate}</span>
-            </div>
-            <div className="tiny muted truncate">
-              {item.lastSentSubject ? `Last: ${item.lastSentSubject}` : item.campaignName}
-            </div>
-            <FollowupActions item={item} busy={busy} onSnooze={onSnooze} onStop={onStop} />
-          </article>
-        ))}
-      </div>
 
-      <div className="table-wrap desktop-only">
-        <table>
-          <thead>
-            <tr>
-              <th style={{ width: "30%" }}>Prospect</th>
-              <th style={{ width: "20%" }}>Step progress</th>
-              <th style={{ width: "16%" }}>Next auto-send</th>
-              <th style={{ width: "18%" }}>Next message</th>
-              <th style={{ width: "16%" }}>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((item) => (
-              <tr key={`${item.leadId}-${item.step}`}>
-                <td style={{ minWidth: 0 }}>
-                  <div className="strong truncate">{item.business ?? "—"}</div>
-                  <div className="tiny muted truncate">
-                    {item.campaignName}
-                    {item.lastSentSubject ? ` · ${item.lastSentSubject}` : ""}
-                  </div>
-                </td>
-                <td>
-                  <StepProgress step={item.step} total={item.totalSteps} />
-                </td>
-                <td className="tiny nowrap">
-                  {item.dueDate}
-                  {item.urgency === "overdue" ? (
-                    <span className="badge" data-tone="bad" style={{ marginLeft: 8 }}>
-                      Overdue
-                    </span>
-                  ) : null}
-                </td>
-                <td className="tiny truncate">
-                  {item.lastSentSubject ? `Follow-up ${item.step}` : item.campaignName}
-                </td>
-                <td>
-                  <FollowupActions item={item} busy={busy} onSnooze={onSnooze} onStop={onStop} iconOnly />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </>
-  );
-}
+            <div style={{ flex: 1, overflowY: "auto", padding: 20, display: "flex", flexDirection: "column", gap: 16 }}>
+              <div>
+                <label className="label" htmlFor="fu-edit-subject">
+                  Same-Thread Subject
+                </label>
+                <input
+                  id="fu-edit-subject"
+                  className="input"
+                  value={editSubject}
+                  onChange={(e) => setEditSubject(e.target.value)}
+                />
+              </div>
 
-function FollowupActions({
-  item,
-  busy,
-  onSnooze,
-  onStop,
-  iconOnly = false,
-}: {
-  item: FollowupBoard["due"][number];
-  busy: string | null;
-  onSnooze: (leadId: string, lastContactedAt: string | null, gapDays: number) => Promise<void>;
-  onStop: (leadId: string, name: string | null) => Promise<void>;
-  /** Table rows show icons only; the phone cards keep their labels. */
-  iconOnly?: boolean;
-}) {
-  const disabled = busy === item.leadId;
-  const who = item.business ?? item.email ?? "this prospect";
-  const buttonStyle = {
-    minHeight: iconOnly ? 32 : 44,
-    display: "inline-flex",
-    alignItems: "center",
-    gap: iconOnly ? 0 : 6,
-    padding: iconOnly ? "4px 8px" : undefined,
-  } as const;
-  return (
-    <div className="row" style={{ gap: iconOnly ? 4 : 6, flexWrap: iconOnly ? "nowrap" : "wrap" }}>
-      <Link
-        className="btn btn-sm btn-primary"
-        href="/review"
-        title="Review and send"
-        aria-label={`Review and send to ${who}`}
-        style={buttonStyle}
-      >
-        {iconOnly ? <Mail size={14} /> : null}
-        {iconOnly ? null : "Review"}
-      </Link>
-      <button
-        type="button"
-        className="btn btn-sm"
-        disabled={disabled}
-        title="Snooze two days"
-        aria-label={`Snooze ${who} for two days`}
-        onClick={() => void onSnooze(item.leadId, item.lastContactedAt, item.gapDays)}
-        style={buttonStyle}
-      >
-        {iconOnly ? <Clock size={14} /> : null}
-        {iconOnly ? null : "Snooze"}
-      </button>
-      <button
-        type="button"
-        className="btn btn-sm btn-ghost"
-        disabled={disabled}
-        title="Stop follow-ups"
-        aria-label={`Stop follow-ups for ${who}`}
-        onClick={() => void onStop(item.leadId, item.business)}
-        style={buttonStyle}
-      >
-        {iconOnly ? disabled ? <PauseCircle size={14} /> : <Check size={14} /> : null}
-        {iconOnly ? null : "Stop"}
-      </button>
-      {iconOnly ? null : (
-        <span className="tiny muted row" style={{ gap: 4 }}>
-          <Send size={12} /> due {item.dueDate}
-        </span>
+              <div>
+                <label className="label" htmlFor="fu-edit-body">
+                  Next Follow-Up Message
+                </label>
+                <textarea
+                  id="fu-edit-body"
+                  className="textarea"
+                  rows={8}
+                  value={editBody}
+                  onChange={(e) => setEditBody(e.target.value)}
+                />
+              </div>
+
+              <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={savingEdit || sendingNow}
+                  onClick={() => void handleSaveMessageEdit()}
+                >
+                  {savingEdit ? "Saving…" : "Save Edit"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={savingEdit || sendingNow}
+                  onClick={() => void handleSendNowFromDrawer()}
+                >
+                  <Send size={13} />
+                  {sendingNow ? "Sending…" : "Send Now"}
+                </button>
+              </div>
+
+              {/* Past thread history */}
+              <div style={{ marginTop: 8, borderTop: "1px solid var(--border)", paddingTop: 14 }}>
+                <div style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>
+                  Already Sent in This Thread ({selectedRow.threadHistory.length})
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {selectedRow.threadHistory.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        border: "1px solid var(--border)",
+                        borderRadius: 10,
+                        padding: 12,
+                        background: "var(--bg-soft, rgba(148, 163, 184, 0.08))",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
+                        <strong>
+                          {item.kind === "initial" ? "Initial Email" : `Follow-Up #${Math.max(1, item.step - 1)}`}
+                        </strong>
+                        <span style={{ color: "var(--muted)" }}>
+                          {formatExactDateTime(item.sentAt, userTimeZone)}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{item.subject}</div>
+                      <div style={{ fontSize: 12, color: "var(--muted)", whiteSpace: "pre-wrap" }}>
+                        {stripTrackingPixels(item.body ?? "")}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
-    </div>
+
+      {/* Sequence Settings Modal */}
+      <Modal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        title="Automatic Follow-Up Settings"
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "12px 14px",
+              borderRadius: 10,
+              border: "1px solid var(--border)",
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 14, display: "flex", alignItems: "center", gap: 6 }}>
+                <Settings2 size={15} />
+                Auto Follow-Ups
+              </div>
+              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                Automatically queue and send same-thread follow-ups after every initial send.
+              </div>
+            </div>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={draftSettings.autoFollowUpEnabled}
+                onChange={(e) =>
+                  setDraftSettings((prev) => ({
+                    ...prev,
+                    autoFollowUpEnabled: e.target.checked,
+                  }))
+                }
+              />
+              <span style={{ fontWeight: 600, fontSize: 13 }}>
+                {draftSettings.autoFollowUpEnabled ? "ON" : "OFF"}
+              </span>
+            </label>
+          </div>
+
+          <div>
+            <label className="label" htmlFor="max-followups-select">
+              Max Follow-Ups per Email (1–5)
+            </label>
+            <select
+              id="max-followups-select"
+              className="input"
+              value={draftSettings.maxFollowUps}
+              onChange={(e) =>
+                setDraftSettings((prev) => ({
+                  ...prev,
+                  maxFollowUps: Math.max(1, Math.min(5, Number(e.target.value) || 3)),
+                }))
+              }
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>
+                  {n} automatic follow-up{n > 1 ? "s" : ""}{n === 5 ? " (Default)" : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <div className="label">Days Between Follow-Ups (Snapped to Prime Send Window)</div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: 10 }}>
+              {Array.from({ length: draftSettings.maxFollowUps }).map((_, idx) => (
+                <div key={idx}>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>
+                    Follow-Up #{idx + 1} (+days)
+                  </div>
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    className="input"
+                    value={draftSettings.cadenceDays[idx] ?? DEFAULT_LOCAL_SETTINGS.cadenceDays[idx] ?? 14}
+                    onChange={(e) => {
+                      const val = Math.max(1, Math.min(30, Number(e.target.value) || 1));
+                      setDraftSettings((prev) => {
+                        const nextCadence = [...prev.cadenceDays];
+                        while (nextCadence.length < 5) {
+                          nextCadence.push(DEFAULT_LOCAL_SETTINGS.cadenceDays[nextCadence.length] ?? 14);
+                        }
+                        nextCadence[idx] = val;
+                        return { ...prev, cadenceDays: nextCadence };
+                      });
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <button type="button" className="btn" onClick={() => setSettingsOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={savingSettings}
+              onClick={() => void handleSaveSettings()}
+            >
+              {savingSettings ? "Saving…" : "Save Settings"}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </main>
   );
 }
