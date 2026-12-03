@@ -16,7 +16,7 @@ import {
   type StructuredKnowledgeBase,
 } from "@/lib/onboarding";
 import { getOnboardingState, getStructuredKnowledgeBase, loadDashboardBundle } from "@/lib/store";
-import { flushDueScheduledSends } from "@/lib/pipeline-client";
+import { processDueScheduledSends } from "@/lib/pipeline-client";
 import { label, statusTone } from "@/lib/format";
 import { formatInTimeZone } from "@/lib/send-timing";
 
@@ -71,16 +71,14 @@ export default function DashboardPage() {
     };
   }, [user]);
 
-  // Convenience fallback if the external 10-minute scheduler is not set up yet:
-  // one small non-blocking flush when the dashboard opens.
-  const flushedDue = useRef(false);
+  const lastDueFlushAt = useRef(0);
   useEffect(() => {
-    if (loading || flushedDue.current) return;
-    flushedDue.current = true;
-    void flushDueScheduledSends(user.uid, { limit: 1 }).then((result) => {
-      if (result.processed > 0) void loadData();
-    });
-  }, [loading, loadData, user.uid]);
+    if (loading || !data || data.dueScheduledCount < 1 || document.visibilityState !== "visible") return;
+    const now = Date.now();
+    if (now - lastDueFlushAt.current < 90_000) return;
+    lastDueFlushAt.current = now;
+    void processDueScheduledSends(user.uid, { limit: 6 }).then(() => void loadData()).catch((err) => setError(errorMessage(err)));
+  }, [data, loading, loadData, user.uid]);
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
@@ -276,6 +274,22 @@ export default function DashboardPage() {
                   <span>
                     Next scheduled send: <strong>{formatInTimeZone(data.nextScheduledAt, data.userTimeZone)}</strong>{" "}
                     your time, landing in each prospect&apos;s local morning.
+                    {data.dueScheduledCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ marginLeft: 10 }}
+                        onClick={() => {
+                          lastDueFlushAt.current = Date.now();
+                          void processDueScheduledSends(user.uid, { limit: 6 }).then((result) => {
+                            if (!result.ok && result.skippedReason) setError(result.skippedReason);
+                            void loadData();
+                          }).catch((err) => setError(errorMessage(err)));
+                        }}
+                      >
+                        Send Due Now ({data.dueScheduledCount})
+                      </button>
+                    )}
                   </span>
                 </div>
               ) : data.sendWindow.leadCount > 0 ? (

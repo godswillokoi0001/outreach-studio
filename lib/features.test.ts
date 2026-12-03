@@ -15334,3 +15334,22 @@ test("DATA_COLUMNS allowlist stays strictly within existing migrated database co
   assert.equal((DATA_COLUMNS.messages as readonly string[]).includes("open_count"), true);
   assert.equal((DATA_COLUMNS.messages as readonly string[]).includes("auto_followup_paused"), false);
 });
+
+test("scheduled dispatch repairs placeholder subjects and preserves earliest queue order", async () => {
+  const { buildHumanFallbackSubject, validateAndNormalizeSubject } = await import("./outreach-rules");
+  const { planEmailSchedule } = await import("./scheduler-plan");
+  const rejected = validateAndNormalizeSubject("Verified Google listing booking page", { companyName: "Grace Fellowship" });
+  assert.equal(rejected.valid, false);
+  const repaired = buildHumanFallbackSubject({ companyName: "Grace Fellowship", hooks: ["booking page"] });
+  assert.equal(repaired, "Grace Fellowship booking page");
+  const plan = planEmailSchedule({
+    candidates: [
+      { id: "late", lead: { id: "l2", business: "Late", location: "Austin, TX" } as never, campaign: null, kind: "initial", step: 1 },
+      { id: "early", lead: { id: "l1", business: "Early", location: "Austin, TX" } as never, campaign: null, kind: "initial", step: 1 },
+    ],
+    now: new Date("2026-12-08T14:00:00.000Z"),
+    capacity: { usedToday: 0, dailyCap: 25 },
+    bookedSlots: ["2026-12-08T15:12:00.000Z"],
+  });
+  assert.equal(plan.entries[0]?.scheduledFor < plan.entries[1]?.scheduledFor, true);
+});

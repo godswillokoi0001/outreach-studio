@@ -800,6 +800,19 @@ export async function flushDueScheduledSends(
   }
 }
 
+export async function processDueScheduledSends(
+  uid: string,
+  options: { limit?: number } = {},
+): Promise<{ ok: boolean; processed: number; sentCount: number; skippedReason: string | null; dailyCapReached: boolean; nextDueAt: string | null; errors: string[] }> {
+  void uid;
+  const result = await authedPost<{
+    ok: boolean; processed: number; sentCount: number; skippedReason: string | null;
+    dailyCapReached: boolean; nextDueAt: string | null; errors: string[];
+  }>("/api/emails/process-due", { limit: options.limit ?? 6 });
+  invalidateDataCache("messages");
+  return result;
+}
+
 /**
  * Send until the queue is empty, honouring the send interval. Shared by the
  * review confirmation and any other caller that needs the full drain.

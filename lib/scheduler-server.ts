@@ -23,7 +23,6 @@ import {
   createRfcMessageId,
   defaultCampaignConfig,
   encodeBase64Url,
-  getLocalSendParts,
   resolveProductionAppUrl,
 } from "./outreach-utils";
 import { getSupabaseSettingsServer, supabaseServer } from "./supabase-server";
@@ -265,7 +264,8 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
     ]);
 
   const settings = remoteSettings ?? { ...DEFAULT_SETTINGS };
-  const { startOfLocalDayUtc } = getLocalSendParts(settings);
+  const now = new Date();
+  const startOfTodayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
   // The cap counts only verified sends: a row with a real Gmail id and a
   // sent_at. Failed, held, bounced and stale `sent` rows never eat the budget
   // or stop a healthy email behind them.
@@ -275,7 +275,7 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
       gmail_id: row.gmail_id ? str(row.gmail_id) : null,
       sent_at: iso(row.sent_at),
     })),
-    startOfLocalDayUtc,
+    new Date(startOfTodayUtc).getTime(),
   );
 
   return {
@@ -309,6 +309,10 @@ export interface ScheduleResult {
   info: string;
 }
 
+function duplicateScheduleKey(message: Message, recipient: string): string {
+  return `${message.campaign_id ?? "none"}:${message.kind}:${message.step}:${recipient.trim().toLowerCase()}`;
+}
+
 export async function scheduleEmailsForBestWindows(
   ownerId: string,
   options: {
@@ -331,7 +335,34 @@ export async function scheduleEmailsForBestWindows(
     .filter((message) => !wantedIds || wantedIds.has(message.id))
     .slice(0, options.limit ?? 500);
 
-  if (targets.length === 0) {
+  const occupied = new Set(
+    context.messages
+      .filter((message) => message.status === "sent" && message.to_email)
+      .map((message) => duplicateScheduleKey(message, message.to_email as string)),
+  );
+  const duplicateIds: string[] = [];
+  const effectiveTargets = targets.filter((message) => {
+    const recipient = message.to_email ?? leadMap.get(message.lead_id)?.email ?? "";
+    if (!recipient) return true;
+    const key = duplicateScheduleKey(message, recipient);
+    if (occupied.has(key)) {
+      duplicateIds.push(message.id);
+      return false;
+    }
+    occupied.add(key);
+    return true;
+  });
+  if (duplicateIds.length) {
+    await requireClient().from("messages").update({
+      status: "cancelled",
+      scheduled_for: null,
+      error: "Duplicate scheduled email cancelled: an earlier recipient/campaign step already exists.",
+      last_send_error: "Duplicate scheduled email cancelled.",
+      updated_at: new Date().toISOString(),
+    } as never).eq("owner_id", ownerId).in("id", duplicateIds);
+  }
+
+  if (effectiveTargets.length === 0) {
     return { scheduled: 0, nextAt: null, rolledToNextDay: 0, info: "Nothing waiting to schedule." };
   }
 
@@ -349,7 +380,7 @@ export async function scheduleEmailsForBestWindows(
   // mentions is the exact class that bounced as "Address not found". It is held
   // before it can ever be queued, and the reason is stored on the row.
   const deliverabilityById = new Map<string, VerifyRecoverResult | null>();
-  const deliverabilityQueue = [...targets];
+  const deliverabilityQueue = [...effectiveTargets];
   await Promise.all(
     Array.from({ length: Math.min(5, deliverabilityQueue.length) }, async () => {
       for (;;) {
@@ -376,7 +407,7 @@ export async function scheduleEmailsForBestWindows(
   const repairedById = new Map<string, { subject: string; body: string }>();
   const blocked: { id: string; result: ScheduledRepairResult }[] = [];
   const schedulable: Message[] = [];
-  for (const message of targets) {
+  for (const message of effectiveTargets) {
     const lead = leadMap.get(message.lead_id) ?? null;
     const deliverability = deliverabilityById.get(message.id);
     if (deliverability && !deliverability.ok) {
@@ -474,7 +505,10 @@ export async function scheduleEmailsForBestWindows(
   let scheduled = 0;
   for (const entry of plan.entries) {
     const repaired = repairedById.get(entry.id);
-    const { error } = await client
+    const scheduledMessage = schedulable.find((message) => message.id === entry.id);
+    const scheduledLead = scheduledMessage ? leadMap.get(scheduledMessage.lead_id) : null;
+    const nowIso = new Date().toISOString();
+    const { data: saved, error } = await client
       .from("messages")
       .update({
         status: "scheduled",
@@ -485,13 +519,23 @@ export async function scheduleEmailsForBestWindows(
         processing_started_at: null,
         send_attempts: 0,
         last_send_error: null,
+        to_email: scheduledLead?.email ?? scheduledMessage?.to_email ?? null,
+        gatekeeper_status: "passed",
+        gatekeeper_checked_at: nowIso,
         ...(repaired ? { subject: repaired.subject, body: repaired.body } : {}),
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       } as never)
       .eq("owner_id", ownerId)
-      .eq("id", entry.id);
-    if (!error) scheduled += 1;
-    else console.warn("[scheduler] could not schedule", entry.id, error.message);
+      .eq("id", entry.id)
+      .select("id, status, scheduled_for")
+      .single();
+    if (error) {
+      console.warn("[scheduler] could not schedule", entry.id, error.message);
+    } else if (saved && (saved as Row).status === "scheduled" && Boolean((saved as Row).scheduled_for)) {
+      scheduled += 1;
+    } else {
+      console.warn("[scheduler] database did not confirm scheduled transition", entry.id);
+    }
   }
 
   await client.from("audit_logs").insert({
@@ -905,7 +949,7 @@ export async function sendWithGmail(input: {
   const nowIso = new Date().toISOString();
   // One atomic write: the status, the Gmail id and `sent_at` move together, so a
   // row can never read as sent without the id that proves it.
-  await client
+  const { data: confirmed, error: confirmError } = await client
     .from("messages")
     .update({
       status: "sent",
@@ -920,7 +964,12 @@ export async function sendWithGmail(input: {
       updated_at: nowIso,
     } as never)
     .eq("owner_id", input.ownerId)
-    .eq("id", message.id);
+    .eq("id", message.id)
+    .select("status, gmail_id")
+    .single();
+  if (confirmError || !confirmed || (confirmed as Row).status !== "sent" || !str((confirmed as Row).gmail_id)) {
+    return { sent: false, retryable: false, error: confirmError?.message ?? "Database did not confirm status=sent with a Gmail message id." };
+  }
 
   await client
     .from("leads")
@@ -959,13 +1008,15 @@ export interface WorkerSummary {
   errors: string[];
 }
 
-async function dueOwnerIds(now: Date, limit: number): Promise<string[]> {
+async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Promise<string[]> {
   const client = requireClient();
-  const { data } = await client
+  let query = client
     .from("messages")
     .select("owner_id")
     .eq("status", "scheduled")
-    .lte("scheduled_for", now.toISOString())
+    .lte("scheduled_for", now.toISOString());
+  if (onlyOwnerId) query = query.eq("owner_id", onlyOwnerId);
+  const { data } = await query
     .order("scheduled_for", { ascending: true })
     .limit(Math.max(limit * 8, 40));
   const owners: string[] = [];
@@ -983,7 +1034,7 @@ async function dueOwnerIds(now: Date, limit: number): Promise<string[]> {
  * double-send and the whole pass stays inside a serverless timeout.
  */
 export async function processScheduledBatch(
-  options: { limit?: number; now?: Date } = {},
+  options: { limit?: number; now?: Date; ownerId?: string } = {},
 ): Promise<WorkerSummary> {
   const now = options.now ?? new Date();
   const limit = Math.max(1, Math.min(options.limit ?? WORKER_BATCH_SIZE, 25));
@@ -1001,7 +1052,7 @@ export async function processScheduledBatch(
   summary.released = await releaseStaleLocks(now);
 
   let remaining = limit;
-  for (const ownerId of await dueOwnerIds(now, limit)) {
+  for (const ownerId of await dueOwnerIds(now, limit, options.ownerId)) {
     if (remaining <= 0) break;
     let synced = { bounced: 0 };
     // Sync bounces, genuine human replies, and auto-follow-up backfill right
@@ -1108,6 +1159,20 @@ export async function processScheduledBatch(
         });
         await markServerMessageFailed({ ownerId, message, diagnosis });
         summary.failed += 1;
+        continue;
+      }
+
+      const recipientKey = duplicateScheduleKey(message, message.to_email ?? lead.email);
+      const duplicate = context.messages.some((other) =>
+        other.id !== message.id &&
+        (other.status === "sent" || (other.status === "scheduled" && other.scheduled_for && other.scheduled_for <= message.scheduled_for!)) &&
+        other.to_email &&
+        duplicateScheduleKey(other, other.to_email) === recipientKey,
+      );
+      if (duplicate) {
+        const reason = "Duplicate scheduled email cancelled: an earlier recipient/campaign step already exists.";
+        await client.from("messages").update({ status: "cancelled", scheduled_for: null, error: reason, last_send_error: reason, processing_started_at: null, updated_at: new Date().toISOString() } as never).eq("owner_id", ownerId).eq("id", message.id);
+        summary.cancelled += 1;
         continue;
       }
 

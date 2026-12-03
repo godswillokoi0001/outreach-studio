@@ -2335,6 +2335,9 @@ export async function loadDashboardBundle(uid: string) {
       .filter((m) => m.status === "scheduled" && m.scheduled_for)
       .map((m) => m.scheduled_for as string)
       .sort()[0] ?? null;
+  const dueScheduledCount = messages.filter(
+    (m) => m.status === "scheduled" && Boolean(m.scheduled_for) && new Date(m.scheduled_for as string).getTime() <= Date.now(),
+  ).length;
 
   return {
     ...stats,
@@ -2343,6 +2346,7 @@ export async function loadDashboardBundle(uid: string) {
     opens,
     sendWindow,
     nextScheduledAt,
+    dueScheduledCount,
     userTimeZone,
     bestTime,
   };

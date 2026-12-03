@@ -607,6 +607,28 @@ const SUBJECT_HYPE_RE =
   /\b(?:unlock|elevate|transform|boost\s+your|revolutionize|supercharge)\b/i;
 
 const SUBJECT_EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+const PLACEHOLDER_SUBJECT_RE = /verified\s+google\s+listing|google\s+listing|unnamed\s+prospect/i;
+const GENERIC_SUBJECT_RE = /^(?:booking\s+page|page|website|homepage|contact\s+page|email|quick\s+question)$/i;
+
+const TITLE_CASE_MINOR_WORDS = new Set(["a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "your"]);
+
+export function humanTitleCase(text: string): string {
+  const words = text.toLowerCase().split(/(\s+)/);
+  let wordIndex = 0;
+  return words
+    .map((part) => {
+      if (/^\s+$/.test(part)) return part;
+      const normalized = part.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+      if (!normalized) return part;
+      const lower = normalized.toLowerCase();
+      const title = wordIndex === 0 || !TITLE_CASE_MINOR_WORDS.has(lower)
+        ? lower.charAt(0).toUpperCase() + lower.slice(1)
+        : lower;
+      wordIndex += 1;
+      return part.replace(normalized, title);
+    })
+    .join("");
+}
 
 function capitalizeFirstAlpha(text: string): string {
   const index = text.search(/[A-Za-z]/);
@@ -675,6 +697,14 @@ export function validateAndNormalizeSubject(
 
   const reasons: string[] = [];
   let soundsGenerated = false;
+
+  if (PLACEHOLDER_SUBJECT_RE.test(rawClean)) {
+    soundsGenerated = true;
+    reasons.push("Subject contains a placeholder or scraped Google-listing label; use a human, prospect-specific subject.");
+  } else if (GENERIC_SUBJECT_RE.test(rawClean)) {
+    soundsGenerated = true;
+    reasons.push("Subject is too generic; add a human, prospect-specific topic.");
+  }
 
   for (const formula of BANNED_SUBJECT_FORMULAS) {
     if (formula.pattern.test(rawClean)) {
