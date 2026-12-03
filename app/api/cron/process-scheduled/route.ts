@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { timingSafeEqual } from "@/lib/crypto";
-import { processScheduledBatch } from "@/lib/scheduler-server";
+import { hasDueScheduledMessages, processScheduledBatch } from "@/lib/scheduler-server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -42,7 +42,16 @@ async function handle(req: NextRequest) {
   const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 20) : 8;
 
   try {
-    const summary = await processScheduledBatch({ limit });
+    const now = new Date();
+    const hasDue = await hasDueScheduledMessages(now);
+    if (!hasDue) {
+      return NextResponse.json(
+        { ok: true, processed: 0, skippedReason: "no_due_messages", at: now.toISOString() },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+
+    const summary = await processScheduledBatch({ limit, now });
     return NextResponse.json(
       { ok: true, ...summary, at: new Date().toISOString() },
       { headers: { "Cache-Control": "no-store" } },

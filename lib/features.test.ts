@@ -15959,3 +15959,75 @@ test("optional missing tables (user_auth_profiles, admin_notifications) short-ci
   assert.equal(isOptionalTableMissing("admin_notifications", baseNow + 5_000), true);
   __resetMissingOptionalTablesForTests();
 });
+
+test("processScheduledBatch and hasDueScheduledMessages skip loadOwnerContext when zero messages are due", async () => {
+  const { hasDueScheduledMessages, processScheduledBatch } = await import("./scheduler-server");
+
+  const now = new Date("2026-12-03T15:00:00.000Z");
+  let queriedSelect = "";
+  let queriedStatus = "";
+  let queriedLte = "";
+  let queriedLimit = 0;
+
+  const emptyDueClient = {
+    from: (table: string) => {
+      assert.equal(table, "messages");
+      return {
+        select: (cols: string) => {
+          queriedSelect = cols;
+          return {
+            eq: (_col: string, val: string) => {
+              queriedStatus = val;
+              return {
+                lte: (_lteCol: string, lteVal: string) => {
+                  queriedLte = lteVal;
+                  return {
+                    limit: async (n: number) => {
+                      queriedLimit = n;
+                      return { data: [], error: null };
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const hasDue = await hasDueScheduledMessages(now, undefined, emptyDueClient);
+  assert.equal(hasDue, false);
+  assert.equal(queriedSelect, "id");
+  assert.equal(queriedStatus, "scheduled");
+  assert.equal(queriedLte, now.toISOString());
+  assert.equal(queriedLimit, 1);
+
+  let loadContextCalled = false;
+  let dueOwnersCalled = false;
+  let releaseCalled = false;
+  const summary = await processScheduledBatch({
+    now,
+    deps: {
+      hasDue: async (d, oid) => hasDueScheduledMessages(d, oid, emptyDueClient),
+      releaseLocks: async () => {
+        releaseCalled = true;
+        return 0;
+      },
+      dueOwners: async () => {
+        dueOwnersCalled = true;
+        return [];
+      },
+      loadContext: async () => {
+        loadContextCalled = true;
+        throw new Error("loadOwnerContext must not be called when zero messages are due");
+      },
+    },
+  });
+
+  assert.equal(summary.skippedReason, "no_due_messages");
+  assert.equal(summary.claimed, 0);
+  assert.equal(loadContextCalled, false);
+  assert.equal(dueOwnersCalled, false);
+  assert.equal(releaseCalled, false);
+});

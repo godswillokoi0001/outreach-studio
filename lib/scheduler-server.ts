@@ -1177,8 +1177,31 @@ export interface WorkerSummary {
   cancelled: number;
   failed: number;
   skipped: number;
+  skippedReason?: string;
   errors: string[];
   blockedReason?: string | null;
+}
+
+/**
+ * Minimal indexed check before loading any owner context (`leads`, `campaigns`, `messages`, `knowledge`).
+ * Queries strictly `messages.select("id")` with `.limit(1)` so idle cron ticks cost near-zero IO.
+ */
+export async function hasDueScheduledMessages(
+  now: Date = new Date(),
+  onlyOwnerId?: string,
+  clientOverride?: unknown,
+): Promise<boolean> {
+  const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  const nowIso = now.toISOString();
+  let query = client
+    .from("messages")
+    .select("id")
+    .eq("status", "scheduled")
+    .lte("scheduled_for", nowIso);
+  if (onlyOwnerId) query = query.eq("owner_id", onlyOwnerId);
+  const { data, error } = await query.limit(1);
+  if (error) return true;
+  return Array.isArray(data) && data.length > 0;
 }
 
 async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Promise<string[]> {
@@ -1207,7 +1230,18 @@ async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Prom
  * double-send and the whole pass stays inside a serverless timeout.
  */
 export async function processScheduledBatch(
-  options: { limit?: number; now?: Date; ownerId?: string; sessionAccessToken?: string | null } = {},
+  options: {
+    limit?: number;
+    now?: Date;
+    ownerId?: string;
+    sessionAccessToken?: string | null;
+    deps?: {
+      hasDue?: (now: Date, ownerId?: string) => Promise<boolean>;
+      releaseLocks?: (now: Date) => Promise<number>;
+      dueOwners?: (now: Date, limit: number, ownerId?: string) => Promise<string[]>;
+      loadContext?: (ownerId: string) => Promise<OwnerContext>;
+    };
+  } = {},
 ): Promise<WorkerSummary> {
   const now = options.now ?? new Date();
   const limit = Math.max(1, Math.min(options.limit ?? WORKER_BATCH_SIZE, 25));
@@ -1223,10 +1257,20 @@ export async function processScheduledBatch(
     blockedReason: null,
   };
 
-  summary.released = await releaseStaleLocks(now);
+  const checkDue = options.deps?.hasDue ?? ((d: Date, oid?: string) => hasDueScheduledMessages(d, oid));
+  if (!(await checkDue(now, options.ownerId))) {
+    summary.skippedReason = "no_due_messages";
+    return summary;
+  }
+
+  const releaseLocks = options.deps?.releaseLocks ?? releaseStaleLocks;
+  const listDueOwners = options.deps?.dueOwners ?? dueOwnerIds;
+  const loadCtx = options.deps?.loadContext ?? loadOwnerContext;
+
+  summary.released = await releaseLocks(now);
 
   let remaining = limit;
-  for (const ownerId of await dueOwnerIds(now, limit, options.ownerId)) {
+  for (const ownerId of await listDueOwners(now, limit, options.ownerId)) {
     if (remaining <= 0) break;
     let synced = { bounced: 0 };
     // Sync bounces, genuine human replies, and auto-follow-up backfill right
@@ -1256,7 +1300,7 @@ export async function processScheduledBatch(
 
     let context: OwnerContext;
     try {
-      context = await loadOwnerContext(ownerId);
+      context = await loadCtx(ownerId);
     } catch (error) {
       summary.errors.push(`${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
