@@ -73,7 +73,7 @@ import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-r
 import { scheduleApprovedWithAutoFix, type ScheduleApprovedLiveState } from "@/lib/schedule-approved-client";
 import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
 import { startGoogleConnection } from "@/lib/workspace";
-import { formatEmailHtml } from "@/lib/email-format";
+import { formatEmailHtml, stripTrackingPixels } from "@/lib/email-format";
 import {
   buildLiveKnowledgeDigest,
   cancelScheduledMessages,
@@ -603,7 +603,7 @@ export default function ReviewPage() {
     setDrawerPane("draft");
     setOpenEmailId(message.id);
     setSubject(draft?.subject ?? message.subject ?? "");
-    setBody(draft?.body ?? message.body ?? "");
+    setBody(stripTrackingPixels(draft?.body ?? message.body ?? ""));
     setSubjectIdeas([]);
     setError(null);
   };

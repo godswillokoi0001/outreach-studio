@@ -1,9 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { findTrackedMessage, recordTrackedOpen } from "@/lib/open-tracking";
+import {
+  findTrackedMessage,
+  loadActiveSenderIpHashes,
+  recordTrackedOpen,
+} from "@/lib/open-tracking";
+import { resolveOwnerIdFromCookies } from "@/lib/server-auth";
 import {
   clientIpFromHeaders,
   decideOpen,
   hashSenderIp,
+  hasSenderSessionCookie,
+  isMailImageProxyUserAgent,
   openPixelBytes,
   OPEN_PIXEL_HEADERS,
 } from "@/lib/tracking-guard";
@@ -15,9 +22,10 @@ import {
  * remote images hit this route, which records the first real prospect open.
  *
  * The pixel always returns a 43-byte GIF. Nothing is written when the hit is
- * the sender's own authenticated browser, a prefetch/scanner, a same-IP render
- * or anything inside the 45-second post-send grace window — while Gmail's
- * GoogleImageProxy opens after 45s are always recorded reliably.
+ * the sender's own authenticated browser session, comes from an app Referer/Origin,
+ * matches any active hashed IP of the sender, hits a prefetch/scanner, or arrives
+ * inside the 60-second post-send grace window — while Gmail's GoogleImageProxy
+ * opens after 60s are recorded reliably.
  */
 
 function safeId(value: string | null): string | null {
@@ -37,13 +45,26 @@ export async function GET(
     try {
       const message = await findTrackedMessage({ trackingId });
       if (message) {
+        const cookies = req.cookies.getAll();
+        const cookieNames = cookies.map((cookie) => cookie.name);
+        const requestIpHash = hashSenderIp(clientIpFromHeaders(req.headers));
+        const cookieOwnerId = hasSenderSessionCookie(cookieNames)
+          ? await resolveOwnerIdFromCookies(cookies)
+          : null;
+        const senderIpHashes =
+          !isMailImageProxyUserAgent(userAgent) && requestIpHash
+            ? await loadActiveSenderIpHashes(message.owner_id)
+            : [];
         const decision = decideOpen({
-          cookieNames: req.cookies.getAll().map((cookie) => cookie.name),
+          cookieNames,
+          cookieOwnerId,
+          ownerId: message.owner_id,
           headers: req.headers,
           userAgent,
           sentAt: message.sent_at,
           senderIpHash: message.sender_ip_hash,
-          requestIpHash: hashSenderIp(clientIpFromHeaders(req.headers)),
+          senderIpHashes,
+          requestIpHash,
         });
         if (decision.record) await recordTrackedOpen(message, userAgent);
       }

@@ -11,6 +11,11 @@
  */
 
 import { supabaseServer } from "./supabase-server";
+import {
+  getActiveSenderIpHashes,
+  recordActiveSenderIpHash,
+  SENDER_IP_TTL_MS,
+} from "./tracking-guard";
 
 export interface TrackedMessage {
   id: string;
@@ -33,12 +38,133 @@ export interface OpenTrackingDeps {
     messageId?: string | null;
   }) => Promise<TrackedMessage | null>;
   recordOpen: (message: TrackedMessage, userAgent: string | null) => Promise<boolean>;
+  resolveCookieOwnerId?: (cookies: { name: string; value: string }[]) => Promise<string | null>;
+  loadSenderIpHashes?: (ownerId: string) => Promise<string[]>;
 }
 
 let testDeps: Partial<OpenTrackingDeps> | null = null;
 
 export function __configureOpenTrackingDepsForTests(deps: Partial<OpenTrackingDeps> | null): void {
   testDeps = deps;
+}
+
+const persistedIpWrittenAt = new Map<string, number>();
+
+function senderIpDocId(ownerId: string): string {
+  return `system_sender_ips_${ownerId}`;
+}
+
+/**
+ * Persist an owner's active hashed IP in existing `knowledge` JSON storage
+ * (24h TTL, max 10 recent entries) — no new database columns needed.
+ */
+export async function persistActiveSenderIpHash(
+  ownerId: string,
+  ipHash: string | null | undefined,
+): Promise<void> {
+  if (!ownerId || !ipHash) return;
+  const nowMs = Date.now();
+  recordActiveSenderIpHash(ownerId, ipHash, nowMs);
+
+  const throttleKey = `${ownerId}:${ipHash}`;
+  const lastWritten = persistedIpWrittenAt.get(throttleKey) ?? 0;
+  if (nowMs - lastWritten < 60 * 60 * 1000) return;
+  persistedIpWrittenAt.set(throttleKey, nowMs);
+
+  if (!supabaseServer) return;
+  try {
+    const { data } = await supabaseServer
+      .from("knowledge")
+      .select("content")
+      .eq("id", senderIpDocId(ownerId))
+      .eq("owner_id", ownerId)
+      .maybeSingle();
+
+    const parsed: { hash: string; expiresAt: number }[] = [];
+    const raw = (data as { content?: string } | null)?.content;
+    if (raw) {
+      const list = JSON.parse(raw) as unknown;
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (
+            item &&
+            typeof item === "object" &&
+            typeof (item as { hash?: unknown }).hash === "string" &&
+            typeof (item as { expiresAt?: unknown }).expiresAt === "number" &&
+            (item as { expiresAt: number }).expiresAt > nowMs
+          ) {
+            parsed.push({
+              hash: (item as { hash: string }).hash,
+              expiresAt: (item as { expiresAt: number }).expiresAt,
+            });
+          }
+        }
+      }
+    }
+
+    const filtered = parsed.filter((e) => e.hash !== ipHash);
+    filtered.push({ hash: ipHash, expiresAt: nowMs + SENDER_IP_TTL_MS });
+    const bounded = filtered.slice(-10);
+
+    await supabaseServer.from("knowledge").upsert(
+      {
+        id: senderIpDocId(ownerId),
+        owner_id: ownerId,
+        category: "system_sender_ips",
+        title: "Active Sender IP Hashes",
+        content: JSON.stringify(bounded),
+        sort: 998,
+        is_master: false,
+        updated_at: new Date(nowMs).toISOString(),
+      } as never,
+      { onConflict: "id" },
+    );
+  } catch {
+    /* best-effort cache */
+  }
+}
+
+export async function loadActiveSenderIpHashes(ownerId: string): Promise<string[]> {
+  if (testDeps?.loadSenderIpHashes) {
+    return testDeps.loadSenderIpHashes(ownerId);
+  }
+  const nowMs = Date.now();
+  const hashes = new Set<string>(getActiveSenderIpHashes(ownerId, nowMs));
+  if (!supabaseServer || !ownerId) return Array.from(hashes);
+
+  try {
+    const { data } = await supabaseServer
+      .from("knowledge")
+      .select("content")
+      .eq("id", senderIpDocId(ownerId))
+      .eq("owner_id", ownerId)
+      .maybeSingle();
+    const raw = (data as { content?: string } | null)?.content;
+    if (!raw) return Array.from(hashes);
+    const list = JSON.parse(raw) as unknown;
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (
+          item &&
+          typeof item === "object" &&
+          typeof (item as { hash?: unknown }).hash === "string" &&
+          typeof (item as { expiresAt?: unknown }).expiresAt === "number" &&
+          (item as { expiresAt: number }).expiresAt > nowMs
+        ) {
+          const h = (item as { hash: string }).hash;
+          hashes.add(h);
+          recordActiveSenderIpHash(ownerId, h, nowMs);
+        }
+      }
+    }
+  } catch {
+    /* non-blocking */
+  }
+  return Array.from(hashes);
+}
+
+export function getOpenTrackingTestCookieResolver(): OpenTrackingDeps["resolveCookieOwnerId"] | undefined {
+  return testDeps?.resolveCookieOwnerId;
 }
 
 function str(value: unknown): string {

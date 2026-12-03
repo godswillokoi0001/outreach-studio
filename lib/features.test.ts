@@ -12819,7 +12819,7 @@ test("scheduled planning steps past minutes the queue already holds", async () =
   assert.equal(instants[0], new Date(now.getTime() + 7 * 60_000).toISOString());
 });
 
-test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and the first 45s", async () => {
+test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and the first 60s", async () => {
   const {
     decideOpen,
     hashSenderIp,
@@ -12828,13 +12828,13 @@ test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and t
     OPEN_PIXEL_HEADERS,
   } = await import("./tracking-guard");
 
-  assert.equal(IMMEDIATE_OPEN_GRACE_MS, 45_000);
+  assert.equal(IMMEDIATE_OPEN_GRACE_MS, 60_000);
   assert.equal(Buffer.from(OPEN_PIXEL_GIF_BASE64, "base64").length, 43);
   assert.equal(OPEN_PIXEL_HEADERS["Content-Type"], "image/gif");
   assert.match(OPEN_PIXEL_HEADERS["Cache-Control"], /no-store/);
 
   const headers = { get: () => null };
-  const sentAt = new Date(Date.now() - 44_000).toISOString();
+  const sentAt = new Date(Date.now() - 59_000).toISOString();
   assert.deepEqual(
     decideOpen({ cookieNames: [], headers, userAgent: "Mozilla/5.0", sentAt }),
     { record: false, reason: "too_soon" },
@@ -12844,7 +12844,7 @@ test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and t
       cookieNames: [],
       headers,
       userAgent: "Mozilla/5.0",
-      sentAt: new Date(Date.now() - 46_000).toISOString(),
+      sentAt: new Date(Date.now() - 61_000).toISOString(),
     }).record,
     true,
   );
@@ -12853,7 +12853,7 @@ test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and t
       cookieNames: [],
       headers,
       userAgent: "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
-      sentAt: new Date(Date.now() - 46_000).toISOString(),
+      sentAt: new Date(Date.now() - 61_000).toISOString(),
     }).record,
     true,
   );
@@ -14902,10 +14902,13 @@ test("permanentlyDeleteMessages removes rows cleanly after cleaning refs, Studio
   }
 });
 
-test("open tracking GET handler records GoogleImageProxy opens and skips <45s hits", async () => {
+test("open tracking GET handler enforces all anti-self-open layers and allows delayed external opens >= 60s", async () => {
   const { __configureOpenTrackingDepsForTests } = await import("./open-tracking");
   const { GET: trackByIdGet } = await import("../app/api/track/open/[trackingId]/route");
   const { buildOpenPixelUrl } = await import("./outreach-utils");
+  const { formatOutboundEmailMime } = await import("./email-mime");
+  const { formatEmailHtml, stripTrackingPixels } = await import("./email-format");
+  const { hashSenderIp } = await import("./tracking-guard");
   const { NextRequest } = await import("next/server");
 
   // Always uses production URL and never localhost.
@@ -14918,8 +14921,33 @@ test("open tracking GET handler records GoogleImageProxy opens and skips <45s hi
   assert.ok(!pxUrl.includes("localhost"));
   assert.equal(pxUrl, "https://www.knowrevo.site/api/track/open/trk-uuid-123");
 
+  // Pixel is injected strictly into outbound MIME HTML, never saved in messages.body or rendered in app UI.
+  const storedBody = "Hi Pastor Mark,\n\nSharing a quick note.\n\nWarmly,\nAlex";
+  assert.equal(storedBody.includes("/api/track/open/"), false);
+  const rawMime = formatOutboundEmailMime({
+    to: "mark@grace.org",
+    from: "alex@knowrevo.site",
+    fromName: "Alex",
+    subject: "Quick idea",
+    body: storedBody,
+    rfcMessageId: "<test@knowrevo.site>",
+    openPixelUrl: pxUrl,
+  });
+  assert.equal(rawMime.includes("multipart/alternative"), true);
+  assert.equal(
+    stripTrackingPixels(`<p>Hello</p><img src="${pxUrl}" width="1" height="1" />`).includes("/api/track/open/"),
+    false,
+  );
+  assert.equal(
+    formatEmailHtml(`Hello\n\n<img src="${pxUrl}" width="1" height="1" />`).includes("/api/track/open/"),
+    false,
+  );
+
   let recordedCount = 0;
-  let activeSentAt = new Date(Date.now() - 20_000).toISOString();
+  let activeSentAt = new Date(Date.now() - 55_000).toISOString();
+  const senderActiveIp = "198.51.100.77";
+  const senderActiveIpHash = hashSenderIp(senderActiveIp)!;
+
   try {
     __configureOpenTrackingDepsForTests({
       findMessage: async ({ trackingId }) =>
@@ -14939,9 +14967,14 @@ test("open tracking GET handler records GoogleImageProxy opens and skips <45s hi
         recordedCount += 1;
         return true;
       },
+      resolveCookieOwnerId: async (cookies) =>
+        cookies.some((c) => c.name === "sb-knowrevo-auth-token" && c.value === "owner-u1")
+          ? "u1"
+          : null,
+      loadSenderIpHashes: async (ownerId) => (ownerId === "u1" ? [senderActiveIpHash] : []),
     });
 
-    // Hit within 45s grace window -> ignored, returns 43-byte GIF
+    // 1. Hit within 60s grace window -> ignored, returns 43-byte GIF
     const earlyReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
       headers: { "user-agent": "Mozilla/5.0 (compatible; GoogleImageProxy)" },
     });
@@ -14951,8 +14984,40 @@ test("open tracking GET handler records GoogleImageProxy opens and skips <45s hi
     assert.equal((await earlyRes.arrayBuffer()).byteLength, 43);
     assert.equal(recordedCount, 0);
 
-    // Hit after 45s via Gmail GoogleImageProxy -> recorded!
-    activeSentAt = new Date(Date.now() - 60_000).toISOString();
+    // Move past 60s window
+    activeSentAt = new Date(Date.now() - 65_000).toISOString();
+
+    // 2. Hit carrying owner's session cookie -> ignored as sender_session
+    const cookieReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: {
+        "user-agent": "Mozilla/5.0",
+        cookie: "sb-knowrevo-auth-token=owner-u1",
+      },
+    });
+    await trackByIdGet(cookieReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(recordedCount, 0);
+
+    // 3. Hit with app Referer / Origin -> ignored as app_referer
+    const refReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: {
+        "user-agent": "Mozilla/5.0",
+        referer: "https://www.knowrevo.site/sent",
+      },
+    });
+    await trackByIdGet(refReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(recordedCount, 0);
+
+    // 4. Direct non-proxy hit matching owner's 24h active IP hash -> ignored as same_ip
+    const sameIpReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
+      headers: {
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        "x-forwarded-for": senderActiveIp,
+      },
+    });
+    await trackByIdGet(sameIpReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
+    assert.equal(recordedCount, 0);
+
+    // 5. Real external delayed prospect open >= 60s via Gmail GoogleImageProxy -> recorded!
     const realReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
       headers: { "user-agent": "Mozilla/5.0 (Windows NT 5.1) via ggpht.com GoogleImageProxy" },
     });

@@ -29,6 +29,7 @@ import { createRfcMessageId } from "@/lib/outreach-utils";
 import { isBounceOrDaemonMessage } from "@/lib/gmail-bounce";
 import { clearReplyDraft, loadReplyDrafts, saveReplyDraft } from "@/lib/reply-drafts";
 import { fmtDate } from "@/lib/format";
+import { stripTrackingPixels } from "@/lib/email-format";
 import type { Lead, Message, Reply } from "@/lib/types";
 
 interface ReplyRow extends Reply {
@@ -668,7 +669,7 @@ export default function ConversationsPage() {
 
                   {reply.summary && <p style={{ fontSize: 13 }}>{reply.summary}</p>}
                   <p className="quote" style={{ marginBottom: 10 }}>
-                    {(reply.body ?? reply.snippet ?? "").slice(0, 600) || "(no readable body)"}
+                    {stripTrackingPixels(reply.body ?? reply.snippet ?? "").slice(0, 600) || "(no readable body)"}
                   </p>
 
                   {reply.recommended_action && (
@@ -716,7 +717,7 @@ export default function ConversationsPage() {
                               {message.subject}
                             </div>
                             <pre className="pre" style={{ background: "var(--surface)", fontSize: 12.4 }}>
-                              {message.body}
+                              {stripTrackingPixels(message.body ?? "")}
                             </pre>
                           </div>
                         ))}

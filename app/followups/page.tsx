@@ -19,6 +19,7 @@ import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Empty, Modal, Stat } from "@/components/ui";
 import { toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
+import { stripTrackingPixels } from "@/lib/email-format";
 import { sendMessageNow } from "@/lib/pipeline-client";
 import { scheduleLabel } from "@/lib/scheduler-plan";
 import type {
@@ -175,7 +176,7 @@ export default function FollowupsPage() {
   function openPreviewDrawer(row: AutoFollowUpActiveRow) {
     setSelectedLeadId(row.leadId);
     setEditSubject(row.subject);
-    setEditBody(row.body);
+    setEditBody(stripTrackingPixels(row.body));
   }
 
   async function handleAction(
@@ -483,7 +484,7 @@ export default function FollowupsPage() {
                               maxWidth: 300,
                             }}
                           >
-                            {row.previewLine}
+                            {stripTrackingPixels(row.previewLine)}
                           </div>
                           <button
                             type="button"
@@ -755,7 +756,7 @@ export default function FollowupsPage() {
                       </div>
                       <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{item.subject}</div>
                       <div style={{ fontSize: 12, color: "var(--muted)", whiteSpace: "pre-wrap" }}>
-                        {item.body}
+                        {stripTrackingPixels(item.body ?? "")}
                       </div>
                     </div>
                   ))}
