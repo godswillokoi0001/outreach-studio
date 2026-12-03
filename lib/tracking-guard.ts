@@ -51,11 +51,21 @@ export function isPrefetchRequest(headers: { get(name: string): string | null })
 }
 
 const BOT_PATTERN =
-  /googleimageproxy|ggpht|google-?proxy|googlebot|bingpreview|bingbot|yahoo!?\s?slurp|outlook-?image|microsoft\s?preview|barracuda|proofpoint|mimecast|symantec|messagelabs|sophos|forcepoint|fireeye|cloudmark|spamhaus|bitdefender|kaspersky|mailchimp|sendgrid|postmark|mandrill|amazonses|headlesschrome|phantomjs|puppeteer|playwright|python-requests|python-urllib|go-http-client|axios\/|curl\/|wget\/|slackbot|slack-imgproxy|discordbot|telegrambot|whatsapp|facebookexternalhit|linkedinbot|twitterbot|bot\b|spider|crawler|scanner|preview/i;
+  /googlebot|bingpreview|bingbot|yahoo!?\s?slurp|outlook-?image|microsoft\s?preview|barracuda|proofpoint|mimecast|symantec|messagelabs|sophos|forcepoint|fireeye|cloudmark|spamhaus|bitdefender|kaspersky|mailchimp|sendgrid|postmark|mandrill|amazonses|headlesschrome|phantomjs|puppeteer|playwright|python-requests|python-urllib|go-http-client|axios\/|curl\/|wget\/|slackbot|slack-imgproxy|discordbot|telegrambot|whatsapp|facebookexternalhit|linkedinbot|twitterbot|bot\b|spider|crawler|scanner|preview/i;
+
+const MAIL_IMAGE_PROXY_PATTERN =
+  /googleimageproxy|ggpht|googleusercontent|apple.*image.*proxy/i;
+
+export function isMailImageProxyUserAgent(userAgent: string | null | undefined): boolean {
+  const ua = (userAgent ?? "").trim();
+  if (!ua) return false;
+  return MAIL_IMAGE_PROXY_PATTERN.test(ua);
+}
 
 export function isScannerUserAgent(userAgent: string | null | undefined): boolean {
   const ua = (userAgent ?? "").trim();
   if (!ua) return false;
+  if (isMailImageProxyUserAgent(ua)) return false;
   return BOT_PATTERN.test(ua);
 }
 
@@ -76,13 +86,13 @@ export function clientIpFromHeaders(headers: { get(name: string): string | null 
 }
 
 /**
- * Nothing counts as an open in the first minute after send.
+ * Nothing counts as an open in the first 45 seconds after send.
  *
- * The sender's own Sent-folder render, Gmail's instant image proxy and every
- * link-protection scanner pre-fetch the pixel within seconds of delivery. A
- * real prospect reading an email takes longer than this.
+ * The sender's own Sent-folder render and immediate send-time security
+ * pre-fetchers hit within seconds of delivery. A real prospect opening an
+ * email arrives after this grace window.
  */
-export const IMMEDIATE_OPEN_GRACE_MS = 60_000;
+export const IMMEDIATE_OPEN_GRACE_MS = 45_000;
 
 export interface OpenDecisionInput {
   cookieNames: string[];
@@ -116,7 +126,12 @@ export function decideOpen(input: OpenDecisionInput): OpenDecision {
       return { record: false, reason: "too_soon" };
     }
   }
-  if (input.senderIpHash && input.requestIpHash && input.senderIpHash === input.requestIpHash) {
+  if (
+    !isMailImageProxyUserAgent(input.userAgent) &&
+    input.senderIpHash &&
+    input.requestIpHash &&
+    input.senderIpHash === input.requestIpHash
+  ) {
     return { record: false, reason: "same_ip" };
   }
   return { record: true };

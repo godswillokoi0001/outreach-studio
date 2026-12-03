@@ -277,14 +277,18 @@ export function mapReplyClassMeta(replyClass: ReplyClassCode): {
   }
 }
 
-/** Filters unsent pending/approved follow-up messages belonging to a lead. */
+/** Filters unsent pending/approved/scheduled/draft follow-up messages belonging to a lead. */
 export function findCancellableFollowupMessageIds(messages: Pick<Message, "id" | "lead_id" | "kind" | "status">[], leadId: string): string[] {
   return messages
     .filter(
       (m) =>
         m.lead_id === leadId &&
         m.kind === "followup" &&
-        (m.status === "draft" || m.status === "pending_approval" || m.status === "approved"),
+        (m.status === "draft" ||
+          m.status === "pending_approval" ||
+          m.status === "approved" ||
+          m.status === "scheduled" ||
+          m.status === "sending"),
     )
     .map((m) => m.id);
 }

@@ -544,7 +544,9 @@ export function inspectEmailDeterministically(
   const matchesMajor = significantWords(corpus.majors.join(" ")).some((word) => bodyWords.has(word));
   const matchesMinorOnly = matchedIssues > 0 && !matchesMajor && corpus.majors.length > 0;
 
-  if (!hasProof) {
+  if (message.kind === "followup") {
+    checks.push({ id: "proof_confirmed", label: "Same-thread follow-up", passed: true, layer: "deterministic" });
+  } else if (!hasProof) {
     checks.push({
       id: "proof_confirmed",
       label: "No verified proof",
@@ -641,11 +643,14 @@ export function inspectEmailDeterministically(
     checks.push({ id: "salutation_hygiene", label: "Clean greeting", passed: true, layer: "deterministic" });
   }
 
+  const isThreadReplySubject = message.kind === "followup" && /^re:\s+\S/i.test(subject);
   const subjectCheck = validateAndNormalizeSubject(subject, {
     companyName: lead?.business ?? null,
     contactName: lead?.contact_name ?? null,
   });
-  if (subjectCheck.soundsGenerated) {
+  if (isThreadReplySubject) {
+    checks.push({ id: "subject_quality_and_case", label: "Same-thread subject", passed: true, layer: "deterministic" });
+  } else if (subjectCheck.soundsGenerated) {
     checks.push({
       id: "subject_quality_and_case",
       label: "AI-sounding subject",

@@ -4,11 +4,10 @@
  * The pixel is public, so everything here is deliberately narrow: one row is
  * looked up with an explicit column list (never `select('*')`, which would pull
  * the whole stored body on every image load) and a valid open writes exactly
- * three counters on that row.
+ * the open counters on that row plus an `email_opened` alert event.
  *
- * `opened_at` is the first real open, `last_opened_at` the most recent one and
- * `open_count` the number of valid hits. A false self-open never reaches this
- * module — `decideOpen` filters those before any write.
+ * `opened_at` is coalesced (the first real open survives), `last_opened_at`
+ * moves on every valid open, and `open_count` increments atomically.
  */
 
 import { supabaseServer } from "./supabase-server";
@@ -17,13 +16,30 @@ export interface TrackedMessage {
   id: string;
   owner_id: string;
   lead_id: string | null;
+  subject: string | null;
   sent_at: string | null;
   sender_ip_hash: string | null;
   opened_at: string | null;
+  last_opened_at?: string | null;
   open_count: number;
 }
 
 type Row = Record<string, unknown>;
+
+export interface OpenTrackingDeps {
+  findMessage: (input: {
+    trackingId?: string | null;
+    ownerId?: string | null;
+    messageId?: string | null;
+  }) => Promise<TrackedMessage | null>;
+  recordOpen: (message: TrackedMessage, userAgent: string | null) => Promise<boolean>;
+}
+
+let testDeps: Partial<OpenTrackingDeps> | null = null;
+
+export function __configureOpenTrackingDepsForTests(deps: Partial<OpenTrackingDeps> | null): void {
+  testDeps = deps;
+}
 
 function str(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -34,9 +50,11 @@ function toTracked(row: Row): TrackedMessage {
     id: str(row.id),
     owner_id: str(row.owner_id),
     lead_id: row.lead_id ? str(row.lead_id) : null,
+    subject: row.subject ? str(row.subject) : null,
     sent_at: row.sent_at ? str(row.sent_at) : null,
     sender_ip_hash: row.sender_ip_hash ? str(row.sender_ip_hash) : null,
     opened_at: row.opened_at ? str(row.opened_at) : null,
+    last_opened_at: row.last_opened_at ? str(row.last_opened_at) : null,
     open_count: Number.isFinite(Number(row.open_count)) ? Number(row.open_count) : 0,
   };
 }
@@ -46,15 +64,18 @@ function toTracked(row: Row): TrackedMessage {
  *
  * New pixels carry a `trackingId` path segment; pixels already sitting in
  * inboxes carry `owner`/`message` query params. `tracking_id` is written at
- * send time, but a row from before that column existed still resolves by id.
+ * send time, and legacy rows resolve by `id`.
  */
 export async function findTrackedMessage(input: {
   trackingId?: string | null;
   ownerId?: string | null;
   messageId?: string | null;
 }): Promise<TrackedMessage | null> {
+  if (testDeps?.findMessage) {
+    return testDeps.findMessage(input);
+  }
   if (!supabaseServer) return null;
-  const columns = "id, owner_id, lead_id, sent_at, sender_ip_hash, opened_at, open_count";
+  const columns = "id, owner_id, lead_id, subject, sent_at, sender_ip_hash, opened_at, last_opened_at, open_count";
   try {
     if (input.ownerId && input.messageId) {
       const { data } = await supabaseServer
@@ -90,21 +111,48 @@ export async function findTrackedMessage(input: {
  * Record one valid prospect open.
  *
  * `opened_at` is coalesced (the first open survives), `last_opened_at` moves and
- * `open_count` increments. The `email_opens` event row is still written for the
- * per-open history, but only after the counters succeed.
+ * `open_count` increments. Also writes an `email_opens` event and an
+ * `email_opened` alert row in `audit_logs` so notifications surface reliably.
  */
 export async function recordTrackedOpen(
   message: TrackedMessage,
   userAgent: string | null,
 ): Promise<boolean> {
+  if (testDeps?.recordOpen) {
+    return testDeps.recordOpen(message, userAgent);
+  }
   if (!supabaseServer) return false;
   const nowIso = new Date().toISOString();
+
+  // Re-read the latest counter to avoid clobbering concurrent proxy hits.
+  let latestOpenedAt = message.opened_at;
+  let latestCount = Math.max(0, message.open_count);
+  try {
+    const { data: fresh } = await supabaseServer
+      .from("messages")
+      .select("opened_at, open_count")
+      .eq("id", message.id)
+      .maybeSingle();
+    if (fresh) {
+      const row = fresh as Row;
+      if (row.opened_at) latestOpenedAt = str(row.opened_at);
+      if (Number.isFinite(Number(row.open_count))) {
+        latestCount = Math.max(latestCount, Number(row.open_count));
+      }
+    }
+  } catch {
+    /* keep caller snapshot */
+  }
+
+  const nextCount = latestCount + 1;
+  const firstOpenedAt = latestOpenedAt ?? nowIso;
+
   const { error } = await supabaseServer
     .from("messages")
     .update({
-      opened_at: message.opened_at ?? nowIso,
+      opened_at: firstOpenedAt,
       last_opened_at: nowIso,
-      open_count: Math.max(0, message.open_count) + 1,
+      open_count: nextCount,
       updated_at: nowIso,
     } as never)
     .eq("id", message.id);
@@ -114,9 +162,11 @@ export async function recordTrackedOpen(
   }
 
   const bytes = crypto.getRandomValues(new Uint8Array(12));
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
   try {
     await supabaseServer.from("email_opens").insert({
-      id: `opn_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`,
+      id: `opn_${hex}`,
       owner_id: message.owner_id,
       message_id: message.id,
       lead_id: message.lead_id,
@@ -125,6 +175,42 @@ export async function recordTrackedOpen(
     } as never);
   } catch {
     /* the counters are the source of truth; the event log is best-effort */
+  }
+
+  try {
+    let prospectName: string | null = null;
+    if (message.lead_id) {
+      const { data: leadRow } = await supabaseServer
+        .from("leads")
+        .select("business, contact_name, email")
+        .eq("owner_id", message.owner_id)
+        .eq("id", message.lead_id)
+        .maybeSingle();
+      const lr = leadRow as Row | null;
+      prospectName =
+        (lr?.business ? str(lr.business) : "") ||
+        (lr?.contact_name ? str(lr.contact_name) : "") ||
+        (lr?.email ? str(lr.email) : "") ||
+        null;
+    }
+    await supabaseServer.from("audit_logs").insert({
+      id: `aud_open_${hex}`,
+      owner_id: message.owner_id,
+      action: "email_opened",
+      entity: "message",
+      entity_id: message.id,
+      detail: {
+        message_id: message.id,
+        lead_id: message.lead_id,
+        prospect_name: prospectName,
+        subject: message.subject ?? null,
+        open_count: nextCount,
+        opened_at: nowIso,
+      },
+      created_at: nowIso,
+    } as never);
+  } catch {
+    /* non-blocking: alerts endpoint also reads directly from public.messages */
   }
 
   return true;

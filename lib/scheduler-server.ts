@@ -24,6 +24,7 @@ import {
   defaultCampaignConfig,
   encodeBase64Url,
   getLocalSendParts,
+  resolveProductionAppUrl,
 } from "./outreach-utils";
 import { getSupabaseSettingsServer, supabaseServer } from "./supabase-server";
 import {
@@ -46,8 +47,16 @@ import {
   type VerifyLeadLike,
   type VerifyRecoverResult,
 } from "./email-verification/verifyAndRecover";
-import { countVerifiedSentSince } from "./send-counts";
+import { countVerifiedSentSince, isVerifiedSent } from "./send-counts";
 import { detectBounceMessage, isBounceOrDaemonMessage } from "./gmail-bounce";
+import { syncGmailRepliesForOwner } from "./gmail-reply-sync";
+import {
+  backfillAutoFollowUpsForOwner,
+  getAutoFollowUpSettings,
+  isFollowUpPausedMessage,
+  triggerAutoFollowUpAfterSend,
+  type AutoFollowUpSettings,
+} from "./followups/auto-sequence";
 import {
   appendLeadBouncedEmailToResearch,
   classifySendFailure,
@@ -214,6 +223,10 @@ function messageFromRow(row: Row): Message {
     send_attempts: num(row.send_attempts, 0),
     last_send_error: row.last_send_error ? str(row.last_send_error) : null,
     to_email: row.to_email ? str(row.to_email) : null,
+    tracking_id: row.tracking_id ? str(row.tracking_id) : null,
+    opened_at: iso(row.opened_at),
+    last_opened_at: iso(row.last_opened_at),
+    open_count: row.open_count === null || row.open_count === undefined ? 0 : num(row.open_count, 0),
     gatekeeper_status:
       row.gatekeeper_status === "passed" || row.gatekeeper_status === "held" || row.gatekeeper_status === "pending"
         ? row.gatekeeper_status
@@ -229,24 +242,26 @@ function messageFromRow(row: Row): Message {
 export interface OwnerContext {
   ownerId: string;
   settings: Settings;
+  autoFollowUpSettings?: AutoFollowUpSettings;
   leads: Lead[];
   campaigns: Campaign[];
   messages: Message[];
   suppressions: Set<string>;
-  replies: { lead_id: string | null; thread_id: string | null; received_at: string | null }[];
+  replies: { lead_id: string | null; thread_id: string | null; received_at: string | null; classification?: string | null }[];
   sentToday: number;
 }
 
 export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   const client = requireClient();
-  const [leadsRes, campaignsRes, messagesRes, suppressionsRes, repliesRes, remoteSettings] =
+  const [leadsRes, campaignsRes, messagesRes, suppressionsRes, repliesRes, remoteSettings, autoFollowUpSettings] =
     await Promise.all([
       client.from("leads").select("*").eq("owner_id", ownerId).limit(5000),
       client.from("campaigns").select("*").eq("owner_id", ownerId).limit(500),
       client.from("messages").select("*").eq("owner_id", ownerId).limit(5000),
       client.from("suppressions").select("email").eq("owner_id", ownerId).limit(5000),
-      client.from("replies").select("lead_id, thread_id, received_at").eq("owner_id", ownerId).limit(5000),
+      client.from("replies").select("lead_id, thread_id, received_at, classification").eq("owner_id", ownerId).limit(5000),
       getSupabaseSettingsServer(ownerId).catch(() => null),
+      getAutoFollowUpSettings(ownerId).catch(() => undefined),
     ]);
 
   const settings = remoteSettings ?? { ...DEFAULT_SETTINGS };
@@ -266,6 +281,7 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   return {
     ownerId,
     settings,
+    autoFollowUpSettings,
     leads: ((leadsRes.data ?? []) as Row[]).map(leadFromRow),
     campaigns: ((campaignsRes.data ?? []) as Row[]).map(campaignFromRow),
     messages: ((messagesRes.data ?? []) as Row[]).map(messageFromRow),
@@ -276,6 +292,7 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
       lead_id: row.lead_id ? str(row.lead_id) : null,
       thread_id: row.thread_id ? str(row.thread_id) : null,
       received_at: iso(row.received_at),
+      classification: row.classification ? str(row.classification) : null,
     })),
     sentToday,
   };
@@ -615,14 +632,38 @@ export function scheduledStopReason(context: OwnerContext, message: Message): st
   const lead = context.leads.find((row) => row.id === message.lead_id);
   if (!lead) return "Stopped automatically — prospect record is gone.";
   if (message.kind === "followup") {
+    if (isFollowUpPausedMessage(message)) {
+      return "Paused by user";
+    }
     const replied =
       lead.status === "replied" ||
       context.replies.some(
         (reply) =>
-          reply.lead_id === lead.id ||
-          (message.thread_id && reply.thread_id === message.thread_id),
+          String(reply.classification ?? "").toLowerCase() !== "bounce" &&
+          (reply.lead_id === lead.id ||
+            (message.thread_id && reply.thread_id === message.thread_id)),
       );
     if (replied) return "Stopped automatically — prospect replied";
+
+    const maxFollowUps = context.autoFollowUpSettings?.maxFollowUps ?? 3;
+    const sentFollowUps = context.messages.filter(
+      (m) => m.lead_id === lead.id && m.kind === "followup" && isVerifiedSent(m),
+    ).length;
+    if (sentFollowUps >= maxFollowUps) {
+      return `Stopped automatically — reached max follow-ups (${sentFollowUps}/${maxFollowUps})`;
+    }
+  }
+  const hasBouncedMsg = context.messages.some(
+    (m) =>
+      m.lead_id === lead.id &&
+      (m.status === "bounced" ||
+        (m.status === "failed" &&
+          /bounce|address not found|undeliverable|550\s+5\.1\.1/i.test(
+            `${m.last_send_error ?? ""} ${m.error ?? ""}`,
+          ))),
+  );
+  if (lead.status === "bounced" || hasBouncedMsg) {
+    return "Stopped automatically — address bounced";
   }
   if (lead.do_not_contact) {
     return "Stopped automatically — address bounced or was marked do not contact";
@@ -630,8 +671,8 @@ export function scheduledStopReason(context: OwnerContext, message: Message): st
   if (lead.status === "unsubscribed" || lead.status === "suppressed") {
     return "Stopped automatically — prospect opted out";
   }
-  if (lead.status === "bounced") return "Stopped automatically — address bounced";
   if (lead.status === "converted") return "Stopped automatically — prospect converted";
+  if (lead.status === "disqualified") return "Stopped automatically — prospect disqualified";
   const email = (lead.email_norm || lead.email || "").toLowerCase();
   if (email && context.suppressions.has(email)) {
     return "Stopped automatically — address is on the suppression list";
@@ -701,10 +742,7 @@ export async function markServerMessageFailed(input: {
 }
 
 function publicOrigin(): string {
-  const configured = (process.env.APP_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? "").trim().replace(/\/$/, "");
-  if (/^https?:\/\//i.test(configured) && !/localhost|127\.0\.0\.1/i.test(configured)) return configured;
-  const vercel = (process.env.VERCEL_URL ?? "").trim();
-  return vercel ? `https://${vercel}` : configured;
+  return resolveProductionAppUrl(process.env.APP_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? "");
 }
 
 export async function sendWithGmail(input: {
@@ -756,9 +794,31 @@ export async function sendWithGmail(input: {
   });
 
   const origin = publicOrigin();
-  const pixelUrl = deliverability.preferPlainText || !origin
-    ? null
-    : buildOpenPixelUrl(origin, { ownerId: input.ownerId, messageId: message.id, leadId: lead.id });
+  const shouldTrackOpen = message.kind !== "reply";
+  const trackingId = shouldTrackOpen
+    ? (message.tracking_id?.trim() || crypto.randomUUID())
+    : null;
+  const client = requireClient();
+  if (shouldTrackOpen && trackingId) {
+    try {
+      await client
+        .from("messages")
+        .update({ tracking_id: trackingId } as never)
+        .eq("owner_id", input.ownerId)
+        .eq("id", message.id);
+    } catch {
+      /* non-blocking */
+    }
+  }
+  const pixelUrl =
+    shouldTrackOpen && trackingId
+      ? buildOpenPixelUrl(origin, {
+          ownerId: input.ownerId,
+          messageId: message.id,
+          trackingId,
+          leadId: lead.id,
+        })
+      : null;
   // Scheduled sends leave through the same canonical sign-off as manual ones.
   const finalBody = enforceSingleCanonicalSignOff(input.approvedBody ?? message.body ?? "", settings.sender_name || "", {
     company: settings.sender_company,
@@ -842,7 +902,6 @@ export async function sendWithGmail(input: {
     };
   }
 
-  const client = requireClient();
   const nowIso = new Date().toISOString();
   // One atomic write: the status, the Gmail id and `sent_at` move together, so a
   // row can never read as sent without the id that proves it.
@@ -853,7 +912,7 @@ export async function sendWithGmail(input: {
       gmail_id: sentId,
       thread_id: threadId || null,
       sent_at: nowIso,
-      tracking_id: message.id,
+      tracking_id: trackingId ?? message.id,
       send_attempts: num(message.send_attempts, 0) + 1,
       processing_started_at: null,
       last_send_error: null,
@@ -945,8 +1004,8 @@ export async function processScheduledBatch(
   for (const ownerId of await dueOwnerIds(now, limit)) {
     if (remaining <= 0) break;
     let synced = { bounced: 0 };
-    // Bounce notices arrive minutes after a send and unconfirmed `sent` rows
-    // must never hold up real sends. Reconcile right before claiming due work.
+    // Sync bounces, genuine human replies, and auto-follow-up backfill right
+    // before claiming due work so replies/bounces cancel queued follow-ups first.
     try {
       synced = await reconcileSentMessagesWithGmail(ownerId, { force: true });
       if (synced.bounced > 0) {
@@ -956,6 +1015,18 @@ export async function processScheduledBatch(
       summary.errors.push(
         `${ownerId}: bounce sync failed — ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+
+    try {
+      await syncGmailRepliesForOwner(ownerId, { force: true });
+    } catch {
+      /* non-blocking: reply sync best-effort on cron */
+    }
+
+    try {
+      await backfillAutoFollowUpsForOwner(ownerId);
+    } catch {
+      /* non-blocking */
     }
 
     let context: OwnerContext;
@@ -1185,23 +1256,31 @@ export async function processScheduledBatch(
       if (outcome.sent) {
         summary.sent += 1;
         context.sentToday += 1;
-        // A follow-up that was already approved waits for its own prime window.
-        const nextApproved = context.messages.find(
-          (row) =>
-            row.lead_id === lead.id &&
-            row.kind === "followup" &&
-            row.status === "approved" &&
-            row.step > message.step,
-        );
-        if (nextApproved) {
-          try {
-            await scheduleFollowupForBestWindow(ownerId, nextApproved.id, {
-              lastSentAt: new Date().toISOString(),
-              cadenceDays: campaign?.config.followup_days?.[0],
-              now,
-            });
-          } catch {
-            /* best-effort: the follow-up stays approved */
+        // Automatically chain the next same-thread follow-up (or stop at max).
+        try {
+          await triggerAutoFollowUpAfterSend({ ownerId, sentMessageId: message.id });
+        } catch {
+          /* best-effort: backfill also repairs on next sweep */
+        }
+        // Fallback for any pre-approved follow-up when auto-follow-up is off.
+        if (context.autoFollowUpSettings?.autoFollowUpEnabled === false) {
+          const nextApproved = context.messages.find(
+            (row) =>
+              row.lead_id === lead.id &&
+              row.kind === "followup" &&
+              row.status === "approved" &&
+              row.step > message.step,
+          );
+          if (nextApproved) {
+            try {
+              await scheduleFollowupForBestWindow(ownerId, nextApproved.id, {
+                lastSentAt: new Date().toISOString(),
+                cadenceDays: campaign?.config.followup_days?.[0],
+                now,
+              });
+            } catch {
+              /* best-effort: the follow-up stays approved */
+            }
           }
         }
       } else {

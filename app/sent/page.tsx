@@ -229,8 +229,23 @@ export default function SentPage() {
         if (event.opened_at > current.last) current.last = event.opened_at;
       }
     }
+    for (const message of messages) {
+      const msgLast = message.last_opened_at || message.opened_at;
+      const msgCount = Math.max(0, Number(message.open_count ?? 0) || (msgLast ? 1 : 0));
+      if (!msgLast && msgCount === 0) continue;
+      const current = map.get(message.id);
+      if (!current) {
+        map.set(message.id, {
+          count: Math.max(1, msgCount),
+          last: msgLast || message.updated_at,
+        });
+      } else {
+        current.count = Math.max(current.count, msgCount);
+        if (msgLast && msgLast > current.last) current.last = msgLast;
+      }
+    }
     return map;
-  }, [opens]);
+  }, [opens, messages]);
 
   const counts = useMemo(() => {
     const map: Record<string, number> = {};

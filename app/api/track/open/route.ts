@@ -13,8 +13,8 @@ import {
  *
  * Pixels already sitting in inboxes use this query form. It applies the exact
  * same guard as the path route and returns the same 43-byte GIF: nothing is
- * recorded inside the 60-second grace window, for the sender's own session, or
- * for a scanner.
+ * recorded inside the 45-second grace window, for the sender's own session, or
+ * for a security scanner.
  */
 
 function safeId(value: string | null): string | null {

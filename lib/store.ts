@@ -1658,7 +1658,7 @@ export async function recordSendSuccess(
       gmail_id: clampStr(gmailId, 200),
       thread_id: clampStr(threadId, 200),
       sent_at: nowIso,
-      tracking_id: message.id,
+      ...(message.tracking_id ? { tracking_id: message.tracking_id } : {}),
       scheduled_for: null,
       processing_started_at: null,
       error: null,
@@ -2419,20 +2419,15 @@ export function subscribeBadgeCounts(
     latestReplyAt: string;
   }) => void,
 ) {
-  let latestLeads: Lead[] = [];
-  let latestCampaigns: Campaign[] = [];
   let latestMessages: Message[] = [];
   let latestReplies: Reply[] = [];
 
   const emit = () => {
     const review = latestMessages.filter((m) => m.status === "pending_approval").length;
     const replies = latestReplies.filter((r) => !r.handled).length;
-    const followups = findFollowupCandidatesFromData({
-      leads: latestLeads,
-      campaigns: latestCampaigns,
-      messages: latestMessages,
-      replies: latestReplies,
-    }).length;
+    const followups = latestMessages.filter(
+      (m) => m.kind === "followup" && m.status === "scheduled",
+    ).length;
     const latestReplyAt = latestReplies.reduce(
       (latest, reply) => (reply.received_at && reply.received_at > latest ? reply.received_at : latest),
       "",
@@ -2450,8 +2445,7 @@ export function subscribeBadgeCounts(
     },
     (err) => handleDataError(err, OperationType.LIST, `users/${uid}/messages`),
     {
-      // Reply notification is driven by the inbox sync (manual or every ten
-      // minutes), so badge counters do not need a minute-by-minute read.
+      // Reply notification is driven by the inbox sync, so badge counters do not need a minute-by-minute read.
       pollMs: 3 * 60_000,
       columns: [
         "id",
@@ -2478,44 +2472,9 @@ export function subscribeBadgeCounts(
     { pollMs: 3 * 60_000, columns: ["id", "lead_id", "classification", "handled", "received_at", "created_at"] },
   );
 
-  const unsubLeads = onSnapshot(
-    query(collection(db, `users/${uid}/leads`), where("ownerId", "==", uid)),
-    (snap) => {
-      latestLeads = snap.docs.map((d) => mapLead(d.id, d.data()));
-      emit();
-    },
-    (err) => handleDataError(err, OperationType.LIST, `users/${uid}/leads`),
-    {
-      pollMs: 3 * 60_000,
-      columns: [
-        "id",
-        "campaign_id",
-        "status",
-        "score",
-        "priority",
-        "research_at",
-        "last_contacted_at",
-        "created_at",
-        "updated_at",
-      ],
-    },
-  );
-
-  const unsubCamps = onSnapshot(
-    query(collection(db, `users/${uid}/campaigns`), where("ownerId", "==", uid)),
-    (snap) => {
-      latestCampaigns = snap.docs.map((d) => mapCampaign(d.id, d.data()));
-      emit();
-    },
-    (err) => handleDataError(err, OperationType.LIST, `users/${uid}/campaigns`),
-    { pollMs: 3 * 60_000 },
-  );
-
   return () => {
     unsubMsgs();
     unsubReplies();
-    unsubLeads();
-    unsubCamps();
   };
 }
 

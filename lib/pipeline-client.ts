@@ -679,12 +679,13 @@ export async function runSendBatch(
             inReplyTo: msg.kind === "followup" ? previousSent?.rfc_message_id ?? null : null,
             threadId: msg.kind === "followup" ? previousSent?.thread_id ?? null : null,
             plainTextOnly: msgDeliv.preferPlainText,
-            tracking: { enabled: !msgDeliv.preferPlainText, messageId: msg.id, leadId: lead.id },
+            tracking: { enabled: true, messageId: msg.id, leadId: lead.id },
           },
         },
         { requireWorkspace: true },
       );
       await recordSendSuccess(uid, msg, lead, sent.id, sent.threadId);
+      await authedPost("/api/follow-ups", { action: "on_send", messageId: msg.id }, { silent: true }).catch(() => undefined);
       sentLeadSteps.add(dupStepKey);
       if (msg.campaign_id) {
         sentPerCampaign.set(msg.campaign_id, (sentPerCampaign.get(msg.campaign_id) ?? 0) + 1);
@@ -937,12 +938,13 @@ export async function sendMessageNow(
           inReplyTo: msg.kind === "followup" ? previousSent?.rfc_message_id ?? null : null,
           threadId: msg.kind === "followup" ? previousSent?.thread_id ?? null : null,
           plainTextOnly: delivCheck.preferPlainText,
-          tracking: { enabled: !delivCheck.preferPlainText, messageId: msg.id, leadId: lead.id },
+          tracking: { enabled: true, messageId: msg.id, leadId: lead.id },
         },
       },
       { requireWorkspace: true },
     );
     await recordSendSuccess(uid, msg, lead, sent.id, sent.threadId);
+    await authedPost("/api/follow-ups", { action: "on_send", messageId: msg.id }, { silent: true }).catch(() => undefined);
     const warnNote = delivCheck.warnings.length ? ` Deliverability note: ${delivCheck.warnings[0]}` : "";
     return { processed: 1, info: `Sent to ${lead.email}.${warnNote}` };
   } catch (err) {
@@ -1086,6 +1088,10 @@ export async function runSyncBatch(uid: string, limit = 15): Promise<BatchResult
       const cancellableIds = findCancellableFollowupMessageIds(messages, matchedLead.id);
       for (const msgId of cancellableIds) {
         await updateMessageStatus(uid, msgId, "cancelled", {
+          scheduled_for: null,
+          schedule_timezone: null,
+          schedule_reason: null,
+          processing_started_at: null,
           error:
             analysis.sequence_action === "SNOOZE" && analysis.snooze_until
               ? `Snoozed until ${analysis.snooze_until} (${analysis.reply_class})`
@@ -1109,6 +1115,15 @@ export async function runSyncBatch(uid: string, limit = 15): Promise<BatchResult
         sequence_action: analysis.sequence_action,
         snooze_until: analysis.snooze_until,
       });
+      await writeAuditLog(uid, "email_replied", "reply", full.id, {
+        lead_id: matchedLead.id,
+        thread_id: full.threadId,
+        from_email: fromEmail ?? matchedLead.email,
+        prospect_name: matchedLead.business ?? matchedLead.contact_name ?? fromEmail ?? "Prospect",
+        subject: full.headers.subject ?? "(no subject)",
+        snippet: (full.snippet ?? "").slice(0, 180),
+        received_at: receivedAt,
+      }).catch(() => undefined);
       processed += 1;
       details.push(`Reply from ${matchedLead.business ?? matchedLead.email} (${analysis.reply_class} -> ${analysis.sequence_action})`);
     } catch (err) {

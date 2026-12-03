@@ -16,8 +16,8 @@ import {
  *
  * The pixel always returns a 43-byte GIF. Nothing is written when the hit is
  * the sender's own authenticated browser, a prefetch/scanner, a same-IP render
- * or anything inside the 60-second post-send grace window — which is exactly
- * where the sender's Sent-folder render and instant image proxies land.
+ * or anything inside the 45-second post-send grace window — while Gmail's
+ * GoogleImageProxy opens after 45s are always recorded reliably.
  */
 
 function safeId(value: string | null): string | null {
