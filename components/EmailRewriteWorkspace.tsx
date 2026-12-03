@@ -391,7 +391,10 @@ export function EmailRewriteWorkspace({
         },
         rewrite: async (messageId, signal) => {
           let res: ActionResponse | null = null;
-          const maxAutoFixPasses = opts?.holdFailures ? MAX_PROCESS_ATTEMPTS : 1;
+          // A protocol miss is still part of the rewrite work, not a user
+          // action. Keep repairing the same draft before exposing any badge.
+          // The shared flat cap prevents an item from retrying forever.
+          const maxAutoFixPasses = MAX_PROCESS_ATTEMPTS;
           for (let pass = 1; pass <= maxAutoFixPasses; pass += 1) {
             res = await authedPost<ActionResponse>(
               "/api/ai/review-rewrite/action",
