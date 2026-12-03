@@ -34,8 +34,8 @@ type TabKey = "active" | "completed" | "stopped";
 
 const DEFAULT_LOCAL_SETTINGS: AutoFollowUpSettings = {
   autoFollowUpEnabled: true,
-  maxFollowUps: 3,
-  cadenceDays: [2, 3, 4, 5, 6],
+  maxFollowUps: 5,
+  cadenceDays: [1, 3, 5, 7, 14],
 };
 
 function formatExactDateTime(iso: string | null, timeZone?: string | null): string {
@@ -444,7 +444,7 @@ export default function FollowupsPage() {
                         <td style={{ minWidth: 140 }}>
                           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                             <span style={{ fontWeight: 600, fontSize: 13 }}>
-                              {row.followUpsSent} / {row.maxFollowUps} sent
+                              {row.followUpsSent} of {row.maxFollowUps} sent
                             </span>
                             <StepDots sent={row.followUpsSent} total={row.maxFollowUps} />
                           </div>
@@ -567,7 +567,7 @@ export default function FollowupsPage() {
                       </td>
                       <td>
                         <span style={{ fontWeight: 600 }}>
-                          {row.followUpsSent} / {row.maxFollowUps} sent
+                          {row.followUpsSent} of {row.maxFollowUps} sent
                         </span>
                       </td>
                       <td>{formatExactDateTime(row.lastSentAt, userTimeZone)}</td>
@@ -827,7 +827,7 @@ export default function FollowupsPage() {
             >
               {[1, 2, 3, 4, 5].map((n) => (
                 <option key={n} value={n}>
-                  {n} automatic follow-up{n > 1 ? "s" : ""}{n === 3 ? " (Default)" : ""}
+                  {n} automatic follow-up{n > 1 ? "s" : ""}{n === 5 ? " (Default)" : ""}
                 </option>
               ))}
             </select>
@@ -846,12 +846,14 @@ export default function FollowupsPage() {
                     min={1}
                     max={30}
                     className="input"
-                    value={draftSettings.cadenceDays[idx] ?? idx + 2}
+                    value={draftSettings.cadenceDays[idx] ?? DEFAULT_LOCAL_SETTINGS.cadenceDays[idx] ?? 14}
                     onChange={(e) => {
-                      const val = Math.max(1, Math.min(30, Number(e.target.value) || 2));
+                      const val = Math.max(1, Math.min(30, Number(e.target.value) || 1));
                       setDraftSettings((prev) => {
                         const nextCadence = [...prev.cadenceDays];
-                        while (nextCadence.length < 5) nextCadence.push(nextCadence.length + 2);
+                        while (nextCadence.length < 5) {
+                          nextCadence.push(DEFAULT_LOCAL_SETTINGS.cadenceDays[nextCadence.length] ?? 14);
+                        }
                         nextCadence[idx] = val;
                         return { ...prev, cadenceDays: nextCadence };
                       });

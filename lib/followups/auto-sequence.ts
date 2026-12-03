@@ -2,10 +2,12 @@
  * 100% Automatic Same-Thread Follow-Up Engine.
  *
  * Every confirmed sent initial email automatically enters the sequence:
- *   Initial (step 1) -> Follow-Up #1 (step 2, +cadence[0]d)
- *                    -> Follow-Up #2 (step 3, +cadence[1]d)
- *                    -> Follow-Up #3 (step 4, +cadence[2]d)
- *                    -> STOP automatically at maxFollowUps (default 3, 1–5)
+ *   Initial (step 1) -> Follow-Up #1 (step 2, +1d after initial)
+ *                    -> Follow-Up #2 (step 3, +3d after FU1)
+ *                    -> Follow-Up #3 (step 4, +5d after FU2)
+ *                    -> Follow-Up #4 (step 5, +7d after FU3)
+ *                    -> Follow-Up #5 (step 6, +14d after FU4)
+ *                    -> STOP automatically at maxFollowUps (default 5, configurable 1–5)
  *
  * Strict stop safety guards abort/cancel immediately on:
  *   - Genuine non-bounce reply (on lead or thread)
@@ -32,8 +34,8 @@ export interface AutoFollowUpSettings {
 
 export const DEFAULT_AUTO_FOLLOWUP_SETTINGS: AutoFollowUpSettings = {
   autoFollowUpEnabled: true,
-  maxFollowUps: 3,
-  cadenceDays: [2, 3, 4],
+  maxFollowUps: 5,
+  cadenceDays: [1, 3, 5, 7, 14],
 };
 
 export const PAUSED_REASON_MARKER = "Paused by user";
@@ -55,10 +57,10 @@ export function normalizeAutoFollowUpSettings(
     DEFAULT_AUTO_FOLLOWUP_SETTINGS.maxFollowUps,
   );
   const rawCadence = Array.isArray(raw?.cadenceDays) ? raw!.cadenceDays : [];
-  const defaults = [2, 3, 4, 5, 6];
+  const defaults = DEFAULT_AUTO_FOLLOWUP_SETTINGS.cadenceDays;
   const cadenceDays: number[] = [];
   for (let i = 0; i < 5; i += 1) {
-    cadenceDays.push(clampInt(rawCadence[i], 1, 30, defaults[i] ?? 4));
+    cadenceDays.push(clampInt(rawCadence[i], 1, 30, defaults[i] ?? 14));
   }
   return {
     autoFollowUpEnabled:
@@ -179,27 +181,37 @@ export function buildAutoFollowUpCopy(input: {
     verified: input.lead.contact_name_verified === true,
   });
   const org = cleanOrgName(input.lead.business);
-  const isFinal = input.followupNumber >= input.maxFollowUps;
+  const isFinal = input.followupNumber >= 5 || (input.followupNumber >= input.maxFollowUps && input.followupNumber > 1);
 
   let middle: string;
   if (input.followupNumber === 1) {
+    // +1d ultra-short bump
     middle =
-      "Just checking in to see if my note below landed in your inbox. Happy to put together that quick homepage idea if it's helpful—no worries either way.";
+      "Just wanted to make sure my note below didn't get buried. Happy to send over that quick homepage idea if helpful.";
   } else if (isFinal) {
+    // +14d (or final step) warm close-the-loop goodbye
     middle =
       org === "your team"
-        ? "I won't crowd your inbox—just leaving this here in case refreshing your website ever comes up down the road. Wishing you and your team a great week."
-        : `I won't crowd your inbox—just leaving this here in case refreshing ${org}'s site ever comes up down the road. Wishing you and your team a great week.`;
+        ? "I won't keep crowding your inbox—just leaving this thread here in case a cleaner site ever comes up down the road. Wishing you and your community a great month."
+        : `I won't keep crowding your inbox—just leaving this thread here in case a cleaner site for ${org} ever comes up down the road. Wishing you and your community a great month.`;
   } else if (input.followupNumber === 2) {
+    // +3d friendly check-in with easy out
     middle =
       org === "your team"
-        ? "Wanted to gently float this back up in case the week got busy. Even a quick 'not right now' helps me know where things stand."
-        : `Wanted to gently float this back up in case the week got busy at ${org}. Even a quick 'not right now' helps me know where things stand.`;
+        ? "Wanted to gently check back in in case your week got busy. Even a quick 'not right now' helps me know where things stand—no pressure at all."
+        : `Wanted to gently check back in in case the week got busy at ${org}. Even a quick 'not right now' helps me know where things stand—no pressure at all.`;
+  } else if (input.followupNumber === 3) {
+    // +5d brief value reminder referencing org name naturally
+    middle =
+      org === "your team"
+        ? "Just circling back briefly. If giving visitors an easier, calmer experience on your website is on your mind this season, I'd still be glad to share a quick, no-obligation preview."
+        : `Just circling back briefly for ${org}. If making first-time visitors feel welcome online on ${org}'s website is on your mind this season, I'd still be glad to share a quick, no-obligation preview.`;
   } else {
+    // +7d calm one-line question
     middle =
       org === "your team"
-        ? "Quick nudge on my earlier note—still happy to share a fast, no-obligation homepage preview whenever timing feels right."
-        : `Quick nudge on my earlier note for ${org}—still happy to share a fast, no-obligation homepage preview whenever timing feels right.`;
+        ? "Is refreshing your website something on your radar this season, or better to leave for later?"
+        : `Is refreshing ${org}'s website something on your radar this season, or better to leave for later?`;
   }
 
   const rawBody = `${greeting}\n\n${middle}`;

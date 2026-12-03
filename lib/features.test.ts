@@ -15170,8 +15170,11 @@ test("syncGmailRepliesForOwner emits email_replied alert, cancels queued followu
   }
 });
 
-test("ensureNextAutoFollowUp chains Initial -> FU1 -> FU2 -> FU3 and stops automatically at max", async () => {
+test("ensureNextAutoFollowUp chains Initial -> FU1..FU5 (+1,+3,+5,+7,+14d), snaps churches past Sat/Sun/Mon, and stops at 5/5", async () => {
   const { ensureNextAutoFollowUp, DEFAULT_AUTO_FOLLOWUP_SETTINGS } = await import("./followups/auto-sequence");
+  assert.equal(DEFAULT_AUTO_FOLLOWUP_SETTINGS.maxFollowUps, 5);
+  assert.deepEqual(DEFAULT_AUTO_FOLLOWUP_SETTINGS.cadenceDays, [1, 3, 5, 7, 14]);
+
   const upserted: Message[] = [];
   const cancelled: string[][] = [];
 
@@ -15199,6 +15202,7 @@ test("ensureNextAutoFollowUp chains Initial -> FU1 -> FU2 -> FU3 and stops autom
     created_at: "2026-12-01T10:00:00Z",
     updated_at: "2026-12-01T10:00:00Z",
   } as Lead;
+  // Friday 2026-12-04 15:00Z = Friday 9:00 AM CST (church). +1 day is Saturday -> must snap past Sat/Sun/Mon to Tue!
   const initialMsg: Message = {
     id: "m_init",
     lead_id: lead.id,
@@ -15214,56 +15218,88 @@ test("ensureNextAutoFollowUp chains Initial -> FU1 -> FU2 -> FU3 and stops autom
     gmail_id: "gid_init",
     thread_id: "thread_123",
     rfc_message_id: "<init@knowrevo.site>",
-    sent_at: "2026-12-01T14:00:00Z",
+    sent_at: "2026-12-04T15:00:00Z",
     error: null,
     approved_at: null,
-    created_at: "2026-12-01T14:00:00Z",
-    updated_at: "2026-12-01T14:00:00Z",
+    created_at: "2026-12-04T15:00:00Z",
+    updated_at: "2026-12-04T15:00:00Z",
   };
 
-  const r1 = await ensureNextAutoFollowUp({
-    ownerId: "owner-1",
-    lead,
-    parentMessage: initialMsg,
-    settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
-    autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
-    allLeadMessages: [initialMsg],
-    replies: [],
-    deps,
-    now: new Date("2026-12-01T14:01:00Z"),
-  });
-  assert.equal(r1.action, "scheduled");
-  assert.equal(r1.followUpsSent, 0);
-  assert.equal(r1.scheduledMessage?.step, 2);
-  assert.equal(r1.scheduledMessage?.thread_id, "thread_123");
-  assert.equal(r1.scheduledMessage?.subject, "Re: Quick idea for Hope Chapel");
-  assert.ok(Boolean(r1.scheduledMessage?.scheduled_for));
+  // Chain FU1 (+1d snapped past Sat/Sun/Mon -> Tue Dec 8), FU2 (+3d), FU3 (+5d), FU4 (+7d), FU5 (+14d)
+  const history: Message[] = [initialMsg];
+  const generatedBodies: string[] = [];
+  const expectedGaps = [1, 3, 5, 7, 14];
+  let prevSentMs = Date.parse(initialMsg.sent_at!);
 
-  // Simulate FU1, FU2, FU3 all sent -> must stop automatically and never schedule FU4!
-  const sentFollowUps: Message[] = [2, 3, 4].map((step) => ({
-    ...initialMsg,
-    id: `m_fu_${step}`,
-    step,
-    kind: "followup",
-    subject: "Re: Quick idea for Hope Chapel",
-    status: "sent",
-    gmail_id: `gid_${step}`,
-    sent_at: `2026-12-0${step}T14:00:00Z`,
-  }));
+  for (let fuIdx = 0; fuIdx < 5; fuIdx += 1) {
+    const res = await ensureNextAutoFollowUp({
+      ownerId: "owner-1",
+      lead,
+      parentMessage: history[history.length - 1]!,
+      settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
+      autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
+      allLeadMessages: history,
+      replies: [],
+      deps,
+      now: new Date(prevSentMs + 60_000),
+    });
+    assert.equal(res.action, "scheduled");
+    assert.equal(res.followUpsSent, fuIdx);
+    assert.equal(res.maxFollowUps, 5);
+    assert.equal(res.scheduledMessage?.step, fuIdx + 2);
+    assert.equal(res.scheduledMessage?.thread_id, "thread_123");
+    assert.equal(res.scheduledMessage?.subject, "Re: Quick idea for Hope Chapel");
+
+    const schedIso = res.scheduledMessage!.scheduled_for!;
+    const schedMs = Date.parse(schedIso);
+    assert.ok(schedMs >= prevSentMs + expectedGaps[fuIdx]! * 86_400_000);
+
+    // Check weekday in Austin, TX (America/Chicago) skips Sat (6), Sun (0), Mon (1)
+    const weekday = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Chicago",
+      weekday: "short",
+    }).format(new Date(schedMs));
+    assert.equal(["Sat", "Sun", "Mon"].includes(weekday), false);
+    if (fuIdx === 0) {
+      // +1d after Friday Dec 4 must land Tuesday Dec 8!
+      assert.equal(weekday, "Tue");
+    }
+
+    const scheduledBody = res.scheduledMessage!.body ?? "";
+    assert.equal(scheduledBody.includes("/api/track/open/"), false);
+    generatedBodies.push(scheduledBody);
+
+    const sentFollowUp: Message = {
+      ...res.scheduledMessage!,
+      status: "sent",
+      gmail_id: `gid_${fuIdx + 2}`,
+      sent_at: schedIso,
+    };
+    history.push(sentFollowUp);
+    prevSentMs = schedMs;
+  }
+
+  // All 5 follow-up angles are distinct
+  assert.equal(new Set(generatedBodies).size, 5);
+  assert.match(generatedBodies[0]!, /buried/i);
+  assert.match(generatedBodies[3]!, /radar/i);
+  assert.match(generatedBodies[4]!, /crowding your inbox/i);
+
+  // After Follow-Up #5 sends -> MUST STOP AUTOMATICALLY and never schedule Follow-Up #6!
   const rMax = await ensureNextAutoFollowUp({
     ownerId: "owner-1",
     lead,
-    parentMessage: sentFollowUps[2]!,
+    parentMessage: history[history.length - 1]!,
     settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
     autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
-    allLeadMessages: [initialMsg, ...sentFollowUps],
+    allLeadMessages: history,
     replies: [],
     deps,
-    now: new Date("2026-12-05T14:00:00Z"),
+    now: new Date(prevSentMs + 60_000),
   });
   assert.equal(rMax.action, "completed");
-  assert.equal(rMax.followUpsSent, 3);
-  assert.equal(upserted.length, 1);
+  assert.equal(rMax.followUpsSent, 5);
+  assert.equal(upserted.length, 5);
 
   // Stop guard on reply cancels queued follow-up immediately
   const rReply = await ensureNextAutoFollowUp({
@@ -15272,7 +15308,7 @@ test("ensureNextAutoFollowUp chains Initial -> FU1 -> FU2 -> FU3 and stops autom
     parentMessage: initialMsg,
     settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
     autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
-    allLeadMessages: [initialMsg, r1.scheduledMessage!],
+    allLeadMessages: [initialMsg, upserted[0]!],
     replies: [
       {
         lead_id: lead.id,
@@ -15288,7 +15324,7 @@ test("ensureNextAutoFollowUp chains Initial -> FU1 -> FU2 -> FU3 and stops autom
   });
   assert.equal(rReply.action, "stopped");
   assert.equal(rReply.stopReason, "Replied");
-  assert.deepEqual(cancelled, [[r1.scheduledMessage!.id]]);
+  assert.deepEqual(cancelled, [[upserted[0]!.id]]);
 });
 
 test("DATA_COLUMNS allowlist stays strictly within existing migrated database columns", async () => {

@@ -645,7 +645,7 @@ export function scheduledStopReason(context: OwnerContext, message: Message): st
       );
     if (replied) return "Stopped automatically — prospect replied";
 
-    const maxFollowUps = context.autoFollowUpSettings?.maxFollowUps ?? 3;
+    const maxFollowUps = context.autoFollowUpSettings?.maxFollowUps ?? 5;
     const sentFollowUps = context.messages.filter(
       (m) => m.lead_id === lead.id && m.kind === "followup" && isVerifiedSent(m),
     ).length;
