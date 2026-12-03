@@ -73,36 +73,36 @@ import { MobileMenuSheet } from "./mobile/MobileMenuSheet";
 const NAV_STATE_KEY = "os:nav:collapsed";
 
 const NAV = [
-  { group: "Overview", items: [{ href: "/", label: "Dashboard", icon: LayoutGrid }] },
   {
-    group: "Prospect engine",
+    group: "CORE",
     items: [
+      { href: "/", label: "Dashboard", icon: LayoutGrid },
       { href: "/leads", label: "Leads", icon: Users },
-      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
-      { href: "/research", label: "Prospect research", icon: Search },
-      { href: "/campaigns", label: "Campaigns", icon: Flag },
     ],
   },
   {
-    group: "Outreach",
+    group: "OUTREACH",
     items: [
       { href: "/review", label: "Email review", icon: CheckSquare },
       { href: "/sent", label: "Sent emails", icon: Send },
       { href: "/conversations", label: "Conversations", icon: MessageSquare },
-      { href: "/followups", label: "Follow-ups", icon: Clock },
+      { href: "/follow-ups", label: "Follow-ups", icon: Clock },
     ],
   },
   {
-    group: "Intelligence",
+    group: "STRATEGY",
     items: [
+      { href: "/research", label: "Prospect research", icon: Search },
+      { href: "/campaigns", label: "Campaigns", icon: Flag },
       { href: "/growth-advisor", label: "Growth Advisor", icon: TrendingUp },
       { href: "/analytics", label: "Analytics", icon: BarChart3 },
       { href: "/knowledge", label: "Knowledge base", icon: BookOpen },
     ],
   },
   {
-    group: "Configuration",
+    group: "SETUP",
     items: [
+      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
       { href: "/integrations", label: "Integrations", icon: Plug },
       { href: "/settings", label: "Settings", icon: Settings },
     ],
@@ -535,7 +535,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const badgeFor = (href: string): number | null => {
     if (href === "/review") return counts.review || null;
     if (href === "/conversations") return counts.replies || null;
-    if (href === "/followups") return counts.followups || null;
+    if (href === "/follow-ups") return counts.followups || null;
     return null;
   };
 

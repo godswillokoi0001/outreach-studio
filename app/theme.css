@@ -74,6 +74,16 @@
   --transition: 0.16s var(--ease);
 }
 
+/* Workspace chrome is intentionally dark in both themes so the white wordmark
+   cannot disappear against a light navigation surface. */
+:root, html[data-theme="dark"] {
+  --nav-bg: #0F172A;
+  --nav-ink: #cbd5e1;
+  --nav-ink-strong: #ffffff;
+  --nav-hover: rgba(255,255,255,0.08);
+  --nav-active: rgba(255,255,255,0.12);
+}
+
 /* ---------------------------------------------------------------------------
    Base
 --------------------------------------------------------------------------- */

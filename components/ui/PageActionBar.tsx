@@ -63,7 +63,7 @@ export function ActionSplitButton({
   const usableOptions = options.filter(Boolean);
 
   return (
-    <div className="action-split" ref={wrapRef}>
+    <div className="action-split action-layer" ref={wrapRef}>
       <button
         type="button"
         className={`${cls} action-split-main`}
@@ -128,7 +128,7 @@ export function MoreActionsMenu({
   const usable = items.filter(Boolean);
   if (usable.length === 0) return null;
   return (
-    <div className="action-more" ref={wrapRef}>
+    <div className="action-more action-layer" ref={wrapRef}>
       <button
         type="button"
         className={`btn btn-sm btn-ghost action-more-trigger${label === "⋯" ? " action-more-icon" : ""}`}

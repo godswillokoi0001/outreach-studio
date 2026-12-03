@@ -135,13 +135,16 @@ export default function FollowupsPage() {
   const loadView = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     setError(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
-      const data = await authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups");
+      const data = await authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal });
       setView(data);
       setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(err instanceof DOMException && err.name === "AbortError" ? "Follow-up schedule timed out. Please retry." : errorMessage(err));
     } finally {
+      window.clearTimeout(timeout);
       if (!quiet) setLoading(false);
     }
   }, []);
@@ -149,7 +152,9 @@ export default function FollowupsPage() {
   useEffect(() => {
     if (!user?.uid) return;
     let active = true;
-    authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups")
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15_000);
+    authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal })
       .then((data) => {
         if (!active) return;
         setView(data);
@@ -158,13 +163,16 @@ export default function FollowupsPage() {
       })
       .catch((err) => {
         if (!active) return;
-        setError(errorMessage(err));
+        setError(err instanceof DOMException && err.name === "AbortError" ? "Follow-up schedule timed out. Please retry." : errorMessage(err));
       })
       .finally(() => {
+        window.clearTimeout(timeout);
         if (active) setLoading(false);
       });
     return () => {
       active = false;
+      controller.abort();
+      window.clearTimeout(timeout);
     };
   }, [user?.uid]);
 
@@ -314,7 +322,12 @@ export default function FollowupsPage() {
       </div>
       {error && (
         <Banner tone="bad">
-          {error}
+          <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10 }}>
+            <span>{error}</span>
+            <button type="button" className="btn btn-sm" onClick={() => void loadView(false)} disabled={loading}>
+              Retry
+            </button>
+          </div>
         </Banner>
       )}
 

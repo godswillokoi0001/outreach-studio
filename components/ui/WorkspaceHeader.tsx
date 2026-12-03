@@ -33,14 +33,14 @@ export function WorkspaceHeader({
 }) {
   const hasActions = Boolean(primary || secondary || (more && more.length > 0));
   return (
-    <header className="wk-head">
+    <header className="wk-head relative-layer">
       <div className="wk-head-main">
         {eyebrow && <div className="page-eyebrow">{eyebrow}</div>}
         <h1 className="wk-title">{title}</h1>
         {summary && <p className="wk-summary">{summary}</p>}
         {children}
         {hasActions && (
-          <div className="wk-actions">
+          <div className="wk-actions action-layer">
             {primary}
             {secondary}
             {more && more.length > 0 && <MoreActionsMenu items={more} />}

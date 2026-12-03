@@ -408,13 +408,28 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #333941; backgro
 .menu-trigger { position: relative; }
 
 /* Menus: crisp paper panels, one hairline, no blur */
+.menu-wrap,
+.action-layer { position: relative; z-index: 100; }
 .menu-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  min-width: 240px;
+  z-index: 100;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 10px;
   box-shadow: 0 12px 32px -20px rgba(17, 19, 24, 0.4);
   backdrop-filter: none;
   padding: 6px;
+}
+.menu-panel-end { right: 0; }
+.menu-panel-start { left: 0; }
+.theme-toggle, .geo-field { position: relative; z-index: 100; }
+.theme-menu, .geo-pop {
+  z-index: 100;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 32px -20px rgba(17, 19, 24, 0.4);
 }
 .menu-heading {
   font-size: 10.5px;
@@ -488,6 +503,8 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #333941; backgro
 
 .page-actions,
 .action-bar {
+  position: relative;
+  z-index: 30;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -637,7 +654,7 @@ html[data-theme="dark"] .btn-primary { color: #0d1014; }
   top: calc(100% + 6px);
   right: 0;
   min-width: 230px;
-  z-index: 70;
+  z-index: 100;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -660,6 +677,8 @@ html[data-theme="dark"] .btn-primary { color: #0d1014; }
 .action-menu-item[data-tone="danger"] { color: var(--bad); }
 .action-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
 .action-more { position: relative; }
+.relative-layer { position: relative; z-index: 30; }
+.card, .table-wrap { position: relative; z-index: 10; }
 
 /* --------------------------------------------------------------------------
    Forms

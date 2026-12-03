@@ -247,7 +247,7 @@ export async function authedPost<T>(
   throw new Error("Request failed after retrying. Please try again.");
 }
 
-export async function authedGet<T>(path: string): Promise<T> {
+export async function authedGet<T>(path: string, options?: { signal?: AbortSignal }): Promise<T> {
   const sessionToken = await getAccessToken();
   if (!sessionToken) {
     throw new Error("Sign in with Google to continue.");
@@ -257,6 +257,7 @@ export async function authedGet<T>(path: string): Promise<T> {
     headers: { Accept: "application/json", Authorization: `Bearer ${sessionToken}` },
     cache: "no-store",
     credentials: "same-origin",
+    signal: options?.signal,
   });
   const text = await res.text();
   let data: unknown = null;

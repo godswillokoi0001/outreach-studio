@@ -23,8 +23,8 @@ import { isBounceOrDaemonMessage } from "../gmail-bounce";
 import { enforceSingleCanonicalSignOff } from "../outreach-rules";
 import { snapFollowupToPrimeWindow, staggerGapMinutes } from "../scheduler-plan";
 import { isVerifiedSent } from "../send-counts";
-import { supabaseServer } from "../supabase-server";
-import type { Campaign, Lead, Message, Reply, Settings } from "../types";
+import { getSupabaseSettingsServer, supabaseServer } from "../supabase-server";
+import { DEFAULT_SETTINGS, type Campaign, type Lead, type Message, type Reply, type Settings } from "../types";
 
 export interface AutoFollowUpSettings {
   autoFollowUpEnabled: boolean;
@@ -690,23 +690,25 @@ export async function backfillAutoFollowUpsForOwner(ownerId: string): Promise<{
   cancelled: number;
 }> {
   if (!supabaseServer || !ownerId) return { scheduled: 0, cancelled: 0 };
-  const { loadOwnerContext } = await import("../scheduler-server");
-  const [context, autoSettings, repliesRes] = await Promise.all([
-    loadOwnerContext(ownerId),
+  const [leadsRes, messagesRes, campaignsRes, repliesRes, settingsResult, autoSettings] = await Promise.all([
+    supabaseServer.from("leads").select("id, campaign_id, business, contact_name, contact_name_verified, role, email, email_norm, location, status, do_not_contact, updated_at, last_contacted_at").eq("owner_id", ownerId).limit(5000),
+    supabaseServer.from("messages").select("id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, schedule_timezone, schedule_reason, processing_started_at, send_attempts, last_send_error, to_email, opened_at, last_opened_at, open_count, gatekeeper_report, created_at, updated_at").eq("owner_id", ownerId).limit(5000),
+    supabaseServer.from("campaigns").select("id, name, config, status, instruction, sheet_source, approved_at, updated_at").eq("owner_id", ownerId).limit(500),
+    supabaseServer.from("replies").select("lead_id, thread_id, classification, from_email, subject, snippet, body, received_at").eq("owner_id", ownerId).limit(2000),
+    getSupabaseSettingsServer(ownerId).catch(() => ({ ...DEFAULT_SETTINGS })),
     getAutoFollowUpSettings(ownerId),
-    supabaseServer
-      .from("replies")
-      .select("lead_id, thread_id, classification, from_email, subject, snippet, body")
-      .eq("owner_id", ownerId)
-      .limit(2000),
   ]);
+  const settings: Settings = settingsResult ?? { ...DEFAULT_SETTINGS };
 
   const replies = (repliesRes.data ?? []) as unknown as Reply[];
-  const campaignMap = new Map(context.campaigns.map((c) => [c.id, c]));
+  const leads = (leadsRes.data ?? []) as unknown as Lead[];
+  const messages = (messagesRes.data ?? []) as unknown as Message[];
+  const campaigns = (campaignsRes.data ?? []) as unknown as Campaign[];
+  const campaignMap = new Map(campaigns.map((c) => [c.id, c]));
   const msgsByLead = new Map<string, Message[]>();
   const bookedSlots: string[] = [];
 
-  for (const m of context.messages) {
+  for (const m of messages) {
     const list = msgsByLead.get(m.lead_id) ?? [];
     list.push(m);
     msgsByLead.set(m.lead_id, list);
@@ -717,8 +719,11 @@ export async function backfillAutoFollowUpsForOwner(ownerId: string): Promise<{
 
   let scheduled = 0;
   let cancelled = 0;
+  const pendingUpserts: Message[] = [];
+  const pendingCancels: string[] = [];
 
-  for (const lead of context.leads) {
+  for (const lead of leads) {
+    if (scheduled >= 25) break;
     const leadMessages = msgsByLead.get(lead.id) ?? [];
     const confirmedSentInitials = leadMessages
       .filter((m) => m.kind === "initial" && isVerifiedSent(m))
@@ -736,15 +741,30 @@ export async function backfillAutoFollowUpsForOwner(ownerId: string): Promise<{
       lead,
       parentMessage: latestSent,
       campaign: lead.campaign_id ? campaignMap.get(lead.campaign_id) ?? null : null,
-      settings: context.settings,
+      settings,
       autoSettings,
       allLeadMessages: leadMessages,
       replies,
-      suppressions: context.suppressions,
+      suppressions: new Set<string>(),
       bookedSlots,
+      deps: {
+        upsertMessage: async (_ownerId, message) => { pendingUpserts.push(message); },
+        cancelMessages: async (_ownerId, ids) => { pendingCancels.push(...ids); },
+        updateLeadStatus: async () => { /* batch path intentionally defers lead status */ },
+      },
     });
     if (res.action === "scheduled") scheduled += 1;
     cancelled += res.cancelledIds.length;
+  }
+
+  if (pendingUpserts.length > 0) {
+    await supabaseServer.from("messages").upsert(
+      pendingUpserts.map((message) => ({ ...message, owner_id: ownerId, processing_started_at: null })) as never,
+      { onConflict: "id" },
+    );
+  }
+  if (pendingCancels.length > 0) {
+    await supabaseServer.from("messages").update({ status: "cancelled", scheduled_for: null, processing_started_at: null, updated_at: new Date().toISOString() } as never).eq("owner_id", ownerId).in("id", pendingCancels);
   }
 
   return { scheduled, cancelled };
@@ -813,20 +833,19 @@ export interface AutoFollowUpsViewPayload {
 
 export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollowUpsViewPayload> {
   await backfillAutoFollowUpsForOwner(ownerId);
-  const { loadOwnerContext } = await import("../scheduler-server");
-  const [context, autoSettings, repliesRes] = await Promise.all([
-    loadOwnerContext(ownerId),
+  const [leadsRes, messagesRes, repliesRes, autoSettings] = await Promise.all([
+    supabaseServer?.from("leads").select("id, campaign_id, business, contact_name, email, email_norm, location, status, do_not_contact, updated_at").eq("owner_id", ownerId).limit(5000),
+    supabaseServer?.from("messages").select("id, lead_id, campaign_id, step, kind, subject, body, status, gmail_id, thread_id, sent_at, error, scheduled_for, schedule_timezone, schedule_reason, gatekeeper_report, opened_at, open_count, updated_at, created_at").eq("owner_id", ownerId).limit(5000),
+    supabaseServer?.from("replies").select("lead_id, thread_id, classification, from_email, subject, snippet, body, received_at").eq("owner_id", ownerId).limit(2000),
     getAutoFollowUpSettings(ownerId),
-    supabaseServer
-      ? supabaseServer
-          .from("replies")
-          .select("lead_id, thread_id, classification, from_email, subject, snippet, body, received_at")
-          .eq("owner_id", ownerId)
-          .limit(2000)
-      : Promise.resolve({ data: [] }),
   ]);
 
   const replies = ((repliesRes as { data?: unknown[] }).data ?? []) as Reply[];
+  const context = {
+    leads: ((leadsRes as { data?: unknown[] })?.data ?? []) as Lead[],
+    messages: ((messagesRes as { data?: unknown[] })?.data ?? []) as Message[],
+    suppressions: new Set<string>(),
+  };
   const msgsByLead = new Map<string, Message[]>();
   for (const m of context.messages) {
     const list = msgsByLead.get(m.lead_id) ?? [];
