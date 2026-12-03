@@ -417,10 +417,9 @@ export default function SentPage() {
     <main className="page">
       <div className="page-head">
         <div>
-          <h1 className="page-title">Sent emails</h1>
+          <h1 className="page-title">Sent</h1>
           <p className="page-sub">
-            Every message Gmail confirmed as sent, with the original content and the Gmail message ID used to match
-            replies back to the prospect.
+            Every message Gmail confirmed, with its open activity and the thread it belongs to.
           </p>
         </div>
         <div className="row-end">

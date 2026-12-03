@@ -14,10 +14,8 @@ import {
   RotateCcw,
   Save,
   Send,
-  Sparkles,
   Trash2,
   Undo2,
-  Wand2,
   X,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
@@ -1610,55 +1608,91 @@ export default function ReviewPage() {
     <main className="page">
       <div className="page-head">
         <div>
-          <h1 className="page-title">Email review</h1>
+          <h1 className="page-title">Review queue</h1>
           <p className="page-sub">
-            Read, edit, approve. Nothing goes out until you say so — and we&apos;ll tell you when the
-            timing is on your side.
+            Read, edit, approve. Nothing sends without your approval.
           </p>
         </div>
         <PageActionBar
           primary={
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={counts.approved === 0 || busy !== null}
-              onClick={() => setSendOpen(true)}
-              title="Choose send now or the best local window"
-            >
-              <Send size={13} aria-hidden="true" />
-              Send ({counts.approved})
-            </button>
+            tab === "cancelled,failed,bounced" && fixableFailedIds.length > 0 ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={busy !== null}
+                onClick={() => void fixAndRerun(fixableFailedIds)}
+              >
+                {busy === "fix_all_failed" ? "Fixing…" : `Fix fixable (${fixableFailedIds.length})`}
+              </button>
+            ) : (
+              <ActionSplitButton
+                label={`Schedule approved (${counts.approved})`}
+                icon={<CalendarClock size={13} aria-hidden="true" />}
+                disabled={counts.approved === 0 || busy !== null}
+                busy={scheduleBusy}
+                onClick={() => openScheduleBatch("next10")}
+                title="Queue approved emails into each prospect's next prime window"
+                options={[
+                  {
+                    label: "Send now instead…",
+                    onSelect: () => setSendOpen(true),
+                    disabled: counts.approved === 0,
+                  },
+                  {
+                    label: "Schedule next 10",
+                    onSelect: () => openScheduleBatch("next10"),
+                    disabled: counts.approved === 0,
+                  },
+                  {
+                    label: "Schedule next 25",
+                    onSelect: () => openScheduleBatch("next25"),
+                    disabled: counts.approved === 0,
+                  },
+                  {
+                    label: `Schedule selected (${selectedApprovedIds.length})`,
+                    onSelect: () => openScheduleBatch("selected"),
+                    disabled: selectedApprovedIds.length === 0,
+                  },
+                  {
+                    label: `Schedule all approved (${counts.approved})`,
+                    onSelect: () => openScheduleBatch("all"),
+                    disabled: counts.approved === 0,
+                  },
+                ]}
+              />
+            )
           }
           secondary={
-            <ActionSplitButton
-              label="Autopilot"
-              icon={<Sparkles size={13} aria-hidden="true" />}
-              disabled={autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status))}
-              busy={autopilotBusy}
-              onClick={() => void startAutopilot("full_to_approved")}
-              title="Research, rewrite, self-repair and approve every waiting email — then keep going while you sleep"
-              variant="default"
-              options={[
-                {
-                  label: "Research, rewrite & approve all waiting",
-                  onSelect: () => void startAutopilot("full_to_approved"),
-                },
-                {
-                  label: "Research, rewrite & schedule all waiting",
-                  onSelect: () => void startAutopilot("full_to_scheduled"),
-                },
-                {
-                  label: "Research & rewrite only (keep in review)",
-                  onSelect: () => void startAutopilot("research_and_rewrite"),
-                },
-                {
-                  label: "Research only",
-                  onSelect: () => void startAutopilot("research_only"),
-                },
-              ]}
-            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={openStudio}
+              title="Open the Rewrite Studio queue"
+            >
+              Rewrite Studio{studioCount > 0 ? ` (${studioCount})` : ""}
+            </button>
           }
           more={[
+            {
+              label: "Auto-fix, rewrite & approve all waiting",
+              onSelect: () => void startAutopilot("full_to_approved"),
+              disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
+            },
+            {
+              label: "Auto-fix, rewrite & schedule all waiting",
+              onSelect: () => void startAutopilot("full_to_scheduled"),
+              disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
+            },
+            {
+              label: "Rewrite only (keep in review)",
+              onSelect: () => void startAutopilot("research_and_rewrite"),
+              disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
+            },
+            {
+              label: `Send ready now (${counts.approved})`,
+              onSelect: () => setSendOpen(true),
+              disabled: counts.approved === 0 || busy !== null,
+            },
             {
               label: `Research next ${RESEARCH_BATCH_NEXT}`,
               onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
@@ -1734,19 +1768,42 @@ export default function ReviewPage() {
                   },
                 ]
               : []),
+            {
+              label: `Move approved back to review (${counts.approved})`,
+              onSelect: () => void revertToReview({ scope: "all" }),
+              disabled: counts.approved === 0 || busy !== null,
+            },
+            {
+              label: `Approve all visible${campaign ? "" : " (pick a campaign first)"}`,
+              onSelect: () => void act("approve_all"),
+              disabled: !campaign || busy !== null,
+            },
+            {
+              label: "Auto-fix & re-queue failed emails",
+              onSelect: () => void autoFixFailed(),
+              disabled: busy !== null,
+            },
+            ...(counts.rejected > 0
+              ? [
+                  {
+                    label: `Delete rejected (${counts.rejected})`,
+                    onSelect: () => void removeRejected(),
+                    disabled: busy !== null,
+                    tone: "danger" as const,
+                  },
+                ]
+              : []),
+            {
+              label: "Reset filters",
+              onSelect: () => {
+                resetTab();
+                resetCampaign();
+                resetPage();
+                closeDrawer();
+              },
+            },
           ]}
-        >
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={openStudio}
-            title="Open the AI Rewrite Studio queue — drafts already written are waiting there"
-          >
-            <Wand2 size={13} aria-hidden="true" />
-            AI Rewrite Studio
-            {studioCount > 0 ? ` (${studioCount})` : ""}
-          </button>
-        </PageActionBar>
+        />
       </div>
 
       <div className="stack">
@@ -1869,97 +1926,10 @@ export default function ReviewPage() {
                 ))}
               </select>
               <span className="tiny muted">{filtered.length} emails</span>
-              <div style={{ marginLeft: "auto", minWidth: 0 }}>
-                <PageActionBar
-                  primary={
-                    <ActionSplitButton
-                      label="Schedule Approved"
-                      icon={<CalendarClock size={13} aria-hidden="true" />}
-                      disabled={counts.approved === 0 || busy !== null}
-                      busy={scheduleBusy}
-                      onClick={() => openScheduleBatch("next10")}
-                      title="Schedule approved emails into each prospect's next prime window"
-                      options={[
-                        {
-                          label: "Schedule batch (next 10)",
-                          onSelect: () => openScheduleBatch("next10"),
-                          disabled: counts.approved === 0,
-                        },
-                        {
-                          label: "Schedule batch (next 25)",
-                          onSelect: () => openScheduleBatch("next25"),
-                          disabled: counts.approved === 0,
-                        },
-                        {
-                          label: `Schedule selected (${selectedApprovedIds.length})`,
-                          onSelect: () => openScheduleBatch("selected"),
-                          disabled: selectedApprovedIds.length === 0,
-                        },
-                        {
-                          label: `Schedule all approved (${counts.approved})`,
-                          onSelect: () => openScheduleBatch("all"),
-                          disabled: counts.approved === 0,
-                        },
-                      ]}
-                    />
-                  }
-                  secondary={
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={counts.approved === 0 || busy !== null}
-                      onClick={() => setSendOpen(true)}
-                      title="Choose send now or the best local window"
-                    >
-                      Send Ready Now ({counts.approved})
-                    </button>
-                  }
-                  more={[
-                    {
-                      label: `Move back to Awaiting Approval (${counts.approved})`,
-                      onSelect: () => void revertToReview({ scope: "all" }),
-                      disabled: counts.approved === 0 || busy !== null,
-                    },
-                    {
-                      label: `Approve all visible${campaign ? "" : " (pick a campaign first)"}`,
-                      onSelect: () => void act("approve_all"),
-                      disabled: !campaign || busy !== null,
-                    },
-                    ...(() => {
-                      const repairable = rows.filter(
-                        (row) => row.status === "failed" || row.gatekeeper_status === "held",
-                      ).length;
-                      return repairable > 0
-                        ? [
-                            {
-                              label: `Auto-Fix & Re-Queue Failed (${repairable})`,
-                              onSelect: () => void autoFixFailed(),
-                              disabled: busy !== null,
-                            },
-                          ]
-                        : [];
-                    })(),
-                    ...(counts.rejected > 0
-                      ? [
-                          {
-                            label: `Delete rejected (${counts.rejected})`,
-                            onSelect: () => void removeRejected(),
-                            disabled: busy !== null,
-                            tone: "danger" as const,
-                          },
-                        ]
-                      : []),
-                    {
-                      label: "Reset filters",
-                      onSelect: () => {
-                        resetTab();
-                        resetCampaign();
-                        resetPage();
-                        closeDrawer();
-                      },
-                    },
-                  ]}
-                />
+              <div className="tiny muted" style={{ marginLeft: "auto", minWidth: 0 }}>
+                {counts.approved > 0
+                  ? `${counts.approved} approved · ready to schedule`
+                  : "Nothing waiting to schedule"}
               </div>
             </div>
             {(tab === "approved" || tab === "held") && scheduleLiveState && (
@@ -2469,6 +2439,15 @@ export default function ReviewPage() {
                             )}
                           </div>
                         )}
+                        {message.opened_at && message.status === "sent" && (
+                          <div className="tiny muted truncate">
+                            Opened ·{" "}
+                            {new Date(message.opened_at).toLocaleTimeString([], {
+                              hour: "numeric",
+                              minute: "2-digit",
+                            })}
+                          </div>
+                        )}
                         {diagnosis && (
                           <div className="stack" style={{ gap: 2, marginTop: 4 }}>
                             <div className="tiny" style={{ color: "var(--bad, #b91c1c)", fontWeight: 600 }}>
@@ -2488,26 +2467,16 @@ export default function ReviewPage() {
                             : "Initial"}
                       </td>
                       <td className="num">{message.score ?? "—"}</td>
-                      <td>
-                        <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-                          {diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)) ? (
-                            <Badge tone="bad">Can&apos;t Be Fixed</Badge>
-                          ) : (
-                            <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
-                          )}
-                          {message.opened_at && message.status === "sent" && (
-                            <Badge tone="ok">
-                              Opened ·{" "}
-                              {new Date(message.opened_at).toLocaleTimeString([], {
-                                hour: "numeric",
-                                minute: "2-digit",
-                              })}
-                            </Badge>
-                          )}
-                          {message.gatekeeper_status === "held" && (
-                            <Badge tone="warn">Held by Gatekeeper</Badge>
-                          )}
-                        </div>
+                      <td style={{ minWidth: 0 }}>
+                        {diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)) ? (
+                          <Badge tone="bad">Can&apos;t Be Fixed</Badge>
+                        ) : message.gatekeeper_status === "held" &&
+                          message.status !== "scheduled" &&
+                          message.status !== "sent" ? (
+                          <Badge tone="warn">Held</Badge>
+                        ) : (
+                          <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
+                        )}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
                         {diagnosis ? (

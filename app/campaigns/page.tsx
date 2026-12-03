@@ -385,7 +385,7 @@ export default function CampaignsPage() {
         <div>
           <h1 className="page-title">Campaigns</h1>
           <p className="page-sub">
-            Pick a campaign and we&apos;ll show the one thing to do next. Everything else waits in the ⋯ menu.
+            Choose a campaign, then do the one thing that moves it forward.
           </p>
         </div>
         <div className="row-end">

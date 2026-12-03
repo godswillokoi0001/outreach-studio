@@ -554,10 +554,9 @@ export default function ConversationsPage() {
     <main className="page">
       <div className="page-head">
         <div>
-          <h1 className="page-title">Conversations</h1>
+          <h1 className="page-title">Inbox</h1>
           <p className="page-sub">
-            Replies are classified automatically and each one comes with a suggested answer in your voice. Follow-ups
-            for that prospect stop as soon as a reply arrives.
+            Replies, classified and ready to answer. Follow-ups stop the moment someone replies.
           </p>
         </div>
       </div>

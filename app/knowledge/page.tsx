@@ -208,7 +208,7 @@ export default function KnowledgePage() {
       const ok = await confirmDialog({
         title: `Replace your edited "${sec.title}" text?`,
         message: "You previously edited this section manually. Accepting the AI suggestion will overwrite it cleanly (and save the old version to history).",
-        confirmLabel: "Accept AI rewrite",
+        confirmLabel: "Accept rewrite",
         tone: "info",
       });
       if (!ok) return;
@@ -421,8 +421,7 @@ export default function KnowledgePage() {
         <div>
           <h1 className="page-title">Knowledge base</h1>
           <p className="page-sub">
-            This is the AI&apos;s only source of truth about your business. Everything it researches, qualifies and
-            writes is grounded here: your offers, prices, proof, tone and rules.
+            The only source of truth for your business: offers, prices, proof, tone and rules.
           </p>
         </div>
         <div className="row-end" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -632,7 +631,7 @@ export default function KnowledgePage() {
                               }}
                             >
                               <div className="tiny strong" style={{ color: "var(--teal-deep)", marginBottom: 4 }}>
-                                Suggested AI rewrite
+                                Suggested rewrite
                               </div>
                               <div className="tiny" style={{ whiteSpace: "pre-wrap", lineHeight: 1.5 }}>{proposal.suggested}</div>
                             </div>

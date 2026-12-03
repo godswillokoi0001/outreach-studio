@@ -162,8 +162,7 @@ export default function SheetsPage() {
         <div>
           <h1 className="page-title">Google Sheets</h1>
           <p className="page-sub">
-            Pull prospects straight from a spreadsheet, let the app identify the useful columns, and write campaign
-            statuses back without touching your original data.
+            Import prospects from a spreadsheet and write campaign status back without touching your data.
           </p>
         </div>
         <div className="row-end">

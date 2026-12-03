@@ -14,7 +14,6 @@ import {
   Bell,
   Bot,
   BookOpen,
-  CheckCircle2,
   CheckSquare,
   Clock,
   FileSpreadsheet,
@@ -23,7 +22,6 @@ import {
   LogOut,
   Menu as MenuIcon,
   MessageSquare,
-  MoreHorizontal,
   MousePointerClick,
   PanelLeftClose,
   PanelLeftOpen,
@@ -32,6 +30,7 @@ import {
   Search,
   Send,
   Settings,
+  ShieldCheck,
   TrendingUp,
   Users,
   X,
@@ -73,36 +72,36 @@ import { MobileMenuSheet } from "./mobile/MobileMenuSheet";
 const NAV_STATE_KEY = "os:nav:collapsed";
 
 const NAV = [
-  { group: "Overview", items: [{ href: "/", label: "Dashboard", icon: LayoutGrid }] },
   {
-    group: "Prospect engine",
+    group: "Core",
     items: [
+      { href: "/", label: "Dashboard", icon: LayoutGrid },
       { href: "/leads", label: "Leads", icon: Users },
-      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
-      { href: "/research", label: "Prospect research", icon: Search },
       { href: "/campaigns", label: "Campaigns", icon: Flag },
     ],
   },
   {
     group: "Outreach",
     items: [
-      { href: "/review", label: "Email review", icon: CheckSquare },
-      { href: "/sent", label: "Sent emails", icon: Send },
-      { href: "/conversations", label: "Conversations", icon: MessageSquare },
+      { href: "/review", label: "Review queue", icon: CheckSquare },
       { href: "/followups", label: "Follow-ups", icon: Clock },
+      { href: "/sent", label: "Sent", icon: Send },
+      { href: "/conversations", label: "Inbox", icon: MessageSquare },
     ],
   },
   {
-    group: "Intelligence",
+    group: "Strategy",
     items: [
+      { href: "/research", label: "Research", icon: Search },
       { href: "/growth-advisor", label: "Growth Advisor", icon: TrendingUp },
       { href: "/analytics", label: "Analytics", icon: BarChart3 },
       { href: "/knowledge", label: "Knowledge base", icon: BookOpen },
     ],
   },
   {
-    group: "Configuration",
+    group: "Setup",
     items: [
+      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
       { href: "/integrations", label: "Integrations", icon: Plug },
       { href: "/settings", label: "Settings", icon: Settings },
     ],
@@ -484,7 +483,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           {collapsed ? (
             <BrandMark tone="dark" size={22} className="brand-collapsed-mark" />
           ) : (
-            <BrandLockup tone="dark" size={24} subtitle="Knowledge-powered outreach" />
+            <BrandLockup tone="brand" size={24} />
           )}
           <button
             className="sidebar-close"
@@ -548,16 +547,33 @@ function ShellInner({ children }: { children: ReactNode }) {
           ))}
         </nav>
         <div className="sidebar-foot">
+          <button
+            type="button"
+            className="gmail-status"
+            data-connected={workspaceToken && workspaceReady ? "true" : "false"}
+            onClick={() =>
+              void (workspaceToken ? router.push("/integrations") : reconnectWorkspace())
+            }
+            title={
+              workspaceToken
+                ? `${workspaceEmail ?? "Gmail"} connected${
+                    workspacePersistent ? " · stays connected" : " · this session"
+                  }`
+                : "Connect Gmail and Google Sheets"
+            }
+          >
+            <span className="dot" aria-hidden="true" />
+            <span>
+              {workspaceToken ? (workspaceEmail ?? "Gmail connected") : "Connect Gmail"}
+            </span>
+          </button>
           <Link
             href="/settings"
             className="nav-link"
             title={collapsed ? `${displayName} · Profile & Settings` : undefined}
-            style={{ width: "100%" }}
           >
-            <UserAvatar photoURL={user.photoURL} name={displayName} email={user.email} size={28} />
-            <span className="nav-text" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {displayName}
-            </span>
+            <UserAvatar photoURL={user.photoURL} name={displayName} email={user.email} size={22} />
+            <span className="nav-text">{displayName}</span>
           </Link>
         </div>
       </aside>
@@ -616,8 +632,6 @@ function ShellInner({ children }: { children: ReactNode }) {
             <MenuIcon size={17} />
           </button>
           <div className="topbar-crumb">
-            <span className="topbar-crumb-muted">Knowrevo</span>
-            <span className="topbar-crumb-sep">/</span>
             <span className="topbar-title">{currentSection?.label ?? "Dashboard"}</span>
           </div>
           <div className="topbar-spacer" />
@@ -629,42 +643,15 @@ function ShellInner({ children }: { children: ReactNode }) {
             ) : null}
 
             <div className="topbar-group" aria-label="Workspace actions">
-            {!workspaceReady ? null : workspaceToken ? (
-              <span
-                className="badge"
-                data-tone="ok"
-                title={
-                  workspacePersistent
-                    ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} - stays connected across reloads`
-                    : `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} for this session`
-                }
-              >
-                <CheckCircle2 size={12} aria-hidden="true" />
-                <span className="nowrap topbar-collapse">
-                  {workspaceEmail ? workspaceEmail.split("@")[0] : "Google"} connected
-                </span>
-              </span>
-            ) : (
               <button
-                className="btn btn-sm btn-primary"
-                onClick={() => void reconnectWorkspace()}
-                type="button"
-                title="Grant Google Sheets and Gmail access"
-              >
-                <Plug size={13} aria-hidden="true" />
-                <span className="topbar-collapse">Connect Google</span>
-              </button>
-            )}
-              <button
-                className="btn btn-sm"
+                className="icon-btn"
                 onClick={() => void runSync()}
                 disabled={syncing}
                 type="button"
                 aria-label={syncing ? "Syncing replies" : "Sync replies"}
-                title="Sync replies from Gmail"
+                title={syncNote ?? (syncing ? "Syncing replies" : "Sync replies from Gmail")}
               >
-                <RefreshCw size={13} aria-hidden="true" />
-                <span className="topbar-collapse">{syncing ? "Syncing…" : "Sync"}</span>
+                <RefreshCw size={15} aria-hidden="true" className={syncing ? "spin" : undefined} />
               </button>
             </div>
 
@@ -672,7 +659,6 @@ function ShellInner({ children }: { children: ReactNode }) {
 
             <div className="topbar-group" aria-label="Preferences">
               <BackgroundJobsBar uid={uid} />
-              <ThemeToggle compact />
 
               <Menu
                 label={`Notifications${counts.review + counts.replies + counts.followups > 0 ? ` (${counts.review + counts.replies + counts.followups})` : ""}`}
@@ -710,52 +696,6 @@ function ShellInner({ children }: { children: ReactNode }) {
                 )}
               </Menu>
 
-              <Menu label="More actions" trigger={<MoreHorizontal size={17} aria-hidden="true" />}>
-                {(close) => (
-                  <>
-                    <MenuItem href="/integrations" onClick={close}>
-                      <Plug size={14} aria-hidden="true" /> Integrations
-                    </MenuItem>
-                    <MenuItem href="/settings" onClick={close}>
-                      <Settings size={14} aria-hidden="true" /> Settings
-                    </MenuItem>
-                    <MenuSeparator />
-                    <MenuItem
-                      onClick={() => {
-                        close();
-                        void runSync();
-                      }}
-                    >
-                      <RefreshCw size={14} aria-hidden="true" /> Sync replies
-                    </MenuItem>
-                    <MenuItem
-                      onClick={() => {
-                        close();
-                        void reconnectWorkspace().then((ok) => {
-                          if (ok) toast.success("Google reconnected", "Gmail and Sheets are ready again.");
-                        });
-                      }}
-                    >
-                      <Plug size={14} aria-hidden="true" />
-                      {workspaceToken ? "Reconnect Google" : "Connect Google"}
-                    </MenuItem>
-                    {workspaceToken ? (
-                      <MenuItem
-                        tone="danger"
-                        onClick={() => {
-                          close();
-                          void disconnectWorkspace().then(() => {
-                            toast.info("Google disconnected", "Gmail and Sheets access was removed.");
-                          });
-                        }}
-                      >
-                        <LogOut size={14} aria-hidden="true" /> Disconnect Google
-                      </MenuItem>
-                    ) : null}
-                  </>
-                )}
-              </Menu>
-
               <Menu
                 label="Account"
                 trigger={
@@ -788,6 +728,42 @@ function ShellInner({ children }: { children: ReactNode }) {
                     <MenuItem href="/settings" onClick={close}>
                       <Settings size={14} aria-hidden="true" /> Settings
                     </MenuItem>
+                    <MenuItem href="/integrations" onClick={close}>
+                      <Plug size={14} aria-hidden="true" /> Integrations
+                    </MenuItem>
+                    <MenuItem href="/admin" onClick={close}>
+                      <ShieldCheck size={14} aria-hidden="true" /> Admin console
+                    </MenuItem>
+                    <MenuSeparator />
+                    <div className="menu-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                      <span>Appearance</span>
+                      <ThemeToggle compact />
+                    </div>
+                    <MenuItem
+                      onClick={() => {
+                        close();
+                        void reconnectWorkspace().then((ok) => {
+                          if (ok) toast.success("Google reconnected", "Gmail and Sheets are ready again.");
+                        });
+                      }}
+                    >
+                      <Plug size={14} aria-hidden="true" />
+                      {workspaceToken ? "Reconnect Google" : "Connect Google"}
+                    </MenuItem>
+                    {workspaceToken ? (
+                      <MenuItem
+                        tone="danger"
+                        onClick={() => {
+                          close();
+                          void disconnectWorkspace().then(() => {
+                            toast.info("Google disconnected", "Gmail and Sheets access was removed.");
+                          });
+                        }}
+                      >
+                        <LogOut size={14} aria-hidden="true" /> Disconnect Google
+                      </MenuItem>
+                    ) : null}
+                    <MenuSeparator />
                     <MenuItem
                       tone="danger"
                       onClick={() => {
@@ -857,6 +833,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
       <MobileTabBar
         reviewCount={counts.review}
+        inboxCount={counts.replies}
         menuOpen={menuOpen}
         onMenu={() => setMenuOpen((value) => !value)}
       />

@@ -10869,7 +10869,7 @@ test("Studio opens directly and reopening the queue never re-buys a finished dra
   }
 });
 
-test("rewrite opens AI Rewrite Studio directly with no separate scope modal", async () => {
+test("rewrite opens Rewrite Studio directly with no separate scope modal", async () => {
   const { readFileSync } = await import("node:fs");
   const { resolve } = await import("node:path");
 
@@ -10879,9 +10879,9 @@ test("rewrite opens AI Rewrite Studio directly with no separate scope modal", as
   assert.ok(!studio.includes("Rewrite emails with AI"), "the old modal title must be gone");
   assert.ok(!studio.includes("preflightOpen"), "the studio must not open a preflight modal");
   assert.ok(!review.includes("Rewrite emails with AI"));
-  assert.ok(studio.includes("AI Rewrite Studio"));
+  assert.ok(studio.includes("Rewrite Studio"));
   assert.ok(studio.includes('action: "enqueue"'), "review's Rewrite loads straight into the queue");
-  assert.ok(review.includes("AI Rewrite Studio"), "review has a direct Studio entry point");
+  assert.ok(review.includes("Rewrite Studio"), "review has a direct Studio entry point");
 });
 test("Studio Schedule saves, Gatekeeper-checks, schedules passers and holds failures aside", async () => {
   const {

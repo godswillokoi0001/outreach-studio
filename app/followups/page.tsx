@@ -5,7 +5,7 @@ import { BrandLoader } from "@/components/BrandLoader";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Check, Clock, Mail, PauseCircle, Send } from "lucide-react";
+import { Check, Clock, Mail, PauseCircle, Send, Settings2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { useLeadTiming } from "@/components/SendTimingPanel";
 import { BatchRunner } from "@/components/Runner";
@@ -23,7 +23,26 @@ import { snoozeLastContactedAt, type FollowupBoard } from "@/lib/followups";
 import { fmtDate } from "@/lib/format";
 import { usePersistedPageState } from "@/lib/usePersistedPageState";
 
-type TabKey = "due" | "upcoming" | "sent" | "stopped";
+type TabKey = "active" | "sent" | "stopped";
+
+function StepProgress({ step, total }: { step: number; total: number }) {
+  const steps = Math.max(1, total);
+  return (
+    <span className="step-dots" aria-label={`Step ${step} of ${steps}`}>
+      {Array.from({ length: steps }).map((_, index) => (
+        <span
+          key={index}
+          className="step-dot"
+          data-done={index + 1 < step ? "true" : undefined}
+          data-current={index + 1 === step ? "true" : undefined}
+        />
+      ))}
+      <span className="step-label" style={{ marginLeft: 6 }}>
+        {step} of {steps}
+      </span>
+    </span>
+  );
+}
 
 export default function FollowupsPage() {
   const { user } = useAuth();
@@ -33,7 +52,10 @@ export default function FollowupsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [tab, setTab] = usePersistedPageState<TabKey>("followups:tab", "due");
+  const [tab, setTab] = usePersistedPageState<TabKey>("followups:tab", "active");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // Older builds persisted "due"/"upcoming"; both live inside Active now.
+  const activeTab: TabKey = tab === "sent" || tab === "stopped" ? tab : "active";
   const [leads, setLeads] = useState<Lead[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [gatekeeperRun, setGatekeeperRun] = useState<GatekeeperRun | null>(null);
@@ -123,13 +145,25 @@ export default function FollowupsPage() {
 
   const tabs = useMemo(
     () => [
-      { key: "due" as const, label: "Due now", count: board?.due.length ?? 0 },
-      { key: "upcoming" as const, label: "Upcoming", count: board?.upcoming.length ?? 0 },
-      { key: "sent" as const, label: "Sent", count: board?.sent.length ?? 0 },
+      {
+        key: "active" as const,
+        label: "Active sequence",
+        count: (board?.due.length ?? 0) + (board?.upcoming.length ?? 0),
+      },
+      { key: "sent" as const, label: "Completed", count: board?.sent.length ?? 0 },
       { key: "stopped" as const, label: "Stopped", count: board?.stopped.length ?? 0 },
     ],
     [board],
   );
+
+  useEffect(() => {
+    if (!settingsOpen) return undefined;
+    const onDown = (event: MouseEvent) => {
+      if (!(event.target as HTMLElement).closest(".popover")) setSettingsOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [settingsOpen]);
 
   const dueRows = useMemo(() => board?.due ?? [], [board]);
   const upcomingRows = useMemo(() => board?.upcoming ?? [], [board]);
@@ -237,9 +271,43 @@ export default function FollowupsPage() {
         <div>
           <h1 className="page-title">Follow-ups</h1>
           <p className="page-sub">
-            The next touch, timed by your campaign. It stops the moment someone replies or opts out, and always
-            adds a new reason to answer.
+            The next touch, timed by your campaign. Every sequence stops on a reply, bounce or opt-out.
           </p>
+        </div>
+        <div className="page-actions">
+          <div className="popover">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setSettingsOpen((value) => !value)}
+              aria-expanded={settingsOpen}
+              aria-haspopup="dialog"
+            >
+              <Settings2 size={13} aria-hidden="true" />
+              Sequence settings
+            </button>
+            {settingsOpen && (
+              <div className="popover-panel" role="dialog" aria-label="Sequence settings">
+                <div className="popover-title">Automatic follow-ups</div>
+                <div className="popover-row">
+                  <span>Status</span>
+                  <span>On</span>
+                </div>
+                <div className="popover-row">
+                  <span>Steps</span>
+                  <span>5</span>
+                </div>
+                <div className="popover-row">
+                  <span>Cadence</span>
+                  <span>+1, +3, +5, +7, +14 days</span>
+                </div>
+                <div className="popover-row">
+                  <span>Stops on</span>
+                  <span>Reply · Bounce · Opt-out · 5/5</span>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -316,39 +384,38 @@ export default function FollowupsPage() {
 
         <MobileSafeTabs
           ariaLabel="Follow-up queues"
-          value={tab}
+          value={activeTab}
           onChange={setTab}
           options={tabs.map((item) => ({ value: item.key, label: item.label, count: item.count }))}
         />
 
         {loading && !board ? (
           <BrandLoader />
-        ) : tab === "due" ? (
-          <Card title="Due now" sub="Overdue first, then due today">
-            {dueRows.length === 0 ? (
-              <Empty title="Nothing due right now">
-                You&apos;re all caught up. A prospect becomes due once the campaign gap passes with no reply.
-              </Empty>
-            ) : (
-              <FollowupList
-                items={dueRows}
-                busy={busy}
-                onSnooze={snooze}
-                onStop={stop}
-              />
-            )}
-          </Card>
-        ) : tab === "upcoming" ? (
-          <Card title="Upcoming" sub="Scheduled but not due yet">
-            {upcomingRows.length === 0 ? (
-              <Empty title="Nothing queued yet">
-                Approve a few drafts and the next touches will line up here.
-              </Empty>
-            ) : (
-              <FollowupList items={upcomingRows} busy={busy} onSnooze={snooze} onStop={stop} />
-            )}
-          </Card>
-        ) : tab === "sent" ? (
+        ) : activeTab === "active" ? (
+          <div className="stack">
+            <Card
+              title="Due now"
+              sub={board ? `${board.overdueCount} overdue · ${board.dueTodayCount} due today` : "Overdue first, then due today"}
+            >
+              {dueRows.length === 0 ? (
+                <Empty title="Nothing due right now">
+                  You&apos;re all caught up. A prospect becomes due once the campaign gap passes with no reply.
+                </Empty>
+              ) : (
+                <FollowupList items={dueRows} busy={busy} onSnooze={snooze} onStop={stop} />
+              )}
+            </Card>
+            <Card title="Upcoming" sub="Queued by campaign cadence, not due yet">
+              {upcomingRows.length === 0 ? (
+                <Empty title="Nothing queued yet">
+                  Approve a few drafts and the next touches will line up here.
+                </Empty>
+              ) : (
+                <FollowupList items={upcomingRows} busy={busy} onSnooze={snooze} onStop={stop} />
+              )}
+            </Card>
+          </div>
+        ) : activeTab === "sent" ? (
           <Card title="Sent follow-ups" sub="Already delivered on the same thread">
             {(board?.sent.length ?? 0) === 0 ? (
               <Empty title="None sent yet">Delivered follow-ups appear here on the original thread.</Empty>
@@ -466,8 +533,11 @@ function FollowupList({
               </Badge>
             </div>
             <div className="tiny muted truncate">{item.email ?? item.campaignName}</div>
-            <div className="tiny muted">
-              Step {item.step} of {item.totalSteps} · {item.daysSince}d since last touch ·{" "}
+            <div className="row" style={{ gap: 10, justifyContent: "space-between" }}>
+              <StepProgress step={item.step} total={item.totalSteps} />
+              <span className="tiny muted nowrap">Next · {item.dueDate}</span>
+            </div>
+            <div className="tiny muted truncate">
               {item.lastSentSubject ? `Last: ${item.lastSentSubject}` : item.campaignName}
             </div>
             <FollowupActions item={item} busy={busy} onSnooze={onSnooze} onStop={onStop} />
@@ -479,11 +549,11 @@ function FollowupList({
         <table>
           <thead>
             <tr>
-              <th style={{ width: "26%" }}>Prospect</th>
-              <th style={{ width: "20%" }}>Email</th>
-              <th style={{ width: "14%" }}>Step</th>
-              <th style={{ width: "14%" }}>Days since touch</th>
-              <th style={{ width: "26%" }}>Actions</th>
+              <th style={{ width: "30%" }}>Prospect</th>
+              <th style={{ width: "20%" }}>Step progress</th>
+              <th style={{ width: "16%" }}>Next auto-send</th>
+              <th style={{ width: "18%" }}>Next message</th>
+              <th style={{ width: "16%" }}>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -496,13 +566,20 @@ function FollowupList({
                     {item.lastSentSubject ? ` · ${item.lastSentSubject}` : ""}
                   </div>
                 </td>
-                <td className="tiny truncate">{item.email ?? "—"}</td>
-                <td className="tiny nowrap">
-                  <Badge tone={item.urgency === "overdue" ? "bad" : "warn"}>
-                    Step {item.step} of {item.totalSteps}
-                  </Badge>
+                <td>
+                  <StepProgress step={item.step} total={item.totalSteps} />
                 </td>
-                <td className="num">{item.daysSince}</td>
+                <td className="tiny nowrap">
+                  {item.dueDate}
+                  {item.urgency === "overdue" ? (
+                    <span className="badge" data-tone="bad" style={{ marginLeft: 8 }}>
+                      Overdue
+                    </span>
+                  ) : null}
+                </td>
+                <td className="tiny truncate">
+                  {item.lastSentSubject ? `Follow-up ${item.step}` : item.campaignName}
+                </td>
                 <td>
                   <FollowupActions item={item} busy={busy} onSnooze={onSnooze} onStop={onStop} iconOnly />
                 </td>

@@ -14,7 +14,7 @@ import {
   Play,
   ShieldCheck,
   Square,
-  Wand2,
+  PenLine,
   X,
 } from "lucide-react";
 import type { BackgroundJobRecord } from "@/lib/background-jobs";
@@ -939,7 +939,7 @@ export function EmailRewriteWorkspace({
   const headerStatus = queueRunning
     ? `Rewriting ${Math.max(1, queue!.index)} of ${queue!.total}${queue!.label ? `: ${queue!.label}` : "…"}`
     : activeRunning && job
-      ? `${job.currentStep || "Running AI rewrite…"} · ${job.progressPct}%`
+      ? `${job.currentStep || "Rewriting…"} · ${job.progressPct}%`
       : rows.length === 0
         ? "Nothing queued — load a batch to start."
         : `${counts.ready} ready · ${counts.pending} pending · ${counts.failed} failed`;
@@ -1014,7 +1014,7 @@ export function EmailRewriteWorkspace({
             >
               <div style={{ minWidth: 0, flex: "1 1 220px" }}>
                 <div className="strong" style={{ fontSize: 16, lineHeight: 1.3 }}>
-                  AI Rewrite Studio
+                  Rewrite Studio
                 </div>
                 <div
                   className="tiny muted"
@@ -1223,7 +1223,7 @@ export function EmailRewriteWorkspace({
                   textAlign: "center",
                 }}
               >
-                <Wand2 size={22} aria-hidden="true" />
+                <PenLine size={22} aria-hidden="true" />
                 <div className="strong" style={{ fontSize: 14 }}>
                   Nothing queued yet
                 </div>

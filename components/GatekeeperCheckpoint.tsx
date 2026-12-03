@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCircle2, Loader2, Wand2 } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, Loader2, Wrench } from "lucide-react";
 import { authedPost, errorMessage } from "@/lib/client";
 import { runBatchUntilDone, runWithAutoRetry } from "@/lib/resilience/client-runner";
 import { isRetryableProcessError } from "@/lib/resilience/policy";
@@ -395,7 +395,7 @@ export function GatekeeperCheckpoint({
                 disabled={busy !== null}
                 onClick={() => void runFix(fixableHeld.map((entry) => entry.messageId), "/api/gatekeeper/auto-fix")}
               >
-                <Wand2 size={13} aria-hidden="true" />
+                <Wrench size={13} aria-hidden="true" />
                 {busy
                   ? run.intent === "send"
                     ? "Fixing & sending…"
@@ -493,7 +493,7 @@ export function GatekeeperCheckpoint({
                             </>
                           ) : (
                             <>
-                              <Wand2 size={12} aria-hidden="true" />
+                              <Wrench size={12} aria-hidden="true" />
                               Auto-Fix Now
                             </>
                           )}

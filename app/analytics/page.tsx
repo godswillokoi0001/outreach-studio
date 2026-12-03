@@ -98,8 +98,7 @@ export default function AnalyticsPage() {
         <div>
           <h1 className="page-title">Analytics</h1>
           <p className="page-sub">
-            Only measured numbers are shown. &ldquo;Sent&rdquo; means Gmail accepted the message; replies come from the
-            mailbox sync. Nothing here is estimated.
+            Only measured numbers. Sent means Gmail accepted the message; replies come from mailbox sync.
           </p>
         </div>
         <div className="row-end">

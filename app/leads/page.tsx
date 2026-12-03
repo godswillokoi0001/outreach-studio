@@ -478,7 +478,7 @@ export default function LeadsPage() {
         <div>
           <h1 className="page-title">Leads</h1>
           <p className="page-sub">
-            Every prospect, their research and their history in one place. Open anyone to add a note or dig deeper.
+            Every prospect, their research and their history in one place.
           </p>
         </div>
         <div className="row-end">

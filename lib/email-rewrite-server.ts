@@ -368,7 +368,7 @@ async function saveWorkspaceToSupabase(ownerId: string, state: EmailRewriteWorks
       id: `system_email_rewrites_${ownerId}`,
       owner_id: ownerId,
       category: "system_email_rewrites",
-      title: "Email Review AI Rewrite Workspace",
+      title: "Email Review Rewrite Workspace",
       content: JSON.stringify(next),
       sort: 999,
       is_master: false,

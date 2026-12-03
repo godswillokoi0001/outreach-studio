@@ -274,7 +274,7 @@ export const MODULE_VALIDATORS: ModuleCheckDescriptor[] = [
   {
     id: "mod_email_rewrite",
     category: "Module Validation",
-    name: "Email Reviews & AI Rewrite",
+    name: "Email Reviews & Rewrite",
     run: async () => {
       const prompt = await buildOrchestratedSystemPrompt({
         workflow: "draft_outreach",

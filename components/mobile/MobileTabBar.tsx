@@ -2,22 +2,24 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { CheckSquare, Home, LayoutGrid, TrendingUp, Users } from "lucide-react";
+import { CheckSquare, Home, LayoutGrid, MessageSquare, Users } from "lucide-react";
 
 const TABS = [
   { href: "/", label: "Home", icon: Home, exact: true },
   { href: "/leads", label: "Leads", icon: Users, exact: false },
   { href: "/review", label: "Review", icon: CheckSquare, exact: false },
-  { href: "/growth-advisor", label: "Advisor", icon: TrendingUp, exact: false },
+  { href: "/conversations", label: "Inbox", icon: MessageSquare, exact: false },
 ] as const;
 
-/** Fixed five-slot bottom navigation, Facebook/Instagram style. */
+/** Fixed five-slot bottom navigation: four destinations and the menu sheet. */
 export function MobileTabBar({
   reviewCount,
+  inboxCount = 0,
   onMenu,
   menuOpen,
 }: {
   reviewCount: number;
+  inboxCount?: number;
   onMenu: () => void;
   menuOpen: boolean;
 }) {
@@ -26,11 +28,18 @@ export function MobileTabBar({
   const isActive = (href: string, exact: boolean) =>
     exact ? pathname === href : pathname === href || pathname.startsWith(`${href}/`);
 
+  const badgeFor = (href: string) => {
+    if (href === "/review") return reviewCount;
+    if (href === "/conversations") return inboxCount;
+    return 0;
+  };
+
   return (
     <nav className="m-tabbar" aria-label="Primary">
       {TABS.map((tab) => {
         const Icon = tab.icon;
         const active = isActive(tab.href, tab.exact);
+        const count = badgeFor(tab.href);
         return (
           <Link
             key={tab.href}
@@ -40,9 +49,9 @@ export function MobileTabBar({
             aria-current={active ? "page" : undefined}
           >
             <span className="m-tab-icon">
-              <Icon size={22} strokeWidth={active ? 2.3 : 1.8} aria-hidden="true" />
-              {tab.href === "/review" && reviewCount > 0 ? (
-                <span className="m-tab-badge">{reviewCount > 99 ? "99+" : reviewCount}</span>
+              <Icon size={21} strokeWidth={active ? 2.1 : 1.7} aria-hidden="true" />
+              {count > 0 ? (
+                <span className="m-tab-badge">{count > 99 ? "99+" : count}</span>
               ) : null}
             </span>
             <span>{tab.label}</span>
@@ -58,7 +67,7 @@ export function MobileTabBar({
         aria-label="Open menu"
       >
         <span className="m-tab-icon">
-          <LayoutGrid size={22} strokeWidth={1.8} aria-hidden="true" />
+          <LayoutGrid size={21} strokeWidth={1.7} aria-hidden="true" />
         </span>
         <span>Menu</span>
       </button>

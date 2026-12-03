@@ -713,9 +713,7 @@ export default function ResearchPage() {
         <div>
           <h1 className="page-title">Prospect research</h1>
           <p className="page-sub">
-            Search real businesses, then audit what is actually verifiable: contact details with sources, what is weak,
-            and which of your services fixes it. Anything the search could not confirm is marked “Not found” instead of
-            invented.
+            Search real businesses and audit only what is verifiable. Anything the search cannot confirm is marked, never invented.
           </p>
         </div>
       </div>

@@ -466,10 +466,10 @@ export default function AdminPage() {
               type="button"
               className={`btn btn-sm ${assistantOpen ? "btn-primary" : ""}`}
               onClick={() => setAssistantOpen((o) => !o)}
-              title="Open Platform Admin AI Assistant"
+              title="Open the admin assistant"
             >
               <Bot size={14} />
-              <span>AI Assistant</span>
+              <span>Assistant</span>
             </button>
           )}
 
@@ -488,7 +488,7 @@ export default function AdminPage() {
         <main className="page">
           <div className="page-head">
             <div>
-              <div className="page-eyebrow">Knowrevo Platform Administration</div>
+              <div className="page-eyebrow">Administration</div>
               <h1 className="page-title">{activeLabel}</h1>
             </div>
           </div>

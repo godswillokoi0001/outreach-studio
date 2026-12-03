@@ -149,8 +149,7 @@ export default function IntegrationsPage() {
         <div>
           <h1 className="page-title">Integrations</h1>
           <p className="page-sub">
-            Three connections run this app: Supabase (your private data), Google Workspace (Sheets and Gmail) and
-            the AI provider you connect (Gemini, OpenAI, Claude or any compatible API).
+            Three connections run the workspace: your database, Google Workspace and your model provider.
           </p>
         </div>
       </div>

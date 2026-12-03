@@ -208,6 +208,7 @@ export default function DashboardPage() {
       opensToday,
       openedMessages,
       days,
+      sentToday: days[days.length - 1]?.count ?? 0,
       maxSend,
       funnel,
       funnelMax,
@@ -263,9 +264,6 @@ export default function DashboardPage() {
                 ) : null}
                 <Link className="btn" href="/campaigns">
                   New campaign
-                </Link>
-                <Link className="btn btn-ghost" href="/research">
-                  Discover prospects
                 </Link>
               </div>
 
@@ -362,84 +360,51 @@ export default function DashboardPage() {
             </Banner>
           )}
 
-          <section className="wk-kpis rise rise-1" aria-label="Workspace overview">
-            <div className="wk-kpi-group">
-              <h2 className="wk-kpi-group-title">Pipeline</h2>
-              <div className="wk-kpi-grid">
-                <article className="wk-kpi">
-                  <div className="wk-kpi-label">Prospects</div>
-                  <div className="wk-kpi-value">
-                    <CountUp value={data.leads.total} />
-                  </div>
-                  <div className="wk-kpi-note">{data.leads.byStatus.new ?? 0} unprocessed</div>
-                </article>
-                <article className="wk-kpi">
-                  <div className="wk-kpi-label">Qualified</div>
-                  <div className="wk-kpi-value">
-                    <CountUp value={data.leads.qualified} />
-                  </div>
-                  <div className="wk-kpi-note">{data.leads.disqualified} disqualified</div>
-                </article>
+          <section className="dash-kpis rise" aria-label="Workspace overview">
+            <article className="dash-kpi">
+              <div className="dash-kpi-label">Emails sent</div>
+              <div className="dash-kpi-value">
+                <CountUp value={data.emails.sent} />
               </div>
-            </div>
-
-            <div className="wk-kpi-group">
-              <h2 className="wk-kpi-group-title">Outreach</h2>
-              <div className="wk-kpi-grid">
-                <article className="wk-kpi" data-accent={derived.pending ? "true" : undefined}>
-                  <div className="wk-kpi-label">Awaiting approval</div>
-                  <div className="wk-kpi-value">
-                    <CountUp value={data.emails.pending} />
-                  </div>
-                  <div className="wk-kpi-note">{data.emails.generated} drafted</div>
-                </article>
-                <article className="wk-kpi">
-                  <div className="wk-kpi-label">Sent</div>
-                  <div className="wk-kpi-value">
-                    <CountUp value={data.emails.sent} />
-                  </div>
-                  <div className="wk-kpi-note">
-                    {data.emails.failed ? `${data.emails.failed} failed` : "No failures"}
-                  </div>
-                </article>
+              <div className="dash-kpi-note">
+                {derived.sentToday} today · cap {data.settings.daily_limit ?? 15}/day
               </div>
-            </div>
-
-            <div className="wk-kpi-group">
-              <h2 className="wk-kpi-group-title">Performance</h2>
-              <div className="wk-kpi-grid">
-                <article className="wk-kpi">
-                  <div className="wk-kpi-label">Opened</div>
-                  <div className="wk-kpi-value">
-                    <CountUp value={derived.openedMessages} />
-                  </div>
-                  <div className="wk-kpi-note">
-                    {derived.opensToday > 0
-                      ? `${derived.opensToday} open${derived.opensToday === 1 ? "" : "s"} today`
-                      : `${derived.openRate}% of sends`}
-                  </div>
-                </article>
-                <article className="wk-kpi">
-                  <div className="wk-kpi-label">Reply rate</div>
-                  <div className="wk-kpi-value">
-                    <CountUp
-                      value={derived.replyRate}
-                      suffix="%"
-                      decimals={derived.replyRate % 1 === 0 ? 0 : 1}
-                    />
-                  </div>
-                  <div className="wk-kpi-note">
-                    {data.replies.total} of {data.emails.sent} sent
-                  </div>
-                </article>
+            </article>
+            <article className="dash-kpi">
+              <div className="dash-kpi-label">Open rate</div>
+              <div className="dash-kpi-value">
+                <CountUp
+                  value={derived.openRate}
+                  suffix="%"
+                  decimals={derived.openRate % 1 === 0 ? 0 : 1}
+                />
               </div>
-            </div>
+              <div className="dash-kpi-note">
+                {derived.openedMessages} of {data.emails.sent} emails opened
+              </div>
+            </article>
+            <article className="dash-kpi">
+              <div className="dash-kpi-label">Replies</div>
+              <div className="dash-kpi-value">
+                <CountUp value={data.replies.total} />
+              </div>
+              <div className="dash-kpi-note">
+                {data.replies.positive} positive · {derived.replyRate}% reply rate
+              </div>
+            </article>
+            <article className="dash-kpi">
+              <div className="dash-kpi-label">Active follow-ups</div>
+              <div className="dash-kpi-value">
+                <CountUp value={data.followupsDue} />
+              </div>
+              <div className="dash-kpi-note">Sequences running automatically</div>
+            </article>
           </section>
 
-          <div className="wk-split rise rise-1">
+          <div className="dash-split rise rise-1">
             <Card
-              title="Needs your attention"
-              sub="Four things worth a look, in order."
+              title="Today's outreach queue"
+              sub="Where your attention moves the number"
               actions={
                 <Link className="btn btn-sm btn-ghost" href="/review">
                   Open review
@@ -449,7 +414,7 @@ export default function DashboardPage() {
               <div className="wk-rows">
                 {derived.needs.map((need) => (
                   <Link key={need.href} className="wk-row" href={need.href}>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <div className="wk-row-title">
                         <span className="wk-dot" data-tone={need.tone} />
                         {need.title}
@@ -468,34 +433,41 @@ export default function DashboardPage() {
             </Card>
 
             <Card
-              title="Pipeline"
-              sub="Where everyone stands right now"
+              title="Live activity"
+              sub="Opened, replied, researched and sent"
               actions={
-                <Link className="btn btn-sm btn-ghost" href="/leads">
-                  All leads
-                </Link>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setClearActivityOpen(true)}
+                  title="Clear activity log entries"
+                >
+                  <Trash2 size={12} aria-hidden="true" />
+                  Clear
+                </button>
               }
             >
-              <div className="wk-bars">
-                {derived.funnel.map((stage) => (
-                  <div key={stage.label} className="wk-bar-row">
-                    <span className="wk-bar-label">{stage.label}</span>
-                    <span className="wk-bar-track">
-                      <span
-                        className="wk-bar-fill"
-                        data-final={stage.final ? "true" : undefined}
-                        style={{ width: `${Math.max(2, (stage.value / derived.funnelMax) * 100)}%` }}
-                      />
-                    </span>
-                    <span className="wk-bar-value">{stage.value}</span>
-                  </div>
-                ))}
-              </div>
-              <p className="wk-foot-note">
-                {data.leads.total
-                  ? `${Math.round((data.leads.researched / Math.max(1, data.leads.total)) * 100)}% of prospects have research evidence stored.`
-                  : "Import prospects and the pipeline fills itself in."}
-              </p>
+              {data.activity.length === 0 ? (
+                <Empty title="No activity yet">
+                  Imports, research, approvals and sends are logged here.
+                </Empty>
+              ) : (
+                <ul className="wk-feed">
+                  {data.activity.slice(0, 8).map((item, index) => (
+                    <li key={`${item.created_at}-${index}`}>
+                      <span className="wk-feed-time">
+                        {new Date(item.created_at).toLocaleString(undefined, {
+                          day: "2-digit",
+                          month: "short",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </span>
+                      <span className="wk-feed-text">{item.action.replace(/_/g, " ")}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </Card>
           </div>
 
@@ -533,7 +505,31 @@ export default function DashboardPage() {
                 itself in.
               </Empty>
             ) : (
-              <div className="table-wrap">
+              <>
+              <div className="mobile-only stack" style={{ gap: 10 }}>
+                {data.campaigns.map((campaign) => (
+                  <Link
+                    key={campaign.id}
+                    href="/campaigns"
+                    className="m-row"
+                    style={{ borderRadius: 10, border: "1px solid var(--line)" }}
+                  >
+                    <span className="m-row-main">
+                      <span className="m-row-line">
+                        <span className="m-row-title">{campaign.name}</span>
+                        <span className="m-row-side">
+                          <Badge tone={statusTone(campaign.status)}>{label(campaign.status)}</Badge>
+                        </span>
+                      </span>
+                      <span className="tiny muted">
+                        {campaign.leads} leads · {campaign.sent} sent · {campaign.pending} waiting ·{" "}
+                        {campaign.replies} replies
+                      </span>
+                    </span>
+                  </Link>
+                ))}
+              </div>
+              <div className="table-wrap desktop-only">
                 <table>
                   <thead>
                     <tr>
@@ -561,6 +557,7 @@ export default function DashboardPage() {
                   </tbody>
                 </table>
               </div>
+              </>
             )}
           </Card>
 
@@ -606,41 +603,34 @@ export default function DashboardPage() {
             </Card>
 
             <Card
-              title="Recent activity"
-              sub="What the system has been up to"
+              title="Pipeline"
+              sub="Where everyone stands right now"
               actions={
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => setClearActivityOpen(true)}
-                  title="Clear activity log entries"
-                >
-                  <Trash2 size={12} aria-hidden="true" />
-                  Clear activity
-                </button>
+                <Link className="btn btn-sm btn-ghost" href="/leads">
+                  All leads
+                </Link>
               }
             >
-              {data.activity.length === 0 ? (
-                <Empty title="No activity yet">
-                  Nothing yet. Imports, research, approvals and sends are logged here.
-                </Empty>
-              ) : (
-                <ul className="wk-feed">
-                  {data.activity.map((item, index) => (
-                    <li key={`${item.created_at}-${index}`}>
-                      <span className="wk-feed-time">
-                        {new Date(item.created_at).toLocaleString(undefined, {
-                          day: "2-digit",
-                          month: "short",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
-                      <span className="wk-feed-text">{item.action.replace(/_/g, " ")}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <div className="wk-bars">
+                {derived.funnel.map((stage) => (
+                  <div key={stage.label} className="wk-bar-row">
+                    <span className="wk-bar-label">{stage.label}</span>
+                    <span className="wk-bar-track">
+                      <span
+                        className="wk-bar-fill"
+                        data-final={stage.final ? "true" : undefined}
+                        style={{ width: `${Math.max(2, (stage.value / derived.funnelMax) * 100)}%` }}
+                      />
+                    </span>
+                    <span className="wk-bar-value">{stage.value}</span>
+                  </div>
+                ))}
+              </div>
+              <p className="wk-foot-note">
+                {data.leads.total
+                  ? `${Math.round((data.leads.researched / Math.max(1, data.leads.total)) * 100)}% of prospects have research evidence stored.`
+                  : "Import prospects and the pipeline fills itself in."}
+              </p>
             </Card>
           </div>
 
