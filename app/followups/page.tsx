@@ -353,15 +353,16 @@ export default function FollowupsPage() {
   }
 
   return (
-    <main className="page">
-      <div className="page-head">
-        <div>
+    <main className="page followups-page">
+      <section className="followups-hero">
+        <div className="followups-hero-copy">
+          <div className="page-eyebrow">Automation control center</div>
           <h1 className="page-title">Follow-ups</h1>
           <p className="page-sub">
             Follow-ups run automatically after every sent email unless a prospect replies, bounces, or reaches the max limit.
           </p>
         </div>
-        <div className="row-end row" style={{ gap: 8 }}>
+        <div className="followups-hero-actions">
           <button
             type="button"
             className="btn"
@@ -389,7 +390,7 @@ export default function FollowupsPage() {
             </button>
           )}
         </div>
-      </div>
+      </section>
       {dueError && (
         <Banner tone="warn">
           <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10 }}>
@@ -415,8 +416,7 @@ export default function FollowupsPage() {
         </Banner>
       )}
 
-      {/* Summary bar */}
-      <div className="grid grid-3">
+      <div className="followups-summary">
         <Stat
           label="Auto-Queued"
           value={view?.stats.activeCount ?? 0}
@@ -433,23 +433,26 @@ export default function FollowupsPage() {
           value={view?.stats.stoppedCount ?? 0}
           note="Replied, bounced, opted out, or stopped"
         />
+        <div className="followups-pulse">
+          <div className="followups-pulse-heading">
+            <span className={`followups-status-dot${settings.autoFollowUpEnabled ? " is-live" : ""}`} />
+            <span>{settings.autoFollowUpEnabled ? "Automation is live" : "Automation is paused"}</span>
+          </div>
+          <div className="followups-pulse-copy">
+            {dueRows.length > 0
+              ? `${dueRows.length} follow-up${dueRows.length === 1 ? " is" : "s are"} ready to send now.`
+              : `Next messages follow a ${settings.cadenceDays.slice(0, settings.maxFollowUps).join(" · ")} day cadence.`}
+          </div>
+          <div className="followups-pulse-meta">
+            <span>{activeRows.length} active sequence{activeRows.length === 1 ? "" : "s"}</span>
+            <span>{settings.maxFollowUps} max follow-ups</span>
+          </div>
+        </div>
       </div>
 
       {/* Tabs + schedule legend */}
-      <div className="card">
-        <div
-          className="card-head"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            borderBottom: "1px solid var(--border)",
-            paddingBottom: 14,
-            marginBottom: 14,
-          }}
-        >
+      <div className="card followups-workspace">
+        <div className="followups-workspace-head">
           <div className="segmented" role="tablist" aria-label="Follow-up status">
             <button
               type="button"
@@ -480,7 +483,7 @@ export default function FollowupsPage() {
             </button>
           </div>
 
-          <div className="row" style={{ gap: 8, fontSize: 12, color: "var(--muted)" }}>
+          <div className="followups-cadence-chip">
             <Clock size={13} />
             <span>
               Cadence: {settings.cadenceDays.slice(0, settings.maxFollowUps).map((d, i) => `FU${i + 1} +${d}d`).join(" · ")}
