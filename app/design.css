@@ -51,14 +51,14 @@
   --teal-deep: #0f6e4f;
   --teal-soft: #ecfdf5;
 
-  /* Navigation */
-  --sidebar: #fbfbfa;
-  --nav-bg: #fbfbfa;
-  --nav-ink: #525866;
-  --nav-ink-strong: #111318;
-  --nav-hover: #f1f1ee;
-  --nav-active: #ffffff;
-  --sidebar-line: #e5e7eb;
+  /* Navigation — solid deep slate in both themes (signature dark rail) */
+  --sidebar: #0f172a;
+  --nav-bg: #0f172a;
+  --nav-ink: #cbd5e1;
+  --nav-ink-strong: #ffffff;
+  --nav-hover: rgba(255, 255, 255, 0.06);
+  --nav-active: rgba(255, 255, 255, 0.1);
+  --sidebar-line: rgba(255, 255, 255, 0.08);
 
   /* Shape */
   --radius: 10px;
@@ -106,13 +106,13 @@ html[data-theme="dark"] {
   --bad-soft: rgba(243, 123, 143, 0.12);
   --info: #97a3b6;
   --info-soft: #1e232a;
-  --sidebar: #0f1216;
-  --nav-bg: #0f1216;
-  --nav-ink: #b6bcc7;
-  --nav-ink-strong: #f2f3f5;
-  --nav-hover: #1a1e24;
-  --nav-active: #1e232a;
-  --sidebar-line: #262b33;
+  --sidebar: #0f172a;
+  --nav-bg: #0f172a;
+  --nav-ink: #cbd5e1;
+  --nav-ink-strong: #ffffff;
+  --nav-hover: rgba(255, 255, 255, 0.06);
+  --nav-active: rgba(255, 255, 255, 0.1);
+  --sidebar-line: rgba(255, 255, 255, 0.08);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4);
 }
 
@@ -338,6 +338,7 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #333941; backgro
 
 .topbar {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
   height: 56px;
@@ -351,13 +352,14 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #333941; backgro
   backdrop-filter: none;
 }
 
-.topbar-crumb { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.topbar-crumb { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 0 1 auto; overflow: hidden; }
+.topbar-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topbar-crumb-muted { font-size: 13px; color: var(--muted); }
 .topbar-crumb-sep { color: #d4d6d9; font-size: 12px; }
 .topbar-title { font-size: 15px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; }
 .topbar-spacer { flex: 1; }
 .topbar-burger { display: none !important; }
-.topbar-actions { display: flex; align-items: center; gap: 6px; }
+.topbar-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: 0 0 auto; }
 .topbar-group { display: flex; align-items: center; gap: 4px; }
 .topbar-sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
 .topbar-note {
@@ -890,20 +892,54 @@ table td.truncate, table td .truncate { display: block; }
 .mobile-safe-tab[aria-selected="true"] .mobile-safe-tab-count,
 .mobile-safe-tab.active .mobile-safe-tab-count { background: transparent; color: var(--ink-2); }
 
-.tabs { display: flex; gap: 18px; border-bottom: 1px solid var(--line); margin-bottom: 16px; flex-wrap: nowrap; overflow-x: auto; }
-.tab {
-  padding: 0 1px 9px;
-  font-size: 13px;
-  color: var(--muted);
-  border: none;
-  background: none;
-  cursor: pointer;
-  border-bottom: 2px solid transparent;
-  font-weight: 500;
-  border-radius: 0;
+/* Segmented pill tabs: recessed track, solid ink active pill, tabular counts. */
+.tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+  margin-bottom: 16px;
+  scrollbar-width: none;
 }
-.tab:hover { color: var(--ink); background: none; }
-.tab.active { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-2);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition);
+}
+.tab:hover { color: var(--ink); background: var(--surface); }
+.tab.active,
+.tab[aria-selected="true"] {
+  background: #111318;
+  border-color: #111318;
+  color: #ffffff;
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(17, 19, 24, 0.18);
+}
+.tab.active .tab-count,
+.tab[aria-selected="true"] .tab-count { background: rgba(255, 255, 255, 0.18); color: #ffffff; }
+html[data-theme="dark"] .tab.active,
+html[data-theme="dark"] .tab[aria-selected="true"] { background: #ffffff; border-color: #ffffff; color: #111318; }
+html[data-theme="dark"] .tab.active .tab-count,
+html[data-theme="dark"] .tab[aria-selected="true"] .tab-count { background: rgba(17, 19, 24, 0.08); color: #111318; }
 
 /* --------------------------------------------------------------------------
    Empty, banner, progress, pager
@@ -1509,25 +1545,24 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
 .wk-head-main { min-width: 0; flex: 1 1 420px; }
 .wk-head .page-eyebrow { margin-bottom: 4px; }
 
-/* Underline tabs: one row, crisp indicator, quiet tabular counts. */
-.tabs .tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-  white-space: nowrap;
-  min-height: 38px;
-}
+/* Pill tabs: one row, quiet tabular counts inside the pill. */
+.tabs .tab { min-height: 30px; }
 .tab-label { white-space: nowrap; }
 .tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(17, 19, 24, 0.06);
   font-size: 11px;
   line-height: 1;
-  color: var(--muted);
+  color: var(--ink-2);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
-  padding-top: 1px;
 }
-.tab.active .tab-count { color: var(--ink-2); }
 
 /* DataTable shell: one bordered white surface, toolbar, body, footer. */
 .dt {
@@ -1700,4 +1735,114 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
 }
 @media (max-width: 1023px) {
   .page { padding-bottom: 128px; }
+}
+
+/* --------------------------------------------------------------------------
+   Dark rail in both themes — tokens above are dark, these stop light-mode
+   ink, borders and surfaces from leaking into the sidebar.
+-------------------------------------------------------------------------- */
+
+.sidebar .nav-group-label { color: #64748b; }
+.sidebar .nav-icon { color: #94a3b8; }
+.sidebar .nav-link { color: #cbd5e1; }
+.sidebar .nav-link:hover { background: rgba(255, 255, 255, 0.06); color: #ffffff; }
+.sidebar .nav-link.active {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+.sidebar .nav-link.active .nav-icon { color: #10b981; }
+.sidebar .nav-pill {
+  display: block;
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: #10b981;
+}
+.sidebar .nav-count {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #e2e8f0;
+}
+.sidebar .nav-link.active .nav-count { background: rgba(255, 255, 255, 0.16); color: #ffffff; }
+.sidebar .brand { border-bottom-color: rgba(255, 255, 255, 0.08); }
+.sidebar .brand-name { color: #ffffff; }
+.sidebar .sidebar-toggle,
+.sidebar .sidebar-close { color: #94a3b8; }
+.sidebar .sidebar-toggle:hover,
+.sidebar .sidebar-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+.sidebar .gmail-status { color: #94a3b8; }
+.sidebar .gmail-status:hover { background: rgba(255, 255, 255, 0.06); color: #e2e8f0; }
+.sidebar .gmail-status .dot { background: #64748b; }
+.sidebar .gmail-status[data-connected="true"] .dot { background: #10b981; }
+.sidebar .sidebar-foot .nav-link:hover { color: #ffffff; }
+
+/* The header is both `.topbar` and `.desktop-only`; the utility's `display:
+   block` (declared later in this file) must not turn the row into a stack. */
+.topbar.desktop-only { display: flex; }
+
+/* More menu as a square icon button (the `⋯` trigger). */
+.action-more-icon {
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  line-height: 1;
+  color: var(--ink-2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.action-more-icon:hover { background: var(--surface-2); color: var(--ink); }
+
+/* Leads table: fixed, balanced columns that all fit inside 1440px. */
+.leads-table { table-layout: fixed; width: 100%; min-width: 966px; }
+.leads-table td,
+.leads-table th { overflow: hidden; }
+.leads-table td > .truncate,
+.leads-table td .truncate { max-width: 100%; }
+
+/* Inbox: pagination belongs to the thread list, never over the composer. */
+.inbox-list { position: relative; }
+.inbox-list-foot {
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  padding: 6px 10px;
+  position: sticky;
+  bottom: 0;
+}
+.inbox-list-foot .pager { padding-top: 0; gap: 6px; font-size: 11.5px; }
+.inbox-list-foot .pager .btn { height: 26px; padding: 0 8px; }
+.inbox-pane-body { padding-bottom: 28px; }
+.inbox-message { padding-bottom: 18px; }
+@media (min-width: 1024px) {
+  /* One fixed-height pane: the thread list and the reading pane scroll
+     independently, and the thread-list pager stays pinned at its foot. */
+  .inbox {
+    max-height: calc(100vh - 210px);
+    overflow: hidden;
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .inbox-list { min-height: 0; }
+  .inbox-pane-body { padding-right: 24px; }
+  .inbox-message .reply-actions { position: static; }
+}
+
+/* Dashboard: three activity stats on one row inside a half-width card. */
+.wk-split .grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 639px) {
+  .wk-split .grid-3 { grid-template-columns: minmax(0, 1fr); }
 }

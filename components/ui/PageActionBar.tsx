@@ -131,7 +131,7 @@ export function MoreActionsMenu({
     <div className="action-more" ref={wrapRef}>
       <button
         type="button"
-        className="btn btn-sm btn-ghost action-more-trigger"
+        className={`btn btn-sm btn-ghost action-more-trigger${label === "⋯" ? " action-more-icon" : ""}`}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}

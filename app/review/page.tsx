@@ -130,6 +130,20 @@ const TABS = [
 ] as const;
 
 const PAGE_SIZE = 20;
+const DISMISSED_MISSIONS_KEY = "knowrevo_dismissed_missions";
+const STALE_MISSION_MS = 60 * 60 * 1000;
+
+/**
+ * A finished mission is only worth a banner for the first hour. After that it
+ * is history: returning to Review must never resurrect an old stopped run.
+ */
+function isStaleFinishedMission(mission: AutopilotMission): boolean {
+  const finished = mission.status === "stopped" || mission.status === "completed";
+  if (!finished) return false;
+  const at = Date.parse(mission.finished_at ?? mission.updated_at ?? mission.started_at);
+  if (Number.isNaN(at)) return true;
+  return Date.now() - at > STALE_MISSION_MS;
+}
 
 export default function ReviewPage() {
   const { user, workspaceToken, reconnectWorkspace } = useAuth();
@@ -154,7 +168,40 @@ export default function ReviewPage() {
   const [autopilotMission, setAutopilotMission] = useState<AutopilotMission | null>(null);
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string | null>(null);
+  // A dismissed mission stays dismissed across reloads. The id list lives in
+  // localStorage, and a finished mission older than an hour never comes back
+  // even on a browser that never dismissed it — a stopped run is history, not
+  // a status banner.
+  const [dismissedMissionIds, setDismissedMissionIds] = useState<string[]>([]);
   const [autopilotDismissedId, setAutopilotDismissedId] = useState<string | null>(null);
+  useEffect(() => {
+    // Read after paint, so hydration never disagrees with the server render.
+    const frame = requestAnimationFrame(() => {
+      try {
+        const raw = window.localStorage.getItem(DISMISSED_MISSIONS_KEY);
+        const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+        if (Array.isArray(parsed)) {
+          setDismissedMissionIds(parsed.filter((id): id is string => typeof id === "string"));
+        }
+      } catch {
+        // Storage unavailable: dismissal still works for this page view.
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const dismissMission = useCallback((missionId: string) => {
+    setAutopilotDismissedId(missionId);
+    setDismissedMissionIds((current) => {
+      const next = Array.from(new Set([...current, missionId]));
+      try {
+        window.localStorage.setItem(DISMISSED_MISSIONS_KEY, JSON.stringify(next));
+      } catch {
+        // Storage unavailable: the banner still closes for this session.
+      }
+      return next;
+    });
+  }, []);
   const autopilotTick = useRef(false);
   const autopilotFatalCount = useRef(0);
   const [error, setError] = useState<string | null>(null);
@@ -1832,15 +1879,18 @@ export default function ReviewPage() {
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
-        {autopilotMission && autopilotDismissedId !== autopilotMission.id && (
-          <AutopilotMissionStrip
-            mission={autopilotMission}
-            busy={autopilotBusy}
-            error={autopilotError}
-            onControl={(action) => void controlAutopilot(action)}
-            onDismiss={() => setAutopilotDismissedId(autopilotMission.id)}
-          />
-        )}
+        {autopilotMission &&
+          autopilotDismissedId !== autopilotMission.id &&
+          !dismissedMissionIds.includes(autopilotMission.id) &&
+          !isStaleFinishedMission(autopilotMission) && (
+            <AutopilotMissionStrip
+              mission={autopilotMission}
+              busy={autopilotBusy}
+              error={autopilotError}
+              onControl={(action) => void controlAutopilot(action)}
+              onDismiss={() => dismissMission(autopilotMission.id)}
+            />
+          )}
 
         {researchBatch && (
           <InlineProgressBar

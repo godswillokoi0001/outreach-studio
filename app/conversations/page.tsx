@@ -74,6 +74,30 @@ function classTone(classification: string | null): string | undefined {
 
 const PAGE_SIZE = 15;
 
+// Business names that came back from a listing lookup are not a name a person
+// recognises. Never show them as the sender.
+const PLACEHOLDER_NAMES =
+  /^(verified google listing|google listing|verified listing|google business profile|business listing|unknown sender|unknown|n\/a|none|-|—)$/i;
+
+function displayNameFor(reply: ReplyRow): string {
+  const business = (reply.business ?? "").trim();
+  if (business && !PLACEHOLDER_NAMES.test(business)) return business;
+  const email = (reply.from_email ?? "").trim();
+  const domain = email.includes("@") ? email.split("@")[1] : "";
+  const root = domain.split(".").slice(0, -1).join(" ").replace(/[-_]+/g, " ").trim();
+  if (root) return root.replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  return business || email || "Unknown sender";
+}
+
+// Strip operator-only stage codes ("[R4 · PAUSE]") out of human guidance.
+function cleanNextStep(text: string): string {
+  return text
+    .replace(/\[[^\]]*·[^\]]*\]/g, " ")
+    .replace(/\b[Rr]\d+\s*[·-]\s*(PAUSE|STOP|HOLD|WAIT)\b/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 function suggestedSubject(reply: ReplyRow): string {
   const base = reply.subject?.trim() ?? "";
   return /^re:/i.test(base) ? base : `Re: ${base || "your message"}`;
@@ -568,8 +592,14 @@ export default function ConversationsPage() {
         meta={
           rows.length > 0 ? (
             <>
-              <strong>{rows.length} replies</strong>
-              {rows.filter((row) => !row.handled).length} still need an answer
+              <strong>
+                {rows.length} {rows.length === 1 ? "reply" : "replies"}
+              </strong>
+              {(() => {
+                const waiting = rows.filter((row) => !row.handled).length;
+                if (waiting === 0) return "All answered";
+                return waiting === 1 ? "1 still needs an answer" : `${waiting} still need an answer`;
+              })()}
             </>
           ) : null
         }
@@ -623,9 +653,7 @@ export default function ConversationsPage() {
                     }}
                   >
                     <span className="inbox-thread-top">
-                      <span className="inbox-thread-name">
-                        {row.business ?? row.from_email ?? "Unknown sender"}
-                      </span>
+                      <span className="inbox-thread-name">{displayNameFor(row)}</span>
                       <span className="inbox-thread-time">{fmtDate(row.received_at)}</span>
                     </span>
                     <span className="inbox-thread-sub">{row.subject ?? "(no subject)"}</span>
@@ -641,6 +669,11 @@ export default function ConversationsPage() {
                     </span>
                   </button>
                 ))}
+                {Math.ceil(filtered.length / PAGE_SIZE) > 1 && (
+                  <div className="inbox-list-foot">
+                    <Pager page={page} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
+                  </div>
+                )}
               </div>
               <div className="inbox-pane">
                 {activeReply && (
@@ -654,9 +687,7 @@ export default function ConversationsPage() {
                         ← All replies
                       </button>
                       <div style={{ minWidth: 0, flex: 1 }}>
-                        <div className="strong truncate">
-                          {activeReply.business ?? activeReply.from_email ?? "Unknown sender"}
-                        </div>
+                        <div className="strong truncate">{displayNameFor(activeReply)}</div>
                         <div className="tiny truncate">
                           {activeReply.from_email} · {fmtDate(activeReply.received_at)}
                         </div>
@@ -671,11 +702,11 @@ export default function ConversationsPage() {
                     {(reply.body ?? reply.snippet ?? "").slice(0, 600) || "(no readable body)"}
                   </p>
 
-                  {reply.recommended_action && (
+                  {cleanNextStep(reply.recommended_action ?? "") ? (
                     <p className="tiny" style={{ marginBottom: 8 }}>
-                      <strong>Next step:</strong> {reply.recommended_action}
+                      <strong>Next step:</strong> {cleanNextStep(reply.recommended_action ?? "")}
                     </p>
-                  )}
+                  ) : null}
 
                   {reply.draft_reply && (
                     <div style={{ marginBottom: 10 }}>
@@ -866,9 +897,6 @@ export default function ConversationsPage() {
               </div>
             </div>
           )}
-          <div style={{ padding: "0 16px 14px" }}>
-            <Pager page={page} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
-          </div>
         </Card>
       </div>
     </main>

@@ -1163,7 +1163,7 @@ export default function LeadsPage() {
                   </div>
                 </div>
               )}
-              <table>
+              <table className="leads-table">
                 <thead>
                   <tr>
                     <th style={{ width: 34 }}>
@@ -1180,12 +1180,12 @@ export default function LeadsPage() {
                         }
                       />
                     </th>
-                    <th style={{ width: "26%" }}>Lead / Company</th>
-                    <th style={{ width: "32%" }}>Contact</th>
-                    <th style={{ width: "14%" }}>Location</th>
-                    <th className="num" style={{ width: "8%" }}>Score</th>
-                    <th style={{ width: "12%" }}>Status</th>
-                    <th style={{ width: "8%" }}>Actions</th>
+                    <th style={{ width: 244 }}>Lead / Company</th>
+                    <th style={{ width: 232 }}>Contact</th>
+                    <th style={{ width: 146 }}>Location</th>
+                    <th className="num" style={{ width: 70 }}>Score</th>
+                    <th style={{ width: 126 }}>Status</th>
+                    <th style={{ width: 100 }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>

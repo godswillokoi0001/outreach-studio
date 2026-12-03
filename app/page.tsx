@@ -28,6 +28,12 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [clearActivityOpen, setClearActivityOpen] = useState(false);
+  // Wall clock for "due now" labels; read after paint so render stays pure.
+  const [nowMs, setNowMs] = useState<number | null>(null);
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setNowMs(Date.now()));
+    return () => cancelAnimationFrame(frame);
+  }, []);
   const [onboardingState, setOnboardingState] = useState<OnboardingState | null>(null);
   const [structuredKb, setStructuredKb] = useState<StructuredKnowledgeBase | null>(null);
 
@@ -275,7 +281,9 @@ export default function DashboardPage() {
                   <CalendarClock size={13} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>
                     Next scheduled send: <strong>{formatInTimeZone(data.nextScheduledAt, data.userTimeZone)}</strong>{" "}
-                    your time, landing in each prospect&apos;s local morning.
+                    {nowMs !== null && new Date(data.nextScheduledAt).getTime() <= nowMs
+                      ? "· due now — the scheduler sends it on the next tick."
+                      : "your time, landing in each prospect's local morning."}
                   </span>
                 </div>
               ) : data.sendWindow.leadCount > 0 ? (

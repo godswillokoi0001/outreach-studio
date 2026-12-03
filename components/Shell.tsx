@@ -397,6 +397,13 @@ function ShellInner({ children }: { children: ReactNode }) {
     };
   }, [user?.uid, workspaceToken]);
 
+  // The bell counts real-time alerts that have not been read yet — an opened
+  // email or a genuine reply. Pending drafts and review items live in the menu
+  // below it; they must never inflate this badge.
+  const unreadAlerts =
+    (marks && isSignalNew(marks, "open", latest.open) ? 1 : 0) +
+    (marks && isSignalNew(marks, "reply", latest.reply) ? 1 : 0);
+
   const badgeFor = (href: string): number | null => {
     if (href === "/review") return counts.review || null;
     if (href === "/conversations") return counts.replies || null;
@@ -661,12 +668,12 @@ function ShellInner({ children }: { children: ReactNode }) {
               <BackgroundJobsBar uid={uid} />
 
               <Menu
-                label={`Notifications${counts.review + counts.replies + counts.followups > 0 ? ` (${counts.review + counts.replies + counts.followups})` : ""}`}
+                label={`Notifications${unreadAlerts > 0 ? ` (${unreadAlerts})` : ""}`}
                 trigger={
                   <>
                     <Bell size={16} aria-hidden="true" />
-                    {counts.review + counts.replies + counts.followups > 0 ? (
-                      <span className="menu-count">{counts.review + counts.replies + counts.followups}</span>
+                    {unreadAlerts > 0 ? (
+                      <span className="menu-count">{unreadAlerts}</span>
                     ) : null}
                   </>
                 }
@@ -695,6 +702,8 @@ function ShellInner({ children }: { children: ReactNode }) {
                   </>
                 )}
               </Menu>
+
+              <ThemeToggle compact />
 
               <Menu
                 label="Account"
@@ -735,10 +744,6 @@ function ShellInner({ children }: { children: ReactNode }) {
                       <ShieldCheck size={14} aria-hidden="true" /> Admin console
                     </MenuItem>
                     <MenuSeparator />
-                    <div className="menu-item" style={{ justifyContent: "space-between", cursor: "default" }}>
-                      <span>Appearance</span>
-                      <ThemeToggle compact />
-                    </div>
                     <MenuItem
                       onClick={() => {
                         close();
