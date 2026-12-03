@@ -635,19 +635,13 @@ export default function ReviewPage() {
         .map((m) => m.id),
     [inCampaign],
   );
-  const campaignRewriteIds = useMemo(
+  const campaignAllRewriteIds = useMemo(
     () =>
       inCampaign
         .filter((m) => m.status !== "sent" && m.status !== "sending" && m.status !== "scheduled")
-        .filter((m) => {
-          if (tab === "all") return true;
-          if (tab === "held") return m.gatekeeper_status === "held";
-          if (tab === "missing_email") return !hasSendableEmail(m.lead_email);
-          return tab.split(",").includes(m.status);
-        })
         .map((m) => m.id)
         .slice(0, MAX_REWRITE_BATCH),
-    [inCampaign, tab],
+    [inCampaign],
   );
 
   // Reopen the email that was being reviewed before the user navigated away.
@@ -1764,11 +1758,11 @@ export default function ReviewPage() {
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={campaignRewriteIds.length === 0 || busy !== null}
-                  onClick={() => launchRewrite(campaignRewriteIds)}
-                  title="Rewrite emails in the selected campaign and active review tab"
+                  disabled={campaignAllRewriteIds.length === 0 || busy !== null}
+                  onClick={() => launchRewrite(campaignAllRewriteIds)}
+                  title="Rewrite every eligible email in the selected campaign"
                 >
-                  Rewrite Campaign ({campaignRewriteIds.length})
+                  Rewrite all in campaign ({campaignAllRewriteIds.length})
                 </button>
               )}
             </div>
@@ -1826,9 +1820,9 @@ export default function ReviewPage() {
             ...(campaign
               ? [
                   {
-                    label: `Rewrite Campaign (${campaignRewriteIds.length})`,
-                    onSelect: () => launchRewrite(campaignRewriteIds),
-                    disabled: campaignRewriteIds.length === 0 || busy !== null,
+                    label: `Rewrite all in campaign (${campaignAllRewriteIds.length})`,
+                    onSelect: () => launchRewrite(campaignAllRewriteIds),
+                    disabled: campaignAllRewriteIds.length === 0 || busy !== null,
                   },
                 ]
               : []),
