@@ -35,6 +35,7 @@ export async function POST(req: NextRequest) {
       body?: string;
       instruction?: string;
       versionId?: string;
+      autoDeleteUnfixable?: boolean;
     };
 
     const allowed = new Set([
@@ -106,6 +107,7 @@ export async function POST(req: NextRequest) {
       body: body.body,
       instruction: body.instruction,
       versionId: body.versionId,
+      autoDeleteUnfixable: body.autoDeleteUnfixable === true,
     });
 
     return NextResponse.json(res, {

@@ -635,6 +635,20 @@ export default function ReviewPage() {
         .map((m) => m.id),
     [inCampaign],
   );
+  const campaignRewriteIds = useMemo(
+    () =>
+      inCampaign
+        .filter((m) => m.status !== "sent" && m.status !== "sending" && m.status !== "scheduled")
+        .filter((m) => {
+          if (tab === "all") return true;
+          if (tab === "held") return m.gatekeeper_status === "held";
+          if (tab === "missing_email") return !hasSendableEmail(m.lead_email);
+          return tab.split(",").includes(m.status);
+        })
+        .map((m) => m.id)
+        .slice(0, MAX_REWRITE_BATCH),
+    [inCampaign, tab],
+  );
 
   // Reopen the email that was being reviewed before the user navigated away.
   useEffect(() => {
@@ -1742,14 +1756,22 @@ export default function ReviewPage() {
             )
           }
           secondary={
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={openStudio}
-              title="Open the Rewrite Studio queue"
-            >
-              Rewrite Studio{studioCount > 0 ? ` (${studioCount})` : ""}
-            </button>
+            <div className="row" style={{ gap: 6 }}>
+              <button type="button" className="btn btn-sm" onClick={openStudio} title="Open the Rewrite Studio queue">
+                Rewrite Studio{studioCount > 0 ? ` (${studioCount})` : ""}
+              </button>
+              {campaign && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={campaignRewriteIds.length === 0 || busy !== null}
+                  onClick={() => launchRewrite(campaignRewriteIds)}
+                  title="Rewrite emails in the selected campaign and active review tab"
+                >
+                  Rewrite Campaign ({campaignRewriteIds.length})
+                </button>
+              )}
+            </div>
           }
           more={[
             {
@@ -1801,6 +1823,15 @@ export default function ReviewPage() {
               onSelect: () => launchRewrite(selectedIds),
               disabled: selectedIds.length === 0 || busy !== null,
             },
+            ...(campaign
+              ? [
+                  {
+                    label: `Rewrite Campaign (${campaignRewriteIds.length})`,
+                    onSelect: () => launchRewrite(campaignRewriteIds),
+                    disabled: campaignRewriteIds.length === 0 || busy !== null,
+                  },
+                ]
+              : []),
             ...(selectedApprovedIds.length > 0
               ? [
                   {

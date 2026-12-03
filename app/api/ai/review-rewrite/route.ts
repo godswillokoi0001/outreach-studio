@@ -65,6 +65,7 @@ export async function POST(req: NextRequest) {
       selectedIds?: string[];
       retryFailedOnly?: boolean;
       instruction?: string;
+      autoDeleteUnfixable?: boolean;
     };
 
     const scope: RewriteScope =
@@ -79,6 +80,7 @@ export async function POST(req: NextRequest) {
       selectedIds,
       retryFailedOnly: Boolean(body.retryFailedOnly),
       instruction: typeof body.instruction === "string" ? body.instruction.slice(0, 400) : undefined,
+      autoDeleteUnfixable: body.autoDeleteUnfixable !== false,
     });
 
     if (!started.reused) {
@@ -89,6 +91,7 @@ export async function POST(req: NextRequest) {
           jobId: started.job.id,
           targetIds: started.targetIds,
           instruction: typeof body.instruction === "string" ? body.instruction.slice(0, 400) : undefined,
+          autoDeleteUnfixable: body.autoDeleteUnfixable !== false,
           continueOrigin: origin,
         }),
       );

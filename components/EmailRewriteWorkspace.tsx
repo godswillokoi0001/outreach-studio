@@ -173,6 +173,23 @@ export function EmailRewriteWorkspace({
   // keeps the visible draft and shows this calm line instead of an error.
   const [healing, setHealing] = useState<AutoHealingStatus | null>(null);
   const healingAbortRef = useRef<AbortController | null>(null);
+  const [autoDeleteUnfixable, setAutoDeleteUnfixable] = useState(() => {
+    if (typeof window === "undefined") return true;
+    try {
+      return window.localStorage.getItem("rewrite:auto-delete-unfixable") !== "false";
+    } catch {
+      return true;
+    }
+  });
+
+  const toggleAutoDeleteUnfixable = (enabled: boolean) => {
+    setAutoDeleteUnfixable(enabled);
+    try {
+      window.localStorage.setItem("rewrite:auto-delete-unfixable", String(enabled));
+    } catch {
+      /* local preference is optional */
+    }
+  };
 
   /**
    * The queue is owned by refs, not by React state. A re-render (or a state
@@ -367,6 +384,7 @@ export function EmailRewriteWorkspace({
               action: "regenerate",
               messageId,
               instruction: opts?.instruction || undefined,
+              autoDeleteUnfixable,
             },
             { retryTransient: false, signal },
           );
@@ -405,7 +423,7 @@ export function EmailRewriteWorkspace({
         );
       }
     },
-    [toast],
+    [autoDeleteUnfixable, toast],
   );
 
   const stopQueue = useCallback(() => {
@@ -429,6 +447,7 @@ export function EmailRewriteWorkspace({
         const res = await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
           action: "enqueue",
           messageIds: unique,
+          autoDeleteUnfixable,
         });
         setWorkspace(res.workspace);
         const items = res.workspace.itemsByMessageId;
@@ -452,7 +471,7 @@ export function EmailRewriteWorkspace({
         setBusyAction(null);
       }
     },
-    [batchInstruction, startQueue, toast],
+    [autoDeleteUnfixable, batchInstruction, startQueue, toast],
   );
 
   const loadNext = useCallback(
@@ -1025,6 +1044,14 @@ export function EmailRewriteWorkspace({
                 </div>
               </div>
               <div className="row" style={{ gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
+                <label className="tiny row" style={{ gap: 6, cursor: "pointer" }} title="Permanently remove only emails with a confirmed permanent contact blocker after all automatic recovery attempts">
+                  <input
+                    type="checkbox"
+                    checked={autoDeleteUnfixable}
+                    onChange={(event) => toggleAutoDeleteUnfixable(event.target.checked)}
+                  />
+                  Auto-delete unfixable emails: {autoDeleteUnfixable ? "ON" : "OFF"}
+                </label>
                 {queueRunning || promotion ? (
                   <button
                     type="button"
@@ -1139,6 +1166,19 @@ export function EmailRewriteWorkspace({
               <div style={{ marginBottom: 12 }}>
                 <Banner tone="warn">{workspace.pausedMessage}</Banner>
               </div>
+            )}
+
+            {(workspace?.autoDeleted?.length ?? 0) > 0 && (
+              <Banner tone="warn">
+                <div className="stack" style={{ gap: 4 }}>
+                  <strong>Auto-Deleted ({workspace?.autoDeleted?.length ?? 0})</strong>
+                  {workspace?.autoDeleted?.slice(-5).reverse().map((entry) => (
+                    <span key={`${entry.messageId}:${entry.deletedAt}`} className="tiny">
+                      {entry.prospect}: {entry.reason}
+                    </span>
+                  ))}
+                </div>
+              </Banner>
             )}
 
             {workspace?.crossLeadSummary && (

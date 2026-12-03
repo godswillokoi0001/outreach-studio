@@ -3997,13 +3997,13 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
     assert.equal(itemA2.analysis?.verifiedHooks.length, 0);
 
     // Bad Claim Biz hallucinated ROI -> deterministic gate catches it -> one
-    // corrective retry. Fixable copy misses are auto-resolved and never wear a
-    // "Needs attention" badge: only a human blocker can do that.
+    // corrective retry. A failed final protocol check must never be shown as
+    // Ready; it remains visible as Needs attention for another repair pass.
     const itemA3 = finishedWs.itemsByMessageId["msg_a3"];
-    assert.equal(itemA3.status, "rewritten");
+    assert.equal(itemA3.status, "needs_attention");
     assert.equal(itemA3.check?.attempts, 2);
     assert.equal(itemA3.check?.passed, false);
-    assert.equal(itemA3.statusReason, undefined);
+    assert.match(itemA3.statusReason ?? "", /500% guaranteed ROI/);
     assert.ok((itemA3.check?.issues ?? []).some((issue) => issue.includes("500% guaranteed ROI")));
 
     // Cross-lead patterns explicitly labeled as recommendations (no engagement events recorded)

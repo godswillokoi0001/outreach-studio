@@ -191,7 +191,16 @@ export interface EmailRewriteWorkspaceState {
   kbGaps: KnowledgeGapItem[];
   crossLeadSummary: CrossLeadPatternSummary | null;
   itemsByMessageId: Record<string, EmailRewriteItem>;
+  /** Permanent deletions performed by the Studio, kept as an auditable receipt. */
+  autoDeleted?: RewriteAutoDeleteReceipt[];
   updatedAt: string;
+}
+
+export interface RewriteAutoDeleteReceipt {
+  messageId: string;
+  prospect: string;
+  reason: string;
+  deletedAt: string;
 }
 
 export interface DiffToken {

@@ -34,6 +34,7 @@ import {
   type RewriteProofReceipt,
   type RewriteScope,
   type RewriteVersionEntry,
+  type RewriteAutoDeleteReceipt,
 } from "./email-rewrite";
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
@@ -171,7 +172,27 @@ function defaultEmptyWorkspace(ownerId: string): EmailRewriteWorkspaceState {
     kbGaps: [],
     crossLeadSummary: null,
     itemsByMessageId: {},
+    autoDeleted: [],
     updatedAt: new Date().toISOString(),
+  };
+}
+
+function isPermanentRewriteBlocker(reason: string, lead?: Lead | null): boolean {
+  const status = String(lead?.status ?? "").toLowerCase();
+  if (status === "replied" || status === "bounced" || status === "suppressed" || Boolean(lead?.do_not_contact)) {
+    return true;
+  }
+  return /missing email|invalid email|no verified email|no valid email|uncontactable|domain is dead|domain unreachable|opt.?out|bounced|already replied/i.test(reason);
+}
+
+async function permanentlyDeleteRewriteItem(ownerId: string, messageId: string, lead: Lead | null, reason: string): Promise<RewriteAutoDeleteReceipt> {
+  const { permanentlyDeleteMessages } = await import("./delete-emails-server");
+  await permanentlyDeleteMessages({ ownerId, messageIds: [messageId], deleteUncontactableLead: true });
+  return {
+    messageId,
+    prospect: lead?.business ?? lead?.email ?? "Prospect",
+    reason: reason.trim() || "No valid contact path remained after automatic recovery.",
+    deletedAt: new Date().toISOString(),
   };
 }
 
@@ -1338,10 +1359,10 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     // Update userPrompt only if needed; loop feeds exact issues back cleanly
   }
 
-  // Unfixable copy nits are auto-resolved (the retry loop already rewrote the
-  // draft); only a human blocker keeps an item in Needs attention.
+  // A rewrite is Ready only after the final protocol pass. A human blocker or
+  // an exhausted protocol check stays out of Ready until it is repaired.
   const blocker = rewriteHumanBlockerReason(lead);
-  const itemStatus: EmailRewriteItem["status"] = blocker ? "needs_attention" : "rewritten";
+  const itemStatus: EmailRewriteItem["status"] = blocker || !passed ? "needs_attention" : "rewritten";
   const newVersion: RewriteVersionEntry = {
     versionId: `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     createdAt: new Date().toISOString(),
@@ -1367,7 +1388,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     rewrittenBody: candidateBody,
     subjectOptions,
     status: itemStatus,
-    statusReason: blocker ?? undefined,
+    statusReason: blocker ?? (passed ? undefined : lastCheckIssues[0] ?? "The final protocol check did not pass."),
     analysis: finalAnalysis,
     check: {
       passed,
@@ -1536,6 +1557,7 @@ export async function startEmailRewriteJob(input: {
   selectedIds?: string[];
   retryFailedOnly?: boolean;
   instruction?: string;
+  autoDeleteUnfixable?: boolean;
 }): Promise<{
   job: BackgroundJobRecord;
   workspace: EmailRewriteWorkspaceState;
@@ -1596,6 +1618,7 @@ export async function startEmailRewriteJob(input: {
       targetCount: targetIds.length,
       targetIds,
       instruction: input.instruction ?? "",
+      autoDeleteUnfixable: input.autoDeleteUnfixable !== false,
     },
     staleAfterMs: REWRITE_JOB_STALL_MS,
   });
@@ -1668,6 +1691,7 @@ export async function runEmailRewriteJobPipeline(input: {
   targetIds: string[];
   instruction?: string;
   continueOrigin?: string;
+  autoDeleteUnfixable?: boolean;
 }): Promise<EmailRewriteWorkspaceState> {
   const startedMs = Date.now();
   const store = getStore();
@@ -1712,6 +1736,7 @@ export async function runEmailRewriteJobPipeline(input: {
                 jobId: input.jobId,
                 targetIds: remainingIds,
                 instruction: input.instruction ?? "",
+                autoDeleteUnfixable: input.autoDeleteUnfixable !== false,
                 expMs,
                 sig,
               }),
@@ -1780,6 +1805,20 @@ export async function runEmailRewriteJobPipeline(input: {
               await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "in_progress", detail);
             },
           });
+
+          if (input.autoDeleteUnfixable !== false && rewrittenItem.status === "needs_attention" && isPermanentRewriteBlocker(rewrittenItem.statusReason ?? "", enrichedLead)) {
+            const receipt = await permanentlyDeleteRewriteItem(input.ownerId, msgId, enrichedLead, rewrittenItem.statusReason ?? "Unfixable contact");
+            workspace = {
+              ...workspace,
+              autoDeleted: [...(workspace.autoDeleted ?? []), receipt].slice(-100),
+              updatedAt: new Date().toISOString(),
+            };
+            delete workspace.itemsByMessageId[msgId];
+            await store.saveWorkspace(input.ownerId, workspace);
+            await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", `Auto-deleted: ${receipt.reason}`);
+            itemSucceeded = true;
+            break;
+          }
 
           workspace = {
             ...workspace,
@@ -2223,6 +2262,7 @@ export async function applyRewriteItemAction(input: {
   body?: string;
   instruction?: string;
   versionId?: string;
+  autoDeleteUnfixable?: boolean;
 }): Promise<RewriteActionResult> {
   if (input.action === "approve" || input.action === "approve_all") {
     const messageId = (input.messageId ?? "").trim();
@@ -2471,6 +2511,14 @@ export async function applyRewriteItemAction(input: {
       existingItem: item,
       instruction: input.instruction,
     });
+    if (input.autoDeleteUnfixable && updatedItem.status === "needs_attention" && isPermanentRewriteBlocker(updatedItem.statusReason ?? "", lead)) {
+      const receipt = await permanentlyDeleteRewriteItem(input.ownerId, msgId, lead, updatedItem.statusReason ?? "Unfixable contact");
+      delete workspace.itemsByMessageId[msgId];
+      workspace.autoDeleted = [...(workspace.autoDeleted ?? []), receipt].slice(-100);
+      workspace.updatedAt = nowIso;
+      await store.saveWorkspace(input.ownerId, workspace);
+      return { workspace, updatedCount: 0, ok: true, updatedIds: [msgId], alreadyFinalizedIds: [], message: `Auto-deleted ${receipt.prospect}: ${receipt.reason}` };
+    }
     workspace.itemsByMessageId[msgId] = updatedItem;
     workspace.kbSectionsUsed = kb.sectionsUsed;
     workspace.kbGaps = kb.gaps;
