@@ -832,26 +832,62 @@ export interface AutoFollowUpsViewPayload {
 }
 
 export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollowUpsViewPayload> {
-  await backfillAutoFollowUpsForOwner(ownerId);
-  const [leadsRes, messagesRes, repliesRes, autoSettings] = await Promise.all([
-    supabaseServer?.from("leads").select("id, campaign_id, business, contact_name, email, email_norm, location, status, do_not_contact, updated_at").eq("owner_id", ownerId).limit(5000),
-    supabaseServer?.from("messages").select("id, lead_id, campaign_id, step, kind, subject, body, status, gmail_id, thread_id, sent_at, error, scheduled_for, schedule_timezone, schedule_reason, gatekeeper_report, opened_at, open_count, updated_at, created_at").eq("owner_id", ownerId).limit(5000),
-    supabaseServer?.from("replies").select("lead_id, thread_id, classification, from_email, subject, snippet, body, received_at").eq("owner_id", ownerId).limit(2000),
-    getAutoFollowUpSettings(ownerId),
+  const autoSettings = { ...DEFAULT_AUTO_FOLLOWUP_SETTINGS };
+  const [leadsRes, messagesRes] = await Promise.all([
+    supabaseServer?.from("leads").select("id, campaign_id, business, contact_name, contact_name_verified, role, email, email_norm, location, status, do_not_contact, updated_at, last_contacted_at").eq("owner_id", ownerId).limit(5000),
+    supabaseServer?.from("messages").select("id, lead_id, campaign_id, step, kind, subject, body, status, gmail_id, thread_id, sent_at, error, last_send_error, scheduled_for, schedule_timezone, schedule_reason, gatekeeper_report, opened_at, open_count, updated_at, created_at, to_email").eq("owner_id", ownerId).limit(5000),
   ]);
 
-  const replies = ((repliesRes as { data?: unknown[] }).data ?? []) as Reply[];
-  const context = {
-    leads: ((leadsRes as { data?: unknown[] })?.data ?? []) as Lead[],
-    messages: ((messagesRes as { data?: unknown[] })?.data ?? []) as Message[],
-    suppressions: new Set<string>(),
-  };
+  const leads = ((leadsRes as { data?: unknown[] })?.data ?? []) as Lead[];
+  const messages = ((messagesRes as { data?: unknown[] })?.data ?? []) as Message[];
   const msgsByLead = new Map<string, Message[]>();
-  for (const m of context.messages) {
-    const list = msgsByLead.get(m.lead_id) ?? [];
-    list.push(m);
-    msgsByLead.set(m.lead_id, list);
+  for (const message of messages) {
+    const list = msgsByLead.get(message.lead_id) ?? [];
+    list.push(message);
+    msgsByLead.set(message.lead_id, list);
   }
+
+  // Fast deterministic backfill: no LLM, Gmail, replies query, or per-row write.
+  // The lead status/message history is sufficient for the GET view; the normal
+  // send-time reply/bounce guards remain authoritative before dispatch.
+  const now = new Date();
+  const inserts: Message[] = [];
+  const bookedSlots = messages
+    .filter((m) => (m.status === "scheduled" || m.status === "sending") && m.scheduled_for)
+    .map((m) => m.scheduled_for as string);
+  for (const lead of leads) {
+    if (inserts.length >= 25 || lead.status === "replied" || lead.status === "bounced" || lead.do_not_contact) continue;
+    const leadMessages = msgsByLead.get(lead.id) ?? [];
+    const initial = leadMessages
+      .filter((m) => m.kind === "initial" && isVerifiedSent(m))
+      .sort((a, b) => (b.sent_at ?? "").localeCompare(a.sent_at ?? ""))[0];
+    if (!initial) continue;
+    const followups = leadMessages.filter((m) => m.kind === "followup");
+    const nextNumber = followups.filter(isVerifiedSent).length + 1;
+    if (nextNumber > autoSettings.maxFollowUps || followups.some((m) => m.status === "scheduled" || m.status === "sending" || isFollowUpPausedMessage(m))) continue;
+    const copy = buildAutoFollowUpCopy({ lead, initialMessage: initial, followupNumber: nextNumber, maxFollowUps: autoSettings.maxFollowUps, settings: DEFAULT_SETTINGS });
+    const baseMs = Date.parse(initial.sent_at ?? "");
+    const snap = snapFollowupToPrimeWindow({ lead, campaign: null, earliestDueMs: (Number.isFinite(baseMs) ? baseMs : now.getTime()) + autoSettings.cadenceDays[nextNumber - 1] * 86_400_000, now });
+    const scheduledFor = avoidSlotCollision(snap.scheduledFor, bookedSlots);
+    const message: Message = {
+      id: randomId("msg"), ownerId, lead_id: lead.id, campaign_id: initial.campaign_id, step: nextNumber + 1, kind: "followup",
+      subject: copy.subject, body: copy.body, angle: `Auto Follow-Up #${nextNumber}`, rationale: `Same-thread automatic follow-up (+${autoSettings.cadenceDays[nextNumber - 1]}d)`, service: initial.service,
+      status: "scheduled", gmail_id: null, thread_id: initial.thread_id, rfc_message_id: null, sent_at: null, error: null, approved_at: now.toISOString(), scheduled_for: scheduledFor,
+      schedule_timezone: snap.timeZone, schedule_reason: snap.reason, processing_started_at: null, send_attempts: 0, last_send_error: null, to_email: (lead.email_norm || lead.email || "").toLowerCase() || null,
+      created_at: now.toISOString(), updated_at: now.toISOString(),
+    };
+    inserts.push(message);
+    leadMessages.push(message);
+    msgsByLead.set(lead.id, leadMessages);
+  }
+  if (inserts.length && supabaseServer) {
+    const { error } = await supabaseServer.from("messages").insert(inserts.map((m) => ({ ...m, owner_id: ownerId })) as never);
+    if (error) throw new Error(error.message);
+    messages.push(...inserts);
+  }
+
+  const replies: Reply[] = [];
+  const context = { leads, messages, suppressions: new Set<string>() };
 
   const active: AutoFollowUpActiveRow[] = [];
   const completed: AutoFollowUpCompletedRow[] = [];

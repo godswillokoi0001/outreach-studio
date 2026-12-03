@@ -12,8 +12,9 @@ export async function POST(req: NextRequest) {
     const user = await verifyRequest(req);
     const payload = (await req.json().catch(() => ({}))) as { limit?: unknown };
     const requested = Number(payload.limit);
-    const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 6) : 6;
-    const summary = await processScheduledBatch({ ownerId: user.ownerId, limit });
+    const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 8) : 8;
+    const sessionGoogleToken = req.headers.get("x-google-token")?.trim() || null;
+    const summary = await processScheduledBatch({ ownerId: user.ownerId, limit, sessionAccessToken: sessionGoogleToken });
     let nextDueAt: string | null = null;
     if (supabaseServer) {
       const { data } = await supabaseServer
@@ -27,17 +28,19 @@ export async function POST(req: NextRequest) {
       nextDueAt = (data?.[0] as { scheduled_for?: string | null } | undefined)?.scheduled_for ?? null;
     }
     const dailyCapReached = summary.errors.some((error) => /daily send cap|daily send limit/i.test(error));
+    const blockedReason = summary.blockedReason ?? (dailyCapReached ? "Daily send limit reached. Remaining emails were moved to the next prime sending window." : null);
     return NextResponse.json({
-      ok: summary.errors.length === 0 || summary.sent > 0,
+      ok: summary.errors.length === 0,
       processed: summary.claimed,
       sentCount: summary.sent,
       skippedReason: summary.errors[0] ?? null,
+      blockedReason,
       dailyCapReached,
       nextDueAt,
       errors: summary.errors,
     }, { headers: { "Cache-Control": "private, no-store, max-age=0" } });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return NextResponse.json({ ok: false, processed: 0, sentCount: 0, skippedReason: message, dailyCapReached: false, nextDueAt: null, errors: [message] }, { status: 500 });
+    return NextResponse.json({ ok: false, processed: 0, sentCount: 0, skippedReason: message, blockedReason: message, dailyCapReached: false, nextDueAt: null, errors: [message] }, { status: 500 });
   }
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   CheckCircle2,
@@ -20,7 +20,7 @@ import { Badge, Banner, Empty, Modal, Stat } from "@/components/ui";
 import { toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
 import { stripTrackingPixels } from "@/lib/email-format";
-import { sendMessageNow } from "@/lib/pipeline-client";
+import { processDueScheduledSends } from "@/lib/pipeline-client";
 import { scheduleLabel } from "@/lib/scheduler-plan";
 import type {
   AutoFollowUpActiveRow,
@@ -123,6 +123,9 @@ export default function FollowupsPage() {
   const [editBody, setEditBody] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const [sendingNow, setSendingNow] = useState(false);
+  const [clockMs, setClockMs] = useState(() => Date.now());
+  const [dueError, setDueError] = useState<string | null>(null);
+  const lastDueFlushAt = useRef(0);
 
   const userTimeZone = useMemo(() => {
     try {
@@ -175,6 +178,11 @@ export default function FollowupsPage() {
       window.clearTimeout(timeout);
     };
   }, [user?.uid]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const selectedRow: AutoFollowUpActiveRow | null = useMemo(() => {
     if (!selectedLeadId || !view) return null;
@@ -254,14 +262,40 @@ export default function FollowupsPage() {
           body: editBody.trim(),
         });
       }
-      const res = await sendMessageNow(user.uid, selectedRow.nextMessageId);
-      toast({ tone: "ok", title: "Follow-up sent", message: res.info ?? undefined });
+      const res = await authedPost<{ ok: boolean; error?: string; blockedReason?: string; gmailId?: string }>(
+        "/api/follow-ups/send-now",
+        { messageId: selectedRow.nextMessageId },
+        { attachWorkspace: true },
+      );
+      if (!res.ok) throw new Error(res.blockedReason || res.error || "Gmail did not confirm the send.");
+      toast({ tone: "ok", title: "Follow-up sent", message: "Gmail confirmed delivery." });
       setSelectedLeadId(null);
       await loadView(true);
     } catch (err) {
       toast({ tone: "bad", title: "Send failed", message: errorMessage(err) });
     } finally {
       setSendingNow(false);
+    }
+  }
+
+  async function handleSendNow(row: AutoFollowUpActiveRow) {
+    setBusyLeadId(row.leadId);
+    setDueError(null);
+    try {
+      const res = await authedPost<{ ok: boolean; error?: string; blockedReason?: string }>(
+        "/api/follow-ups/send-now",
+        { messageId: row.nextMessageId },
+        { attachWorkspace: true },
+      );
+      if (!res.ok) throw new Error(res.blockedReason || res.error || "Gmail did not confirm the send.");
+      toast({ tone: "ok", title: "Follow-up sent", message: "The next follow-up was queued automatically." });
+      await loadView(true);
+    } catch (err) {
+      const message = errorMessage(err);
+      setDueError(message);
+      toast({ tone: "bad", title: "Send failed", message });
+    } finally {
+      setBusyLeadId(null);
     }
   }
 
@@ -287,6 +321,36 @@ export default function FollowupsPage() {
   const activeRows = view?.active ?? [];
   const completedRows = view?.completed ?? [];
   const stoppedRows = view?.stopped ?? [];
+  const dueRows = activeRows.filter((row) => !row.paused && row.scheduledFor && Date.parse(row.scheduledFor) <= clockMs);
+
+  useEffect(() => {
+    if (!user?.uid || dueRows.length === 0 || document.visibilityState !== "visible") return;
+    if (Date.now() - lastDueFlushAt.current < 90_000) return;
+    lastDueFlushAt.current = Date.now();
+    let cancelled = false;
+    void processDueScheduledSends(user.uid, { limit: 8 })
+      .then((result) => {
+        if (cancelled) return;
+        if (result.blockedReason || result.skippedReason) setDueError(result.blockedReason || result.skippedReason);
+        if (result.sentCount > 0) void loadView(true);
+      })
+      .catch((err) => {
+        if (!cancelled) setDueError(errorMessage(err));
+      });
+    return () => { cancelled = true; };
+  }, [dueRows.length, loadView, user?.uid]);
+
+  async function handleSendDueNow() {
+    if (!user?.uid) return;
+    setDueError(null);
+    try {
+      const result = await processDueScheduledSends(user.uid, { limit: 8 });
+      if (result.blockedReason || result.skippedReason) setDueError(result.blockedReason || result.skippedReason);
+      await loadView(true);
+    } catch (err) {
+      setDueError(errorMessage(err));
+    }
+  }
 
   return (
     <main className="page">
@@ -318,8 +382,22 @@ export default function FollowupsPage() {
             <SlidersHorizontal size={14} />
             Sequence Settings
           </button>
+          {dueRows.length > 0 && (
+            <button type="button" className="btn btn-primary" onClick={() => void handleSendDueNow()}>
+              <Send size={14} />
+              Send Due Now ({dueRows.length})
+            </button>
+          )}
         </div>
       </div>
+      {dueError && (
+        <Banner tone="warn">
+          <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10 }}>
+            <span>{dueError}</span>
+            <button type="button" className="btn btn-sm" onClick={() => void handleSendDueNow()}>Retry Due Now</button>
+          </div>
+        </Banner>
+      )}
       {error && (
         <Banner tone="bad">
           <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10 }}>
@@ -372,24 +450,30 @@ export default function FollowupsPage() {
             marginBottom: 14,
           }}
         >
-          <div className="row" style={{ gap: 8 }}>
+          <div className="segmented" role="tablist" aria-label="Follow-up status">
             <button
               type="button"
-              className={`btn btn-sm${tab === "active" ? " btn-primary" : ""}`}
+              role="tab"
+              aria-selected={tab === "active"}
+              className={tab === "active" ? "btn btn-sm btn-primary" : "btn btn-sm"}
               onClick={() => setTab("active")}
             >
               Active Auto-Sequence ({view?.stats.activeCount ?? 0})
             </button>
             <button
               type="button"
-              className={`btn btn-sm${tab === "completed" ? " btn-primary" : ""}`}
+              role="tab"
+              aria-selected={tab === "completed"}
+              className={tab === "completed" ? "btn btn-sm btn-primary" : "btn btn-sm"}
               onClick={() => setTab("completed")}
             >
               Completed ({view?.stats.completedCount ?? 0})
             </button>
             <button
               type="button"
-              className={`btn btn-sm${tab === "stopped" ? " btn-primary" : ""}`}
+              role="tab"
+              aria-selected={tab === "stopped"}
+              className={tab === "stopped" ? "btn btn-sm btn-primary" : "btn btn-sm"}
               onClick={() => setTab("stopped")}
             >
               Stopped ({view?.stats.stoppedCount ?? 0})
@@ -511,6 +595,15 @@ export default function FollowupsPage() {
 
                         <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                           <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={isBusy}
+                              onClick={() => void handleSendNow(row)}
+                            >
+                              <Send size={12} />
+                              Send Now
+                            </button>
                             {row.paused ? (
                               <button
                                 type="button"

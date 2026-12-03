@@ -803,12 +803,13 @@ export async function flushDueScheduledSends(
 export async function processDueScheduledSends(
   uid: string,
   options: { limit?: number } = {},
-): Promise<{ ok: boolean; processed: number; sentCount: number; skippedReason: string | null; dailyCapReached: boolean; nextDueAt: string | null; errors: string[] }> {
+): Promise<{ ok: boolean; processed: number; sentCount: number; skippedReason: string | null; blockedReason: string | null; dailyCapReached: boolean; nextDueAt: string | null; errors: string[] }> {
   void uid;
   const result = await authedPost<{
     ok: boolean; processed: number; sentCount: number; skippedReason: string | null;
+    blockedReason: string | null;
     dailyCapReached: boolean; nextDueAt: string | null; errors: string[];
-  }>("/api/emails/process-due", { limit: options.limit ?? 6 });
+  }>("/api/emails/process-due", { limit: options.limit ?? 8 }, { attachWorkspace: true });
   invalidateDataCache("messages");
   return result;
 }

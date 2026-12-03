@@ -83,7 +83,7 @@ export default function DashboardPage() {
     const now = Date.now();
     if (now - lastDueFlushAt.current < 90_000) return;
     lastDueFlushAt.current = now;
-    void processDueScheduledSends(user.uid, { limit: 6 }).then(() => void loadData()).catch((err) => setError(errorMessage(err)));
+    void processDueScheduledSends(user.uid, { limit: 8 }).then(() => void loadData()).catch((err) => setError(errorMessage(err)));
   }, [data, loading, loadData, user.uid]);
 
   const hour = new Date().getHours();
@@ -289,8 +289,8 @@ export default function DashboardPage() {
                         style={{ marginLeft: 10 }}
                         onClick={() => {
                           lastDueFlushAt.current = Date.now();
-                          void processDueScheduledSends(user.uid, { limit: 6 }).then((result) => {
-                            if (!result.ok && result.skippedReason) setError(result.skippedReason);
+                          void processDueScheduledSends(user.uid, { limit: 8 }).then((result) => {
+                            if (!result.ok && (result.blockedReason || result.skippedReason)) setError(result.blockedReason || result.skippedReason);
                             void loadData();
                           }).catch((err) => setError(errorMessage(err)));
                         }}

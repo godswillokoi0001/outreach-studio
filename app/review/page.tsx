@@ -624,7 +624,7 @@ export default function ReviewPage() {
     const now = Date.now();
     if (now - lastDueFlushAt.current < 90_000) return;
     lastDueFlushAt.current = now;
-    void processDueScheduledSends(user.uid, { limit: 6 }).then(() => void reload()).catch((err) => setError(errorMessage(err)));
+    void processDueScheduledSends(user.uid, { limit: 8 }).then(() => void reload()).catch((err) => setError(errorMessage(err)));
   }, [dueScheduled.length, loading, reload, user.uid]);
 
   const nextBatchIds = useMemo(
@@ -1979,8 +1979,8 @@ export default function ReviewPage() {
                   disabled={busy !== null}
                   onClick={() => {
                     lastDueFlushAt.current = Date.now();
-                    void processDueScheduledSends(user.uid, { limit: 6 }).then((result) => {
-                      if (!result.ok && result.skippedReason) setError(result.skippedReason);
+                    void processDueScheduledSends(user.uid, { limit: 8 }).then((result) => {
+                      if (!result.ok && (result.blockedReason || result.skippedReason)) setError(result.blockedReason || result.skippedReason);
                       void reload();
                     }).catch((err) => setError(errorMessage(err)));
                   }}

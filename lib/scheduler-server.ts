@@ -632,16 +632,17 @@ export async function claimDueMessages(
     p_limit: limit,
     p_now: nowIso,
   } as never);
-  if (!error) {
-    return ((data ?? []) as Row[]).map(messageFromRow);
+  const rpcRows = data as unknown as Row[] | null;
+  if (!error && Array.isArray(rpcRows) && rpcRows.length > 0) {
+    return rpcRows.map(messageFromRow);
   }
 
   // Migration not applied yet: still claim atomically, one row at a time, and
   // only when the status is unchanged since the read.
-  if (!/claim_scheduled_messages|schema cache|function/i.test(error.message)) {
+  if (error && !/claim_scheduled_messages|schema cache|function/i.test(error.message)) {
     console.warn("[scheduler] claim rpc failed:", error.message);
   }
-  const { data: dueRows } = await client
+  const { data: dueRows, error: dueError } = await client
     .from("messages")
     .select("id")
     .eq("owner_id", ownerId)
@@ -649,15 +650,17 @@ export async function claimDueMessages(
     .lte("scheduled_for", nowIso)
     .order("scheduled_for", { ascending: true })
     .limit(limit);
+  if (dueError) throw new Error(`Unable to find due scheduled messages: ${dueError.message}`);
   const claimed: Message[] = [];
   for (const row of (dueRows ?? []) as Row[]) {
-    const { data: updated } = await client
+    const { data: updated, error: updateError } = await client
       .from("messages")
       .update({ status: "sending", processing_started_at: nowIso } as never)
       .eq("owner_id", ownerId)
       .eq("id", str(row.id))
       .eq("status", "scheduled")
-      .select("*");
+      .select("id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, schedule_timezone, schedule_reason, processing_started_at, send_attempts, last_send_error, to_email, tracking_id, opened_at, last_opened_at, open_count, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, created_at, updated_at");
+    if (updateError) continue;
     const claimedRow = ((updated ?? []) as Row[])[0];
     if (claimedRow) claimed.push(messageFromRow(claimedRow));
   }
@@ -1006,6 +1009,7 @@ export interface WorkerSummary {
   failed: number;
   skipped: number;
   errors: string[];
+  blockedReason?: string | null;
 }
 
 async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Promise<string[]> {
@@ -1034,7 +1038,7 @@ async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Prom
  * double-send and the whole pass stays inside a serverless timeout.
  */
 export async function processScheduledBatch(
-  options: { limit?: number; now?: Date; ownerId?: string } = {},
+  options: { limit?: number; now?: Date; ownerId?: string; sessionAccessToken?: string | null } = {},
 ): Promise<WorkerSummary> {
   const now = options.now ?? new Date();
   const limit = Math.max(1, Math.min(options.limit ?? WORKER_BATCH_SIZE, 25));
@@ -1047,6 +1051,7 @@ export async function processScheduledBatch(
     failed: 0,
     skipped: 0,
     errors: [],
+    blockedReason: null,
   };
 
   summary.released = await releaseStaleLocks(now);
@@ -1096,9 +1101,12 @@ export async function processScheduledBatch(
     let authLoadError = "";
     try {
       accessToken = await loadGoogleAccessToken(ownerId);
+      if (!accessToken && options.sessionAccessToken) accessToken = options.sessionAccessToken;
     } catch (error) {
       authLoadError = error instanceof Error ? error.message : String(error);
-      summary.errors.push(`${ownerId}: ${authLoadError}`);
+      if (options.sessionAccessToken) accessToken = options.sessionAccessToken;
+      summary.blockedReason = authLoadError || "Google is not connected for scheduled sends. Reconnect Gmail in Settings -> Integrations.";
+      summary.errors.push(`${ownerId}: ${summary.blockedReason}`);
     }
 
     // One parallel verify-or-recover pass over the claimed rows. A verified
@@ -1256,12 +1264,14 @@ export async function processScheduledBatch(
       }
 
       if (!accessToken) {
-        const diagnosis = classifySendFailure(
-          authLoadError || "Google is not connected for scheduled sends. Reconnect Gmail in Settings -> Integrations.",
-          { email: deliverability?.email ?? lead.email },
-        );
-        await markServerMessageFailed({ ownerId, message, diagnosis });
-        summary.failed += 1;
+        const reason = authLoadError || "Google is not connected for scheduled sends. Reconnect Gmail in Settings -> Integrations.";
+        await client
+          .from("messages")
+          .update({ status: "scheduled", processing_started_at: null, last_send_error: reason, error: reason, updated_at: new Date().toISOString() } as never)
+          .eq("owner_id", ownerId)
+          .eq("id", message.id);
+        summary.blockedReason = reason;
+        summary.errors.push(`${lead.email}: ${reason}`);
         continue;
       }
 
