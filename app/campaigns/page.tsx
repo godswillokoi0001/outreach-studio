@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, MoreHorizontal, Plus, UserPlus } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
@@ -381,14 +382,11 @@ export default function CampaignsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Campaigns</h1>
-          <p className="page-sub">
-            Choose a campaign, then do the one thing that moves it forward.
-          </p>
-        </div>
-        <div className="row-end">
+      <WorkspaceHeader
+        eyebrow="Core"
+        title="Campaigns"
+        summary="Choose a campaign, then do the one thing that moves it forward."
+        primary={
           <button
             className="btn btn-sm btn-primary"
             onClick={() => setPlannerOpen((open) => !open)}
@@ -397,8 +395,8 @@ export default function CampaignsPage() {
             <Plus size={13} />
             {plannerOpen ? "Hide planner" : "Plan a campaign"}
           </button>
-        </div>
-      </div>
+        }
+      />
 
       <div className="stack">
         {failure && <Banner tone="bad">{failure}</Banner>}

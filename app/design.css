@@ -1501,3 +1501,203 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
     scroll-behavior: auto !important;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Primitives: WorkspaceHeader, UnderlineTabs, DataTable, Inbox, progress
+-------------------------------------------------------------------------- */
+
+.wk-head-main { min-width: 0; flex: 1 1 420px; }
+.wk-head .page-eyebrow { margin-bottom: 4px; }
+
+/* Underline tabs: one row, crisp indicator, quiet tabular counts. */
+.tabs .tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 38px;
+}
+.tab-label { white-space: nowrap; }
+.tab-count {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  padding-top: 1px;
+}
+.tab.active .tab-count { color: var(--ink-2); }
+
+/* DataTable shell: one bordered white surface, toolbar, body, footer. */
+.dt {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  min-width: 0;
+}
+.dt-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.dt-empty { padding: 8px; }
+.dt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.dt .table-wrap { border-radius: 0; }
+.dt .pager { border-top: 0; padding: 0; }
+
+/* One-row filter strip above a table. */
+.filter-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.filter-strip > .select { max-width: 260px; }
+.search-field { position: relative; flex: 1 1 220px; min-width: 170px; max-width: 360px; }
+.search-field .input { width: 100%; padding-left: 32px; }
+.search-field > svg {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+.filter-note { margin-left: auto; font-size: 11.5px; color: var(--muted); min-width: 0; }
+
+/* Inbox: 340px thread list, spacious reading pane. */
+.inbox {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  background: var(--surface);
+  min-height: 560px;
+  max-height: calc(100vh - 260px);
+}
+.inbox-list {
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.inbox-thread {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 11px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-left: 2px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition: background var(--transition);
+}
+.inbox-thread:hover { background: var(--surface-2); }
+.inbox-thread[data-active="true"] { background: var(--surface-2); border-left-color: var(--ink); }
+.inbox-thread-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.inbox-thread-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inbox-thread-time { font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.inbox-thread-sub {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-2);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inbox-thread-snip {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inbox-thread-flags { display: inline-flex; align-items: center; gap: 6px; margin-top: 5px; }
+.inbox-pane { display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
+.inbox-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  min-height: 56px;
+}
+.inbox-pane-body { flex: 1; overflow-y: auto; padding: 16px 18px; min-width: 0; }
+.inbox-message {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  min-width: 0;
+}
+
+@media (max-width: 1023px) {
+  .inbox { display: block; min-height: 0; max-height: none; background: transparent; }
+  .inbox-list { border: 1px solid var(--line); border-radius: var(--radius-lg); overflow: visible; background: var(--surface); }
+  .inbox-pane { border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); margin-top: 12px; }
+  .inbox[data-view="list"] .inbox-pane { display: none; }
+  .inbox[data-view="thread"] .inbox-list { display: none; }
+  .inbox[data-view="thread"] .inbox-pane { margin-top: 0; }
+  .inbox-pane-body { padding: 12px; }
+  .inbox-message { padding: 12px; }
+}
+
+/* Slide-over + inline progress refinements for the shared primitives. */
+.slide-over-title { min-width: 0; flex: 1; }
+.inline-progress-controls { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.inline-progress-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.inline-progress-count { display: inline-flex; align-items: center; gap: 5px; }
+.inline-progress-count .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.inline-progress-count[data-tone="ok"] .dot { background: var(--ok); }
+.inline-progress-count[data-tone="warn"] .dot { background: var(--warn); }
+.inline-progress-count[data-tone="bad"] .dot { background: var(--bad); }
+.inline-progress-count strong { color: var(--ink-2); font-weight: 500; }
+
+/* Page padding reserve so the operator bubble never covers table pagination. */
+.page { padding-bottom: 96px; }
+
+/* Clearance for the floating operator trigger: content can always scroll
+   clear of it, and the inbox composer keeps its chips out of the corner. */
+.page { padding-bottom: 112px; }
+@media (min-width: 1024px) {
+  .inbox-pane-body { padding-right: 56px; }
+  .page { padding-bottom: 120px; }
+}
+@media (max-width: 1023px) {
+  .page { padding-bottom: 128px; }
+}

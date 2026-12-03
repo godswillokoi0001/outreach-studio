@@ -13,6 +13,7 @@ import {
   Pencil,
   RotateCcw,
   Save,
+  Search,
   Send,
   Trash2,
   Undo2,
@@ -27,9 +28,11 @@ import {
   type SendSplit,
 } from "@/components/SendTimingPanel";
 import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
-import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
+import { ActionSplitButton } from "@/components/ui/PageActionBar";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
-import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
+import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
+import { InlineProgressBar } from "@/components/ui/InlineProgressBar";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
 import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
@@ -135,6 +138,7 @@ export default function ReviewPage() {
   const [tab, setTab, resetTab] = usePersistedPageState<string>("review:tab", "pending_approval");
   const [campaign, setCampaign, resetCampaign] = usePersistedPageState<string>("review:campaign", "");
   const [page, setPage, resetPage] = usePersistedPageState<number>("review:page", 1);
+  const [query, setQuery] = useState("");
   const [openEmailId, setOpenEmailId] = usePersistedPageState<string | null>("review:open", null);
   const [researchLead, setResearchLead] = useState<Lead | null>(null);
   const [researchMessageId, setResearchMessageId] = useState<string | null>(null);
@@ -445,9 +449,22 @@ export default function ReviewPage() {
     });
   }, [inCampaign, tab]);
 
+  // One search box over the active view: prospect, address and subject.
+  const searched = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return filtered;
+    return filtered.filter((m) =>
+      [m.displayName, m.business, m.contact_name, m.lead_email, m.subject]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [filtered, query]);
+
   const paged = useMemo(
-    () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-    [filtered, page],
+    () => searched.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    [searched, page],
   );
 
   // Live send-window read for exactly what is about to go out (approved only;
@@ -1606,15 +1623,11 @@ export default function ReviewPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Review queue</h1>
-          <p className="page-sub">
-            Read, edit, approve. Nothing sends without your approval.
-          </p>
-        </div>
-        <PageActionBar
-          primary={
+      <WorkspaceHeader
+        eyebrow="Outreach"
+        title="Review queue"
+        summary="Read, edit and approve. Nothing sends until you say so."
+        primary={
             tab === "cancelled,failed,bounced" && fixableFailedIds.length > 0 ? (
               <button
                 type="button"
@@ -1803,8 +1816,17 @@ export default function ReviewPage() {
               },
             },
           ]}
-        />
-      </div>
+        meta={
+          filtered.length > 0 ? (
+            <>
+              <strong>{filtered.length} in this view</strong>
+              {counts.approved > 0
+                ? `${counts.approved} approved · ready to schedule`
+                : "Nothing waiting to schedule"}
+            </>
+          ) : null
+        }
+      />
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
@@ -1821,62 +1843,32 @@ export default function ReviewPage() {
         )}
 
         {researchBatch && (
-          <div className="stack" style={{ gap: 6 }} role="status" aria-live="polite">
-            <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <span className="tiny strong">
-                {researchProgressLabel({
-                  verified: researchBatch.verified,
-                  skipped: researchBatch.skipped,
-                  total: researchBatch.total,
-                })}
-              </span>
-              <span className="row" style={{ gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => {
-                    researchControl.current.paused = !researchControl.current.paused;
-                    setResearchBatch((prev) =>
-                      prev ? { ...prev, paused: researchControl.current.paused } : prev,
-                    );
-                  }}
-                >
-                  {researchBatch.paused ? "Resume" : "Pause"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => {
-                    researchControl.current.stopped = true;
-                    researchControl.current.paused = false;
-                  }}
-                >
-                  Stop
-                </button>
-              </span>
-            </div>
-            <div
-              className="progress-track"
-              role="progressbar"
-              aria-label="Batch research progress"
-              aria-valuemin={0}
-              aria-valuemax={researchBatch.total}
-              aria-valuenow={researchBatch.done}
-              data-determinate="true"
-            >
-              <span
-                style={{
-                  width: `${
-                    researchBatch.total > 0
-                      ? Math.round((researchBatch.done / researchBatch.total) * 100)
-                      : 0
-                  }%`,
-                  animation: "none",
-                  transform: "none",
-                }}
-              />
-            </div>
-          </div>
+          <InlineProgressBar
+            title={researchProgressLabel({
+              verified: researchBatch.verified,
+              skipped: researchBatch.skipped,
+              total: researchBatch.total,
+            })}
+            detail="One prospect at a time, so every finding is verified before it is saved."
+            done={researchBatch.done}
+            total={researchBatch.total}
+            paused={researchBatch.paused}
+            counts={[
+              { label: "Verified", value: researchBatch.verified, tone: "ok" },
+              { label: "Skipped", value: researchBatch.skipped, tone: "muted" },
+            ]}
+            onPause={() => {
+              researchControl.current.paused = !researchControl.current.paused;
+              setResearchBatch((prev) =>
+                prev ? { ...prev, paused: researchControl.current.paused } : prev,
+              );
+            }}
+            onStop={() => {
+              researchControl.current.stopped = true;
+              researchControl.current.paused = false;
+              setResearchBatch(null);
+            }}
+          />
         )}
 
         {(loading || busy !== null) && (
@@ -1885,7 +1877,7 @@ export default function ReviewPage() {
           </div>
         )}
 
-        <MobileSafeTabs
+        <UnderlineTabs
           ariaLabel="Email review filters"
           value={tab}
           onChange={(next) => {
@@ -1908,7 +1900,7 @@ export default function ReviewPage() {
               campaignId={campaign || undefined}
               scheduled={messages.filter((message) => message.status === "scheduled")}
             />
-            <div className="row" style={{ paddingBottom: 14 }}>
+            <div className="filter-strip">
               <select
                 className="select"
                 style={{ maxWidth: 320 }}
@@ -1925,12 +1917,21 @@ export default function ReviewPage() {
                   </option>
                 ))}
               </select>
-              <span className="tiny muted">{filtered.length} emails</span>
-              <div className="tiny muted" style={{ marginLeft: "auto", minWidth: 0 }}>
-                {counts.approved > 0
-                  ? `${counts.approved} approved · ready to schedule`
-                  : "Nothing waiting to schedule"}
+              <div className="search-field">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  className="input"
+                  type="search"
+                  aria-label="Search this queue"
+                  placeholder="Search prospect, email or subject…"
+                  value={query}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setPage(1);
+                  }}
+                />
               </div>
+              <span className="filter-note">{searched.length} in this view</span>
             </div>
             {(tab === "approved" || tab === "held") && scheduleLiveState && (
               <FixAndRerunReport
@@ -2722,7 +2723,7 @@ export default function ReviewPage() {
             </>
           )}
           <div style={{ padding: "0 16px 14px" }}>
-            <Pager page={page} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
+            <Pager page={page} pageSize={PAGE_SIZE} total={searched.length} onPage={setPage} />
           </div>
         </Card>
       </div>

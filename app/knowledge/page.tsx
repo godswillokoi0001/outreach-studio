@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -10,7 +11,6 @@ import {
   History,
   Loader2,
   Paperclip,
-  Plus,
   RotateCcw,
   Trash2,
   X,
@@ -417,30 +417,31 @@ export default function KnowledgePage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Knowledge base</h1>
-          <p className="page-sub">
-            The only source of truth for your business: offers, prices, proof, tone and rules.
-          </p>
-        </div>
-        <div className="row-end" style={{ gap: 8, flexWrap: "wrap" }}>
-          {structuredKb && structuredKb.versions.length > 0 && (
-            <button type="button" className="btn btn-sm" onClick={() => setHistoryOpen(true)}>
-              <History size={13} />
-              Version history ({structuredKb.versions.length})
-            </button>
-          )}
-          <button type="button" className="btn btn-sm" onClick={() => setAddingSecOpen((v) => !v)}>
-            <Plus size={13} />
-            Add section
-          </button>
+      <WorkspaceHeader
+        eyebrow="Strategy"
+        title="Knowledge base"
+        summary="The only source of truth for your business: offers, prices, proof, tone and rules."
+        primary={
           <Link href="/onboarding" className="btn btn-sm btn-primary">
             <RotateCcw size={13} />
             Re-run onboarding
           </Link>
-        </div>
-      </div>
+        }
+        secondary={
+          structuredKb && structuredKb.versions.length > 0 ? (
+            <button type="button" className="btn btn-sm" onClick={() => setHistoryOpen(true)}>
+              <History size={13} />
+              Version history ({structuredKb.versions.length})
+            </button>
+          ) : undefined
+        }
+        more={[
+          {
+            label: addingSecOpen ? "Close new section" : "Add section",
+            onSelect: () => setAddingSecOpen((v) => !v),
+          },
+        ]}
+      />
 
       {error && <Banner tone="bad">{error}</Banner>}
       {note && <Banner tone={note.tone}>{note.text}</Banner>}

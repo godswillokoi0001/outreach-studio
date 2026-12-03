@@ -22,6 +22,7 @@ import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
 import { Badge, Banner, Card, Empty } from "@/components/ui";
 import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
 import { useToast } from "@/components/Feedback";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
@@ -709,14 +710,11 @@ export default function ResearchPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Prospect research</h1>
-          <p className="page-sub">
-            Search real businesses and audit only what is verifiable. Anything the search cannot confirm is marked, never invented.
-          </p>
-        </div>
-      </div>
+      <WorkspaceHeader
+        eyebrow="Strategy"
+        title="Prospect research"
+        summary="Search real businesses and audit only what is verifiable. Anything the search cannot confirm is marked, never invented."
+      />
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}

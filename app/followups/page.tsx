@@ -10,8 +10,8 @@ import { useAuth } from "@/components/AuthProvider";
 import { useLeadTiming } from "@/components/SendTimingPanel";
 import { BatchRunner } from "@/components/Runner";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
-import { PageActionBar } from "@/components/ui/PageActionBar";
-import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
+import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
 import { scheduleApprovedMessages, sendMessageNow } from "@/lib/pipeline-client";
@@ -267,14 +267,40 @@ export default function FollowupsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Follow-ups</h1>
-          <p className="page-sub">
-            The next touch, timed by your campaign. Every sequence stops on a reply, bounce or opt-out.
-          </p>
-        </div>
-        <div className="page-actions">
+      <WorkspaceHeader
+        eyebrow="Outreach"
+        title="Follow-ups"
+        summary="The next touch, timed by your campaign. Every sequence stops on a reply, bounce or opt-out."
+        meta={
+          dueTiming.leadCount > 0 ? (
+            <>
+              <strong>{dueTiming.headline}</strong>
+              {dueTiming.detail ?? null}
+            </>
+          ) : null
+        }
+        primary={
+          cta.primaryAction === "send" ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => void sendApproved()}
+              disabled={busy !== null || (board?.due.length ?? 0) === 0}
+            >
+              {busy === "send" ? "Sending…" : cta.primaryLabel}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => void scheduleApproved()}
+              disabled={busy !== null}
+            >
+              {busy === "schedule" ? "Scheduling…" : "Schedule"}
+            </button>
+          )
+        }
+        secondary={
           <div className="popover">
             <button
               type="button"
@@ -308,8 +334,23 @@ export default function FollowupsPage() {
               </div>
             )}
           </div>
-        </div>
-      </div>
+        }
+        more={[
+          cta.secondaryAction === "force_send"
+            ? {
+                label: "Force send outside the window",
+                onSelect: () => void sendApproved(),
+                disabled: busy !== null,
+              }
+            : {
+                label: cta.primaryAction === "send" ? "Schedule instead" : "Send now",
+                onSelect: () =>
+                  void (cta.primaryAction === "send" ? scheduleApproved() : sendApproved()),
+                disabled: busy !== null,
+              },
+          { label: "Open the review queue", onSelect: () => router.push("/review") },
+        ]}
+      />
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
@@ -330,59 +371,7 @@ export default function FollowupsPage() {
           <Stat label="Stopped" value={board?.stopped.length ?? 0} note="Replied or opted out" />
         </div>
 
-        <Card title="The follow-up queue" sub="Prepares the next message for everyone who's due.">
-          <PageActionBar
-            primary={
-              cta.primaryAction === "send" ? (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => void sendApproved()}
-                  disabled={busy !== null || (board?.due.length ?? 0) === 0}
-                >
-                  {busy === "send" ? "Sending…" : cta.primaryLabel}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => void scheduleApproved()}
-                  disabled={busy !== null}
-                >
-                  {busy === "schedule" ? "Scheduling…" : "Schedule"}
-                </button>
-              )
-            }
-            secondary={<BatchRunner type="followup" label="Prepare due" limit={2} onDone={reload} />}
-            more={[
-              cta.secondaryAction === "force_send"
-                ? {
-                    label: "Force send outside the window",
-                    onSelect: () => void sendApproved(),
-                    disabled: busy !== null,
-                  }
-                : {
-                    label: cta.primaryAction === "send" ? "Schedule instead" : "Send now",
-                    onSelect: () =>
-                      void (cta.primaryAction === "send" ? scheduleApproved() : sendApproved()),
-                    disabled: busy !== null,
-                  },
-              { label: "Review emails", onSelect: () => router.push("/review") },
-            ]}
-          />
-          {dueTiming.leadCount > 0 && (
-            <p className="hint" style={{ marginTop: 8 }}>
-              {dueTiming.headline}
-              {dueTiming.detail ? ` ${dueTiming.detail}` : ""}
-            </p>
-          )}
-          <p className="hint" style={{ marginTop: 8 }}>
-            Gaps default to Day +3, +7 and +14, configurable per campaign. A reply, bounce or opt-out removes
-            someone automatically.
-          </p>
-        </Card>
-
-        <MobileSafeTabs
+        <UnderlineTabs
           ariaLabel="Follow-up queues"
           value={activeTab}
           onChange={setTab}
@@ -396,6 +385,7 @@ export default function FollowupsPage() {
             <Card
               title="Due now"
               sub={board ? `${board.overdueCount} overdue · ${board.dueTodayCount} due today` : "Overdue first, then due today"}
+              actions={<BatchRunner type="followup" label="Prepare due" limit={2} onDone={reload} />}
             >
               {dueRows.length === 0 ? (
                 <Empty title="Nothing due right now">

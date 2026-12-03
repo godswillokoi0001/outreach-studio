@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useAuth } from "@/components/AuthProvider";
 import { Banner, Card, Empty, Field } from "@/components/ui";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { BrandLoader } from "@/components/BrandLoader";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -158,19 +159,16 @@ export default function SheetsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Google Sheets</h1>
-          <p className="page-sub">
-            Import prospects from a spreadsheet and write campaign status back without touching your data.
-          </p>
-        </div>
-        <div className="row-end">
+      <WorkspaceHeader
+        eyebrow="Setup"
+        title="Google Sheets"
+        summary="Import prospects from a spreadsheet and write campaign status back without touching your data."
+        secondary={
           <Link className="btn btn-sm" href="/integrations">
             Google connection
           </Link>
-        </div>
-      </div>
+        }
+      />
 
       <div className="stack">
         {!workspaceToken && (

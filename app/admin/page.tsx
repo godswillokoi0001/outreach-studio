@@ -25,6 +25,7 @@ import { BrandLoader } from "@/components/BrandLoader";
 import { BrandLockup, BrandMark } from "@/components/BrandMark";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Badge, Card } from "@/components/ui";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import type { AdminNotificationRecord } from "@/lib/platform/notifications";
 import { AdminReauthModal } from "@/components/admin/Admin2faGate";
 import { AdminAssistantDrawer } from "@/components/admin/AdminAssistantDrawer";
@@ -486,12 +487,16 @@ export default function AdminPage() {
         </header>
 
         <main className="page">
-          <div className="page-head">
-            <div>
-              <div className="page-eyebrow">Administration</div>
-              <h1 className="page-title">{activeLabel}</h1>
-            </div>
-          </div>
+          <WorkspaceHeader
+            eyebrow="Administration"
+            title={activeLabel}
+            meta={
+              <>
+                <strong>Operations console</strong>
+                Every change here is recorded in the audit log.
+              </>
+            }
+          />
 
           {section === "overview" && (
             <AdminOverviewTab

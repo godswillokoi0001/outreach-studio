@@ -6,7 +6,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Lightbulb, Save, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
-import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
+import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -85,6 +86,8 @@ export default function ConversationsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [mobileThread, setMobileThread] = useState(false);
 
   const [replies, setReplies] = useState<Reply[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
@@ -276,6 +279,12 @@ export default function ConversationsPage() {
   const paged = useMemo(
     () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
     [filtered, page],
+  );
+
+  // The reading pane always shows a real reply, even before the first click.
+  const activeReply = useMemo(
+    () => paged.find((row) => row.id === activeId) ?? paged[0] ?? null,
+    [paged, activeId],
   );
 
   const toggleHandled = async (reply: ReplyRow) => {
@@ -552,20 +561,25 @@ export default function ConversationsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Inbox</h1>
-          <p className="page-sub">
-            Replies, classified and ready to answer. Follow-ups stop the moment someone replies.
-          </p>
-        </div>
-      </div>
+      <WorkspaceHeader
+        eyebrow="Outreach"
+        title="Inbox"
+        summary="Replies, classified and ready to answer. Follow-ups stop the moment someone replies."
+        meta={
+          rows.length > 0 ? (
+            <>
+              <strong>{rows.length} replies</strong>
+              {rows.filter((row) => !row.handled).length} still need an answer
+            </>
+          ) : null
+        }
+      />
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
-        <MobileSafeTabs
+        <UnderlineTabs
           ariaLabel="Reply filters"
           value={filter}
           onChange={(next) => {
@@ -594,23 +608,63 @@ export default function ConversationsPage() {
               </Empty>
             </div>
           ) : (
-            <div className="stack" style={{ padding: 16 }}>
-              {paged.map((reply) => (
-                <div key={reply.id} className="card" style={{ boxShadow: "none", background: "var(--surface-2)" }}>
-                  <div className="row" style={{ marginBottom: 6 }}>
-                    <div>
-                      <div className="strong">{reply.business ?? reply.from_email ?? "Unknown sender"}</div>
-                      <div className="tiny">
-                        {reply.from_email} · {fmtDate(reply.received_at)} {reply.handled ? "· handled" : ""}
+            <div className="inbox" data-view={mobileThread ? "thread" : "list"}>
+              <div className="inbox-list" role="list">
+                {paged.map((row) => (
+                  <button
+                    key={row.id}
+                    type="button"
+                    role="listitem"
+                    className="inbox-thread"
+                    data-active={activeReply?.id === row.id}
+                    onClick={() => {
+                      setActiveId(row.id);
+                      setMobileThread(true);
+                    }}
+                  >
+                    <span className="inbox-thread-top">
+                      <span className="inbox-thread-name">
+                        {row.business ?? row.from_email ?? "Unknown sender"}
+                      </span>
+                      <span className="inbox-thread-time">{fmtDate(row.received_at)}</span>
+                    </span>
+                    <span className="inbox-thread-sub">{row.subject ?? "(no subject)"}</span>
+                    <span className="inbox-thread-snip">
+                      {(row.summary ?? row.snippet ?? "").slice(0, 120) || "(no readable body)"}
+                    </span>
+                    <span className="inbox-thread-flags">
+                      <Badge tone={stoppedReplyIds.has(row.id) ? "bad" : classTone(row.classification)}>
+                        {stoppedReplyIds.has(row.id)
+                          ? "Stopped"
+                          : CLASS_LABELS[row.classification ?? "other"] ?? "Other"}
+                      </Badge>
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <div className="inbox-pane">
+                {activeReply && (
+                  <>
+                    <div className="inbox-pane-head">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost mobile-only"
+                        onClick={() => setMobileThread(false)}
+                      >
+                        ← All replies
+                      </button>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="strong truncate">
+                          {activeReply.business ?? activeReply.from_email ?? "Unknown sender"}
+                        </div>
+                        <div className="tiny truncate">
+                          {activeReply.from_email} · {fmtDate(activeReply.received_at)}
+                        </div>
                       </div>
                     </div>
-                    <div className="row-end row">
-                      {stoppedReplyIds.has(reply.id) && <Badge tone="bad">Stopped</Badge>}
-                      <Badge tone={classTone(reply.classification)}>
-                        {CLASS_LABELS[reply.classification ?? "other"] ?? reply.classification}
-                      </Badge>
-                    </div>
-                  </div>
+                    <div className="inbox-pane-body">
+              {paged.filter((reply) => reply.id === activeReply.id).map((reply) => (
+                <div key={reply.id} className="inbox-message">
 
                   {reply.summary && <p style={{ fontSize: 13 }}>{reply.summary}</p>}
                   <p className="quote" style={{ marginBottom: 10 }}>
@@ -806,6 +860,10 @@ export default function ConversationsPage() {
                   </div>
                 </div>
               ))}
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
           )}
           <div style={{ padding: "0 16px 14px" }}>

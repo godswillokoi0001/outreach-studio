@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
 import { SuggestionsPanel } from "@/components/SuggestionsPanel";
 import { authedPost, errorMessage } from "@/lib/client";
@@ -94,24 +95,21 @@ export default function AnalyticsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Analytics</h1>
-          <p className="page-sub">
-            Only measured numbers. Sent means Gmail accepted the message; replies come from mailbox sync.
-          </p>
-        </div>
-        <div className="row-end">
+      <WorkspaceHeader
+        eyebrow="Strategy"
+        title="Analytics"
+        summary="Only measured numbers. Sent means Gmail accepted the message; replies come from mailbox sync."
+        primary={
           <button
-            className="btn btn-primary"
+            className="btn btn-sm btn-primary"
             onClick={() => void analyse()}
             disabled={busy || !data}
             type="button"
           >
             {busy ? "Analysing…" : "Analyse performance"}
           </button>
-        </div>
-      </div>
+        }
+      />
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}

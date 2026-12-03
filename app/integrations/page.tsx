@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { useSearchParams } from "next/navigation";
 import {
   CheckCircle2,
@@ -145,14 +146,11 @@ export default function IntegrationsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Integrations</h1>
-          <p className="page-sub">
-            Three connections run the workspace: your database, Google Workspace and your model provider.
-          </p>
-        </div>
-      </div>
+      <WorkspaceHeader
+        eyebrow="Setup"
+        title="Integrations"
+        summary="Three connections run the workspace: your database, Google Workspace and your model provider."
+      />
 
       <div className="stack">
         {(note || redirectNote) && (

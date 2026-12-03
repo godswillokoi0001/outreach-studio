@@ -24,6 +24,7 @@ import { fmtDate } from "@/lib/format";
 import { DEFAULT_SETTINGS, type Settings, type Suppression } from "@/lib/types";
 import { AiProviderSettingsCard } from "@/components/AiProviderSettingsCard";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { EMAIL_TEMPLATE_OPTIONS, buildOutgoingEmailHtml, normalizeEmailTemplate } from "@/lib/email-template";
 import { ClearActivityModal } from "@/components/ClearActivityModal";
 import {
@@ -316,14 +317,11 @@ export default function SettingsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Settings</h1>
-          <p className="page-sub">
-            Sending identity, limits and compliance. These rules are enforced before every Gmail dispatch.
-          </p>
-        </div>
-      </div>
+      <WorkspaceHeader
+        eyebrow="Setup"
+        title="Settings"
+        summary="Sending identity, limits and compliance. These rules are enforced before every Gmail dispatch."
+      />
 
       <div className="stack">
         {failure && <Banner tone="bad">{failure}</Banner>}

@@ -17,6 +17,7 @@ import { formatApproxEta } from "@/components/BackgroundJobsBar";
 import { BrandLoader } from "@/components/BrandLoader";
 import { GrowthProfileForm } from "@/components/GrowthProfileForm";
 import { Badge, Banner, Card, Empty } from "@/components/ui";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { GrowthExecuteModal } from "@/components/GrowthExecuteModal";
 import { NarratorControl } from "@/components/NarratorControl";
 import { useToast } from "@/components/Feedback";
@@ -97,48 +98,45 @@ function GrowthAdvisorContent() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <div className="page-eyebrow">Your market, read for you</div>
-          <h1 className="page-title">Growth Advisor</h1>
-          <p className="page-sub">
-            Live research on your offer, price point and location — turned into campaigns you can run today.
-          </p>
-        </div>
-
-        <div className="row-end" style={{ gap: 8, flexWrap: "wrap" }}>
+      <WorkspaceHeader
+        eyebrow="Strategy"
+        title="Growth Advisor"
+        summary="Live research on your offer, price point and location — turned into campaigns you can run today."
+        primary={
+          report ? (
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => openExecute(null)}>
+              <Play size={13} />
+              Execute overall plan
+            </button>
+          ) : undefined
+        }
+        secondary={
           <button
             type="button"
-            className="btn"
+            className="btn btn-sm"
             onClick={() => void runResearch({ force: true })}
             disabled={researching || !completeness.complete}
           >
             <RefreshCw size={13} className={researching ? "spin" : ""} />
             {researching ? "Researching web…" : "Refresh research"}
           </button>
-          {report && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setExecuteOpen(false);
-                setSelectedPlayId(null);
-                void clearReport();
-                toast.success("Ready for a fresh analysis", "Run research again when you want a new thesis.");
-              }}
-            >
-              <RotateCcw size={13} />
-              New Analysis
-            </button>
-          )}
-          {report && (
-            <button type="button" className="btn btn-primary" onClick={() => openExecute(null)}>
-              <Play size={13} />
-              Execute overall plan
-            </button>
-          )}
-        </div>
-      </div>
+        }
+        more={
+          report
+            ? [
+                {
+                  label: "Start a new analysis",
+                  onSelect: () => {
+                    setExecuteOpen(false);
+                    setSelectedPlayId(null);
+                    void clearReport();
+                    toast.success("Ready for a fresh analysis", "Run research again when you want a new thesis.");
+                  },
+                },
+              ]
+            : []
+        }
+      />
 
       <div className="stack" style={{ gap: 16 }}>
         {/* Profile completeness prompt / inline editor */}

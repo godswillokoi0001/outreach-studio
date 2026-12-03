@@ -8,6 +8,7 @@ import { Bot, Eye, Globe, Link2, Loader2, Phone, Plus, SlidersHorizontal, Trash2
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Field, Modal, Pager } from "@/components/ui";
 import { PageActionBar } from "@/components/ui/PageActionBar";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
 import { isLeadMissingVerifiedContact } from "@/lib/search/contactGate";
@@ -474,20 +475,17 @@ export default function LeadsPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Leads</h1>
-          <p className="page-sub">
-            Every prospect, their research and their history in one place.
-          </p>
-        </div>
-        <div className="row-end">
-          <button className="btn btn-primary btn-sm" onClick={() => setAddOpen(true)} type="button">
+      <WorkspaceHeader
+        eyebrow="Core"
+        title="Leads"
+        summary="Every prospect, their research and their history in one place."
+        primary={
+          <button className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)} type="button">
             <Plus size={14} />
             <span>Add lead</span>
           </button>
-        </div>
-      </div>
+        }
+      />
 
       <div className="stack">
         <Card tight>

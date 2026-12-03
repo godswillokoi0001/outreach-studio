@@ -8,7 +8,8 @@ import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
 import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
-import { MobileSafeTabs } from "@/components/ui/MobileSafeTabs";
+import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { isVerifiedSent } from "@/lib/send-counts";
@@ -415,30 +416,23 @@ export default function SentPage() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Sent</h1>
-          <p className="page-sub">
-            Every message Gmail confirmed, with its open activity and the thread it belongs to.
-          </p>
-        </div>
-        <div className="row-end">
-          <button
-            className="btn btn-sm btn-danger"
-            onClick={() => void clearOpens()}
-            disabled={busy !== null || opens.length === 0}
-            type="button"
-            title="Delete every recorded email open"
-          >
-            <Trash2 size={12} aria-hidden="true" />
-            {busy === "clears-opens" ? "Clearing…" : `Clear open history (${opens.length})`}
-          </button>
-        </div>
-      </div>
+      <WorkspaceHeader
+        eyebrow="Outreach"
+        title="Sent"
+        summary="Every message Gmail confirmed, with its open activity and the thread it belongs to."
+        more={[
+          {
+            label: `Clear open history (${opens.length})`,
+            onSelect: () => void clearOpens(),
+            disabled: busy !== null || opens.length === 0,
+            tone: "danger" as const,
+          },
+        ]}
+      />
 
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
-        <MobileSafeTabs
+        <UnderlineTabs
           ariaLabel="Sent email filters"
           value={tab}
           onChange={(next) => {

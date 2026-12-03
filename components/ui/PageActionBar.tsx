@@ -117,7 +117,7 @@ export function ActionSplitButton({
 
 export function MoreActionsMenu({
   items,
-  label = "More",
+  label = "⋯",
 }: {
   items: ActionMenuItem[];
   label?: string;
@@ -131,14 +131,16 @@ export function MoreActionsMenu({
     <div className="action-more" ref={wrapRef}>
       <button
         type="button"
-        className="btn btn-sm btn-ghost"
+        className="btn btn-sm btn-ghost action-more-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
+        aria-label={label === "⋯" ? "More actions" : label}
+        title={label === "⋯" ? "More actions" : label}
         onClick={() => setOpen((value) => !value)}
       >
         {label}
-        <ChevronDown size={13} aria-hidden="true" />
+        {label === "⋯" ? null : <ChevronDown size={13} aria-hidden="true" />}
       </button>
       {open && (
         <div className="action-menu" role="menu" id={menuId}>
