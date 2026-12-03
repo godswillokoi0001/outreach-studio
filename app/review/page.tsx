@@ -207,6 +207,7 @@ export default function ReviewPage() {
   const [error, setError] = useState<string | null>(null);
   const [sendOpen, setSendOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [rewriteBusy, setRewriteBusy] = useState(false);
   const [rewriteTrigger, setRewriteTrigger] = useState<{
     scope: RewriteScope;
     selectedIds?: string[];
@@ -2885,16 +2886,19 @@ export default function ReviewPage() {
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={closeDrawer}
-                title="Back to the email list"
+                disabled={drawerMode === "rewrite" && rewriteBusy}
+                title={rewriteBusy ? "Automatic rewriting is still running" : "Back to the email list"}
               >
                 <ChevronLeft size={13} aria-hidden="true" />
-                Back to Email List
+                {rewriteBusy ? "Rewriting…" : "Back to Email List"}
               </button>
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={closeDrawer}
+                disabled={drawerMode === "rewrite" && rewriteBusy}
                 aria-label="Close review panel"
+                title={rewriteBusy ? "Automatic rewriting is still running" : "Close review panel"}
               >
                 <X size={14} aria-hidden="true" />
               </button>
@@ -2937,6 +2941,7 @@ export default function ReviewPage() {
                   onAcceptedChanges={reload}
                   onApprovedMessages={syncApprovedRewrites}
                   onQueueCountChange={setStudioCount}
+                  onBusyChange={setRewriteBusy}
                 />
               </>
             ) : review ? (

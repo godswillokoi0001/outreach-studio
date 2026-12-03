@@ -54,6 +54,8 @@ interface EmailRewriteWorkspaceProps {
   onApprovedMessages?: (messages: ApprovedRewriteMessage[]) => Promise<void> | void;
   /** Live count of drafts waiting in the Studio, for /review's badge. */
   onQueueCountChange?: (count: number) => void;
+  /** Keeps the parent from closing the Studio while an automatic repair run is active. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 type StatusFilter = "all" | "ready" | "pending" | "failed";
@@ -137,6 +139,7 @@ export function EmailRewriteWorkspace({
   onAcceptedChanges,
   onApprovedMessages,
   onQueueCountChange,
+  onBusyChange,
 }: EmailRewriteWorkspaceProps) {
   const toast = useToast();
 
@@ -387,18 +390,25 @@ export function EmailRewriteWorkspace({
           setActiveMessageId(messageId);
         },
         rewrite: async (messageId, signal) => {
-          const res = await authedPost<ActionResponse>(
-            "/api/ai/review-rewrite/action",
-            {
-              action: "regenerate",
-              messageId,
-              instruction: opts?.instruction || undefined,
-              autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
-            },
-            { retryTransient: false, signal },
-          );
-          if (activeRunIdRef.current !== runId) return;
-          if (res.workspace) setWorkspace(res.workspace);
+          let res: ActionResponse | null = null;
+          const maxAutoFixPasses = opts?.holdFailures ? MAX_PROCESS_ATTEMPTS : 1;
+          for (let pass = 1; pass <= maxAutoFixPasses; pass += 1) {
+            res = await authedPost<ActionResponse>(
+              "/api/ai/review-rewrite/action",
+              {
+                action: "regenerate",
+                messageId,
+                instruction: opts?.instruction || undefined,
+                autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
+              },
+              { retryTransient: false, signal },
+            );
+            if (activeRunIdRef.current !== runId) return;
+            if (res.workspace) setWorkspace(res.workspace);
+            const current = res.workspace?.itemsByMessageId[messageId];
+            if (current?.status !== "needs_attention" || pass === maxAutoFixPasses) break;
+          }
+          if (!res || activeRunIdRef.current !== runId) return;
           const rewritten = res.workspace?.itemsByMessageId[messageId];
           if (opts?.holdFailures && rewritten?.status === "needs_attention") {
             await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
@@ -986,6 +996,10 @@ export function EmailRewriteWorkspace({
   };
 
   const busy = busyAction !== null;
+  useEffect(() => {
+    onBusyChange?.(busy);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
   const isReadyRow = (row: StudioRow | null) =>
     Boolean(row && (row.effectiveStatus === "rewritten" || row.effectiveStatus === "accepted"));
   const hasRewriteCopy = Boolean(
@@ -1476,7 +1490,10 @@ export function EmailRewriteWorkspace({
                                 </span>
                                 <StatusBadge
                                   status={row.effectiveStatus}
-                                  rewriting={isRewriting(row.messageId)}
+                                  rewriting={
+                                    isRewriting(row.messageId) ||
+                                    (queueRunning && row.effectiveStatus === "needs_attention")
+                                  }
                                   held={Boolean(holds[row.messageId])}
                                 />
                               </div>
