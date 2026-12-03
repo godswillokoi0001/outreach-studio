@@ -1,11 +1,17 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Type, type Schema } from "@google/genai";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "./ai/orchestrator";
+import { slimListRow } from "./data-write";
+import { evaluateGreetingName, safeGreeting } from "./contact-name";
+import { replaceJargon } from "./copy-quality";
 import { normalizeEmailGreeting } from "./outreach-utils";
 import {
   buildHumanFallbackSubject,
+  enforceSingleCanonicalSignOff,
   validateAndNormalizeSubject,
 } from "./outreach-rules";
+import { inspectEmailDeterministically } from "./gatekeeper/inspect";
+import type { GatekeeperLead, GatekeeperReport } from "./gatekeeper/types";
 import {
   advanceBackgroundJobStep,
   completeBackgroundJob,
@@ -30,6 +36,7 @@ import {
   type KnowledgeGapItem,
   type KnowledgeSectionStatus,
   type LeadRewriteAnalysis,
+  type RewriteOutcome,
   type RewritePreflightSummary,
   type RewriteProofReceipt,
   type RewriteScope,
@@ -51,13 +58,14 @@ import { inspectGatekeeperBatch, verifyTrustedCopy } from "./gatekeeper/server";
 import { scheduleEmailsForBestWindows } from "./scheduler-server";
 import { verifyOrRecoverRealEmail, type VerifyLeadLike } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
-import { enforceSingleCanonicalSignOff } from "./outreach-rules";
 import {
+  evidenceIsOnOwnDomain,
   receiptReasons,
   runProtocol,
   scopeIds,
   type ProtocolLead,
 } from "./protocol/pipeline";
+import { studioProspectLabel } from "./studio-queue";
 import { splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
 import { supabaseServer } from "./supabase-server";
@@ -100,13 +108,17 @@ export interface EmailRewriteStoreAdapter {
     ownerId: string,
     messageId: string,
     patch: {
-      subject: string;
-      body: string;
+      subject?: string;
+      body?: string;
       angle?: string | null;
       rationale?: string | null;
       status?: Message["status"];
       approved_at?: string | null;
       gatekeeper_status?: Message["gatekeeper_status"];
+      gatekeeper_score?: number | null;
+      gatekeeper_report?: GatekeeperReport | null;
+      gatekeeper_checked_at?: string | null;
+      last_send_error?: string | null;
       rewrite_proof_receipt?: RewriteProofReceipt | null;
     },
   ) => Promise<UpdatedMessageRow | null>;
@@ -179,10 +191,10 @@ function defaultEmptyWorkspace(ownerId: string): EmailRewriteWorkspaceState {
 
 function isPermanentRewriteBlocker(reason: string, lead?: Lead | null): boolean {
   const status = String(lead?.status ?? "").toLowerCase();
-  if (status === "replied" || status === "bounced" || status === "suppressed" || Boolean(lead?.do_not_contact)) {
+  if (status === "replied" || status === "bounced" || status === "suppressed" || status === "opted_out" || status === "unsubscribed" || Boolean(lead?.do_not_contact)) {
     return true;
   }
-  return /missing email|invalid email|no verified email|no valid email|uncontactable|domain is dead|domain unreachable|opt.?out|bounced|already replied/i.test(reason);
+  return /missing (?:a )?(?:valid |usable )?(?:recipient|email)|invalid (?:recipient )?email|no verified email|no valid email|uncontactable|domain is dead|domain unreachable|opt.?out|bounced|already replied/i.test(reason);
 }
 
 async function permanentlyDeleteRewriteItem(ownerId: string, messageId: string, lead: Lead | null, reason: string): Promise<RewriteAutoDeleteReceipt> {
@@ -190,7 +202,7 @@ async function permanentlyDeleteRewriteItem(ownerId: string, messageId: string, 
   await permanentlyDeleteMessages({ ownerId, messageIds: [messageId], deleteUncontactableLead: true });
   return {
     messageId,
-    prospect: lead?.business ?? lead?.email ?? "Prospect",
+    prospect: studioProspectLabel({ business: lead?.business, contactName: lead?.contact_name, website: lead?.website, email: lead?.email }),
     reason: reason.trim() || "No valid contact path remained after automatic recovery.",
     deletedAt: new Date().toISOString(),
   };
@@ -216,12 +228,15 @@ function mapSqlMessage(row: Record<string, unknown>): Message {
     sent_at: row.sent_at ? String(row.sent_at) : null,
     error: row.error ? String(row.error) : null,
     approved_at: row.approved_at ? String(row.approved_at) : null,
+    scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
+    to_email: row.to_email ? String(row.to_email) : null,
     created_at: String(row.created_at ?? ""),
     updated_at: String(row.updated_at ?? ""),
   };
 }
 
 function mapSqlLead(row: Record<string, unknown>): Lead {
+  const research = (row.research as Lead["research"]) ?? null;
   return {
     id: String(row.id ?? ""),
     ownerId: String(row.owner_id ?? ""),
@@ -229,10 +244,23 @@ function mapSqlLead(row: Record<string, unknown>): Lead {
     business: row.business ? String(row.business) : null,
     contact_name: row.contact_name ? String(row.contact_name) : null,
     contact_name_verified:
-      typeof row.contact_name_verified === "boolean" ? row.contact_name_verified : undefined,
+      typeof row.contact_name_verified === "boolean"
+        ? row.contact_name_verified
+        : research?.contact_name_verified === true
+          ? true
+          : undefined,
+    contact_name_evidence:
+      (row.contact_name_evidence as Lead["contact_name_evidence"]) ??
+      research?.contact_name_evidence ??
+      null,
     role: row.role ? String(row.role) : null,
     email: row.email ? String(row.email) : null,
     email_norm: row.email_norm ? String(row.email_norm) : null,
+    email_source: row.email_source ? String(row.email_source) : null,
+    email_verified: typeof row.email_verified === "boolean" ? row.email_verified : undefined,
+    email_evidence_url: row.email_evidence_url ? String(row.email_evidence_url) : null,
+    email_verified_at: row.email_verified_at ? String(row.email_verified_at) : null,
+    do_not_contact: typeof row.do_not_contact === "boolean" ? row.do_not_contact : undefined,
     website: row.website ? String(row.website) : null,
     phone: row.phone ? String(row.phone) : null,
     location: row.location ? String(row.location) : null,
@@ -246,7 +274,7 @@ function mapSqlLead(row: Record<string, unknown>): Lead {
     score: typeof row.score === "number" ? row.score : null,
     priority: (row.priority as Lead["priority"]) ?? null,
     score_reason: (row.score_reason as Lead["score_reason"]) ?? null,
-    research: (row.research as Lead["research"]) ?? null,
+    research,
     research_at: row.research_at ? String(row.research_at) : null,
     research_ok: Boolean(row.research_ok),
     manual_research: row.manual_research ? String(row.manual_research) : null,
@@ -262,11 +290,31 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
   }
 
   const [msgRes, leadRes, campRes, repRes, openRes, kbMetaRes, userContext] = await Promise.all([
-    supabaseServer.from("messages").select("*").eq("owner_id", ownerId).order("created_at", { ascending: false }),
-    supabaseServer.from("leads").select("*").eq("owner_id", ownerId),
-    supabaseServer.from("campaigns").select("*").eq("owner_id", ownerId),
-    supabaseServer.from("replies").select("*").eq("owner_id", ownerId),
-    supabaseServer.from("email_opens").select("*").eq("owner_id", ownerId),
+    supabaseServer
+      .from("messages")
+      .select(
+        "id, owner_id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, to_email, created_at, updated_at",
+      )
+      .eq("owner_id", ownerId)
+      .order("created_at", { ascending: false }),
+    supabaseServer
+      .from("leads")
+      .select(
+        "id, owner_id, campaign_id, business, contact_name, role, email, email_norm, website, phone, location, industry, notes, extra, email_source, email_verified, email_evidence_url, email_verified_at, do_not_contact, source, source_ref, sheet_row, status, score, priority, score_reason, research, research_at, research_ok, manual_research, last_contacted_at, created_at, updated_at",
+      )
+      .eq("owner_id", ownerId),
+    supabaseServer
+      .from("campaigns")
+      .select("id, owner_id, name, instruction, config, status, sheet_source, approved_at, created_at, updated_at")
+      .eq("owner_id", ownerId),
+    supabaseServer
+      .from("replies")
+      .select("id, owner_id, lead_id, thread_id, gmail_id, from_email, subject, received_at, classification, handled, created_at, updated_at")
+      .eq("owner_id", ownerId),
+    supabaseServer
+      .from("email_opens")
+      .select("id, owner_id, message_id, lead_id, opened_at")
+      .eq("owner_id", ownerId),
     supabaseServer
       .from("knowledge")
       .select("id, category, content")
@@ -292,7 +340,9 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
   const settings = (userContext.settings ?? {}) as Settings;
   return {
     messages: ((msgRes.data ?? []) as Record<string, unknown>[]).map(mapSqlMessage),
-    leads: ((leadRes.data ?? []) as Record<string, unknown>[]).map(mapSqlLead),
+    leads: ((leadRes.data ?? []) as Record<string, unknown>[]).map((row) =>
+      mapSqlLead(slimListRow("leads", row)),
+    ),
     campaigns: (campRes.data ?? []) as Campaign[],
     replies: (repRes.data ?? []) as Reply[],
     opens: (openRes.data ?? []) as EmailOpen[],
@@ -403,34 +453,57 @@ async function updateMessageInSupabase(
   ownerId: string,
   messageId: string,
   patch: {
-    subject: string;
-    body: string;
+    subject?: string;
+    body?: string;
     angle?: string | null;
     rationale?: string | null;
     status?: Message["status"];
     approved_at?: string | null;
     gatekeeper_status?: Message["gatekeeper_status"];
+    gatekeeper_score?: number | null;
+    gatekeeper_report?: GatekeeperReport | null;
+    gatekeeper_checked_at?: string | null;
+    last_send_error?: string | null;
     rewrite_proof_receipt?: RewriteProofReceipt | null;
   },
 ): Promise<UpdatedMessageRow | null> {
   if (!supabaseServer) return null;
-  // `.select()` is what makes this honest: a blank write (wrong owner, wrong id,
-  // or a row already sent) returns no rows and must not be reported as success.
-  const { data, error } = await supabaseServer
-    .from("messages")
-    .update({
-      subject: patch.subject.slice(0, 200),
-      body: patch.body.slice(0, 12_000),
-      ...(patch.angle !== undefined ? { angle: patch.angle } : {}),
-      ...(patch.rationale !== undefined ? { rationale: patch.rationale } : {}),
-      ...(patch.status !== undefined ? { status: patch.status } : {}),
-      ...(patch.approved_at !== undefined ? { approved_at: patch.approved_at } : {}),
-      ...(patch.gatekeeper_status !== undefined ? { gatekeeper_status: patch.gatekeeper_status } : {}),
-      updated_at: new Date().toISOString(),
-    } as never)
-    .eq("id", messageId)
-    .eq("owner_id", ownerId)
-    .select("id, status, subject, body, approved_at");
+  const payload: Record<string, unknown> = {
+    ...(patch.subject !== undefined ? { subject: patch.subject.slice(0, 200) } : {}),
+    ...(patch.body !== undefined ? { body: patch.body.slice(0, 12_000) } : {}),
+    ...(patch.angle !== undefined ? { angle: patch.angle } : {}),
+    ...(patch.rationale !== undefined ? { rationale: patch.rationale } : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    ...(patch.approved_at !== undefined ? { approved_at: patch.approved_at } : {}),
+    ...(patch.gatekeeper_status !== undefined ? { gatekeeper_status: patch.gatekeeper_status } : {}),
+    ...(patch.gatekeeper_score !== undefined ? { gatekeeper_score: patch.gatekeeper_score } : {}),
+    ...(patch.gatekeeper_report !== undefined ? { gatekeeper_report: patch.gatekeeper_report } : {}),
+    ...(patch.gatekeeper_checked_at !== undefined ? { gatekeeper_checked_at: patch.gatekeeper_checked_at } : {}),
+    ...(patch.last_send_error !== undefined ? { last_send_error: patch.last_send_error } : {}),
+    updated_at: new Date().toISOString(),
+  };
+
+  let data: unknown = null;
+  let error: { message: string } | null = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const res = await supabaseServer
+      .from("messages")
+      .update(payload as never)
+      .eq("id", messageId)
+      .eq("owner_id", ownerId)
+      .select("id, status, subject, body, approved_at");
+    data = res.data;
+    error = res.error;
+    if (!error) break;
+    if (/gatekeeper_report|gatekeeper_score|gatekeeper_checked_at|last_send_error/.test(error.message)) {
+      delete payload.gatekeeper_report;
+      delete payload.gatekeeper_score;
+      delete payload.gatekeeper_checked_at;
+      delete payload.last_send_error;
+      continue;
+    }
+    break;
+  }
   if (error) {
     throw new Error(`Could not update message ${messageId}: ${error.message}`);
   }
@@ -984,6 +1057,184 @@ export function __clearRewriteResearchCacheForTests(): void {
   researchRefreshCache.clear();
 }
 
+function buildGatekeeperHoldReport(input: {
+  reason: string;
+  reasons: string[];
+  permanent: boolean;
+  lead: Lead | null;
+  subject?: string;
+  body?: string;
+}): GatekeeperReport {
+  const checkedAt = new Date().toISOString();
+  const cleanReasons = Array.from(
+    new Set([input.reason, ...input.reasons].map((r) => String(r ?? "").trim()).filter(Boolean)),
+  ).slice(0, 6);
+  const primary = cleanReasons[0] ?? "Held by Gatekeeper after Rewrite Studio checks.";
+  return {
+    checkedAt,
+    passed: false,
+    score: 0,
+    fixable: input.permanent ? "human_only_blocker" : "auto_fixable",
+    ...(input.permanent ? { cantBeFixed: true, cantBeFixedReason: primary } : {}),
+    checks: cleanReasons.map((reason, idx) => ({
+      id: idx === 0 && input.permanent ? "contact_safety" : "semantic_quality",
+      label: input.permanent && idx === 0 ? "Contact / eligibility blocker" : "Copy rule check",
+      passed: false,
+      reason,
+      layer: "deterministic",
+    })),
+    reasons: cleanReasons,
+    ...(input.subject ? { suggestedSubject: input.subject } : {}),
+    ...(input.body ? { suggestedBody: input.body } : {}),
+    verifiedProofUrl: input.lead?.website ?? null,
+  };
+}
+
+async function persistGatekeeperHoldFromRewrite(input: {
+  ownerId: string;
+  messageId: string;
+  reason: string;
+  reasons: string[];
+  permanent: boolean;
+  lead: Lead | null;
+  subject?: string;
+  body?: string;
+}): Promise<void> {
+  const report = buildGatekeeperHoldReport(input);
+  try {
+    await getStore().updateMessageFields(input.ownerId, input.messageId, {
+      gatekeeper_status: "held",
+      gatekeeper_score: report.score,
+      gatekeeper_report: report,
+      gatekeeper_checked_at: report.checkedAt,
+      last_send_error: input.reason,
+    });
+  } catch {
+    /* best effort — workspace item still holds the exact blocker reason */
+  }
+}
+
+/** Deterministic $0 repair applied before every rewrite validation and Gatekeeper pass. */
+function applyDeterministicRewriteRepairs(input: {
+  subject: string;
+  body: string;
+  subjectOptions?: string[];
+  originalSubject?: string;
+  promptMode: "full_rebuild" | "surgical";
+  message: Message;
+  lead: Lead;
+  senderName: string;
+  senderCompany?: string | null;
+  senderRole?: string | null;
+}): { subject: string; body: string } {
+  const { message, lead, promptMode } = input;
+  let subject = stripUnresolvedPlaceholders(input.subject).split("\n")[0].trim();
+  const subjectVerdict = validateAndNormalizeSubject(subject, {
+    companyName: lead.business,
+    contactName: lead.contact_name,
+    kind: message.kind,
+    step: message.step,
+  });
+
+  const normalizedOriginal = validateAndNormalizeSubject(input.originalSubject ?? "", {
+    companyName: lead.business,
+    contactName: lead.contact_name,
+    kind: message.kind,
+    step: message.step,
+  }).normalizedSubject.toLowerCase();
+
+  const fallbackSubject = buildHumanFallbackSubject({
+    companyName: lead.business,
+    contactName: lead.contact_name,
+    hooks: lead.research?.appreciation_hooks,
+    issues: (lead.research?.verified_site_issues ?? []).map((issue) => String(issue.issue ?? "")),
+    kind: message.kind,
+  });
+
+  if (subjectVerdict.soundsGenerated || !subjectVerdict.normalizedSubject) {
+    const cleanOption = (input.subjectOptions ?? []).find((opt) => {
+      const check = validateAndNormalizeSubject(opt, {
+        companyName: lead.business,
+        contactName: lead.contact_name,
+        kind: message.kind,
+        step: message.step,
+      });
+      return (check.valid || check.onlyCaseFixed) && check.normalizedSubject.toLowerCase() !== normalizedOriginal;
+    });
+    subject = cleanOption ?? fallbackSubject;
+  } else {
+    subject = subjectVerdict.normalizedSubject;
+  }
+
+  if (
+    promptMode !== "surgical" &&
+    message.kind !== "followup" &&
+    normalizedOriginal &&
+    subject.trim().toLowerCase() === normalizedOriginal
+  ) {
+    const altOption = (input.subjectOptions ?? []).find((opt) => {
+      const check = validateAndNormalizeSubject(opt, {
+        companyName: lead.business,
+        contactName: lead.contact_name,
+        kind: message.kind,
+        step: message.step,
+      });
+      return (check.valid || check.onlyCaseFixed) && check.normalizedSubject.toLowerCase() !== normalizedOriginal;
+    });
+    subject = altOption ?? (fallbackSubject.toLowerCase() !== normalizedOriginal ? fallbackSubject : "Quick question about your site");
+  }
+
+  let body = stripUnresolvedPlaceholders(input.body);
+  body = replaceJargon(body).text;
+  body = body.replace(/([A-Za-z][\w &]{2,24})\s*\((https?:\/\/[^\s)]+)\)/g, (match, label: string) => {
+    const lower = label.toLowerCase();
+    if (/linkedin|facebook|instagram|twitter|youtube|portfolio/.test(lower)) return label.trim();
+    return match;
+  });
+
+  body = normalizeEmailGreeting(
+    body,
+    lead.contact_name,
+    lead.role,
+    lead.contact_name_verified,
+  );
+  const greetingMatch = body.match(/^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\s+([^,\n!]{1,40})[,!]/i);
+  const greetingName = greetingMatch?.[1]?.trim() ?? "";
+  const isGenericGreeting = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName);
+  const ownDomainVerified =
+    lead.contact_name_verified === true &&
+    evidenceIsOnOwnDomain(lead as unknown as ProtocolLead);
+  if (greetingName && !isGenericGreeting) {
+    const greetingVerdict = evaluateGreetingName({
+      greetingName,
+      contactName: lead.contact_name,
+      companyName: lead.business,
+      role: lead.role,
+      verified: ownDomainVerified,
+    });
+    if (!greetingVerdict.ok || !ownDomainVerified) {
+      const replacementGreeting = safeGreeting({
+        contactName: lead.contact_name,
+        companyName: lead.business,
+        role: lead.role,
+        verified: ownDomainVerified,
+      });
+      body = body.replace(
+        /^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,
+        replacementGreeting,
+      );
+    }
+  }
+
+  const sender = splitSenderName(input.senderName);
+  body = enforceSingleCanonicalSignOff(body, sender.full, {
+    company: input.senderCompany ?? "",
+    role: input.senderRole ?? "",
+  });
+
+  return { subject, body };
+}
+
 async function rewriteAndSelfCheckOneMessage(input: {
   ownerId: string;
   message: Message;
@@ -992,9 +1243,12 @@ async function rewriteAndSelfCheckOneMessage(input: {
   kb: ExtractedKnowledgeForRewrite;
   existingItem?: EmailRewriteItem;
   instruction?: string;
+  maxRepairLoops?: number;
+  heldStatus?: EmailRewriteItem["status"];
   onProgressStep?: (phaseLabel: string) => Promise<void>;
 }): Promise<EmailRewriteItem> {
   const { ownerId, message, snap, kb, existingItem } = input;
+  const totalAttempts = Math.max(1, input.maxRepairLoops ?? MAX_SELF_CHECK_ATTEMPTS);
   // Live-confirmed, fresh evidence before the prompt is built — never a stale
   // record and never a proof point that has vanished from the live site.
   const { lead, live } = await refreshLeadResearchForRewrite(ownerId, input.lead);
@@ -1097,12 +1351,12 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
   let passed = false;
   let attempts = 0;
 
-  for (let attempt = 1; attempt <= MAX_SELF_CHECK_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= totalAttempts; attempt++) {
     attempts = attempt;
     await input.onProgressStep?.(
       attempt === 1
         ? `Writing rewrite for ${lead.business ?? lead.email ?? "lead"}`
-        : `Regenerating for ${lead.business ?? lead.email ?? "lead"} (attempt ${attempt}/${MAX_SELF_CHECK_ATTEMPTS})`,
+        : `Regenerating for ${lead.business ?? lead.email ?? "lead"} (attempt ${attempt}/${totalAttempts})`,
     );
 
     const feedback =
@@ -1165,42 +1419,37 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     const rawCandidateSubject = stripUnresolvedPlaceholders(String(generated.subject ?? ""))
       .split("\n")[0]
       .trim();
-    const subjectVerdict = validateAndNormalizeSubject(rawCandidateSubject, {
-      companyName: lead.business,
-      contactName: lead.contact_name,
+    const rawOptions = Array.isArray(generated.subjectOptions)
+      ? generated.subjectOptions.map((s) => stripUnresolvedPlaceholders(String(s ?? "")).trim()).filter(Boolean)
+      : [];
+    const senderNameVal = snap.settings.sender_name || snap.userContext.variables.USER_NAME || "";
+    const repairedDraft = applyDeterministicRewriteRepairs({
+      subject: rawCandidateSubject,
+      body: String(generated.body ?? ""),
+      subjectOptions: rawOptions,
+      originalSubject,
+      promptMode,
+      message,
+      lead,
+      senderName: senderNameVal,
+      senderCompany: snap.settings.sender_company,
+      senderRole: snap.settings.sender_role,
     });
-    candidateSubject = subjectVerdict.normalizedSubject || rawCandidateSubject;
-    const sender = splitSenderName(
-      snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
-    );
-    candidateBody = enforceSingleCanonicalSignOff(
-      normalizeEmailGreeting(
-        stripUnresolvedPlaceholders(String(generated.body ?? "")),
-        lead.contact_name,
-        lead.role,
-        lead.contact_name_verified,
-      ),
-      sender.full,
-      {
-        company: snap.settings.sender_company,
-        role: snap.settings.sender_role,
-      },
-    );
+    candidateSubject = repairedDraft.subject;
+    candidateBody = repairedDraft.body;
     subjectOptions = Array.from(
       new Set(
         [
           candidateSubject,
-          ...(Array.isArray(generated.subjectOptions)
-            ? generated.subjectOptions
-                .map((s) => {
-                  const cleanedOpt = stripUnresolvedPlaceholders(String(s ?? "")).trim();
-                  const optVerdict = validateAndNormalizeSubject(cleanedOpt, {
-                    companyName: lead.business,
-                    contactName: lead.contact_name,
-                  });
-                  return optVerdict.soundsGenerated ? "" : optVerdict.normalizedSubject;
-                })
-            : []),
+          ...rawOptions.map((s) => {
+            const optVerdict = validateAndNormalizeSubject(s, {
+              companyName: lead.business,
+              contactName: lead.contact_name,
+              kind: message.kind,
+              step: message.step,
+            });
+            return optVerdict.soundsGenerated ? "" : optVerdict.normalizedSubject;
+          }),
         ].filter(Boolean),
       ),
     ).slice(0, 3);
@@ -1256,74 +1505,111 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       },
     };
 
-    await input.onProgressStep?.(`Checking ${lead.business ?? lead.email ?? "lead"} (${attempt}/${MAX_SELF_CHECK_ATTEMPTS})`);
+    await input.onProgressStep?.(`Checking ${lead.business ?? lead.email ?? "lead"} (${attempt}/${totalAttempts})`);
 
-    const detAudit = runDeterministicRewriteAudit({
-      subject: candidateSubject,
-      body: candidateBody,
-      kind: message.kind,
-      leadBusiness: lead.business,
-      leadContactName: lead.contact_name,
-      senderName: snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
-      senderCompany: snap.settings.sender_company || snap.userContext.variables.USER_COMPANY || "",
-      otherLeadBusinesses,
-      sampleEmails: kb.sampleEmails,
-      includeOptOutFooter: snap.settings.include_opt_out_footer === true,
-      groundingText: `${kb.groundedKbDossier}\n${dossier}`,
-      appreciationHooks: lead.research?.appreciation_hooks ?? [],
-      previousSubject: originalSubject,
-      previousBody: originalBody,
-    });
-
-    // Quality is judged deterministically (zero extra LLM calls). Each rewrite
-    // used to cost 2 calls per attempt and up to 6 calls per email, which is
-    // what burned the free quota and slowed every email to 20-40s.
-    const kbGroundedOnly = detAudit.noPlaceholdersOrWrongNames;
-    const matchesBrandVoice = detAudit.clearCtaAndLengthFit;
-
-    // The same Priority #0 gate as compose/refine: rewrite can never bypass it.
-    const leadSiteText = (lead.research?.website_facts ?? [])
-      .filter((fact) => /^(?:meta description|main heading|homepage headline)\s*:/i.test(String(fact ?? "")))
-      .map((fact) => String(fact).replace(/^[^:]+:\s*/, ""))
-      .join(" ")
-      .trim();
-    const priorityGate = validateEmailQuality({
-      subject: candidateSubject,
-      body: candidateBody,
-      kind: message.kind === "followup" ? "followup" : "initial",
-      leadBusiness: lead.business,
-      leadContactName: lead.contact_name,
-      includeOptOutFooter: snap.settings.include_opt_out_footer === true,
-      research: lead.research,
-      previousSubject: originalSubject,
-      previousBody: originalBody,
-      mode: promptMode,
-      leadSiteText: leadSiteText || null,
-    });
-
-    // The non-bypassable protocol: the rewrite leaves through the same five
-    // stages as Compose, so a fresh receipt is what makes it approvable.
-    const protocol = runProtocol({
-      message: {
-        id: message.id,
-        subject: candidateSubject,
-        body: candidateBody,
+    const runAllChecks = (subjToCheck: string, bodyToCheck: string) => {
+      const detAudit = runDeterministicRewriteAudit({
+        subject: subjToCheck,
+        body: bodyToCheck,
         kind: message.kind,
-        status: message.status,
-      },
-      lead: lead as unknown as ProtocolLead,
-      senderName: snap.settings.sender_name || snap.userContext.variables.USER_NAME || "",
-      senderCompany: snap.settings.sender_company,
-      senderRole: snap.settings.sender_role,
-      intent: input.instruction ? "refine" : "rewrite",
-    });
-    candidateSubject = protocol.subject || candidateSubject;
-    candidateBody = protocol.body || candidateBody;
+        leadBusiness: lead.business,
+        leadContactName: lead.contact_name,
+        senderName: senderNameVal,
+        senderCompany: snap.settings.sender_company || snap.userContext.variables.USER_COMPANY || "",
+        otherLeadBusinesses,
+        sampleEmails: kb.sampleEmails,
+        includeOptOutFooter: snap.settings.include_opt_out_footer === true,
+        groundingText: `${kb.groundedKbDossier}\n${dossier}`,
+        appreciationHooks: lead.research?.appreciation_hooks ?? [],
+        previousSubject: originalSubject,
+        previousBody: originalBody,
+      });
+
+      const leadSiteText = (lead.research?.website_facts ?? [])
+        .filter((fact) => /^(?:meta description|main heading|homepage headline)\s*:/i.test(String(fact ?? "")))
+        .map((fact) => String(fact).replace(/^[^:]+:\s*/, ""))
+        .join(" ")
+        .trim();
+      const priorityGate = validateEmailQuality({
+        subject: subjToCheck,
+        body: bodyToCheck,
+        kind: message.kind === "followup" ? "followup" : "initial",
+        leadBusiness: lead.business,
+        leadContactName: lead.contact_name,
+        contact_name_verified: lead.contact_name_verified,
+        contact_name_evidence: lead.contact_name_evidence ?? null,
+        includeOptOutFooter: snap.settings.include_opt_out_footer === true,
+        research: lead.research,
+        previousSubject: originalSubject,
+        previousBody: originalBody,
+        mode: promptMode,
+        leadSiteText: leadSiteText || null,
+      });
+
+      const protocol = runProtocol({
+        message: {
+          id: message.id,
+          subject: subjToCheck,
+          body: bodyToCheck,
+          kind: message.kind,
+          status: message.status,
+        },
+        lead: lead as unknown as ProtocolLead,
+        senderName: senderNameVal,
+        senderCompany: snap.settings.sender_company,
+        senderRole: snap.settings.sender_role,
+        intent: input.instruction ? "refine" : "rewrite",
+      });
+
+      const gatekeeperDet = inspectEmailDeterministically({
+        message: {
+          id: message.id,
+          lead_id: lead.id,
+          subject: subjToCheck,
+          body: bodyToCheck,
+          kind: message.kind,
+          status: message.status,
+        },
+        lead: lead as unknown as GatekeeperLead,
+        senderName: senderNameVal,
+        senderCompany: snap.settings.sender_company,
+      });
+
+      return { detAudit, priorityGate, protocol, gatekeeperDet };
+    };
+
+    let checkPass = runAllChecks(candidateSubject, candidateBody);
+    candidateSubject = checkPass.protocol.subject || candidateSubject;
+    candidateBody = checkPass.protocol.body || candidateBody;
+
+    // If Gatekeeper deterministic check produced a $0 fix, apply it and re-verify immediately.
+    if (!checkPass.gatekeeperDet.passed && checkPass.gatekeeperDet.fix) {
+      const gkFixed = applyDeterministicRewriteRepairs({
+        subject: checkPass.gatekeeperDet.fix.subject,
+        body: checkPass.gatekeeperDet.fix.body,
+        subjectOptions: rawOptions,
+        originalSubject,
+        promptMode,
+        message,
+        lead,
+        senderName: senderNameVal,
+        senderCompany: snap.settings.sender_company,
+        senderRole: snap.settings.sender_role,
+      });
+      candidateSubject = gkFixed.subject;
+      candidateBody = gkFixed.body;
+      checkPass = runAllChecks(candidateSubject, candidateBody);
+      candidateSubject = checkPass.protocol.subject || candidateSubject;
+      candidateBody = checkPass.protocol.body || candidateBody;
+    }
+
     const finalSubjectVerdict = validateAndNormalizeSubject(candidateSubject, {
       companyName: lead.business,
       contactName: lead.contact_name,
+      kind: message.kind,
+      step: message.step,
     });
-    if (attempt === MAX_SELF_CHECK_ATTEMPTS && finalSubjectVerdict.soundsGenerated) {
+    if (finalSubjectVerdict.soundsGenerated) {
       candidateSubject = buildHumanFallbackSubject({
         companyName: lead.business,
         contactName: lead.contact_name,
@@ -1331,12 +1617,20 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
         issues: (lead.research?.verified_site_issues ?? []).map((issue) => String(issue.issue ?? "")),
         kind: message.kind,
       });
+      checkPass = runAllChecks(candidateSubject, candidateBody);
     } else {
       candidateSubject = finalSubjectVerdict.normalizedSubject || candidateSubject;
     }
 
+    const { detAudit, priorityGate, protocol, gatekeeperDet } = checkPass;
+    const kbGroundedOnly = detAudit.noPlaceholdersOrWrongNames;
+    const matchesBrandVoice = detAudit.clearCtaAndLengthFit;
+    const gatekeeperIssues = gatekeeperDet.passed
+      ? []
+      : gatekeeperDet.checks.filter((c) => !c.passed && c.reason).map((c) => String(c.reason));
+
     lastCheckIssues = Array.from(
-      new Set([...detAudit.issues, ...priorityGate.issues, ...receiptReasons(protocol)]),
+      new Set([...detAudit.issues, ...priorityGate.issues, ...receiptReasons(protocol), ...gatekeeperIssues]),
     );
 
     criteriaPassed = {
@@ -1351,6 +1645,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       detAudit.passed &&
       priorityGate.passed &&
       protocol.passed &&
+      gatekeeperDet.passed &&
       kbGroundedOnly &&
       matchesBrandVoice &&
       lastCheckIssues.length === 0;
@@ -1359,10 +1654,12 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     // Update userPrompt only if needed; loop feeds exact issues back cleanly
   }
 
-  // A rewrite is Ready only after the final protocol pass. A human blocker or
-  // an exhausted protocol check stays out of Ready until it is repaired.
+  // A rewrite is Ready only after passing all deterministic + Gatekeeper checks.
+  // A real human blocker or an exhausted repair loop routes cleanly to Held by Gatekeeper.
   const blocker = rewriteHumanBlockerReason(lead);
-  const itemStatus: EmailRewriteItem["status"] = blocker || !passed ? "needs_attention" : "rewritten";
+  const itemStatus: EmailRewriteItem["status"] =
+    blocker || !passed ? (input.heldStatus ?? "needs_attention") : "rewritten";
+  const outcome: RewriteOutcome = blocker || !passed ? "held_by_gatekeeper" : "ready";
   const newVersion: RewriteVersionEntry = {
     versionId: `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     createdAt: new Date().toISOString(),
@@ -1388,7 +1685,8 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     rewrittenBody: candidateBody,
     subjectOptions,
     status: itemStatus,
-    statusReason: blocker ?? (passed ? undefined : lastCheckIssues[0] ?? "The final protocol check did not pass."),
+    statusReason: blocker ?? (passed ? undefined : lastCheckIssues[0] ?? "The final Gatekeeper check did not pass."),
+    outcome,
     analysis: finalAnalysis,
     check: {
       passed,
@@ -1575,7 +1873,9 @@ export async function startEmailRewriteJob(input: {
       .filter(
         (it) =>
           it.status === "failed" ||
+          it.status === "system_retry" ||
           it.status === "needs_attention" ||
+          it.status === "held_by_gatekeeper" ||
           it.status === "pending" ||
           // Quality-check misses no longer wear a badge, but retry still finds them.
           (it.status === "rewritten" && it.check?.passed === false),
@@ -1618,7 +1918,7 @@ export async function startEmailRewriteJob(input: {
       targetCount: targetIds.length,
       targetIds,
       instruction: input.instruction ?? "",
-      autoDeleteUnfixable: input.autoDeleteUnfixable !== false,
+      autoDeleteUnfixable: input.autoDeleteUnfixable === true,
     },
     staleAfterMs: REWRITE_JOB_STALL_MS,
   });
@@ -1701,6 +2001,8 @@ export async function runEmailRewriteJobPipeline(input: {
 
   let workspace = (await store.loadWorkspace(input.ownerId)) ?? defaultEmptyWorkspace(input.ownerId);
 
+  let consecutiveSystemErrors = 0;
+
   try {
     const snap = await store.loadOwnerSnapshot(input.ownerId);
     const kb = extractKnowledgeForRewrite(snap);
@@ -1711,7 +2013,12 @@ export async function runEmailRewriteJobPipeline(input: {
       const msgId = input.targetIds[idx];
       const existingStatus = workspace.itemsByMessageId[msgId]?.status;
       // Skip emails already completed in an earlier slice
-      if (existingStatus === "rewritten" || existingStatus === "accepted" || existingStatus === "needs_attention") {
+      if (
+        existingStatus === "rewritten" ||
+        existingStatus === "accepted" ||
+        existingStatus === "needs_attention" ||
+        existingStatus === "held_by_gatekeeper"
+      ) {
         continue;
       }
 
@@ -1736,7 +2043,7 @@ export async function runEmailRewriteJobPipeline(input: {
                 jobId: input.jobId,
                 targetIds: remainingIds,
                 instruction: input.instruction ?? "",
-                autoDeleteUnfixable: input.autoDeleteUnfixable !== false,
+                autoDeleteUnfixable: input.autoDeleteUnfixable === true,
                 expMs,
                 sig,
               }),
@@ -1776,20 +2083,13 @@ export async function runEmailRewriteJobPipeline(input: {
         `Deep researching & rewriting ${idx + 1} of ${input.targetIds.length}: ${lead.business ?? lead.email ?? "Prospect"}`,
       );
 
-      // One item = one isolated unit of work. A 429/timeout/502 gets exactly one
-      // automatic retry (the gateway rotates provider on the server); after that
-      // ONLY this item is marked failed and the loop keeps going. The batch must
-      // never end early on a single item's failure.
+      // One item = one isolated unit of work. Transient/provider failures retry
+      // once, and 3 consecutive system/AI errors trip the circuit breaker.
       let itemFailure: unknown = null;
       let itemSucceeded = false;
       for (let attempt = 1; attempt <= MAX_ITEM_ATTEMPTS; attempt += 1) {
         itemFailure = null;
         try {
-          // Mandatory micro-research before rewriting: never rewrite from a thin
-          // record. Unreachable sites are marked limited_public_info instead of
-          // letting the model invent website flaws.
-          // Batch Re-Research & Rewrite: forced fresh so the 600 existing leads
-          // are upgraded in place instead of recycling weak stored research.
           const verifiedLead = await verifyLeadEmailForRewrite(input.ownerId, lead, msg.to_email ?? lead.email);
           const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, verifiedLead, { forceRefresh: true });
           leadMap.set(lead.id, enrichedLead);
@@ -1806,7 +2106,11 @@ export async function runEmailRewriteJobPipeline(input: {
             },
           });
 
-          if (input.autoDeleteUnfixable !== false && rewrittenItem.status === "needs_attention" && isPermanentRewriteBlocker(rewrittenItem.statusReason ?? "", enrichedLead)) {
+          if (
+            input.autoDeleteUnfixable === true &&
+            (rewrittenItem.status === "needs_attention" || rewrittenItem.status === "held_by_gatekeeper") &&
+            isPermanentRewriteBlocker(rewrittenItem.statusReason ?? "", enrichedLead)
+          ) {
             const receipt = await permanentlyDeleteRewriteItem(input.ownerId, msgId, enrichedLead, rewrittenItem.statusReason ?? "Unfixable contact");
             workspace = {
               ...workspace,
@@ -1816,8 +2120,22 @@ export async function runEmailRewriteJobPipeline(input: {
             delete workspace.itemsByMessageId[msgId];
             await store.saveWorkspace(input.ownerId, workspace);
             await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", `Auto-deleted: ${receipt.reason}`);
+            consecutiveSystemErrors = 0;
             itemSucceeded = true;
             break;
+          }
+
+          if (rewrittenItem.outcome === "held_by_gatekeeper") {
+            await persistGatekeeperHoldFromRewrite({
+              ownerId: input.ownerId,
+              messageId: msgId,
+              reason: rewrittenItem.statusReason ?? "Could not clear Gatekeeper rules after auto-fix.",
+              reasons: rewrittenItem.check?.issues ?? [],
+              permanent: isPermanentRewriteBlocker(rewrittenItem.statusReason ?? "", enrichedLead),
+              lead: enrichedLead,
+              subject: rewrittenItem.rewrittenSubject,
+              body: rewrittenItem.rewrittenBody,
+            });
           }
 
           workspace = {
@@ -1838,8 +2156,9 @@ export async function runEmailRewriteJobPipeline(input: {
             "done",
             rewrittenItem.status === "rewritten"
               ? "Passed self-check"
-              : `Flagged: ${rewrittenItem.statusReason ?? "Needs attention"}`,
+              : `Sent to Gatekeeper: ${rewrittenItem.statusReason ?? "Needs attention"}`,
           );
+          consecutiveSystemErrors = 0;
           itemSucceeded = true;
           break;
         } catch (err) {
@@ -1855,6 +2174,10 @@ export async function runEmailRewriteJobPipeline(input: {
 
       if (!itemSucceeded) {
         const reason = oneLineFailure(itemFailure);
+        const isSys =
+          isQuotaOrRateLimitFailure(itemFailure) ||
+          isTransientRewriteFailure(itemFailure) ||
+          itemFailure instanceof LLMGatewayError;
         const prev = workspace.itemsByMessageId[msgId];
         if (prev) {
           workspace = {
@@ -1863,7 +2186,8 @@ export async function runEmailRewriteJobPipeline(input: {
               ...workspace.itemsByMessageId,
               [msgId]: {
                 ...prev,
-                status: "failed",
+                status: isSys ? "system_retry" : "failed",
+                outcome: isSys ? "system_retry" : undefined,
                 statusReason: reason,
                 updatedAt: new Date().toISOString(),
               },
@@ -1872,7 +2196,25 @@ export async function runEmailRewriteJobPipeline(input: {
           };
           await store.saveWorkspace(input.ownerId, workspace);
         }
-        await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", `Failed: ${reason}`);
+        await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", `System retry: ${reason}`);
+        if (isSys) {
+          consecutiveSystemErrors += 1;
+          if (consecutiveSystemErrors >= 3) {
+            const pauseMessage = `Paused after ${consecutiveSystemErrors} consecutive AI/system errors: ${reason}. Click Retry Remaining when ready.`;
+            workspace = {
+              ...workspace,
+              activeJobId: null,
+              pausedForQuota: true,
+              pausedMessage: pauseMessage,
+              updatedAt: new Date().toISOString(),
+            };
+            await store.saveWorkspace(input.ownerId, workspace);
+            await failBackgroundJob(input.ownerId, input.jobId, pauseMessage);
+            return workspace;
+          }
+        } else {
+          consecutiveSystemErrors = 0;
+        }
       }
     }
 
@@ -2032,6 +2374,8 @@ export type RewriteActionResult = {
   workspace: EmailRewriteWorkspaceState;
   updatedCount: number;
   ok?: boolean;
+  outcome?: RewriteOutcome;
+  heldReason?: string;
   approvedIds?: string[];
   approvedCount?: number;
   skippedIds?: string[];
@@ -2056,18 +2400,23 @@ const NON_APPROVABLE_STATUSES = new Set<Message["status"]>(["sent", "scheduled",
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 /**
- * "Needs attention" is reserved for blockers only a human can clear. Fixable
- * copy issues are repaired inside the pipeline and never surfaced as a badge.
- * Each reason is exactly three words, as shown in the UI.
+ * "Needs attention" / "Sent to Gatekeeper" is reserved for blockers only a
+ * human can clear (or copy that failed all auto-fix loops).
  */
 export function rewriteHumanBlockerReason(lead: {
   email?: string | null;
   status?: string | null;
+  do_not_contact?: boolean | null;
 }): string | null {
   const email = (lead.email ?? "").trim();
+  const status = String(lead.status ?? "").toLowerCase();
+  if (status === "replied") return "Contact already replied";
+  if (status === "suppressed" || status === "opted_out" || status === "unsubscribed" || lead.do_not_contact === true) {
+    return "Contact opted out";
+  }
   if (!email) return "Missing email address";
   if (!EMAIL_SHAPE.test(email)) return "Invalid email address";
-  if (lead.status === "suppressed") return "Contact is suppressed";
+  if (status === "bounced") return "Email previously bounced";
   return null;
 }
 
@@ -2544,30 +2893,157 @@ export async function applyRewriteItemAction(input: {
     }
     updatedCount = 1;
   } else if (input.action === "regenerate") {
-    const lead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
-    if (!lead) throw new Error("Lead record not found.");
+    const rawLead = snap.leads.find((l) => l.id === ownedMsg.lead_id);
+    if (!rawLead) throw new Error("Lead record not found.");
     const kb = extractKnowledgeForRewrite(snap);
+
+    // 1. Verify / recover recipient email first (fast-path for valid @gmail.com & MX-valid addresses).
+    const verifiedLead = await verifyLeadEmailForRewrite(
+      input.ownerId,
+      rawLead,
+      ownedMsg.to_email ?? rawLead.email,
+    );
+    const contactBlocker = rewriteHumanBlockerReason(verifiedLead);
+    if (contactBlocker) {
+      if (input.autoDeleteUnfixable === true && isPermanentRewriteBlocker(contactBlocker, verifiedLead)) {
+        const receipt = await permanentlyDeleteRewriteItem(input.ownerId, msgId, verifiedLead, contactBlocker);
+        delete workspace.itemsByMessageId[msgId];
+        workspace.autoDeleted = [...(workspace.autoDeleted ?? []), receipt].slice(-100);
+        workspace.updatedAt = nowIso;
+        await store.saveWorkspace(input.ownerId, workspace);
+        return {
+          workspace,
+          updatedCount: 0,
+          ok: true,
+          outcome: "auto_deleted",
+          updatedIds: [msgId],
+          alreadyFinalizedIds: [],
+          message: `Auto-deleted ${receipt.prospect}: ${receipt.reason}`,
+        };
+      }
+
+      await persistGatekeeperHoldFromRewrite({
+        ownerId: input.ownerId,
+        messageId: msgId,
+        reason: contactBlocker,
+        reasons: [contactBlocker],
+        permanent: true,
+        lead: verifiedLead,
+      });
+      const heldItem: EmailRewriteItem = {
+        ...(item ?? {
+          messageId: ownedMsg.id,
+          leadId: ownedMsg.lead_id,
+          campaignId: ownedMsg.campaign_id,
+          business: verifiedLead.business ?? verifiedLead.email ?? "Prospect",
+          leadEmail: verifiedLead.email ?? null,
+          kind: ownedMsg.kind,
+          step: ownedMsg.step,
+          originalSubject: ownedMsg.subject ?? "",
+          originalBody: ownedMsg.body ?? "",
+          rewrittenSubject: ownedMsg.subject ?? "",
+          rewrittenBody: ownedMsg.body ?? "",
+          subjectOptions: [],
+          analysis: null,
+          check: null,
+          versions: [
+            {
+              versionId: "v_orig",
+              createdAt: ownedMsg.created_at || nowIso,
+              source: "original",
+              subject: ownedMsg.subject ?? "",
+              body: ownedMsg.body ?? "",
+              status: "held_by_gatekeeper",
+            },
+          ],
+          kbGapsNoted: kb.gaps.map((g) => g.label),
+        }),
+        leadEmail: verifiedLead.email ?? null,
+        status: "held_by_gatekeeper",
+        outcome: "held_by_gatekeeper",
+        statusReason: contactBlocker,
+        updatedAt: nowIso,
+      };
+      workspace.itemsByMessageId[msgId] = heldItem;
+      workspace.kbSectionsUsed = kb.sectionsUsed;
+      workspace.kbGaps = kb.gaps;
+      workspace.updatedAt = nowIso;
+      await store.saveWorkspace(input.ownerId, workspace);
+      return {
+        workspace,
+        updatedCount: 1,
+        ok: true,
+        outcome: "held_by_gatekeeper",
+        heldReason: contactBlocker,
+        message: `Sent to Gatekeeper: ${contactBlocker}`,
+      };
+    }
+
+    // 2. Rewrite + deterministic $0 repairs + up to 3 focused repair loops + Gatekeeper check.
     const updatedItem = await rewriteAndSelfCheckOneMessage({
       ownerId: input.ownerId,
       message: ownedMsg,
-      lead,
+      lead: verifiedLead,
       snap,
       kb,
       existingItem: item,
       instruction: input.instruction,
+      maxRepairLoops: 3,
+      heldStatus: "held_by_gatekeeper",
     });
-    if (input.autoDeleteUnfixable && updatedItem.status === "needs_attention" && isPermanentRewriteBlocker(updatedItem.statusReason ?? "", lead)) {
-      const receipt = await permanentlyDeleteRewriteItem(input.ownerId, msgId, lead, updatedItem.statusReason ?? "Unfixable contact");
+
+    if (
+      input.autoDeleteUnfixable === true &&
+      updatedItem.outcome === "held_by_gatekeeper" &&
+      isPermanentRewriteBlocker(updatedItem.statusReason ?? "", verifiedLead)
+    ) {
+      const receipt = await permanentlyDeleteRewriteItem(
+        input.ownerId,
+        msgId,
+        verifiedLead,
+        updatedItem.statusReason ?? "Unfixable contact",
+      );
       delete workspace.itemsByMessageId[msgId];
       workspace.autoDeleted = [...(workspace.autoDeleted ?? []), receipt].slice(-100);
       workspace.updatedAt = nowIso;
       await store.saveWorkspace(input.ownerId, workspace);
-      return { workspace, updatedCount: 0, ok: true, updatedIds: [msgId], alreadyFinalizedIds: [], message: `Auto-deleted ${receipt.prospect}: ${receipt.reason}` };
+      return {
+        workspace,
+        updatedCount: 0,
+        ok: true,
+        outcome: "auto_deleted",
+        updatedIds: [msgId],
+        alreadyFinalizedIds: [],
+        message: `Auto-deleted ${receipt.prospect}: ${receipt.reason}`,
+      };
     }
+
+    if (updatedItem.outcome === "held_by_gatekeeper") {
+      const heldReason = updatedItem.statusReason ?? "Could not clear Gatekeeper rules after auto-fix.";
+      await persistGatekeeperHoldFromRewrite({
+        ownerId: input.ownerId,
+        messageId: msgId,
+        reason: heldReason,
+        reasons: updatedItem.check?.issues ?? [],
+        permanent: isPermanentRewriteBlocker(heldReason, verifiedLead),
+        lead: verifiedLead,
+        subject: updatedItem.rewrittenSubject,
+        body: updatedItem.rewrittenBody,
+      });
+    }
+
     workspace.itemsByMessageId[msgId] = updatedItem;
     workspace.kbSectionsUsed = kb.sectionsUsed;
     workspace.kbGaps = kb.gaps;
-    updatedCount = 1;
+    workspace.updatedAt = nowIso;
+    await store.saveWorkspace(input.ownerId, workspace);
+    return {
+      workspace,
+      updatedCount: 1,
+      ok: true,
+      outcome: updatedItem.outcome ?? (updatedItem.status === "rewritten" ? "ready" : "held_by_gatekeeper"),
+      ...(updatedItem.outcome === "held_by_gatekeeper" ? { heldReason: updatedItem.statusReason } : {}),
+    };
   }
 
   workspace.updatedAt = nowIso;
@@ -3024,8 +3500,8 @@ export async function getRewriteJobAndWorkspace(input: {
   }
 
   // Clean up legacy rows: "Needs attention" used to be set for fixable copy
-  // nits. On read, anything without a real human blocker becomes Rewritten so
-  // the badge stops nagging; genuine blockers keep their three-word reason.
+  // nits. Items explicitly routed to Gatekeeper have status "held_by_gatekeeper"
+  // and remain held until reviewed in Held by Gatekeeper.
   const attentionIds = Object.entries(workspace.itemsByMessageId)
     .filter(([, item]) => item.status === "needs_attention")
     .map(([id]) => id);

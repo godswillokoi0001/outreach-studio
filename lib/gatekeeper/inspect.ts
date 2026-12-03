@@ -643,10 +643,14 @@ export function inspectEmailDeterministically(
     checks.push({ id: "salutation_hygiene", label: "Clean greeting", passed: true, layer: "deterministic" });
   }
 
-  const isThreadReplySubject = message.kind === "followup" && /^re:\s+\S/i.test(subject);
+  const isThreadReplySubject =
+    message.kind === "followup" &&
+    /^re:\s+\S/i.test(subject) &&
+    !/verified\s+google\s+listing|google\s+listing|unnamed\s+prospect/i.test(subject);
   const subjectCheck = validateAndNormalizeSubject(subject, {
     companyName: lead?.business ?? null,
     contactName: lead?.contact_name ?? null,
+    kind: message.kind,
   });
   if (isThreadReplySubject) {
     checks.push({ id: "subject_quality_and_case", label: "Same-thread subject", passed: true, layer: "deterministic" });
@@ -660,15 +664,18 @@ export function inspectEmailDeterministically(
     });
     fixNotes.push("wrote a concise, natural human subject line");
     needsCopyRewrite = true;
-  } else if (subjectCheck.startsWithLowercase) {
+  } else if (subjectCheck.onlyCaseFixed) {
+    const hadPrefix = /^(?:re|fwd|fw)\s*:/i.test(subject);
     checks.push({
       id: "subject_quality_and_case",
-      label: "Subject capitalization",
+      label: hadPrefix ? "Fake Re:/Fwd: prefix" : "Subject capitalization",
       passed: false,
-      reason: `Capitalize the first word of the subject line ("${subjectCheck.normalizedSubject}").`,
+      reason: hadPrefix
+        ? `Remove fake Re:/Fwd: prefix from initial email subject ("${subjectCheck.normalizedSubject}").`
+        : `Capitalize the first word of the subject line ("${subjectCheck.normalizedSubject}").`,
       layer: "deterministic",
     });
-    fixNotes.push("capitalized the first word of the subject line");
+    fixNotes.push(hadPrefix ? "removed fake Re:/Fwd: prefix from the subject line" : "capitalized the first word of the subject line");
   } else if (!subjectCheck.valid) {
     checks.push({
       id: "subject_quality_and_case",
@@ -830,6 +837,7 @@ export function buildDeterministicFix(
   const subjCheck = validateAndNormalizeSubject(subject, {
     companyName: input.lead?.business ?? null,
     contactName: input.lead?.contact_name ?? null,
+    kind: input.message.kind,
   });
   if (subjCheck.onlyCaseFixed && subjCheck.normalizedSubject) {
     subject = subjCheck.normalizedSubject;

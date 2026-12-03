@@ -339,6 +339,7 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     const subjCheck = validateAndNormalizeSubject(subj, {
       companyName: input.leadBusiness,
       contactName: input.leadContactName,
+      kind: input.kind,
     });
     if (subjCheck.soundsGenerated) {
       issues.push(`subject_sounds_generated: ${subjCheck.reasons[0] ?? "Write a short, human subject line."}`);
@@ -541,10 +542,8 @@ export function validateEmailQuality(input: EmailQualityInput): EmailQualityRepo
     if (!firstGreet.includes(contactFirst.toLowerCase()) && /^(?:hi|hello|hey)\s+(?:there|team)/i.test(body.trim())) {
       if (nameIsVerified) {
         issues.push(`Use verified first name "${contactFirst}" in greeting instead of "Hi team/there".`);
-      } else {
-        // Name not 100% verified — do not use it; fall back to safe greeting silently
-        issues.push(`Unverified decision-maker name — using safe greeting instead of "${contactFirst}".`);
       }
+      // Name not 100% verified — using a safe greeting ("Hi there,") is valid and expected.
     }
   }
 

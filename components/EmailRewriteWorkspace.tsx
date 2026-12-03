@@ -56,14 +56,18 @@ interface EmailRewriteWorkspaceProps {
   onQueueCountChange?: (count: number) => void;
   /** Keeps the parent from closing the Studio while an automatic repair run is active. */
   onBusyChange?: (busy: boolean) => void;
+  /** Navigates back to /review filtered on Held by Gatekeeper. */
+  onOpenHeldByGatekeeper?: () => void;
 }
 
-type StatusFilter = "all" | "ready" | "pending" | "failed";
+type StatusFilter = "all" | "ready" | "pending" | "gatekeeper" | "retry";
 
 interface ActionResponse {
   workspace: EmailRewriteWorkspaceState;
   targetIds?: string[];
   updatedCount?: number;
+  outcome?: "ready" | "held_by_gatekeeper" | "auto_deleted";
+  heldReason?: string | null;
   ok?: boolean;
   approvedIds?: string[];
   approvedCount?: number;
@@ -140,6 +144,7 @@ export function EmailRewriteWorkspace({
   onApprovedMessages,
   onQueueCountChange,
   onBusyChange,
+  onOpenHeldByGatekeeper,
 }: EmailRewriteWorkspaceProps) {
   const toast = useToast();
 
@@ -158,8 +163,14 @@ export function EmailRewriteWorkspace({
   const [regenInstruction, setRegenInstruction] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [batchInstruction, setBatchInstruction] = useState("");
-  /** Items this browser saw fail in the queue, so the badge survives a re-render. */
-  const [itemFailures, setItemFailures] = useState<Record<string, string>>({});
+  /** Items this browser saw fail in the queue, so the badge & 1-line reason survive a re-render. */
+  const [itemFailures, setItemFailures] = useState<
+    Record<string, { reason: string; isSystemError: boolean }>
+  >({});
+  /** Hard 3-strike circuit breaker banner when AI providers/system error repeatedly. */
+  const [circuitPaused, setCircuitPaused] = useState<{ reason: string; consecutive: number } | null>(
+    null,
+  );
   /** Gatekeeper hold reasons, keyed by message id (saved + approved, not scheduled). */
   const [holds, setHolds] = useState<Record<string, string[]>>({});
   const [queue, setQueue] = useState<{ index: number; total: number; messageId: string | null; label: string } | null>(
@@ -182,11 +193,11 @@ export function EmailRewriteWorkspace({
   const [healing, setHealing] = useState<AutoHealingStatus | null>(null);
   const healingAbortRef = useRef<AbortController | null>(null);
   const [autoDeleteUnfixable, setAutoDeleteUnfixable] = useState(() => {
-    if (typeof window === "undefined") return true;
+    if (typeof window === "undefined") return false;
     try {
-      return window.localStorage.getItem("rewrite:auto-delete-unfixable") !== "false";
+      return window.localStorage.getItem("rewrite:auto-delete-unfixable") === "true";
     } catch {
-      return true;
+      return false;
     }
   });
 
@@ -258,8 +269,16 @@ export function EmailRewriteWorkspace({
     raw.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return raw.map((item) => {
       const localFailure = itemFailures[item.messageId];
-      const settled = item.status === "rewritten" || item.status === "accepted";
-      const effectiveStatus: RewriteItemStatus = localFailure && !settled ? "failed" : item.status;
+      const settled =
+        item.status === "rewritten" ||
+        item.status === "accepted" ||
+        item.status === "held_by_gatekeeper";
+      const effectiveStatus: RewriteItemStatus =
+        localFailure && !settled
+          ? localFailure.isSystemError
+            ? "system_retry"
+            : "held_by_gatekeeper"
+          : item.status;
       return {
         ...item,
         label: studioProspectLabel({
@@ -267,7 +286,7 @@ export function EmailRewriteWorkspace({
           email: item.leadEmail,
         }),
         effectiveStatus,
-        failureReason: localFailure && !settled ? localFailure : item.statusReason,
+        failureReason: localFailure && !settled ? localFailure.reason : item.statusReason,
       };
     });
   }, [workspace, itemFailures]);
@@ -278,12 +297,21 @@ export function EmailRewriteWorkspace({
   }, [rows.length, onQueueCountChange]);
 
   const counts = useMemo(() => {
-    const c = { ready: 0, pending: 0, failed: 0, saved: 0 };
+    const c = { ready: 0, pending: 0, gatekeeper: 0, retry: 0, saved: 0 };
     for (const row of rows) {
       if (row.effectiveStatus === "rewritten") c.ready += 1;
       else if (row.effectiveStatus === "accepted") c.saved += 1;
-      else if (row.effectiveStatus === "failed" || row.effectiveStatus === "rejected") c.failed += 1;
-      else c.pending += 1;
+      else if (row.effectiveStatus === "system_retry") c.retry += 1;
+      else if (
+        row.effectiveStatus === "held_by_gatekeeper" ||
+        row.effectiveStatus === "failed" ||
+        row.effectiveStatus === "rejected" ||
+        row.effectiveStatus === "needs_attention"
+      ) {
+        c.gatekeeper += 1;
+      } else {
+        c.pending += 1;
+      }
     }
     return c;
   }, [rows]);
@@ -291,12 +319,15 @@ export function EmailRewriteWorkspace({
   const filteredRows = useMemo(() => {
     if (statusFilter === "all") return rows;
     if (statusFilter === "ready") return rows.filter((r) => r.effectiveStatus === "rewritten");
-    if (statusFilter === "pending") {
-      return rows.filter(
-        (r) => r.effectiveStatus === "pending" || r.effectiveStatus === "needs_attention",
-      );
-    }
-    return rows.filter((r) => r.effectiveStatus === "failed" || r.effectiveStatus === "rejected");
+    if (statusFilter === "pending") return rows.filter((r) => r.effectiveStatus === "pending");
+    if (statusFilter === "retry") return rows.filter((r) => r.effectiveStatus === "system_retry");
+    return rows.filter(
+      (r) =>
+        r.effectiveStatus === "held_by_gatekeeper" ||
+        r.effectiveStatus === "failed" ||
+        r.effectiveStatus === "rejected" ||
+        r.effectiveStatus === "needs_attention",
+    );
   }, [rows, statusFilter]);
 
   const activeRow: StudioRow | null = useMemo(() => {
@@ -316,6 +347,7 @@ export function EmailRewriteWorkspace({
         .filter(
           (r) =>
             r.effectiveStatus === "pending" ||
+            r.effectiveStatus === "system_retry" ||
             r.effectiveStatus === "needs_attention" ||
             r.effectiveStatus === "failed" ||
             (r.effectiveStatus === "rewritten" && r.check?.passed === false),
@@ -375,10 +407,12 @@ export function EmailRewriteWorkspace({
       activeRunIdRef.current = runId;
       stopRequestedRef.current = false;
       setError(null);
+      setCircuitPaused(null);
       setItemFailures({});
       setBusyAction("queue");
       setQueue({ index: 0, total: targets.length, messageId: null, label: targets[0]?.label ?? "" });
       const holdRequests: Promise<unknown>[] = [];
+      let heldAny = false;
 
       const result = await runStudioQueue({
         items: targets.map((t) => ({ messageId: t.messageId })),
@@ -390,34 +424,29 @@ export function EmailRewriteWorkspace({
           setActiveMessageId(messageId);
         },
         rewrite: async (messageId, signal) => {
-          let res: ActionResponse | null = null;
-          // A protocol miss is still part of the rewrite work, not a user
-          // action. Keep repairing the same draft before exposing any badge.
-          // The shared flat cap prevents an item from retrying forever.
-          const maxAutoFixPasses = MAX_PROCESS_ATTEMPTS;
-          for (let pass = 1; pass <= maxAutoFixPasses; pass += 1) {
-            res = await authedPost<ActionResponse>(
-              "/api/ai/review-rewrite/action",
-              {
-                action: "regenerate",
-                messageId,
-                instruction: opts?.instruction || undefined,
-                autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
-              },
-              { retryTransient: false, signal },
-            );
-            if (activeRunIdRef.current !== runId) return;
-            if (res.workspace) setWorkspace(res.workspace);
-            const current = res.workspace?.itemsByMessageId[messageId];
-            if (current?.status !== "needs_attention" || pass === maxAutoFixPasses) break;
-          }
-          if (!res || activeRunIdRef.current !== runId) return;
-          const rewritten = res.workspace?.itemsByMessageId[messageId];
-          if (opts?.holdFailures && rewritten?.status === "needs_attention") {
+          // Server regenerate runs verification, compact rewrite, $0 repairs,
+          // up to 3 focused Gatekeeper repair loops, and Held-by-Gatekeeper persistence.
+          const res = await authedPost<ActionResponse>(
+            "/api/ai/review-rewrite/action",
+            {
+              action: "regenerate",
+              messageId,
+              instruction: opts?.instruction || undefined,
+              autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
+            },
+            { retryTransient: false, signal },
+          );
+          if (activeRunIdRef.current !== runId) return;
+          if (res.workspace) setWorkspace(res.workspace);
+          const current = res.workspace?.itemsByMessageId[messageId];
+          if (res.outcome === "held_by_gatekeeper" || current?.status === "held_by_gatekeeper") {
+            heldAny = true;
+          } else if (opts?.holdFailures && current?.status === "needs_attention") {
+            heldAny = true;
             await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
               action: "hold",
               messageId,
-              reason: rewritten.statusReason || "Rewrite failed Gatekeeper verification.",
+              reason: current.statusReason || "Rewrite failed Gatekeeper verification.",
             });
           }
           setItemFailures((prev) => {
@@ -427,27 +456,38 @@ export function EmailRewriteWorkspace({
             return next;
           });
         },
-        onItemFailed: (messageId, reason) => {
+        onItemFailed: (messageId, reason, _index, _total, meta) => {
           if (activeRunIdRef.current !== runId) return;
-          setItemFailures((prev) => ({ ...prev, [messageId]: reason }));
-          if (opts?.holdFailures) {
-            holdRequests.push(authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
-              action: "hold",
-              messageId,
-              reason,
-            }).catch(() => undefined));
+          const isSystemError = Boolean(meta?.isSystemError);
+          setItemFailures((prev) => ({ ...prev, [messageId]: { reason, isSystemError } }));
+          if (!isSystemError && opts?.holdFailures) {
+            heldAny = true;
+            holdRequests.push(
+              authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
+                action: "hold",
+                messageId,
+                reason,
+              }).catch(() => undefined),
+            );
           }
+        },
+        onCircuitOpen: ({ reason, consecutive }) => {
+          setCircuitPaused({ reason, consecutive });
         },
       });
 
       if (opts?.holdFailures) {
         await Promise.allSettled(holdRequests);
+      }
+      if (heldAny || opts?.holdFailures) {
         await onAcceptedChanges();
       }
       if (activeRunIdRef.current !== runId) return;
       setQueue(null);
       setBusyAction(null);
-      if (result.stopped) {
+      if (result.paused) {
+        toast.info("Rewrite Studio paused", result.pauseReason ?? "Temporary AI/provider errors reached the safety limit.");
+      } else if (result.stopped) {
         toast.info(
           "Queue stopped",
           `${result.done} rewritten · ${result.failed} failed. Nothing else was sent to the AI.`,
@@ -1015,7 +1055,7 @@ export function EmailRewriteWorkspace({
       ? `${job.currentStep || "Rewriting…"} · ${job.progressPct}%`
       : rows.length === 0
         ? "Nothing queued — load a batch to start."
-        : `${counts.ready} ready · ${counts.pending} pending · ${counts.failed} failed`;
+        : `${counts.ready} ready · ${counts.pending} pending · ${counts.gatekeeper} sent to Gatekeeper${counts.retry > 0 ? ` · ${counts.retry} retry` : ""}`;
 
   const progressPct = queueRunning
     ? Math.round(((Math.max(1, queue!.index) - 1) / Math.max(1, queue!.total)) * 100)
@@ -1027,7 +1067,8 @@ export function EmailRewriteWorkspace({
     ["all", "All", rows.length],
     ["ready", "Ready", counts.ready],
     ["pending", "Pending", counts.pending],
-    ["failed", "Failed", counts.failed],
+    ["gatekeeper", "Sent to Gatekeeper", counts.gatekeeper],
+    ["retry", "System / Retry", counts.retry],
   ];
 
   return (
@@ -1057,6 +1098,28 @@ export function EmailRewriteWorkspace({
             retrying={{ attempt: promotion.pass, maxAttempts: promotion.maxAttempts }}
             onStop={stopPromotion}
           />
+        </div>
+      )}
+
+      {circuitPaused && (
+        <div style={{ marginBottom: 12 }}>
+          <Banner tone="warn">
+            <div className="row" style={{ gap: 10, justifyContent: "space-between", alignItems: "center", width: "100%", flexWrap: "wrap" }}>
+              <span style={{ flex: "1 1 260px" }}>
+                <strong>Paused after {circuitPaused.consecutive} consecutive AI errors:</strong>{" "}
+                {circuitPaused.reason}. Click Resume when ready.
+              </span>
+              {retryTargets.length > 0 && !queueRunning && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void enqueueAndRun(retryTargets.map((t) => t.messageId))}
+                >
+                  Resume ({retryTargets.length})
+                </button>
+              )}
+            </div>
+          </Banner>
         </div>
       )}
 
@@ -1397,6 +1460,34 @@ export function EmailRewriteWorkspace({
                   ))}
                 </div>
 
+                {statusFilter === "gatekeeper" && counts.gatekeeper > 0 && onOpenHeldByGatekeeper && (
+                  <div
+                    className="row"
+                    style={{
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      padding: "8px 10px",
+                      marginBottom: 10,
+                      borderRadius: 8,
+                      border: "1px solid var(--line)",
+                      background: "var(--surface-2)",
+                    }}
+                  >
+                    <span className="tiny muted">
+                      These emails hit a verified blocker after auto-fix and were handed to Gatekeeper for human judgment.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={onOpenHeldByGatekeeper}
+                    >
+                      Review in Held by Gatekeeper →
+                    </button>
+                  </div>
+                )}
+
                 {selectedQueueIds.length > 0 && (
                   <div
                     className="row"
@@ -1511,6 +1602,26 @@ export function EmailRewriteWorkspace({
                               >
                                 {row.rewrittenSubject || row.originalSubject || "(no subject)"}
                               </div>
+                              {row.failureReason &&
+                                row.effectiveStatus !== "rewritten" &&
+                                row.effectiveStatus !== "accepted" && (
+                                  <div
+                                    className="tiny"
+                                    title={row.failureReason}
+                                    style={{
+                                      marginTop: 3,
+                                      color:
+                                        row.effectiveStatus === "system_retry"
+                                          ? "var(--warn, #d97706)"
+                                          : "var(--bad, #dc2626)",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {row.failureReason}
+                                  </div>
+                                )}
                             </button>
                             <button
                               type="button"
@@ -1757,9 +1868,12 @@ export function EmailRewriteWorkspace({
                                   ? "Writing fresh email from verified research…"
                                   : activeRow.effectiveStatus === "pending"
                                     ? "Waiting in queue…"
-                                    : activeRow.effectiveStatus === "needs_attention"
-                                      ? "Needs a human fix before rewriting"
-                                      : "No rewrite yet"}
+                                    : activeRow.effectiveStatus === "system_retry"
+                                      ? "Temporary AI/network error — ready to retry"
+                                      : activeRow.effectiveStatus === "held_by_gatekeeper" ||
+                                          activeRow.effectiveStatus === "needs_attention"
+                                        ? "Sent to Held by Gatekeeper"
+                                        : "No rewrite yet"}
                               </div>
                               <div className="tiny muted" style={{ maxWidth: 380 }}>
                                 {isRewriting(activeRow.messageId) || activeRow.effectiveStatus === "pending"
@@ -2007,8 +2121,10 @@ function StatusBadge({
   }
   if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Held" : "Ready"}</Badge>;
   if (status === "accepted") return <Badge tone="info">Saved</Badge>;
-  if (status === "failed" || status === "rejected") return <Badge tone="bad">Failed</Badge>;
-  if (status === "needs_attention") return <Badge tone="warn">Needs fix</Badge>;
+  if (status === "system_retry") return <Badge tone="warn">Retry</Badge>;
+  if (status === "held_by_gatekeeper" || status === "needs_attention" || status === "failed" || status === "rejected") {
+    return <Badge tone="bad">Gatekeeper</Badge>;
+  }
   return <Badge>Pending</Badge>;
 }
 

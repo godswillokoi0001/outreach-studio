@@ -8,8 +8,12 @@ export type RewriteItemStatus =
   | "rewritten"
   | "accepted"
   | "needs_attention"
+  | "held_by_gatekeeper"
+  | "system_retry"
   | "rejected"
   | "failed";
+
+export type RewriteOutcome = "ready" | "held_by_gatekeeper" | "system_retry" | "auto_deleted";
 
 export interface KnowledgeSectionStatus {
   key:
@@ -142,6 +146,7 @@ export interface EmailRewriteItem {
   subjectOptions: string[];
   status: RewriteItemStatus;
   statusReason?: string;
+  outcome?: RewriteOutcome;
   analysis: LeadRewriteAnalysis | null;
   check: RewriteCheckResult | null;
   versions: RewriteVersionEntry[];
@@ -485,11 +490,14 @@ export function rewriteStatusLabel(status: RewriteItemStatus): string {
     case "pending":
       return "Pending";
     case "rewritten":
-      return "Rewritten";
+      return "Ready";
     case "accepted":
-      return "Accepted";
+      return "Saved";
+    case "held_by_gatekeeper":
     case "needs_attention":
-      return "Needs attention";
+      return "Sent to Gatekeeper";
+    case "system_retry":
+      return "System / Retry";
     case "rejected":
       return "Rejected";
     case "failed":
@@ -502,10 +510,12 @@ export function rewriteStatusTone(
 ): "ok" | "warn" | "bad" | "info" | undefined {
   switch (status) {
     case "rewritten":
-      return "info";
-    case "accepted":
       return "ok";
+    case "accepted":
+      return "info";
+    case "held_by_gatekeeper":
     case "needs_attention":
+    case "system_retry":
       return "warn";
     case "failed":
     case "rejected":

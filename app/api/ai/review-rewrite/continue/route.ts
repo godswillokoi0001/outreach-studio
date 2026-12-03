@@ -37,7 +37,7 @@ export async function POST(req: NextRequest) {
           jobId,
           targetIds,
           instruction: typeof body.instruction === "string" ? body.instruction : undefined,
-          autoDeleteUnfixable: body.autoDeleteUnfixable !== false,
+          autoDeleteUnfixable: body.autoDeleteUnfixable === true,
           continueOrigin: req.nextUrl.origin,
         }),
       );

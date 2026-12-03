@@ -15353,3 +15353,479 @@ test("scheduled dispatch repairs placeholder subjects and preserves earliest que
   });
   assert.equal(plan.entries[0]?.scheduledFor < plan.entries[1]?.scheduledFor, true);
 });
+
+test("studioProspectLabel and prospectDisplayName never fall back to Gmail or webmail brand names", async () => {
+  const { prospectDisplayName } = await import("./review-queue");
+  const { studioProspectLabel } = await import("./studio-queue");
+
+  const label1 = studioProspectLabel({
+    business: "Verified Google listing",
+    email: "driftwoodbaptist@gmail.com",
+  });
+  assert.notEqual(label1.toLowerCase(), "gmail");
+  assert.equal(label1, "Driftwoodbaptist");
+
+  const label2 = studioProspectLabel({
+    business: "",
+    email: "pastor@yahoo.com",
+  });
+  assert.notEqual(label2.toLowerCase(), "yahoo");
+  assert.equal(label2, "Pastor");
+
+  const label3 = studioProspectLabel({
+    business: "N/A",
+    email: "hello@christcentralchurch.org",
+  });
+  assert.equal(label3, "Christcentralchurch");
+
+  const rev1 = prospectDisplayName({
+    business: "Verified Google listing",
+    contactName: "And Speak",
+    email: "driftwoodbaptist@gmail.com",
+  });
+  assert.notEqual(rev1.toLowerCase(), "gmail");
+  assert.equal(rev1, "Driftwoodbaptist");
+
+  const rev2 = prospectDisplayName({
+    business: "",
+    contactName: "Gmail",
+    email: "pastor.john@outlook.com",
+  });
+  assert.notEqual(rev2.toLowerCase(), "gmail");
+  assert.notEqual(rev2.toLowerCase(), "outlook");
+  assert.equal(rev2, "Pastor John");
+});
+
+test("runStudioQueue triggers 3-strike circuit breaker on consecutive AI provider errors without marking remaining items failed", async () => {
+  const { runStudioQueue } = await import("./studio-queue");
+  const items = Array.from({ length: 12 }, (_, idx) => ({ messageId: `m_${idx + 1}` }));
+  let attempted = 0;
+  let circuitOpened: { reason: string; consecutive: number } | null = null;
+  const failedItems: Array<{ id: string; reason: string; isSystem?: boolean }> = [];
+
+  const result = await runStudioQueue({
+    items,
+    retryDelayMs: 0,
+    maxAttempts: 2,
+    sleep: async () => {},
+    rewrite: async () => {
+      attempted += 1;
+      const err = new Error("Google: 400 · Groq: cooling down — click Retry.") as Error & { status?: number };
+      err.status = 400;
+      throw err;
+    },
+    onItemFailed: (id, reason, _index, _total, meta) => {
+      failedItems.push({ id, reason, isSystem: meta?.isSystemError });
+    },
+    onCircuitOpen: (info) => {
+      circuitOpened = info;
+    },
+  });
+
+  assert.equal(result.paused, true);
+  assert.equal(result.stopped, false);
+  assert.equal(result.failed, 3);
+  assert.equal(attempted, 6); // 3 items x (initial + 1 transient retry)
+  assert.ok(circuitOpened);
+  assert.equal((circuitOpened as { consecutive: number }).consecutive, 3);
+  assert.deepEqual(
+    failedItems.map((f) => [f.id, f.isSystem]),
+    [
+      ["m_1", true],
+      ["m_2", true],
+      ["m_3", true],
+    ],
+  );
+});
+
+test("regenerate auto-fixes Re: + @gmail.com into Ready and routes genuinely unfixable drafts to Held by Gatekeeper", async () => {
+  const {
+    __configureEmailRewriteStoreForTests,
+    applyRewriteItemAction,
+  } = await import("./email-rewrite-server");
+  const { buildEmptyUserBusinessProfile } = await import("./global-knowledge/user-context");
+
+  const prevFetch = globalThis.fetch;
+  const ownerId = "owner_rewrite_fix";
+  const now = new Date().toISOString();
+
+  const leadsDb = new Map<string, import("./types").Lead>([
+    [
+      "lead_church",
+      {
+        id: "lead_church",
+        ownerId,
+        campaign_id: null,
+        business: "Driftwood Baptist Church",
+        contact_name: null,
+        role: null,
+        email: "driftwoodbaptist@gmail.com",
+        email_norm: "driftwoodbaptist@gmail.com",
+        website: "https://driftwoodbaptist.org",
+        phone: null,
+        location: "Driftwood, TX",
+        industry: "Churches",
+        notes: null,
+        extra: null,
+        source: "web_discovery",
+        source_ref: "https://driftwoodbaptist.org",
+        sheet_row: null,
+        status: "qualified",
+        score: 84,
+        priority: "high",
+        score_reason: null,
+        research: {
+          business_name_confirmed: true,
+          industry: "Churches",
+          summary: "Community church with an embedded sermon archive page.",
+          website_status: "reachable",
+          website_facts: ["Sermon audio page takes multiple clicks on mobile"],
+          appreciation_hooks: ["Embedded sermon archive makes weekend messages easy to revisit"],
+          verified_site_issues: [
+            {
+              category: "navigation" as const,
+              issue: "Sermon audio page takes multiple clicks on mobile",
+              fix: "Surface one-tap sermon audio button on the mobile homepage",
+              evidence_type: "dom_verified" as const,
+              proof: "https://driftwoodbaptist.org",
+              severity: "major" as const,
+            },
+          ],
+          verified_facts: [{ fact: "Sermon audio page takes multiple clicks on mobile", source: "https://driftwoodbaptist.org" }],
+          findings: [],
+          inferences: [],
+          opportunities: [],
+          recommended_angle: "Simpler mobile sermon access",
+          confidence: 90,
+          insufficient_data: false,
+          notes: "",
+        },
+        research_at: now,
+        research_ok: true,
+        manual_research: null,
+        last_contacted_at: null,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    [
+      "lead_unfixable",
+      {
+        id: "lead_unfixable",
+        ownerId,
+        campaign_id: null,
+        business: "Grace Chapel",
+        contact_name: "Pastor Mark",
+        role: "Pastor",
+        email: "office@gracechapel.org",
+        email_norm: "office@gracechapel.org",
+        website: "https://gracechapel.org",
+        phone: null,
+        location: "Austin, TX",
+        industry: "Churches",
+        notes: null,
+        extra: null,
+        source: "web_discovery",
+        source_ref: "https://gracechapel.org",
+        sheet_row: null,
+        status: "qualified",
+        score: 80,
+        priority: "high",
+        score_reason: null,
+        research: {
+          business_name_confirmed: true,
+          industry: "Churches",
+          summary: "Local chapel with event calendar page.",
+          website_status: "reachable",
+          website_facts: ["Event calendar wraps awkwardly on phone screens"],
+          verified_facts: [{ fact: "Event calendar wraps awkwardly on phone screens", source: "https://gracechapel.org" }],
+          findings: [],
+          inferences: [],
+          opportunities: [],
+          recommended_angle: "Cleaner mobile event calendar",
+          confidence: 88,
+          insufficient_data: false,
+          notes: "",
+        },
+        research_at: now,
+        research_ok: true,
+        manual_research: null,
+        last_contacted_at: null,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+  ]);
+
+  const messagesDb = new Map<string, import("./types").Message>([
+    [
+      "msg_church",
+      {
+        id: "msg_church",
+        ownerId,
+        lead_id: "lead_church",
+        campaign_id: null,
+        step: 1,
+        kind: "initial",
+        subject: "Re: Verified Google listing booking page",
+        body: "Old generic body.",
+        angle: null,
+        rationale: null,
+        service: "Speed Audit",
+        status: "pending_approval",
+        gmail_id: null,
+        thread_id: null,
+        rfc_message_id: null,
+        sent_at: null,
+        error: null,
+        approved_at: null,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    [
+      "msg_unfixable",
+      {
+        id: "msg_unfixable",
+        ownerId,
+        lead_id: "lead_unfixable",
+        campaign_id: null,
+        step: 1,
+        kind: "initial",
+        subject: "Quick idea for Grace Chapel",
+        body: "Old unfixable draft.",
+        angle: null,
+        rationale: null,
+        service: "Speed Audit",
+        status: "pending_approval",
+        gmail_id: null,
+        thread_id: null,
+        rfc_message_id: null,
+        sent_at: null,
+        error: null,
+        approved_at: null,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+  ]);
+
+  let wsDb: import("./email-rewrite").EmailRewriteWorkspaceState | null = null;
+  let unfixableCalls = 0;
+
+  globalThis.fetch = (async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+    if (url.includes("driftwoodbaptist.org")) {
+      return new Response(
+        `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Driftwood Baptist Church</title><meta name="description" content="Driftwood Baptist Church in Driftwood, TX with weekly sermons and community gatherings."></head><body><header><nav><a href="/">Home</a><a href="/sermons">Sermons</a><a href="/about">About</a><a href="/visit">Plan a Visit</a><a href="/contact">Contact</a></nav></header><main><h1>Driftwood Baptist Church</h1><p>Welcome to our embedded sermon archive and sermon audio page.</p><a href="mailto:driftwoodbaptist@gmail.com">driftwoodbaptist@gmail.com</a></main></body></html>`,
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    }
+    if (!url.includes("groq.com")) {
+      return new Response("", { status: 404 });
+    }
+    const rawBody = typeof init?.body === "string" ? init.body : "";
+    const isUnfixable = rawBody.includes("Grace Chapel");
+    if (isUnfixable) {
+      unfixableCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  analysis: {
+                    name: "Pastor Mark",
+                    company: "Grace Chapel",
+                    industry: "Churches",
+                    location: "Austin, TX",
+                    needsAndPainPoints: ["Cleaner mobile event calendar"],
+                    verifiedHooks: ["Event calendar wraps awkwardly on phone screens"],
+                    chosenPattern: {
+                      framework: "Direct",
+                      frameworkReason: "Short local note",
+                      toneAndFormality: "Warm",
+                      toneReason: "Clear",
+                      lengthAndStructure: "Short",
+                      lengthReason: "Brief",
+                      subjectLineApproach: "Plain",
+                      subjectReason: "Human",
+                      ctaStyle: "Soft",
+                      ctaReason: "Low friction",
+                      followUpTiming: "4 days",
+                      followUpReason: "Polite",
+                      overallReason: "Grounded",
+                    },
+                  },
+                  subject: "Quick note for Grace Chapel",
+                  subjectOptions: ["Quick note for Grace Chapel", "Grace Chapel event calendar"],
+                  body: "Hi Pastor Mark,\n\nYour event calendar wraps awkwardly on phone screens and we promise 500% guaranteed ROI in two weeks.\n\nWant a quick look?\n\nBest,\nAlex · Apex Web",
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                analysis: {
+                  name: "There",
+                  company: "Driftwood Baptist Church",
+                  industry: "Churches",
+                  location: "Driftwood, TX",
+                  needsAndPainPoints: ["Simpler mobile sermon access"],
+                  verifiedHooks: ["Sermon audio page takes multiple clicks on mobile"],
+                  chosenPattern: {
+                    framework: "Direct",
+                    frameworkReason: "Focused on mobile sermon access",
+                    toneAndFormality: "Warm",
+                    toneReason: "Respectful",
+                    lengthAndStructure: "Short",
+                    lengthReason: "Easy scan",
+                    subjectLineApproach: "Plain",
+                    subjectReason: "Clean",
+                    ctaStyle: "Soft question",
+                    ctaReason: "No pressure",
+                    followUpTiming: "4 business days",
+                    followUpReason: "Respectful",
+                    overallReason: "Grounded in sermon archive research",
+                  },
+                },
+                subject: "Re: Mobile sermon audio page",
+                subjectOptions: ["Re: Verified Google listing sermon page", "Driftwood Baptist sermon archive"],
+                body: "Hi there,\n\nDriftwood Baptist Church's embedded sermon archive makes it easy for your community to revisit your weekend messages anytime.\n\nThe catch on phones is that your sermon audio page still takes multiple clicks before your visitors hear the message.\n\nI build church sites at Apex Web and sketched a simple one-tap layout for your team.\n\nOpen to seeing that quick preview for your site?\n\nBest,\nAlex · Apex Web",
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async (reqOwnerId) => ({
+      messages: Array.from(messagesDb.values()).filter((m) => m.ownerId === reqOwnerId),
+      leads: Array.from(leadsDb.values()).filter((l) => l.ownerId === reqOwnerId),
+      campaigns: [],
+      replies: [],
+      opens: [],
+      userContext: {
+        ownerId: reqOwnerId,
+        profile: {
+          ...buildEmptyUserBusinessProfile(reqOwnerId),
+          user_name: "Alex",
+          user_company: "Apex Web",
+          user_offer: "Mobile church site clarity audit",
+          user_proof: "Helped local churches simplify weekend sermon and visitor info",
+          user_tone: "Warm conversational direct",
+        },
+        variables: {
+          USER_NAME: "Alex",
+          USER_ROLE: "Founder",
+          USER_COMPANY: "Apex Web",
+          USER_OFFER: "Mobile church site clarity audit",
+          USER_MECHANISM: "90-second mockup",
+          USER_LEAD_MAGNET: "Free mockup",
+          USER_PROOF: "Helped local churches simplify weekend sermon and visitor info",
+          USER_ICP: "Churches",
+          USER_EXCLUSIONS: "None",
+          USER_SENDING_TIER: "free_gmail_starter",
+          USER_TONE: "Warm conversational direct",
+          USER_CUSTOM_RULES: "",
+        },
+        masterKnowledge: "Apex Web builds faster, clearer church websites with simple sermon access.",
+        notes: [],
+        sources: [],
+        knowledgeDigest: "Apex Web church website clarity.",
+        settings: { ...DEFAULT_SETTINGS, sender_name: "Alex", sender_company: "Apex Web" },
+      },
+      onboarding: null,
+      structuredKb: null,
+      settings: { ...DEFAULT_SETTINGS, sender_name: "Alex", sender_company: "Apex Web" },
+    }),
+    loadWorkspace: async () => wsDb,
+    saveWorkspace: async (_owner, st) => {
+      wsDb = st;
+    },
+    updateMessageFields: async (_owner, messageId, patch) => {
+      const existing = messagesDb.get(messageId);
+      if (!existing) return null;
+      const next = { ...existing, ...patch } as import("./types").Message;
+      messagesDb.set(messageId, next);
+      return { id: messageId, status: next.status };
+    },
+  });
+
+  seedGatewayCachesForTests({
+    adminSettings: makeSampleAdminSettings({ masterMode: "auto", strategy: "balanced" }),
+    adminKeys: [
+      makeSampleAdminKey("adm_groq_phase4", "groq", "gsk_phase4", {
+        models: [
+          {
+            id: "llama-3.3-70b-versatile",
+            displayName: "Llama 3.3 70B",
+            enabled: true,
+            seats: ["fast", "balanced", "smart"],
+            capabilities: { json: true, tools: true, vision: false, reasoning: false },
+          },
+        ],
+      }),
+    ],
+    userSettings: { [ownerId]: { ownerId, mode: "system_auto", fallbackToSystemAuto: false, updatedAt: now } },
+    userKeys: { [ownerId]: [] },
+  });
+
+  try {
+    // 1. Valid @gmail.com + Re: on initial draft auto-fixes cleanly into Ready
+    const churchRes = await applyRewriteItemAction({
+      ownerId,
+      action: "regenerate",
+      messageId: "msg_church",
+    });
+    const churchItem = churchRes.workspace.itemsByMessageId["msg_church"];
+    assert.equal(
+      churchRes.outcome,
+      "ready",
+      JSON.stringify({
+        heldReason: churchRes.heldReason,
+        subject: churchItem?.rewrittenSubject,
+        body: churchItem?.rewrittenBody,
+        check: churchItem?.check,
+        statusReason: churchItem?.statusReason,
+      }),
+    );
+    assert.equal(churchItem?.status, "rewritten");
+    assert.equal(churchItem?.outcome, "ready");
+    assert.equal(/^re:/i.test(churchItem?.rewrittenSubject ?? ""), false);
+    assert.equal(/verified google listing/i.test(churchItem?.rewrittenSubject ?? ""), false);
+    assert.equal(leadsDb.get("lead_church")?.email, "driftwoodbaptist@gmail.com");
+
+    // 2. Genuinely unfixable draft exhausts focused repair loops -> Held by Gatekeeper (not deleted!)
+    const unfixableRes = await applyRewriteItemAction({
+      ownerId,
+      action: "regenerate",
+      messageId: "msg_unfixable",
+    });
+    assert.equal(unfixableRes.outcome, "held_by_gatekeeper");
+    assert.ok(unfixableCalls >= 2);
+    const heldItem = unfixableRes.workspace.itemsByMessageId["msg_unfixable"];
+    assert.equal(heldItem?.status, "held_by_gatekeeper");
+    const persistedMsg = messagesDb.get("msg_unfixable");
+    assert.ok(persistedMsg, "Unfixable message must not be silently deleted when autoDeleteUnfixable is OFF");
+    assert.equal(persistedMsg?.gatekeeper_status, "held");
+    assert.ok((persistedMsg?.gatekeeper_report?.reasons?.length ?? 0) > 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    __configureEmailRewriteStoreForTests(null);
+    resetGatewayCachesForTests();
+    clearRouterStateForTests();
+  }
+});

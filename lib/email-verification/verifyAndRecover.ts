@@ -121,7 +121,28 @@ const JUNK_DOMAINS = new Set([
 
 const ROLE_OFFICE = new Set(["office", "church", "parish", "info", "contact", "hello", "admin", "enquiries", "inquiries", "staff", "team"]);
 const ROLE_PASTORAL = new Set(["pastor", "rev", "reverend", "father", "deacon", "elder", "ministry"]);
-const FREE_MAIL = new Set(["gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "icloud.com", "aol.com"]);
+const FREE_MAIL = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "yahoo.com",
+  "ymail.com",
+  "rocketmail.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "aol.com",
+  "proton.me",
+  "protonmail.com",
+  "pm.me",
+  "comcast.net",
+  "att.net",
+  "sbcglobal.net",
+  "verizon.net",
+]);
 
 const VERIFIED_SOURCES = ["hunter", "apollo", "snov", "tomba", "cufinder", "getprospect", "bytemine", "zerobounce", "millionverifier", "abstract", "verified_api"];
 
@@ -182,9 +203,10 @@ export interface MxLookup {
 
 /** Live MX, rejecting empty answers and the RFC 7505 null-MX `"."` record. */
 export async function lookupMx(email: string, options: { skipDns?: boolean } = {}): Promise<MxLookup> {
-  const domain = sanitizeAddress(email).split("@")[1] ?? "";
+  const clean = sanitizeAddress(email);
+  const domain = clean.split("@")[1] ?? "";
   if (!domain) return { ok: false, records: [], reason: "No email domain" };
-  if (options.skipDns) return { ok: true, records: [] };
+  if (options.skipDns || FREE_MAIL.has(domain)) return { ok: true, records: [domain] };
   const check = await verifyEmailDeliverability(email).catch(() => null);
   if (!check) return { ok: false, records: [], reason: "DNS lookup failed" };
   const records = (check.mxRecords ?? []).map((value) => String(value).trim()).filter(Boolean);
@@ -773,13 +795,34 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
   }
 
   // Step A: verify the current address cheaply (unless excluded/bounced/guessed/invalid).
+  // Valid free-webmail church addresses (e.g. driftwoodbaptist@gmail.com) with valid
+  // syntax and non-bounced history pass immediately unless explicitly marked guessed/invalid.
   let currentMx: MxLookup = { ok: false, records: [] };
+  const explicitPatternGuess = /pattern|guess|synthes|inferred|constructed|generated/i.test(
+    String(lead.email_source ?? ""),
+  );
   if (
     previousEmail &&
     !currentIsExcluded &&
     /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(previousEmail) &&
     !isJunkAddress(previousEmail)
   ) {
+    if (isFreeMail(previousEmail) && !explicitPatternGuess) {
+      const verdict = input.mailboxVerifier
+        ? await input.mailboxVerifier(previousEmail).catch(() => "unknown" as MailboxVerdict)
+        : "unknown";
+      if (verdict !== "invalid") {
+        return {
+          ok: true,
+          email: previousEmail,
+          previousEmail,
+          recovered: false,
+          source: lead.email_verified === true ? "existing_verified" : "mx_verified",
+          evidenceUrl: lead.email_evidence_url ?? null,
+          fastPath: true,
+        };
+      }
+    }
     currentMx = await lookupMx(previousEmail, { skipDns: input.skipDns === true });
     if (currentMx.ok && !guessed) {
       const verdict = input.mailboxVerifier

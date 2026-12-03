@@ -468,10 +468,14 @@ function stage4(input: ProtocolInput, body: string, subject: string): { stage: P
     role: input.senderRole ?? "",
   });
   let finalSubject = subject;
-  const isThreadReplySubject = input.message.kind === "followup" && /^re:\s+\S/i.test(subject);
+  const isThreadReplySubject =
+    input.message.kind === "followup" &&
+    /^re:\s+\S/i.test(subject) &&
+    !/verified\s+google\s+listing|google\s+listing|unnamed\s+prospect/i.test(subject);
   const subjectCheck = validateAndNormalizeSubject(subject, {
     companyName: input.lead?.business,
     contactName: input.lead?.contact_name,
+    kind: input.message.kind,
   });
   if (isThreadReplySubject) {
     finalSubject = subject.trim();

@@ -118,6 +118,7 @@ export function sanitizeGatekeeperCopy(input: {
   lead: GatekeeperLead | null;
   senderName: string;
   senderCompany: string;
+  kind?: GatekeeperMessageInput["kind"];
 }): { subject: string; body: string } | null {
   let body = String(input.body ?? "")
     .replace(/\r\n/g, "\n")
@@ -163,6 +164,7 @@ export function sanitizeGatekeeperCopy(input: {
   const subjCheck = validateAndNormalizeSubject(subject, {
     companyName: input.lead?.business ?? null,
     contactName: input.lead?.contact_name ?? null,
+    kind: input.kind,
   });
   const finalSubject =
     subjCheck.valid || subjCheck.onlyCaseFixed
@@ -172,6 +174,7 @@ export function sanitizeGatekeeperCopy(input: {
           contactName: input.lead?.contact_name ?? null,
           hooks: input.lead?.research?.appreciation_hooks,
           issues: (input.lead?.research?.verified_site_issues ?? []).map((issue) => String(issue?.issue ?? "")),
+          kind: input.kind,
         });
   return { subject: finalSubject, body };
 }
@@ -247,6 +250,7 @@ export async function generateVerifiedGatekeeperFix(
       lead,
       senderName: input.senderName,
       senderCompany: input.senderCompany,
+      kind: input.message.kind,
     });
     if (!cleaned) {
       feedback = ["The replacement was too short. Write the full email."];
@@ -255,6 +259,7 @@ export async function generateVerifiedGatekeeperFix(
     const postCleanSubj = validateAndNormalizeSubject(cleaned.subject, {
       companyName: lead.business,
       contactName: lead.contact_name,
+      kind: input.message.kind,
     });
     if (!postCleanSubj.valid) {
       cleaned.subject = buildHumanFallbackSubject({
@@ -268,6 +273,7 @@ export async function generateVerifiedGatekeeperFix(
     const prevSubjVerdict = validateAndNormalizeSubject(previousSubject, {
       companyName: lead.business,
       contactName: lead.contact_name,
+      kind: input.message.kind,
     });
     if (cleaned.body.trim() === previous && prevSubjVerdict.valid) {
       feedback = [

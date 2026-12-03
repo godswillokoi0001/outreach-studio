@@ -4,7 +4,30 @@
  */
 
 const INVALID_DISPLAY_NAME_RE =
-  /^(?:n\/?a|na|none|null|unknown|info(?:rmation)?|church office|(?:the )?office|pastor\s*\/?\s*church office|admin|support|sales|contact|team|verified google listing|no contact name|not provided|not verified)$/i;
+  /^(?:n\/?a|na|none|null|unknown|info(?:rmation)?|church office|(?:the )?office|pastor\s*\/?\s*church office|admin|support|sales|contact|team|verified google listing|google listing|unnamed prospect|no contact name|not provided|not verified|gmail|googlemail|yahoo|ymail|outlook|hotmail|icloud|aol|protonmail|proton|live|msn|email|and speak|in ways|click here|learn more|read more)$/i;
+
+const FREE_WEBMAIL_HOSTS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "yahoo.com",
+  "ymail.com",
+  "rocketmail.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "aol.com",
+  "proton.me",
+  "protonmail.com",
+  "pm.me",
+  "comcast.net",
+  "att.net",
+  "sbcglobal.net",
+  "verizon.net",
+]);
 
 /** True only when the text is a real human/business name worth showing. */
 export function isUsableDisplayName(raw?: string | null): boolean {
@@ -42,14 +65,18 @@ export function prospectDisplayName(input: {
 
   const email = (input.email ?? "").trim();
   const local = email.includes("@") ? email.split("@")[0] : "";
-  if (local && isUsableDisplayName(local)) return titleCaseLocalPart(local);
+  const emailHost = email.includes("@") ? (email.split("@")[1] ?? "").toLowerCase() : "";
 
   const host = (input.website ?? "")
     .trim()
     .replace(/^https?:\/\//i, "")
     .replace(/^www\./i, "")
     .split("/")[0];
-  if (host && isUsableDisplayName(host)) return host;
+  if (host && !FREE_WEBMAIL_HOSTS.has(host.toLowerCase()) && isUsableDisplayName(host)) return host;
+
+  if (local && isUsableDisplayName(local)) return titleCaseLocalPart(local);
+  if (email && !FREE_WEBMAIL_HOSTS.has(emailHost)) return email;
+  if (email) return email;
 
   return "Unnamed prospect";
 }

@@ -2942,6 +2942,11 @@ export default function ReviewPage() {
                   onApprovedMessages={syncApprovedRewrites}
                   onQueueCountChange={setStudioCount}
                   onBusyChange={setRewriteBusy}
+                  onOpenHeldByGatekeeper={() => {
+                    setDrawerMode(null);
+                    setTab("held");
+                    setPage(1);
+                  }}
                 />
               </>
             ) : review ? (

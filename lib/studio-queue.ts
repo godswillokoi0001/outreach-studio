@@ -37,6 +37,12 @@ export interface StudioQueueResult {
   done: number;
   failed: number;
   stopped: boolean;
+  paused: boolean;
+  pauseReason?: string;
+}
+
+export interface StudioItemFailMeta {
+  isSystemError: boolean;
 }
 
 export interface RunStudioQueueInput {
@@ -47,7 +53,15 @@ export interface RunStudioQueueInput {
   shouldStop?: () => boolean;
   onItemStart?: (messageId: string, index: number, total: number) => void;
   onItemDone?: (messageId: string, index: number, total: number) => void;
-  onItemFailed?: (messageId: string, reason: string, index: number, total: number) => void;
+  onItemFailed?: (
+    messageId: string,
+    reason: string,
+    index: number,
+    total: number,
+    meta?: StudioItemFailMeta,
+  ) => void;
+  /** Opens the safety pause before a provider outage is mislabelled as bad email. */
+  onCircuitOpen?: (event: { messageId: string; reason: string; consecutive: number }) => void;
   /** Calm live retry status for the item in hand. */
   onRetry?: (event: { messageId: string; attempt: number; maxAttempts: number; delayMs: number; reason: string }) => void;
   onProgress?: (progress: StudioQueueProgress) => void;
@@ -94,15 +108,34 @@ async function attemptWithTimeout<T>(
 }
 
 /**
- * A 429/502/503/timeout/network blip is worth exactly one automatic retry.
- * Anything else (missing lead, no copy, protocol refusal) is final immediately.
+ * A 429/502/503/timeout/network blip or gateway cooling-down error is worth
+ * automatic retries. Three consecutive system/API/AI-provider errors (HTTP
+ * 4xx/5xx, timeout, or cooling down) pause the queue immediately instead of
+ * marching through 40 emails and marking them bad.
  */
 export function isTransientStudioError(err: unknown): boolean {
   if (err instanceof StudioItemTimeoutError) return true;
+  if (err && typeof err === "object" && (err as { retryable?: unknown }).retryable === true) {
+    return true;
+  }
   const status = Number((err as { status?: unknown } | null)?.status ?? 0);
-  if ([408, 425, 429, 500, 502, 503, 504].includes(status)) return true;
+  if ([408, 413, 425, 429, 500, 502, 503, 504].includes(status)) return true;
   const message = err instanceof Error ? err.message : String(err ?? "");
-  return /429|500|502|503|504|timed? ?out|timeout|network|fetch failed|aborted|rate limit|temporarily unavailable|overloaded|html page instead of json|incomplete response|empty response|gateway|unexpected token/i.test(
+  return /429|500|502|503|504|413|timed? ?out|timeout|network|fetch failed|aborted|rate limit|cooling down|click retry|all enabled ai|no enabled ai|temporarily unavailable|overloaded|html page instead of json|incomplete response|empty response|empty json|empty subject|not valid json|gateway|unexpected token|ai service|ai provider/i.test(
+    message,
+  );
+}
+
+/**
+ * Any HTTP 4xx/5xx API/system/AI-provider error counts toward the 3-strike
+ * circuit breaker (except pure per-item record blockers).
+ */
+export function isSystemStudioError(err: unknown): boolean {
+  if (isTransientStudioError(err)) return true;
+  const status = Number((err as { status?: unknown } | null)?.status ?? 0);
+  if (status >= 400) return true;
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return /byok|api key|provider|quota|cooling down|rate limit|timed? ?out|timeout|network|fetch failed|http\s*[45]\d\d/i.test(
     message,
   );
 }
@@ -139,10 +172,77 @@ const PLACEHOLDER_LABELS = new Set([
   "undefined",
   "prospect",
   "no name",
+  "gmail",
+  "googlemail",
+  "yahoo",
+  "ymail",
+  "outlook",
+  "hotmail",
+  "icloud",
+  "aol",
+  "protonmail",
+  "proton",
+  "live",
+  "msn",
+  "comcast",
+  "verizon",
+  "sbcglobal",
+  "email",
+  "and speak",
+  "in ways",
+  "click here",
+  "learn more",
+  "read more",
+  "contact us",
+  "home page",
+  "homepage",
 ]);
 
+export const FREE_WEBMAIL_DOMAINS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "yahoo.com",
+  "ymail.com",
+  "rocketmail.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "aol.com",
+  "proton.me",
+  "protonmail.com",
+  "pm.me",
+  "comcast.net",
+  "att.net",
+  "sbcglobal.net",
+  "verizon.net",
+]);
+
+function extractHost(source: string | null | undefined): string {
+  const raw = (source ?? "").trim();
+  if (!raw) return "";
+  let host = raw.replace(/^[a-z]+:\/\//i, "");
+  if (host.includes("@")) host = host.split("@").pop() ?? "";
+  host = host.split(/[/?#]/)[0] ?? "";
+  host = host.replace(/^www\./i, "").toLowerCase();
+  return host;
+}
+
+export function isFreeWebmailDomain(source: string | null | undefined): boolean {
+  const host = extractHost(source);
+  if (!host) return false;
+  return FREE_WEBMAIL_DOMAINS.has(host);
+}
+
 export function isPlaceholderProspectLabel(value: string | null | undefined): boolean {
-  const normalized = (value ?? "")
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return true;
+  // Random alphanumeric tokens (e.g. jbw2xmu5gvr) are never display names.
+  if (!/\s/.test(trimmed) && /^[a-z0-9]{4,}$/i.test(trimmed) && /\d/.test(trimmed)) return true;
+  const normalized = trimmed
     .toLowerCase()
     .replace(/[^a-z0-9/ ]+/g, " ")
     .replace(/\s+/g, " ")
@@ -152,30 +252,48 @@ export function isPlaceholderProspectLabel(value: string | null | undefined): bo
   return /^(?:verified )?google (?:business )?listing$/.test(normalized);
 }
 
-/** `standrews-church.org` -> `St Andrews Church` */
+/** `standrews-church.org` -> `St Andrews Church` (never returns webmail brand names like "Gmail"). */
 export function prospectDomainLabel(source: string | null | undefined): string {
-  const raw = (source ?? "").trim();
-  if (!raw) return "";
-  let host = raw.replace(/^[a-z]+:\/\//i, "");
-  if (host.includes("@")) host = host.split("@").pop() ?? "";
-  host = host.split(/[/?#]/)[0] ?? "";
-  host = host.replace(/^www\./i, "");
+  const host = extractHost(source);
   if (!host || !host.includes(".")) return "";
+  if (FREE_WEBMAIL_DOMAINS.has(host)) return "";
   const first = host.split(".")[0] ?? "";
   const words = first
     .replace(/[-_+]+/g, " ")
     .replace(/[^a-zA-Z0-9 ]/g, " ")
     .trim();
   if (!words) return "";
-  return words
+  const formatted = words
     .split(/\s+/)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
     .join(" ");
+  return isPlaceholderProspectLabel(formatted) ? "" : formatted;
+}
+
+function humanizeEmailPrefix(email: string | null | undefined): string {
+  const clean = (email ?? "").trim();
+  if (!clean.includes("@")) return "";
+  const local = clean.split("@")[0] ?? "";
+  const parts = local
+    .split(/[._+-]+/)
+    .map((p) => p.replace(/[^a-zA-Z0-9]/g, ""))
+    .filter(Boolean);
+  if (parts.length === 0) return clean;
+  const candidate = parts
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(" ");
+  if (isPlaceholderProspectLabel(candidate) || /^(?:info|office|contact|admin|support|sales|hello|team)$/i.test(candidate)) {
+    return clean;
+  }
+  return candidate;
 }
 
 /**
- * Real prospect name, in order: company -> contact -> domain of website/email.
- * Never returns "Verified Google listing" or "N/A".
+ * Real prospect name, in order:
+ * 1. Validated organization/church name
+ * 2. Validated real human contact name
+ * 3. Non-webmail domain of website/email
+ * 4. Clean humanized email prefix (or full email) for free webmail — NEVER "Gmail".
  */
 export function studioProspectLabel(input: {
   business?: string | null;
@@ -192,6 +310,8 @@ export function studioProspectLabel(input: {
     const label = prospectDomainLabel(source);
     if (label && !isPlaceholderProspectLabel(label)) return label;
   }
+  const emailLabel = humanizeEmailPrefix(input.email);
+  if (emailLabel) return emailLabel;
   return "No name on record";
 }
 
@@ -209,12 +329,13 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
 
   let done = 0;
   let failed = 0;
+  let consecutiveSystemErrors = 0;
 
   for (let position = 0; position < total; position += 1) {
-    if (input.shouldStop?.()) return { total, done, failed, stopped: true };
+    if (input.shouldStop?.()) return { total, done, failed, stopped: true, paused: false };
     // Clean pause between items so a burst never trips the provider's limiter.
     if (position > 0 && staggerMs > 0) await sleep(staggerMs);
-    if (input.shouldStop?.()) return { total, done, failed, stopped: true };
+    if (input.shouldStop?.()) return { total, done, failed, stopped: true, paused: false };
 
     const { messageId } = items[position];
     const index = position + 1;
@@ -224,7 +345,7 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
     let succeeded = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (input.shouldStop?.()) return { total, done, failed, stopped: true };
+      if (input.shouldStop?.()) return { total, done, failed, stopped: true, paused: false };
       try {
         await attemptWithTimeout((signal) => input.rewrite(messageId, signal), timeoutMs);
         succeeded = true;
@@ -246,14 +367,26 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
     }
 
     if (succeeded) {
+      consecutiveSystemErrors = 0;
       done += 1;
       input.onItemDone?.(messageId, index, total);
     } else {
+      const reason = studioFailureReason(lastError);
+      const isSys = isSystemStudioError(lastError);
       failed += 1;
-      input.onItemFailed?.(messageId, studioFailureReason(lastError), index, total);
+      input.onItemFailed?.(messageId, reason, index, total, { isSystemError: isSys });
+      if (isSys) {
+        consecutiveSystemErrors += 1;
+        if (consecutiveSystemErrors >= 3) {
+          input.onCircuitOpen?.({ messageId, reason, consecutive: consecutiveSystemErrors });
+          return { total, done, failed, stopped: false, paused: true, pauseReason: reason };
+        }
+      } else {
+        consecutiveSystemErrors = 0;
+      }
     }
     input.onProgress?.({ total, index, done, failed, messageId });
   }
 
-  return { total, done, failed, stopped: false };
+  return { total, done, failed, stopped: false, paused: false };
 }

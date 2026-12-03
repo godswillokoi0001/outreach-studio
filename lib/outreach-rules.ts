@@ -560,6 +560,15 @@ export function validateOutreachCopy(input: OutreachCopyInput): OutreachRuleViol
 export interface SubjectValidationContext {
   companyName?: string | null;
   contactName?: string | null;
+  kind?: "initial" | "followup" | "reply";
+  step?: number;
+}
+
+/** Strip leading fake `Re:` / `Fwd:` / `Fw:` prefixes from initial subjects. */
+export function stripLeadingReplyForwardPrefix(subject: string): string {
+  return String(subject ?? "")
+    .replace(/^(?:(?:re|fwd|fw)\s*:\s*)+/i, "")
+    .trim();
 }
 
 export interface SubjectValidationResult {
@@ -609,6 +618,8 @@ const SUBJECT_HYPE_RE =
 const SUBJECT_EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
 const PLACEHOLDER_SUBJECT_RE = /verified\s+google\s+listing|google\s+listing|unnamed\s+prospect/i;
 const GENERIC_SUBJECT_RE = /^(?:booking\s+page|page|website|homepage|contact\s+page|email|quick\s+question)$/i;
+const PLACEHOLDER_ORG_SUBJECT_RE =
+  /^(?:(?:verified\s+)?google\s+(?:business\s+)?listing|unnamed\s+prospect|n\/?a|na|none|null|unknown|find|gmail|yahoo|outlook|hotmail|icloud|aol|protonmail)$/i;
 
 const TITLE_CASE_MINOR_WORDS = new Set(["a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "your"]);
 
@@ -670,66 +681,97 @@ export function validateAndNormalizeSubject(
     .replace(/\s+/g, " ")
     .trim();
 
-  if (!rawClean) {
+  const isFollowup =
+    context.kind === "followup" ||
+    context.kind === "reply" ||
+    (typeof context.step === "number" && context.step >= 2);
+  const subjectText = isFollowup ? rawClean : stripLeadingReplyForwardPrefix(rawClean);
+  const hadReplyPrefix = !isFollowup && subjectText !== rawClean;
+
+  if (!subjectText) {
     return {
       valid: false,
       onlyCaseFixed: false,
       startsWithLowercase: false,
       soundsGenerated: false,
-      rawSubject: "",
+      rawSubject: rawClean,
       normalizedSubject: "",
       issueCode: "subject_empty",
       reasons: ["Missing email subject line."],
     };
   }
 
-  const firstAlphaMatch = rawClean.match(/[A-Za-z]/);
+  // Actual follow-ups/replies in an existing thread may keep `Re:` as long as the
+  // underlying thread subject is not a scraped placeholder or raw domain dump.
+  if (isFollowup && /^re:\s+\S/i.test(subjectText)) {
+    const inner = stripLeadingReplyForwardPrefix(subjectText);
+    if (
+      inner &&
+      !PLACEHOLDER_SUBJECT_RE.test(inner) &&
+      !RAW_DOMAIN_SLUG_RE.test(inner) &&
+      !SUBJECT_EMOJI_RE.test(inner)
+    ) {
+      const normalizedThreadSubject = `Re: ${capitalizeFirstAlpha(inner)}`;
+      return {
+        valid: true,
+        onlyCaseFixed: false,
+        startsWithLowercase: false,
+        soundsGenerated: false,
+        rawSubject: rawClean,
+        normalizedSubject: normalizedThreadSubject,
+        issueCode: null,
+        reasons: [],
+      };
+    }
+  }
+
+  const firstAlphaMatch = subjectText.match(/[A-Za-z]/);
   const firstAlpha = firstAlphaMatch?.[0] ?? "";
   const startsWithLowercase = Boolean(firstAlpha && firstAlpha >= "a" && firstAlpha <= "z");
 
-  const alphaOnly = rawClean.replace(/[^A-Za-z]/g, "");
+  const alphaOnly = subjectText.replace(/[^A-Za-z]/g, "");
   const isAllCaps =
-    alphaOnly.length >= 4 && alphaOnly === alphaOnly.toUpperCase() && !/[a-z]/.test(rawClean);
+    alphaOnly.length >= 4 && alphaOnly === alphaOnly.toUpperCase() && !/[a-z]/.test(subjectText);
 
   const normalizedSubject = isAllCaps
-    ? restoreProperNounsSentenceCase(rawClean, context)
-    : capitalizeFirstAlpha(rawClean);
+    ? restoreProperNounsSentenceCase(subjectText, context)
+    : capitalizeFirstAlpha(subjectText);
 
   const reasons: string[] = [];
   let soundsGenerated = false;
 
-  if (PLACEHOLDER_SUBJECT_RE.test(rawClean)) {
+  if (PLACEHOLDER_SUBJECT_RE.test(subjectText)) {
     soundsGenerated = true;
     reasons.push("Subject contains a placeholder or scraped Google-listing label; use a human, prospect-specific subject.");
-  } else if (GENERIC_SUBJECT_RE.test(rawClean)) {
+  } else if (GENERIC_SUBJECT_RE.test(subjectText)) {
     soundsGenerated = true;
     reasons.push("Subject is too generic; add a human, prospect-specific topic.");
   }
 
   for (const formula of BANNED_SUBJECT_FORMULAS) {
-    if (formula.pattern.test(rawClean)) {
+    if (formula.pattern.test(subjectText)) {
       soundsGenerated = true;
       reasons.push(`Subject ${formula.reason} — write a short, natural human subject instead.`);
       break;
     }
   }
 
-  if (!soundsGenerated && RAW_DOMAIN_SLUG_RE.test(rawClean)) {
+  if (!soundsGenerated && RAW_DOMAIN_SLUG_RE.test(subjectText)) {
     soundsGenerated = true;
     reasons.push("Subject includes a raw domain name instead of the organization name.");
   }
 
-  if (SUBJECT_HYPE_RE.test(rawClean)) {
+  if (SUBJECT_HYPE_RE.test(subjectText)) {
     soundsGenerated = true;
     reasons.push("Subject uses marketing hype words; write in plain everyday words.");
   }
 
-  if (rawClean.includes("!")) {
+  if (subjectText.includes("!")) {
     soundsGenerated = true;
     reasons.push("Remove exclamation marks from the subject line.");
   }
 
-  if (SUBJECT_EMOJI_RE.test(rawClean)) {
+  if (SUBJECT_EMOJI_RE.test(subjectText)) {
     soundsGenerated = true;
     reasons.push("Remove emojis from the subject line.");
   }
@@ -739,26 +781,30 @@ export function validateAndNormalizeSubject(
     reasons.push("Avoid ALL CAPS in the subject line; use normal Sentence Case.");
   }
 
-  const wordCount = rawClean.split(/\s+/).filter(Boolean).length;
+  const wordCount = subjectText.split(/\s+/).filter(Boolean).length;
   if (wordCount > 9) {
     soundsGenerated = true;
     reasons.push(`Subject has ${wordCount} words — keep it concise (3–7 words, max 9).`);
   }
 
-  if (rawClean.length > 60) {
+  if (subjectText.length > 60) {
     soundsGenerated = true;
-    reasons.push(`Subject is ${rawClean.length} characters — keep it under 60 characters.`);
+    reasons.push(`Subject is ${subjectText.length} characters — keep it under 60 characters.`);
+  }
+
+  if (hadReplyPrefix && !soundsGenerated) {
+    reasons.push("Remove fake Re:/Fwd: prefix from initial outreach subject.");
   }
 
   if (startsWithLowercase) {
     reasons.push("Subject must start with a capital first letter (Sentence Case).");
   }
 
-  const onlyCaseFixed = startsWithLowercase && !soundsGenerated;
-  const valid = !startsWithLowercase && !soundsGenerated;
+  const onlyCaseFixed = (startsWithLowercase || hadReplyPrefix) && !soundsGenerated;
+  const valid = !startsWithLowercase && !soundsGenerated && !hadReplyPrefix;
   const issueCode: SubjectValidationResult["issueCode"] = soundsGenerated
     ? "subject_sounds_generated"
-    : startsWithLowercase
+    : startsWithLowercase || hadReplyPrefix
       ? "subject_lowercase"
       : null;
 
@@ -780,7 +826,7 @@ function cleanOrgForSubject(companyName?: string | null): string {
     .replace(/[|—–-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (!name || RAW_DOMAIN_SLUG_RE.test(name)) return "";
+  if (!name || RAW_DOMAIN_SLUG_RE.test(name) || PLACEHOLDER_ORG_SUBJECT_RE.test(name)) return "";
   const words = name.split(" ").filter(Boolean);
   if (words.length > 4) {
     name = words.slice(0, 3).join(" ");

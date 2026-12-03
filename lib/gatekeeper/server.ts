@@ -101,7 +101,7 @@ function gatekeeperStore(): GatekeeperStore {
       if (!supabaseServer) throw new Error("The workspace database is not configured.");
       const { data, error } = await supabaseServer
         .from("messages")
-        .select("*")
+        .select("id, owner_id, lead_id, subject, body, kind, status")
         .eq("owner_id", ownerId)
         .in("id", ids);
       if (error) throw new Error(`Could not read the selected emails: ${error.message}`);
@@ -111,7 +111,7 @@ function gatekeeperStore(): GatekeeperStore {
       if (!supabaseServer || ids.length === 0) return [];
       const { data } = await supabaseServer
         .from("leads")
-        .select("*")
+        .select("id, owner_id, business, website, email, contact_name, role, status, research, research_at")
         .eq("owner_id", ownerId)
         .in("id", ids);
       return (data ?? []) as Record<string, unknown>[];
@@ -292,6 +292,7 @@ async function checkOne(input: {
   const subjectVerdict = validateAndNormalizeSubject(message.subject ?? "", {
     companyName: lead.business,
     contactName: lead.contact_name,
+    kind: message.kind,
   });
   if (subjectVerdict.onlyCaseFixed && subjectVerdict.normalizedSubject) {
     autoFixedSubject = subjectVerdict.normalizedSubject;

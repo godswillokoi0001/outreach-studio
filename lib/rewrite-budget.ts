@@ -8,7 +8,7 @@
  * provider can accept it on the first hop.
  */
 
-export const REWRITE_INPUT_TOKEN_LIMIT = 2_800;
+export const REWRITE_INPUT_TOKEN_LIMIT = 2_450;
 /** Conservative chars-per-token: code, URLs and punctuation tokenize worse than prose. */
 const CHARS_PER_TOKEN = 3.5;
 
