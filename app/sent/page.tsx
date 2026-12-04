@@ -479,6 +479,11 @@ export default function SentPage() {
           ] as { value: typeof tab; label: string; count?: number }[]}
         />
 
+        <p className="ledger-note">
+          A read-only ledger of what Gmail confirmed. Open counts come from the tracking pixel image loading
+          &mdash; an automated signal, not proof that a person read the email.
+        </p>
+
         <Card tight>
           {tab === "cancelled" && cancelledIds.length > 0 && (
             <div

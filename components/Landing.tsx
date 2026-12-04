@@ -81,6 +81,7 @@ export function Landing({
         <nav className="site-links" aria-label="Sections">
           <a href="#how">How it works</a>
           <a href="#why">Why it works</a>
+          <a href="#proof">Proof</a>
         </nav>
         <div className="site-nav-actions">
           <ThemeToggle compact />

@@ -2187,3 +2187,84 @@ main.page .detail-settings span { font-size: 12px; }
 
 main.page table th { font-size: 12px; }
 
+/* --------------------------------------------------------------------------
+   Tab language, part two — a page that still renders its status filters as
+   buttons keeps the same underline row. No solid pill active state anywhere.
+-------------------------------------------------------------------------- */
+
+.segmented {
+  display: flex;
+  align-items: stretch;
+  gap: 18px;
+  width: 100%;
+  max-width: 100%;
+  border-bottom: 1px solid var(--line);
+  margin: 0 0 14px;
+  padding: 0;
+  background: transparent;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.segmented::-webkit-scrollbar { display: none; }
+.segmented [role="tab"] {
+  flex: 0 0 auto;
+  min-height: 38px;
+  padding: 0 1px 9px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.segmented [role="tab"]:hover {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink);
+}
+.segmented [role="tab"][aria-selected="true"] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 0 var(--ink);
+}
+
+/* Read-only ledger note: the honest explanation under a sent list. */
+.ledger-note {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  max-width: 78ch;
+}
+
+/* A danger zone reads as its own bordered block, never as a normal card. */
+.danger-zone {
+  border: 1px solid #f0c8d2;
+  border-radius: var(--radius-lg);
+  background: var(--bad-soft);
+  padding: 16px 18px;
+}
+.danger-zone .card-title { color: #9f1239; }
+.danger-zone .card-sub { color: #9c3a52; }
+html[data-theme="dark"] .danger-zone { border-color: #6d2b3b; background: rgba(190, 24, 93, 0.12); }
+html[data-theme="dark"] .danger-zone .card-title { color: #fbcfe0; }
+html[data-theme="dark"] .danger-zone .card-sub { color: #e7b4c4; }
+
+/* Keyboard hints inside helper copy. */
+kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
