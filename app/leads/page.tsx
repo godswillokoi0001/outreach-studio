@@ -1113,8 +1113,8 @@ export default function LeadsPage() {
             </div>
             <div className="table-wrap desktop-only">
               {checked.length > 0 && (
-                <div className="row" style={{ padding: "0 16px 12px", gap: 8, flexWrap: "wrap" }}>
-                  <span className="tiny">
+                <div className="bulk-bar" role="region" aria-label="Bulk actions for selected prospects">
+                  <span className="bulk-count">
                     {checked.length} selected
                   </span>
                   <select
@@ -1191,7 +1191,12 @@ export default function LeadsPage() {
                 </thead>
                 <tbody>
                   {paged.map((lead) => (
-                    <tr key={lead.id} className="clickable" onClick={() => setSelected(lead)}>
+                    <tr
+                      key={lead.id}
+                      className="clickable"
+                      data-selected={checked.includes(lead.id) ? "true" : "false"}
+                      onClick={() => setSelected(lead)}
+                    >
                       <td onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"

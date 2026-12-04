@@ -7,7 +7,10 @@ import {
   cleanRowValues,
   dropUnsupportedColumn,
   isStatementTimeoutError,
+  logDroppedColumns,
   normalizeWritePayload,
+  partialSaveResponse,
+  recordDroppedColumn,
   resolveColumns,
   resolveDataTable,
   slimListColumns,
@@ -67,26 +70,44 @@ async function assertOwnership(table: string, id: string, ownerId: string): Prom
   }
 }
 
-async function upsertRow(table: string, id: string, ownerId: string, values: unknown): Promise<void> {
+async function upsertRow(
+  table: string,
+  id: string,
+  ownerId: string,
+  values: unknown,
+): Promise<string[]> {
   if (!supabaseServer) throw new AuthError("Supabase is not configured on this deployment.", 503);
   let cleaned: Row = { id, owner_id: ownerId, ...cleanRowValues(table, values) };
+  let droppedColumns: string[] = [];
+  let lastSaveError: { message: string } | null = null;
 
   // A database whose last migration is behind the code answers with "Could not
   // find the 'x' column". That is our schema drift, not the user's mistake: drop
-  // the field and save the rest instead of failing the autosave with a 400.
+  // the field and save the rest instead of failing the autosave with a 400. The
+  // dropped field is reported, never silently lost.
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const { error } = await supabaseServer
       .from(table as never)
       .upsert(cleaned as never, { onConflict: "id" });
-    if (!error) return;
+    if (!error) {
+      lastSaveError = null;
+      break;
+    }
+    lastSaveError = error;
     const missing = unsupportedColumnFromError(error.message);
     if (missing && missing in cleaned) {
       cleaned = dropUnsupportedColumn(cleaned, missing);
+      droppedColumns = recordDroppedColumn(droppedColumns, missing);
       continue;
     }
-    throw new AuthError(`Could not save ${table}: ${error.message}`, 500);
+    break;
   }
-  throw new AuthError(`Could not save ${table}: the database layout does not match this deployment.`, 500);
+
+  if (lastSaveError) {
+    throw new AuthError(`Could not save ${table}: ${lastSaveError.message}`, 500);
+  }
+  logDroppedColumns(table, "upsert", droppedColumns);
+  return droppedColumns;
 }
 
 async function deleteRow(table: string, id: string, ownerId: string): Promise<void> {
@@ -211,6 +232,7 @@ export async function POST(req: NextRequest) {
     };
 
     if (Array.isArray(body.ops)) {
+      let droppedColumns: string[] = [];
       for (const op of body.ops) {
         const id = typeof op?.id === "string" ? op.id : "";
         if (!id) continue;
@@ -219,16 +241,20 @@ export async function POST(req: NextRequest) {
           await deleteRow(table, id, user.ownerId);
         } else {
           await assertOwnership(table, id, user.ownerId);
-          await upsertRow(table, id, user.ownerId, op.values);
+          for (const column of await upsertRow(table, id, user.ownerId, op.values)) {
+            droppedColumns = recordDroppedColumn(droppedColumns, column);
+          }
         }
       }
-      return NextResponse.json({ ok: true });
+      const result = partialSaveResponse(droppedColumns);
+      return NextResponse.json(result.body, { headers: result.headers });
     }
 
     const write = normalizeWritePayload(table, body);
     await assertOwnership(write.table, write.id, user.ownerId);
-    await upsertRow(write.table, write.id, user.ownerId, write.values);
-    return NextResponse.json({ ok: true });
+    const droppedColumns = await upsertRow(write.table, write.id, user.ownerId, write.values);
+    const result = partialSaveResponse(droppedColumns);
+    return NextResponse.json(result.body, { headers: result.headers });
   } catch (err) {
     return handleApiError(err);
   }
@@ -248,6 +274,7 @@ export async function PATCH(req: NextRequest) {
     let values = cleanRowValues(table, body.values);
     if (Object.keys(values).length === 0) return NextResponse.json({ ok: true });
 
+    let droppedColumns: string[] = [];
     let lastPatchError: { message: string } | null = null;
     for (let attempt = 0; attempt < 6; attempt += 1) {
       if (Object.keys(values).length === 0) return NextResponse.json({ ok: true });
@@ -264,13 +291,16 @@ export async function PATCH(req: NextRequest) {
       const missing = unsupportedColumnFromError(error.message);
       if (missing && missing in values) {
         values = dropUnsupportedColumn(values, missing);
+        droppedColumns = recordDroppedColumn(droppedColumns, missing);
         continue;
       }
       break;
     }
 
     if (lastPatchError) throw new Error(`Could not update ${table}: ${lastPatchError.message}`);
-    return NextResponse.json({ ok: true });
+    logDroppedColumns(table, "update", droppedColumns);
+    const result = partialSaveResponse(droppedColumns);
+    return NextResponse.json(result.body, { headers: result.headers });
   } catch (err) {
     return handleApiError(err);
   }

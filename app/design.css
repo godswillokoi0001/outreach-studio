@@ -1865,3 +1865,57 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
 @media (max-width: 639px) {
   .wk-split .grid-3 { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* --------------------------------------------------------------------------
+   Status tones — still a dot + short label, but the label carries the tone so
+   Draft, Approved, Scheduled, Sent and Failed never look the same. Both themes.
+-------------------------------------------------------------------------- */
+
+.badge[data-tone="ok"] { color: var(--ok); }
+.badge[data-tone="warn"] { color: var(--warn); }
+.badge[data-tone="bad"] { color: var(--bad); }
+.badge[data-tone="neutral"] { color: var(--muted); }
+.badge[data-tone="info"] { color: #2563eb; }
+.badge[data-tone="info"]::before { background: #2563eb; }
+.badge[data-tone="gold"] { color: #0e7490; }
+.badge[data-tone="gold"]::before { background: #0e7490; }
+
+html[data-theme="dark"] .badge[data-tone="ok"] { color: #4ade9d; }
+html[data-theme="dark"] .badge[data-tone="warn"] { color: #f0b429; }
+html[data-theme="dark"] .badge[data-tone="bad"] { color: #f87f8f; }
+html[data-theme="dark"] .badge[data-tone="neutral"] { color: #98a2b3; }
+html[data-theme="dark"] .badge[data-tone="info"] { color: #7aa7f8; }
+html[data-theme="dark"] .badge[data-tone="info"]::before { background: #7aa7f8; }
+html[data-theme="dark"] .badge[data-tone="gold"] { color: #4fc3d9; }
+html[data-theme="dark"] .badge[data-tone="gold"]::before { background: #4fc3d9; }
+
+/* The active rail item reads as text, not only as a tinted icon. */
+.sidebar .nav-link.active .nav-text { font-weight: 600; letter-spacing: -0.005em; }
+
+/* --------------------------------------------------------------------------
+   Leads — selected rows and the bulk bar are unmistakable at a glance
+-------------------------------------------------------------------------- */
+
+.leads-table tr[data-selected="true"] td { background: var(--accent-soft); }
+.leads-table tr[data-selected="true"] td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.leads-table tr[data-selected="true"]:hover td { background: var(--accent-soft); }
+
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.bulk-bar .bulk-count { font-size: 12px; font-weight: 600; color: var(--ink); }
+
+/* Long prospect replies wrap instead of scrolling sideways on a phone. */
+.inbox-message { overflow-wrap: anywhere; word-break: break-word; }
+

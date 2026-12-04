@@ -292,3 +292,49 @@ export function isFatalAutosaveError(error: unknown): boolean {
   const status = Number((error as { status?: unknown }).status ?? 0);
   return isFatalAutosaveStatus(status);
 }
+
+/* ------------------------------------------------------------------ */
+/* Partial-save reporting (schema drift)                               */
+/* ------------------------------------------------------------------ */
+
+/** Non-breaking response header naming the columns a save had to drop. */
+export const DROPPED_COLUMNS_HEADER = "X-Knowrevo-Dropped-Columns";
+
+/**
+ * Fold one schema-drift drop into the report. Ownership columns are never
+ * "dropped", and the same column is only reported once.
+ */
+export function recordDroppedColumn(droppedColumns: string[], column: string): string[] {
+  if (!column || column === "id" || column === "owner_id") return droppedColumns;
+  if (droppedColumns.includes(column)) return droppedColumns;
+  return [...droppedColumns, column];
+}
+
+/** One structured warning per partial save; silent when nothing was dropped. */
+export function logDroppedColumns(
+  table: string,
+  operation: "upsert" | "update",
+  droppedColumns: string[],
+): void {
+  if (droppedColumns.length === 0) return;
+  console.warn("[data-write] partial_save_dropped_columns", {
+    table,
+    operation,
+    droppedColumns,
+  });
+}
+
+/**
+ * A partial save is still a success: `ok` and the caller's shape stay intact,
+ * and the dropped columns are added to the body plus a response header.
+ */
+export function partialSaveResponse(droppedColumns: string[]): {
+  body: Record<string, unknown>;
+  headers: Record<string, string>;
+} {
+  if (droppedColumns.length === 0) return { body: { ok: true }, headers: {} };
+  return {
+    body: { ok: true, droppedColumns: [...droppedColumns] },
+    headers: { [DROPPED_COLUMNS_HEADER]: droppedColumns.join(",") },
+  };
+}

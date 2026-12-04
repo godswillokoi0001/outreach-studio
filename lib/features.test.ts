@@ -16031,3 +16031,76 @@ test("processScheduledBatch and hasDueScheduledMessages skip loadOwnerContext wh
   assert.equal(dueOwnersCalled, false);
   assert.equal(releaseCalled, false);
 });
+
+test("partial saves still save valid fields and report droppedColumns", async () => {
+  const {
+    DROPPED_COLUMNS_HEADER,
+    dropUnsupportedColumn,
+    logDroppedColumns,
+    partialSaveResponse,
+    recordDroppedColumn,
+    unsupportedColumnFromError,
+  } = await import("./data-write");
+
+  // PostgREST rejects one column the deployed schema does not have yet.
+  const missing = unsupportedColumnFromError(
+    "Could not find the 'gatekeeper_note' column of 'messages' in the schema cache",
+  );
+  assert.equal(missing, "gatekeeper_note");
+
+  let values: Record<string, unknown> = { subject: "Hello there", gatekeeper_note: "verified" };
+  let droppedColumns: string[] = [];
+  values = dropUnsupportedColumn(values, missing!);
+  droppedColumns = recordDroppedColumn(droppedColumns, missing!);
+
+  // The valid fields still save; only the unsupported one was stripped.
+  assert.deepEqual(Object.keys(values), ["subject"]);
+  assert.deepEqual(droppedColumns, ["gatekeeper_note"]);
+
+  // Ownership columns and duplicates are never reported as "dropped".
+  assert.deepEqual(recordDroppedColumn(droppedColumns, "owner_id"), droppedColumns);
+  assert.deepEqual(recordDroppedColumn(droppedColumns, "id"), droppedColumns);
+  assert.deepEqual(recordDroppedColumn(droppedColumns, "gatekeeper_note"), droppedColumns);
+
+  const warned: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warned.push(args);
+  };
+  try {
+    logDroppedColumns("messages", "upsert", droppedColumns);
+    logDroppedColumns("messages", "upsert", []);
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(warned.length, 1);
+  assert.equal(warned[0][0], "[data-write] partial_save_dropped_columns");
+  assert.deepEqual(warned[0][1], {
+    table: "messages",
+    operation: "upsert",
+    droppedColumns: ["gatekeeper_note"],
+  });
+
+  // The success shape callers expect is unchanged, plus the report and header.
+  assert.deepEqual(partialSaveResponse([]), { body: { ok: true }, headers: {} });
+  const partial = partialSaveResponse(droppedColumns);
+  assert.equal(partial.body.ok, true);
+  assert.deepEqual(partial.body.droppedColumns, ["gatekeeper_note"]);
+  assert.equal(partial.headers[DROPPED_COLUMNS_HEADER], "gatekeeper_note");
+});
+
+test("owner_id is resolved from the verified session, never from a request payload", () => {
+  const dataRoute = readFileSync(new URL("../app/api/data/route.ts", import.meta.url), "utf8");
+  assert.match(dataRoute, /verifyRequest\(req\)/);
+  assert.match(dataRoute, /\.eq\("owner_id", user\.ownerId\)/);
+  assert.doesNotMatch(dataRoute, /searchParams\.get\("owner_?[iI]d"\)/);
+  assert.doesNotMatch(dataRoute, /body\.owner_?[iI]d/);
+
+  // The avatar is private too: it must not be addressable by a query id.
+  const avatarRoute = readFileSync(
+    new URL("../app/api/account/avatar/route.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(avatarRoute, /verifyRequest\(req\)/);
+  assert.doesNotMatch(avatarRoute, /searchParams\.get\("ownerId"\)/);
+});

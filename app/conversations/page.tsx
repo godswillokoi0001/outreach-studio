@@ -685,7 +685,7 @@ export default function ConversationsPage() {
                         className="btn btn-sm btn-ghost mobile-only"
                         onClick={() => setMobileThread(false)}
                       >
-                        ← All replies
+                        ← Back to threads
                       </button>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="strong truncate">{displayNameFor(activeReply)}</div>

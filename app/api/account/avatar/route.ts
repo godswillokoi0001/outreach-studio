@@ -8,10 +8,10 @@ export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
-    const ownerId = req.nextUrl.searchParams.get("ownerId")?.trim() || "";
-    if (!ownerId) {
-      return new NextResponse(null, { status: 400 });
-    }
+    // An avatar belongs to one account: resolve it from the verified session,
+    // never from a client-supplied id, so no one can read another photo.
+    const user = await verifyRequest(req);
+    const ownerId = user.ownerId;
     const state = await getUserAvatarStateServer(ownerId, null);
     const targetUrl = state.avatarSource === "custom" ? state.customAvatarData : state.googleAvatarUrl;
     if (!targetUrl) {

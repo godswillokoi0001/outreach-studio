@@ -1,11 +1,17 @@
 export function statusTone(status: string): "ok" | "warn" | "bad" | "info" | "gold" | undefined {
   switch (status) {
     case "qualified":
-    case "sent":
     case "approved":
     case "converted":
     case "approved_campaign":
+    case "completed":
       return "ok";
+    // Sent is its own state: it must never read like Approved.
+    case "sent":
+      return "gold";
+    case "scheduled":
+    case "running":
+      return "info";
     case "researched":
     case "email_generated":
     case "pending_approval":

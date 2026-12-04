@@ -5,7 +5,32 @@ qualifies it against what you actually sell, writes a personalised email, and �
 from your own Gmail and tracks the conversation.
 
 Everything is real: real Google Sheets reads and write-backs, real Gmail sends, real replies and bounces, real
-Gemini calls. Nothing is simulated.
+AI calls. Nothing is simulated.
+
+Live site: <https://www.knowrevo.site>
+
+## Architecture (what actually runs)
+
+| Layer | What it is |
+| --- | --- |
+| Framework & hosting | Next.js App Router (React 19), deployed on **Vercel** |
+| Database & auth | **Supabase Postgres** + **Supabase Auth** |
+| Server data layer | server-only `supabaseServer` service-role client (`lib/supabase-server.ts`), called from `app/api/data/route.ts` |
+| Email | Gmail OAuth (send, sync replies, open tracking) |
+| Scheduling | `/api/cron/process-scheduled`, triggered every **1 minute** by `cron-job.org` |
+
+- The browser never holds a database credential. Every read and write goes through `app/api/data/route.ts`,
+  which authenticates the Supabase session with `verifyRequest()`, resolves `owner_id` from that session, and
+  talks to Postgres with the service-role client server-side. Row-level security is enabled on every table and
+  anon/authenticated access is revoked, so the service role is the only door — and only after a verified
+  session.
+- Google OAuth tokens are encrypted at rest and mirrored into `google_connections`.
+- Scheduling: `cron-job.org` calls `/api/cron/process-scheduled` **every 1 minute** with
+  `Authorization: Bearer $CRON_SECRET` (or the `x-cron-secret` header). The route claims due rows with
+  `FOR UPDATE SKIP LOCKED`, respects a **200 emails/day** default cap, and commits `status = 'sent'` only after
+  Gmail accepted the message. GitHub Actions is **not** used for scheduled sends
+  (`.github/workflows/scheduled-sends.yml` is intentionally disabled).
+- CI lives in `.github/workflows/ci.yml` (typecheck, unit tests, build) and never sends email.
 
 ## What it does
 
@@ -25,42 +50,48 @@ Gemini calls. Nothing is simulated.
 9. **Follow-ups** — up to two nudges per sequence, cancelled the moment someone replies.
 10. **Analytics** — funnel, reply rate by industry and by angle, plus an AI read of what to change.
 
-## Multi-tenant by design
+## Key rules for contributors and AI agents
 
-- Every row carries `owner_sub`; every query is scoped to the signed-in account.
-- New accounts start empty: no seed leads, campaigns, knowledge or settings beyond safe sending defaults.
-- API keys and Google tokens are encrypted at rest (`lib/crypto.ts`) and never returned to the browser.
+- **Never use `SELECT *` on `leads`.** `leads.research` is a multi-megabyte JSON payload (page HTML,
+  Lighthouse output, screenshots). List and scheduler queries must name their columns.
+- **Never pull `leads.research` on list or scheduler queries.** `lib/data-write.ts` keeps an explicit
+  `LIST_OMITTED_COLUMNS` projection; a single row (`?id=…`) may still fetch it on demand.
+- **Filter internal `knowledge` records at the SQL level.** System state (`system_*`, `growth_advisor_*`,
+  `adm_log_*`) must be excluded in the query, not in JavaScript after the rows crossed the network.
+- **Never trust a client-supplied `owner_id`.** Every user-facing API route derives it from the verified
+  session (`verifyRequest()`). Only `/api/admin/**` (admin session) and the secret-authenticated cron routes
+  may act outside the signed-in owner.
+- **Keep the 0-egress guard** in `/api/cron/process-scheduled`: when nothing is due it exits before touching
+  Gmail or the AI.
+- **Do not re-enable GitHub cron** and do not change the 1-minute spacing, the `200/day` cap,
+  `FOR UPDATE SKIP LOCKED`, or the post-send `status = 'sent'` commit.
+- Migrations are additive: never add a column to a SQL select before the migration is deployed. A partial save
+  reports what it dropped (`droppedColumns` in the JSON response and `X-Knowrevo-Dropped-Columns` header) and
+  still saves the fields that do exist.
 
 ## Configuration
 
-Two things make the workspace work, both settable inside the app at **Integrations**:
+Environment variables (Vercel project settings, never committed):
 
-| What | Who sets it | Where |
-| --- | --- | --- |
-| Google OAuth client (shared) | the workspace owner, once | paste the downloaded client JSON |
-| Gemini API key | each account (or the owner, platform-wide) | Google AI Studio key |
-
-With the shared Google client in place, **Connect Google** is a single click for everyone: Sheets and Gmail are
-then both available for that account. The redirect URI to add in Google Cloud is shown on the Integrations page
-(`<origin>/api/auth/google/callback`).
-
-Environment variables are optional fallbacks (`GEMINI_API_KEY`, `GEMINI_MODEL`, `GOOGLE_CLIENT_ID`,
-`GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`) plus local sign-in (`APP_PASSWORD`, `APP_SESSION_SECRET`) and token
-encryption (`TOKEN_ENCRYPTION_KEY`). Keep secrets in `.env` / `.env.local`; both are gitignored.
+| Variable | Purpose |
+| --- | --- |
+| `NEXT_PUBLIC_SUPABASE_URL` | Supabase project URL |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Supabase anon key used by Supabase Auth in the browser |
+| `SUPABASE_SERVICE_ROLE_KEY` | server-only key for `supabaseServer` |
+| `CRON_SECRET` | shared secret for `/api/cron/process-scheduled` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` | Gmail + Sheets OAuth |
+| `TOKEN_ENCRYPTION_KEY` | encrypts Google tokens and AI keys at rest |
+| `GEMINI_API_KEY` | optional server-side AI key fallback |
 
 ## Development
 
 ```bash
 npm install
-npx next dev --port 3100
+npm run dev          # http://localhost:3100
+npm test             # unit tests
+npx tsc --noEmit     # typecheck
+npm run build        # production build
 ```
-
-The database is Cloudflare D1. Locally it is created on first request by `lib/db.ts`
-(`.wrangler/state`); on Cloudflare it is bound as `DB` per `wrangler.jsonc`. Schema migrations are versioned in
-`app_meta` and applied automatically.
-
-Sign in: `POST /api/session { "password": "$APP_PASSWORD" }`, or Sign in with Freebuff when `FREEBUFF_CLIENT_ID`
-and `APP_ORIGIN` are present.
 
 ## Notes on the AI
 
