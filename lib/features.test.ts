@@ -39,6 +39,7 @@ import {
 } from "./autopilot/plan";
 import { claimItemsWithClient, type AutopilotRpcClient } from "./autopilot/queue";
 import {
+  buildOwnedWriteRow,
   dropUnsupportedColumn,
   isFatalAutosaveError,
   isFatalAutosaveStatus,
@@ -10240,6 +10241,111 @@ test("Operator conversation autosaves persist a valid payload without a 400", ()
     /An id is required to save a record/,
   );
   assert.throws(() => normalizeWritePayload("not_a_table", { id: "1" }), /Unknown data table/);
+});
+
+test("Follow-up message reads use owner_id and writes reject client-owned camelCase fields", async () => {
+  const ownerId = "verified_owner";
+  const calls: {
+    table: string;
+    action: "select" | "insert" | "update";
+    columns?: string;
+    filters: [string, unknown][];
+    payload?: unknown;
+  }[] = [];
+  let messageRead = 0;
+  const legacyMessage = {
+    id: "fu_legacy",
+    lead_id: "lead_1",
+    campaign_id: "campaign_1",
+    step: 2,
+    kind: "followup",
+    status: "scheduled",
+    scheduled_for: "2026-12-05T12:00:00.000Z",
+  };
+  const initialMessage = {
+    id: "initial_1",
+    lead_id: "lead_1",
+    thread_id: "thread_1",
+    rfc_message_id: "<initial@example.com>",
+    subject: "Initial",
+  };
+  const client = {
+    from(table: string) {
+      const call: (typeof calls)[number] = { table, action: "select", filters: [] };
+      calls.push(call);
+      const query = {
+        select(columns: string) {
+          call.action = "select";
+          call.columns = columns;
+          return query;
+        },
+        eq(column: string, value: unknown) {
+          call.filters.push([column, value]);
+          return query;
+        },
+        or() { return query; },
+        in() { return query; },
+        is() { return query; },
+        not() { return query; },
+        limit() { return query; },
+        insert(payload: unknown) {
+          call.action = "insert";
+          call.payload = payload;
+          return query;
+        },
+        update(payload: unknown) {
+          call.action = "update";
+          call.payload = payload;
+          return query;
+        },
+        then(resolve: (value: { data: unknown; error: null }) => unknown) {
+          let data: unknown = null;
+          if (call.action === "select" && table === "messages") {
+            data = messageRead++ === 0 ? [legacyMessage] : [initialMessage];
+          } else if (call.action === "select" && table === "scheduled_followups") {
+            data = [];
+          }
+          return Promise.resolve({ data, error: null }).then(resolve);
+        },
+      };
+      return query;
+    },
+  };
+
+  const { migrateLegacyFollowUpsForOwner } = await import("./followups/auto-sequence");
+  const migrated = await migrateLegacyFollowUpsForOwner(ownerId, client);
+  assert.deepEqual(migrated, { migrated: 1, cancelledLegacy: 1 });
+
+  const messageCalls = calls.filter((call) => call.table === "messages");
+  assert.equal(messageCalls.length, 3);
+  for (const call of messageCalls) {
+    assert.ok(call.filters.some(([column, value]) => column === "owner_id" && value === ownerId));
+    assert.doesNotMatch(call.columns ?? "", /\bownerId\b/);
+    if (call.payload && typeof call.payload === "object") {
+      assert.equal("ownerId" in call.payload, false);
+    }
+  }
+
+  const route = readFileSync(new URL("../app/api/data/route.ts", import.meta.url), "utf8");
+  assert.match(route, /buildOwnedWriteRow\(table, id, ownerId, values\)/);
+  const row = buildOwnedWriteRow("messages", "message_1", ownerId, {
+    ownerId: "untrusted_camel_owner",
+    owner_id: "untrusted_snake_owner",
+    leadId: "unmapped_lead",
+    campaignId: "unmapped_campaign",
+    scheduledFor: "2026-12-05T12:00:00.000Z",
+    createdAt: "2026-12-04T12:00:00.000Z",
+    subject: "Kept",
+    body: "Kept",
+    status: "scheduled",
+  });
+  assert.deepEqual(row, {
+    subject: "Kept",
+    body: "Kept",
+    status: "scheduled",
+    id: "message_1",
+    owner_id: ownerId,
+  });
 });
 
 test("A database missing a column heals the write instead of failing it", () => {

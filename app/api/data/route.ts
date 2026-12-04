@@ -4,6 +4,7 @@ import { AuthError, verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
   DataTableError,
+  buildOwnedWriteRow,
   cleanRowValues,
   dropUnsupportedColumn,
   isStatementTimeoutError,
@@ -77,7 +78,7 @@ async function upsertRow(
   values: unknown,
 ): Promise<string[]> {
   if (!supabaseServer) throw new AuthError("Supabase is not configured on this deployment.", 503);
-  let cleaned: Row = { id, owner_id: ownerId, ...cleanRowValues(table, values) };
+  let cleaned: Row = buildOwnedWriteRow(table, id, ownerId, values);
   let droppedColumns: string[] = [];
   let lastSaveError: { message: string } | null = null;
 

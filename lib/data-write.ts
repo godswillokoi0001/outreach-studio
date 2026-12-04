@@ -224,7 +224,7 @@ export function cleanRowValues(table: string, raw: unknown): DataRow {
   const out: DataRow = {};
 
   for (const [key, value] of Object.entries(raw as DataRow)) {
-    if (key === "id" || key === "owner_id") continue;
+    if (key === "id" || key === "owner_id" || key === "ownerId") continue;
     if (!allowed.has(key) || value === undefined) continue;
     if (typeof value === "string" && value.trim() === "" && TIMESTAMP_COLUMNS.has(key)) {
       out[key] = null;
@@ -233,6 +233,16 @@ export function cleanRowValues(table: string, raw: unknown): DataRow {
     out[key] = value;
   }
   return out;
+}
+
+/** Attach ownership only after removing all client-supplied identity fields. */
+export function buildOwnedWriteRow(
+  table: string,
+  id: string,
+  ownerId: string,
+  raw: unknown,
+): DataRow {
+  return { ...cleanRowValues(table, raw), id, owner_id: ownerId };
 }
 
 /**
