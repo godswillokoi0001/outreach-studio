@@ -2175,5 +2175,14 @@ main.page .wk-foot-note { font-size: 12px; }
 main.page .detail-sub,
 main.page .add-prospects-head .detail-sub { font-size: 12px; }
 
+main.page .m-status-dot,
+main.page .filter-note,
+main.page .criteria-sub,
+main.page .criteria-chip,
+main.page .geo-label,
+main.page .geo-hint,
+main.page .mini-action,
+main.page .mini-rows li span { font-size: 12px; }
+
 main.page table th { font-size: 12px; }
 
