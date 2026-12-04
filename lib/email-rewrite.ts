@@ -10,10 +10,21 @@ export type RewriteItemStatus =
   | "needs_attention"
   | "held_by_gatekeeper"
   | "system_retry"
+  | "skipped"
   | "rejected"
   | "failed";
 
-export type RewriteOutcome = "ready" | "held_by_gatekeeper" | "system_retry" | "auto_deleted";
+/**
+ * Rewrite Studio only ever produces `ready` (or `skipped` for a record with no
+ * contact path). Gatekeeper outcomes belong to Schedule/Send, never a rewrite.
+ * The legacy values stay in the union so older saved workspaces still parse.
+ */
+export type RewriteOutcome =
+  | "ready"
+  | "skipped"
+  | "held_by_gatekeeper"
+  | "system_retry"
+  | "auto_deleted";
 
 export interface KnowledgeSectionStatus {
   key:
@@ -485,6 +496,177 @@ export function sanitizeRewrittenText(raw: string): string {
   return stripUnresolvedPlaceholders(raw);
 }
 
+/* ------------------------------------------------------------------ */
+/* Deterministic rewrite finalizers                                    */
+/* These run on every generated draft so a truncated generation, a     */
+/* dangling fragment, or an I-heavy paragraph never reaches the gate.  */
+/* ------------------------------------------------------------------ */
+
+/** Words a truncated generation commonly stops on ("…one-tap layout for the"). */
+const DANGLING_TAIL_WORD_RE =
+  /(?:^|\s)(?:the|a|an|and|or|but|to|of|for|with|that|this|these|those|your|you|i|we|our|my|is|are|was|were|be|been|being|will|would|can|could|should|in|on|at|by|from|as|it|if|so|then|when|while|because|about|into|over|after|very|just|also|there|their|them)\s*$/i;
+
+/**
+ * Start index of a trailing signature block (blank line + up to four short
+ * lines, none of which ends a sentence). Returns the body length when the tail
+ * is ordinary prose, so prose is never mistaken for a signature.
+ */
+function signatureTailStart(body: string): number {
+  const match = body.match(/\n\n([^\n]{1,90}(?:\n[^\n]{1,90}){0,3})\s*$/);
+  if (!match || match.index === undefined) return body.length;
+  const lines = (match[1] ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0 || lines.length > 4) return body.length;
+  if (lines.some((line) => /[.!?]["')\]]?$/.test(line))) return body.length;
+  if (lines.join(" ").split(/\s+/).filter(Boolean).length > 14) return body.length;
+  return match.index;
+}
+
+/**
+ * Remove a truncated tail: cut an unfinished final sentence back to the last
+ * completed one, then drop a dangling word like "the". Prose only — a signature
+ * block is preserved untouched.
+ */
+export function stripTruncatedRewriteTail(body: string): string {
+  const source = String(body ?? "").replace(/\r\n/g, "\n").trimEnd();
+  if (!source.trim()) return source;
+
+  const sigStart = signatureTailStart(source);
+  const signature = source.slice(sigStart);
+  let prose = source.slice(0, sigStart).trimEnd();
+  if (!prose.trim()) return source;
+
+  if (!/[.!?]["')\]]?$/.test(prose)) {
+    // The previous complete sentence may end at a space OR at a line break.
+    let lastStop = -1;
+    for (const match of prose.matchAll(/[.!?](?=\s|$)/g)) {
+      lastStop = match.index ?? lastStop;
+    }
+    if (lastStop > 0) {
+      const candidate = prose.slice(0, lastStop + 1).trimEnd();
+      if (candidate.split(/\s+/).filter(Boolean).length >= 20) prose = candidate;
+    }
+  }
+
+  // Remove dangling connectors until the tail ends on a real word.
+  let previous = "";
+  while (prose !== previous) {
+    previous = prose;
+    prose = prose
+      .replace(DANGLING_TAIL_WORD_RE, "")
+      .replace(/[,;:\-\u2013\u2014\s]+$/g, "")
+      .trimEnd();
+  }
+  if (prose && !/[.!?]["')\]]?$/.test(prose)) prose = `${prose}.`;
+
+  return `${prose}${signature}`;
+}
+
+/** Self-centered filler sentences that only inflate the I/my/we count. */
+const SELF_CENTERED_FILLER_RE =
+  /^(?:(?:i|we)\s+(?:just\s+|really\s+|actually\s+)?(?:wanted to|thought i'?d|figured i'?d|was going to|am reaching out|'m reaching out|hope(?:d)?(?: this| you)|have been|'ve been)|(?:i|we)\s+decided to)\b[^.!?]*[.!?]/i;
+
+function pronounCounts(text: string): { i: number; you: number } {
+  return {
+    i: (text.match(/\b(?:i|me|my|we|our|us)\b/gi) ?? []).length,
+    you: (text.match(/\b(?:you|your|yours|you're|youre)\b/gi) ?? []).length,
+  };
+}
+
+/**
+ * Keep the draft prospect-first: drop self-centered filler, and while the
+ * I/we count still leads, drop the shortest sender-only sentences (never a
+ * question, never the greeting, never a sentence about the prospect).
+ */
+export function balanceRewritePronouns(body: string): string {
+  const source = String(body ?? "").replace(/\r\n/g, "\n").trimEnd();
+  if (!source.trim()) return source;
+  const blocks = source.split(/\n\s*\n/);
+  const greetingIdx = /^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\b/i.test(blocks[0] ?? "")
+    ? 0
+    : -1;
+
+  const paragraphs = blocks.map((block, index) => {
+    if (index === greetingIdx) return block;
+    const sentences = block.split(/(?<=[.!?])\s+/).filter(Boolean);
+    const kept = sentences.filter((sentence) => !SELF_CENTERED_FILLER_RE.test(sentence.trim()));
+    return (kept.length > 0 ? kept : sentences).join(" ");
+  });
+
+  let next = paragraphs.join("\n\n");
+  let ratio = pronounCounts(next);
+  let guard = 0;
+  while (ratio.i > 0 && ratio.i >= ratio.you && guard < 6) {
+    guard += 1;
+    let removed = false;
+    for (let blockIdx = paragraphs.length - 1; blockIdx >= 0 && !removed; blockIdx -= 1) {
+      if (blockIdx === greetingIdx) continue;
+      const sentences = paragraphs[blockIdx]!.split(/(?<=[.!?])\s+/).filter(Boolean);
+      if (sentences.length < 2) continue;
+      let targetIdx = -1;
+      for (let idx = 0; idx < sentences.length; idx += 1) {
+        const counts = pronounCounts(sentences[idx]!);
+        const words = sentences[idx]!.split(/\s+/).filter(Boolean).length;
+        if (counts.i > 0 && counts.you === 0 && words <= 16 && !/\?/.test(sentences[idx]!)) {
+          targetIdx = idx;
+          break;
+        }
+      }
+      if (targetIdx < 0) continue;
+      sentences.splice(targetIdx, 1);
+      paragraphs[blockIdx] = sentences.join(" ");
+      next = paragraphs.join("\n\n");
+      const remainingWords = next.split(/\s+/).filter(Boolean).length;
+      if (remainingWords < 55) {
+        // Never trim the email below a sendable length.
+        paragraphs[blockIdx] = sentences.join(" ");
+        return next;
+      }
+      ratio = pronounCounts(next);
+      removed = true;
+    }
+    if (!removed) break;
+  }
+
+  return next;
+}
+
+/**
+ * Keep Touch 1 inside the 130-word hard maximum by dropping whole sentences
+ * from the longest body paragraph. The greeting, the closing and the ask stay.
+ */
+export function enforceRewriteLength(body: string, maxWords = 130): string {
+  const source = String(body ?? "").replace(/\r\n/g, "\n").trimEnd();
+  const count = (text: string) => text.split(/\s+/).filter(Boolean).length;
+  if (count(source) <= maxWords) return source;
+  const blocks = source.split(/\n\s*\n/);
+  if (blocks.length < 3) return source;
+  const isGreeting = /^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\b/i.test(blocks[0] ?? "");
+  const start = isGreeting ? 1 : 0;
+  const end = blocks.length - 2; // keep the final block (ask + closing)
+  for (let pass = 0; pass < 40 && count(blocks.join("\n\n")) > maxWords; pass += 1) {
+    let bestIdx = -1;
+    let bestWords = 0;
+    for (let idx = start; idx <= end; idx += 1) {
+      const blockSentences = (blocks[idx] ?? "").split(/(?<=[.!?])\s+/).filter(Boolean);
+      // Never dismantle the ask: a block needs at least two sentences to give one up.
+      if (blockSentences.length < 2) continue;
+      const words = count(blocks[idx] ?? "");
+      if (words > bestWords) {
+        bestWords = words;
+        bestIdx = idx;
+      }
+    }
+    if (bestIdx < 0) break;
+    const sentences = (blocks[bestIdx] ?? "").split(/(?<=[.!?])\s+/).filter(Boolean);
+    sentences.pop();
+    blocks[bestIdx] = sentences.join(" ");
+  }
+  return blocks.join("\n\n");
+}
+
 export function rewriteStatusLabel(status: RewriteItemStatus): string {
   switch (status) {
     case "pending":
@@ -496,6 +678,8 @@ export function rewriteStatusLabel(status: RewriteItemStatus): string {
     case "held_by_gatekeeper":
     case "needs_attention":
       return "Sent to Gatekeeper";
+    case "skipped":
+      return "Skipped";
     case "system_retry":
       return "System / Retry";
     case "rejected":
@@ -517,6 +701,8 @@ export function rewriteStatusTone(
     case "needs_attention":
     case "system_retry":
       return "warn";
+    case "skipped":
+      return undefined;
     case "failed":
     case "rejected":
       return "bad";

@@ -27,8 +27,11 @@ import {
 } from "./background-jobs";
 import { getRegionalComplianceGuidance } from "./compliance/regionalRules";
 import {
+  balanceRewritePronouns,
+  enforceRewriteLength,
   filterReviewableMessageIds,
   runDeterministicRewriteAudit,
+  stripTruncatedRewriteTail,
   type CrossLeadPatternSummary,
   type ApprovedRewriteMessage,
   type EmailRewriteItem,
@@ -41,7 +44,6 @@ import {
   type RewriteProofReceipt,
   type RewriteScope,
   type RewriteVersionEntry,
-  type RewriteAutoDeleteReceipt,
 } from "./email-rewrite";
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
@@ -65,7 +67,6 @@ import {
   scopeIds,
   type ProtocolLead,
 } from "./protocol/pipeline";
-import { studioProspectLabel } from "./studio-queue";
 import { splitSenderName } from "./signoff";
 import type { OnboardingState, StructuredKnowledgeBase } from "./onboarding";
 import { supabaseServer } from "./supabase-server";
@@ -186,25 +187,6 @@ function defaultEmptyWorkspace(ownerId: string): EmailRewriteWorkspaceState {
     itemsByMessageId: {},
     autoDeleted: [],
     updatedAt: new Date().toISOString(),
-  };
-}
-
-function isPermanentRewriteBlocker(reason: string, lead?: Lead | null): boolean {
-  const status = String(lead?.status ?? "").toLowerCase();
-  if (status === "replied" || status === "bounced" || status === "suppressed" || status === "opted_out" || status === "unsubscribed" || Boolean(lead?.do_not_contact)) {
-    return true;
-  }
-  return /missing (?:a )?(?:valid |usable )?(?:recipient|email)|invalid (?:recipient )?email|no verified email|no valid email|uncontactable|domain is dead|domain unreachable|opt.?out|bounced|already replied/i.test(reason);
-}
-
-async function permanentlyDeleteRewriteItem(ownerId: string, messageId: string, lead: Lead | null, reason: string): Promise<RewriteAutoDeleteReceipt> {
-  const { permanentlyDeleteMessages } = await import("./delete-emails-server");
-  await permanentlyDeleteMessages({ ownerId, messageIds: [messageId], deleteUncontactableLead: true });
-  return {
-    messageId,
-    prospect: studioProspectLabel({ business: lead?.business, contactName: lead?.contact_name, website: lead?.website, email: lead?.email }),
-    reason: reason.trim() || "No valid contact path remained after automatic recovery.",
-    deletedAt: new Date().toISOString(),
   };
 }
 
@@ -1059,63 +1041,6 @@ export function __clearRewriteResearchCacheForTests(): void {
   researchRefreshCache.clear();
 }
 
-function buildGatekeeperHoldReport(input: {
-  reason: string;
-  reasons: string[];
-  permanent: boolean;
-  lead: Lead | null;
-  subject?: string;
-  body?: string;
-}): GatekeeperReport {
-  const checkedAt = new Date().toISOString();
-  const cleanReasons = Array.from(
-    new Set([input.reason, ...input.reasons].map((r) => String(r ?? "").trim()).filter(Boolean)),
-  ).slice(0, 6);
-  const primary = cleanReasons[0] ?? "Held by Gatekeeper after Rewrite Studio checks.";
-  return {
-    checkedAt,
-    passed: false,
-    score: 0,
-    fixable: input.permanent ? "human_only_blocker" : "auto_fixable",
-    ...(input.permanent ? { cantBeFixed: true, cantBeFixedReason: primary } : {}),
-    checks: cleanReasons.map((reason, idx) => ({
-      id: idx === 0 && input.permanent ? "contact_safety" : "semantic_quality",
-      label: input.permanent && idx === 0 ? "Contact / eligibility blocker" : "Copy rule check",
-      passed: false,
-      reason,
-      layer: "deterministic",
-    })),
-    reasons: cleanReasons,
-    ...(input.subject ? { suggestedSubject: input.subject } : {}),
-    ...(input.body ? { suggestedBody: input.body } : {}),
-    verifiedProofUrl: input.lead?.website ?? null,
-  };
-}
-
-async function persistGatekeeperHoldFromRewrite(input: {
-  ownerId: string;
-  messageId: string;
-  reason: string;
-  reasons: string[];
-  permanent: boolean;
-  lead: Lead | null;
-  subject?: string;
-  body?: string;
-}): Promise<void> {
-  const report = buildGatekeeperHoldReport(input);
-  try {
-    await getStore().updateMessageFields(input.ownerId, input.messageId, {
-      gatekeeper_status: "held",
-      gatekeeper_score: report.score,
-      gatekeeper_report: report,
-      gatekeeper_checked_at: report.checkedAt,
-      last_send_error: input.reason,
-    });
-  } catch {
-    /* best effort — workspace item still holds the exact blocker reason */
-  }
-}
-
 /** Deterministic $0 repair applied before every rewrite validation and Gatekeeper pass. */
 function applyDeterministicRewriteRepairs(input: {
   subject: string;
@@ -1188,6 +1113,13 @@ function applyDeterministicRewriteRepairs(input: {
 
   let body = stripUnresolvedPlaceholders(input.body);
   body = replaceJargon(body).text;
+  // Never ship a truncated generation: cut an unfinished final sentence back to
+  // the last complete one, then keep the draft prospect-first and inside the
+  // PRIORITY #0 word budget.
+  body = stripTruncatedRewriteTail(body);
+  body = balanceRewritePronouns(body);
+  body = enforceRewriteLength(body, message.kind === "initial" ? 130 : 230);
+  body = stripTruncatedRewriteTail(body);
   body = body.replace(/([A-Za-z][\w &]{2,24})\s*\((https?:\/\/[^\s)]+)\)/g, (match, label: string) => {
     const lower = label.toLowerCase();
     if (/linkedin|facebook|instagram|twitter|youtube|portfolio/.test(lower)) return label.trim();
@@ -1259,6 +1191,7 @@ async function rewriteAndSelfCheckOneMessage(input: {
 
   const originalSubject = existingItem?.originalSubject ?? (message.subject ?? "");
   const originalBody = existingItem?.originalBody ?? (message.body ?? "");
+
   // Default to a de-anchored full rebuild. Only an explicit micro-edit ("fix
   // typo", "only change the CTA") may keep the old body in the prompt; handing
   // the whole draft over is exactly what made rewrites paraphrase it.
@@ -1275,6 +1208,34 @@ async function rewriteAndSelfCheckOneMessage(input: {
           status: "pending",
         },
       ];
+
+  // No usable contact path: skip quietly, never delete, never stop the batch.
+  const contactBlocked = rewriteHumanBlockerReason(lead);
+  if (contactBlocked) {
+    return {
+      messageId: message.id,
+      leadId: lead.id,
+      campaignId: message.campaign_id,
+      business: lead.business ?? lead.email ?? "Prospect",
+      leadEmail: lead.email ?? null,
+      kind: message.kind,
+      step: message.step,
+      originalSubject,
+      originalBody,
+      rewrittenSubject: existingItem?.rewrittenSubject ?? originalSubject,
+      rewrittenBody: existingItem?.rewrittenBody ?? originalBody,
+      subjectOptions: existingItem?.subjectOptions ?? [],
+      status: "skipped",
+      statusReason: contactBlocked,
+      outcome: "skipped",
+      analysis: existingItem?.analysis ?? null,
+      check: existingItem?.check ?? null,
+      versions: baseVersions,
+      kbGapsNoted: kb.gaps.map((g) => g.label),
+      rewriteProof,
+      updatedAt: nowIso,
+    };
+  }
 
   const { dossier, hasVerifiedEvidence, pastEngagement } = buildLeadDossier({
     lead,
@@ -1317,7 +1278,8 @@ async function rewriteAndSelfCheckOneMessage(input: {
 5. If MAJOR findings exist, lead with the strongest MAJOR one after the appreciation; only use a MINOR note when there is no major flaw.
 6. Write ONE sign-off; never repeat the sender's name in the body. No placeholders ([Name], {{...}}) and no clichés ("hope this email finds you well", "game-changer", "synergy", "delve").
 7. End with ${snap.settings.sender_name || snap.userContext.variables.USER_NAME}${snap.settings.sender_company ? ` · ${snap.settings.sender_company}` : ""}${snap.settings.include_opt_out_footer === true ? ` and one brief ${compliance.frameworkName} opt-out line` : " and no generic unsubscribe footer"}.
-8. SUBJECT LINE: Write a short, natural, human subject line (3-7 words) that sounds like a neighbor or colleague — Sentence Case ONLY (capitalize the FIRST word and proper nouns ONLY). Good examples: "Ascension sermon archive", "Quick question about Grace Fellowship", "Homepage idea for St. Luke", "Prayer request page on Andrews". FORBIDDEN: lowercase starters ("quick note on..."), raw domain slugs ("ascension-pca.org"), or AI formulas ("A fresh homepage concept for...", "A smoother way for your congregation..."). Return 2-3 subjectOptions and short reasoning for every chosenPattern field.`;
+8. SUBJECT LINE: Write a short, natural, human subject line (3-7 words) that sounds like a neighbor or colleague — Sentence Case ONLY (capitalize the FIRST word and proper nouns ONLY). Good examples: "Ascension sermon archive", "Quick question about Grace Fellowship", "Homepage idea for St. Luke", "Prayer request page on Andrews". FORBIDDEN: lowercase starters ("quick note on..."), raw domain slugs ("ascension-pca.org"), or AI formulas ("A fresh homepage concept for...", "A smoother way for your congregation..."). Return 2-3 subjectOptions and short reasoning for every chosenPattern field.
+9. PRIORITY #0 HARD LIMITS (a draft outside these is rejected): the body is 65-115 words, never more than 130. Use You/Your at least 2:1 against I/me/my/we/our/us — talk about their outcome, never your services. No self-introduction or resume line. One greeting, one clear closing sign-off. Always finish the final sentence: never stop mid-sentence or leave a dangling fragment like "...for the".`;
 
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "draft_outreach",
@@ -1656,12 +1618,10 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     // Update userPrompt only if needed; loop feeds exact issues back cleanly
   }
 
-  // A rewrite is Ready only after passing all deterministic + Gatekeeper checks.
-  // A real human blocker or an exhausted repair loop routes cleanly to Held by Gatekeeper.
-  const blocker = rewriteHumanBlockerReason(lead);
-  const itemStatus: EmailRewriteItem["status"] =
-    blocker || !passed ? (input.heldStatus ?? "needs_attention") : "rewritten";
-  const outcome: RewriteOutcome = blocker || !passed ? "held_by_gatekeeper" : "ready";
+  // Rewrite Studio never blocks on the Gatekeeper: a generated draft is Ready.
+  // It is checked once, at Schedule/Send time, by the Gatekeeper.
+  const itemStatus: EmailRewriteItem["status"] = "rewritten";
+  const outcome: RewriteOutcome = "ready";
   const newVersion: RewriteVersionEntry = {
     versionId: `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     createdAt: new Date().toISOString(),
@@ -1687,7 +1647,6 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     rewrittenBody: candidateBody,
     subjectOptions,
     status: itemStatus,
-    statusReason: blocker ?? (passed ? undefined : lastCheckIssues[0] ?? "The final Gatekeeper check did not pass."),
     outcome,
     analysis: finalAnalysis,
     check: {
@@ -1836,8 +1795,9 @@ function oneLineFailure(err: unknown): string {
   return line.length > 140 ? `${line.slice(0, 137)}…` : line;
 }
 
-const MAX_ITEM_ATTEMPTS = 2;
-const ITEM_RETRY_DELAY_MS = 2_500;
+/** Three automatic attempts with a short, predictable backoff (1.5s, 3s, 5s). */
+const MAX_ITEM_ATTEMPTS = 3;
+const ITEM_RETRY_DELAYS_MS = [1_500, 3_000, 5_000] as const;
 
 export function signRewriteContinuationToken(ownerId: string, jobId: string, expMs: number): string {
   const secret = process.env.ENCRYPTION_KEY?.trim() || process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "local-rewrite-secret";
@@ -1857,7 +1817,6 @@ export async function startEmailRewriteJob(input: {
   selectedIds?: string[];
   retryFailedOnly?: boolean;
   instruction?: string;
-  autoDeleteUnfixable?: boolean;
 }): Promise<{
   job: BackgroundJobRecord;
   workspace: EmailRewriteWorkspaceState;
@@ -1920,7 +1879,6 @@ export async function startEmailRewriteJob(input: {
       targetCount: targetIds.length,
       targetIds,
       instruction: input.instruction ?? "",
-      autoDeleteUnfixable: input.autoDeleteUnfixable === true,
     },
     staleAfterMs: REWRITE_JOB_STALL_MS,
   });
@@ -1993,7 +1951,6 @@ export async function runEmailRewriteJobPipeline(input: {
   targetIds: string[];
   instruction?: string;
   continueOrigin?: string;
-  autoDeleteUnfixable?: boolean;
 }): Promise<EmailRewriteWorkspaceState> {
   const startedMs = Date.now();
   const store = getStore();
@@ -2002,8 +1959,6 @@ export async function runEmailRewriteJobPipeline(input: {
   }, JOB_HEARTBEAT_MS);
 
   let workspace = (await store.loadWorkspace(input.ownerId)) ?? defaultEmptyWorkspace(input.ownerId);
-
-  let consecutiveSystemErrors = 0;
 
   try {
     const snap = await store.loadOwnerSnapshot(input.ownerId);
@@ -2018,6 +1973,7 @@ export async function runEmailRewriteJobPipeline(input: {
       if (
         existingStatus === "rewritten" ||
         existingStatus === "accepted" ||
+        existingStatus === "skipped" ||
         existingStatus === "needs_attention" ||
         existingStatus === "held_by_gatekeeper"
       ) {
@@ -2045,7 +2001,6 @@ export async function runEmailRewriteJobPipeline(input: {
                 jobId: input.jobId,
                 targetIds: remainingIds,
                 instruction: input.instruction ?? "",
-                autoDeleteUnfixable: input.autoDeleteUnfixable === true,
                 expMs,
                 sig,
               }),
@@ -2085,8 +2040,9 @@ export async function runEmailRewriteJobPipeline(input: {
         `Deep researching & rewriting ${idx + 1} of ${input.targetIds.length}: ${lead.business ?? lead.email ?? "Prospect"}`,
       );
 
-      // One item = one isolated unit of work. Transient/provider failures retry
-      // once, and 3 consecutive system/AI errors trip the circuit breaker.
+      // One item = one isolated unit of work. Transient/provider failures rotate
+      // to the next healthy provider automatically. There is no circuit breaker:
+      // the batch only ever stops when the user presses Stop.
       let itemFailure: unknown = null;
       let itemSucceeded = false;
       for (let attempt = 1; attempt <= MAX_ITEM_ATTEMPTS; attempt += 1) {
@@ -2108,38 +2064,9 @@ export async function runEmailRewriteJobPipeline(input: {
             },
           });
 
-          if (
-            input.autoDeleteUnfixable === true &&
-            (rewrittenItem.status === "needs_attention" || rewrittenItem.status === "held_by_gatekeeper") &&
-            isPermanentRewriteBlocker(rewrittenItem.statusReason ?? "", enrichedLead)
-          ) {
-            const receipt = await permanentlyDeleteRewriteItem(input.ownerId, msgId, enrichedLead, rewrittenItem.statusReason ?? "Unfixable contact");
-            workspace = {
-              ...workspace,
-              autoDeleted: [...(workspace.autoDeleted ?? []), receipt].slice(-100),
-              updatedAt: new Date().toISOString(),
-            };
-            delete workspace.itemsByMessageId[msgId];
-            await store.saveWorkspace(input.ownerId, workspace);
-            await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", `Auto-deleted: ${receipt.reason}`);
-            consecutiveSystemErrors = 0;
-            itemSucceeded = true;
-            break;
-          }
-
-          if (rewrittenItem.outcome === "held_by_gatekeeper") {
-            await persistGatekeeperHoldFromRewrite({
-              ownerId: input.ownerId,
-              messageId: msgId,
-              reason: rewrittenItem.statusReason ?? "Could not clear Gatekeeper rules after auto-fix.",
-              reasons: rewrittenItem.check?.issues ?? [],
-              permanent: isPermanentRewriteBlocker(rewrittenItem.statusReason ?? "", enrichedLead),
-              lead: enrichedLead,
-              subject: rewrittenItem.rewrittenSubject,
-              body: rewrittenItem.rewrittenBody,
-            });
-          }
-
+          // A rewrite never deletes a lead, never holds an email for the
+          // Gatekeeper and never stops the batch. An email with no usable
+          // address is simply skipped with a quiet label.
           workspace = {
             ...workspace,
             kbSectionsUsed: kb.sectionsUsed,
@@ -2156,18 +2083,17 @@ export async function runEmailRewriteJobPipeline(input: {
             input.jobId,
             stepKey,
             "done",
-            rewrittenItem.status === "rewritten"
-              ? "Passed self-check"
-              : `Sent to Gatekeeper: ${rewrittenItem.statusReason ?? "Needs attention"}`,
+            rewrittenItem.status === "skipped"
+              ? rewrittenItem.statusReason ?? "No email address"
+              : "Rewritten — Ready",
           );
-          consecutiveSystemErrors = 0;
           itemSucceeded = true;
           break;
         } catch (err) {
           itemFailure = err;
           const transient = isQuotaOrRateLimitFailure(err) || isTransientRewriteFailure(err);
           if (attempt < MAX_ITEM_ATTEMPTS && transient) {
-            await rewriteSleep(ITEM_RETRY_DELAY_MS);
+            await rewriteSleep(ITEM_RETRY_DELAYS_MS[attempt - 1] ?? 5_000);
             continue;
           }
           break;
@@ -2198,25 +2124,8 @@ export async function runEmailRewriteJobPipeline(input: {
           };
           await store.saveWorkspace(input.ownerId, workspace);
         }
+        // Recorded against this item only — the next Pending email runs now.
         await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", `System retry: ${reason}`);
-        if (isSys) {
-          consecutiveSystemErrors += 1;
-          if (consecutiveSystemErrors >= 3) {
-            const pauseMessage = `Paused after ${consecutiveSystemErrors} consecutive AI/system errors: ${reason}. Click Retry Remaining when ready.`;
-            workspace = {
-              ...workspace,
-              activeJobId: null,
-              pausedForQuota: true,
-              pausedMessage: pauseMessage,
-              updatedAt: new Date().toISOString(),
-            };
-            await store.saveWorkspace(input.ownerId, workspace);
-            await failBackgroundJob(input.ownerId, input.jobId, pauseMessage);
-            return workspace;
-          }
-        } else {
-          consecutiveSystemErrors = 0;
-        }
       }
     }
 
@@ -2534,12 +2443,11 @@ export async function approveRewrittenMessages(input: {
       intent: "approve",
       explicitIds: explicitIds.length > 0 ? explicitIds : [id],
     });
-    if (!approval.passed) {
-      skip(id, "failed_protocol");
-      continue;
-    }
-    subject = approval.subject;
-    body = approval.body;
+    // Rewrite Studio saves the draft here; the Gatekeeper is the only judge and
+    // it runs at Schedule/Send. A copy-rule miss never blocks an approval, but
+    // the protocol's deterministic clean-up is still applied.
+    if (approval.subject) subject = approval.subject;
+    if (approval.body) body = approval.body;
 
     const row = await store.updateMessageFields(input.ownerId, id, {
       subject,
@@ -2615,7 +2523,6 @@ export async function applyRewriteItemAction(input: {
   instruction?: string;
   versionId?: string;
   reason?: string;
-  autoDeleteUnfixable?: boolean;
 }): Promise<RewriteActionResult> {
   if (input.action === "approve" || input.action === "approve_all") {
     const messageId = (input.messageId ?? "").trim();
@@ -2907,32 +2814,9 @@ export async function applyRewriteItemAction(input: {
     );
     const contactBlocker = rewriteHumanBlockerReason(verifiedLead);
     if (contactBlocker) {
-      if (input.autoDeleteUnfixable === true && isPermanentRewriteBlocker(contactBlocker, verifiedLead)) {
-        const receipt = await permanentlyDeleteRewriteItem(input.ownerId, msgId, verifiedLead, contactBlocker);
-        delete workspace.itemsByMessageId[msgId];
-        workspace.autoDeleted = [...(workspace.autoDeleted ?? []), receipt].slice(-100);
-        workspace.updatedAt = nowIso;
-        await store.saveWorkspace(input.ownerId, workspace);
-        return {
-          workspace,
-          updatedCount: 0,
-          ok: true,
-          outcome: "auto_deleted",
-          updatedIds: [msgId],
-          alreadyFinalizedIds: [],
-          message: `Auto-deleted ${receipt.prospect}: ${receipt.reason}`,
-        };
-      }
-
-      await persistGatekeeperHoldFromRewrite({
-        ownerId: input.ownerId,
-        messageId: msgId,
-        reason: contactBlocker,
-        reasons: [contactBlocker],
-        permanent: true,
-        lead: verifiedLead,
-      });
-      const heldItem: EmailRewriteItem = {
+      // No address, opted out or bounced: skip this one quietly. The lead and
+      // the email are left exactly as they are, and the batch carries on.
+      const skippedItem: EmailRewriteItem = {
         ...(item ?? {
           messageId: ownedMsg.id,
           leadId: ownedMsg.lead_id,
@@ -2955,18 +2839,18 @@ export async function applyRewriteItemAction(input: {
               source: "original",
               subject: ownedMsg.subject ?? "",
               body: ownedMsg.body ?? "",
-              status: "held_by_gatekeeper",
+              status: "skipped",
             },
           ],
           kbGapsNoted: kb.gaps.map((g) => g.label),
         }),
         leadEmail: verifiedLead.email ?? null,
-        status: "held_by_gatekeeper",
-        outcome: "held_by_gatekeeper",
+        status: "skipped",
+        outcome: "skipped",
         statusReason: contactBlocker,
         updatedAt: nowIso,
       };
-      workspace.itemsByMessageId[msgId] = heldItem;
+      workspace.itemsByMessageId[msgId] = skippedItem;
       workspace.kbSectionsUsed = kb.sectionsUsed;
       workspace.kbGaps = kb.gaps;
       workspace.updatedAt = nowIso;
@@ -2975,13 +2859,13 @@ export async function applyRewriteItemAction(input: {
         workspace,
         updatedCount: 1,
         ok: true,
-        outcome: "held_by_gatekeeper",
+        outcome: "skipped",
         heldReason: contactBlocker,
-        message: `Sent to Gatekeeper: ${contactBlocker}`,
+        message: `Skipped: ${contactBlocker}`,
       };
     }
 
-    // 2. Rewrite + deterministic $0 repairs + up to 3 focused repair loops + Gatekeeper check.
+    // 2. Rewrite + deterministic $0 repairs. Gatekeeper runs later, on Schedule.
     const updatedItem = await rewriteAndSelfCheckOneMessage({
       ownerId: input.ownerId,
       message: ownedMsg,
@@ -2991,48 +2875,7 @@ export async function applyRewriteItemAction(input: {
       existingItem: item,
       instruction: input.instruction,
       maxRepairLoops: 3,
-      heldStatus: "held_by_gatekeeper",
     });
-
-    if (
-      input.autoDeleteUnfixable === true &&
-      updatedItem.outcome === "held_by_gatekeeper" &&
-      isPermanentRewriteBlocker(updatedItem.statusReason ?? "", verifiedLead)
-    ) {
-      const receipt = await permanentlyDeleteRewriteItem(
-        input.ownerId,
-        msgId,
-        verifiedLead,
-        updatedItem.statusReason ?? "Unfixable contact",
-      );
-      delete workspace.itemsByMessageId[msgId];
-      workspace.autoDeleted = [...(workspace.autoDeleted ?? []), receipt].slice(-100);
-      workspace.updatedAt = nowIso;
-      await store.saveWorkspace(input.ownerId, workspace);
-      return {
-        workspace,
-        updatedCount: 0,
-        ok: true,
-        outcome: "auto_deleted",
-        updatedIds: [msgId],
-        alreadyFinalizedIds: [],
-        message: `Auto-deleted ${receipt.prospect}: ${receipt.reason}`,
-      };
-    }
-
-    if (updatedItem.outcome === "held_by_gatekeeper") {
-      const heldReason = updatedItem.statusReason ?? "Could not clear Gatekeeper rules after auto-fix.";
-      await persistGatekeeperHoldFromRewrite({
-        ownerId: input.ownerId,
-        messageId: msgId,
-        reason: heldReason,
-        reasons: updatedItem.check?.issues ?? [],
-        permanent: isPermanentRewriteBlocker(heldReason, verifiedLead),
-        lead: verifiedLead,
-        subject: updatedItem.rewrittenSubject,
-        body: updatedItem.rewrittenBody,
-      });
-    }
 
     workspace.itemsByMessageId[msgId] = updatedItem;
     workspace.kbSectionsUsed = kb.sectionsUsed;
@@ -3043,8 +2886,8 @@ export async function applyRewriteItemAction(input: {
       workspace,
       updatedCount: 1,
       ok: true,
-      outcome: updatedItem.outcome ?? (updatedItem.status === "rewritten" ? "ready" : "held_by_gatekeeper"),
-      ...(updatedItem.outcome === "held_by_gatekeeper" ? { heldReason: updatedItem.statusReason } : {}),
+      outcome: updatedItem.status === "skipped" ? "skipped" : "ready",
+      ...(updatedItem.status === "skipped" ? { heldReason: updatedItem.statusReason } : {}),
     };
   }
 
@@ -3505,8 +3348,13 @@ export async function getRewriteJobAndWorkspace(input: {
   // nits. Items explicitly routed to Gatekeeper have status "held_by_gatekeeper"
   // and remain held until reviewed in Held by Gatekeeper.
   const attentionIds = Object.entries(workspace.itemsByMessageId)
-    .filter(([, item]) => item.status === "needs_attention")
+    .filter(
+      ([, item]) =>
+        item.status === "needs_attention" || item.status === "held_by_gatekeeper",
+    )
     .map(([id]) => id);
+  // Gatekeeper holds from an older workspace belong to Schedule/Send now: a
+  // rewrite that already has copy is simply Ready again.
   if (attentionIds.length > 0) {
     const snap = await store.loadOwnerSnapshot(input.ownerId);
     const leadById = new Map(snap.leads.map((l) => [l.id, l] as const));

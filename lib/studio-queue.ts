@@ -11,13 +11,15 @@
  * the queue immediately moves to the next one.
  */
 
-import { MAX_PROCESS_ATTEMPTS, computeRetryDelayMs } from "./resilience/policy";
-
 export const STUDIO_ITEM_TIMEOUT_MS = 45_000;
 export const STUDIO_ITEM_STAGGER_MS = 400;
-export const STUDIO_RETRY_DELAY_MS = 2_500;
-/** Same single flat cap as every other non-sending workflow. */
-export const STUDIO_MAX_ITEM_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
+/**
+ * Three automatic attempts per email with a short, predictable backoff. A
+ * provider hiccup rotates to the next healthy key; after the third attempt the
+ * item is logged and the queue immediately moves on to the next Pending email.
+ */
+export const STUDIO_MAX_ITEM_ATTEMPTS = 3;
+export const STUDIO_RETRY_DELAY_STEPS_MS = [1_500, 3_000, 5_000] as const;
 
 export interface StudioQueueItem {
   messageId: string;
@@ -60,8 +62,6 @@ export interface RunStudioQueueInput {
     total: number,
     meta?: StudioItemFailMeta,
   ) => void;
-  /** Opens the safety pause before a provider outage is mislabelled as bad email. */
-  onCircuitOpen?: (event: { messageId: string; reason: string; consecutive: number }) => void;
   /** Calm live retry status for the item in hand. */
   onRetry?: (event: { messageId: string; attempt: number; maxAttempts: number; delayMs: number; reason: string }) => void;
   onProgress?: (progress: StudioQueueProgress) => void;
@@ -109,9 +109,8 @@ async function attemptWithTimeout<T>(
 
 /**
  * A 429/502/503/timeout/network blip or gateway cooling-down error is worth
- * automatic retries. Three consecutive system/API/AI-provider errors (HTTP
- * 4xx/5xx, timeout, or cooling down) pause the queue immediately instead of
- * marching through 40 emails and marking them bad.
+ * automatic retries. Nothing pauses the queue: only Stop (or closing the
+ * Studio) ends a run.
  */
 export function isTransientStudioError(err: unknown): boolean {
   if (err instanceof StudioItemTimeoutError) return true;
@@ -127,8 +126,8 @@ export function isTransientStudioError(err: unknown): boolean {
 }
 
 /**
- * Any HTTP 4xx/5xx API/system/AI-provider error counts toward the 3-strike
- * circuit breaker (except pure per-item record blockers).
+ * Any HTTP 4xx/5xx API/system/AI-provider error is a system error, so its badge
+ * reads "Retry" rather than blaming the email copy.
  */
 export function isSystemStudioError(err: unknown): boolean {
   if (isTransientStudioError(err)) return true;
@@ -329,7 +328,6 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
 
   let done = 0;
   let failed = 0;
-  let consecutiveSystemErrors = 0;
 
   for (let position = 0; position < total; position += 1) {
     if (input.shouldStop?.()) return { total, done, failed, stopped: true, paused: false };
@@ -354,7 +352,7 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
         lastError = err;
         const canRetry = attempt < maxAttempts && isTransientStudioError(err);
         if (!canRetry) break;
-        const delayMs = computeRetryDelayMs(attempt);
+        const delayMs = STUDIO_RETRY_DELAY_STEPS_MS[attempt - 1] ?? 5_000;
         input.onRetry?.({
           messageId,
           attempt,
@@ -367,7 +365,6 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
     }
 
     if (succeeded) {
-      consecutiveSystemErrors = 0;
       done += 1;
       input.onItemDone?.(messageId, index, total);
     } else {
@@ -375,15 +372,7 @@ export async function runStudioQueue(input: RunStudioQueueInput): Promise<Studio
       const isSys = isSystemStudioError(lastError);
       failed += 1;
       input.onItemFailed?.(messageId, reason, index, total, { isSystemError: isSys });
-      if (isSys) {
-        consecutiveSystemErrors += 1;
-        if (consecutiveSystemErrors >= 3) {
-          input.onCircuitOpen?.({ messageId, reason, consecutive: consecutiveSystemErrors });
-          return { total, done, failed, stopped: false, paused: true, pauseReason: reason };
-        }
-      } else {
-        consecutiveSystemErrors = 0;
-      }
+      // No circuit breaker: the next Pending email starts right away.
     }
     input.onProgress?.({ total, index, done, failed, messageId });
   }

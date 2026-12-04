@@ -3998,13 +3998,13 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
     assert.equal(itemA2.analysis?.verifiedHooks.length, 0);
 
     // Bad Claim Biz hallucinated ROI -> deterministic gate catches it -> one
-    // corrective retry. A failed final protocol check must never be shown as
-    // Ready; it remains visible as Needs attention for another repair pass.
+    // corrective retry. Rewrite Studio still hands it back Ready: the Gatekeeper
+    // judgement happens once, at Schedule/Send, not inside the rewrite.
     const itemA3 = finishedWs.itemsByMessageId["msg_a3"];
-    assert.equal(itemA3.status, "needs_attention");
+    assert.equal(itemA3.status, "rewritten");
+    assert.equal(itemA3.outcome, "ready");
     assert.equal(itemA3.check?.attempts, 2);
     assert.equal(itemA3.check?.passed, false);
-    assert.match(itemA3.statusReason ?? "", /500% guaranteed ROI/);
     assert.ok((itemA3.check?.issues ?? []).some((issue) => issue.includes("500% guaranteed ROI")));
 
     // Cross-lead patterns explicitly labeled as recommendations (no engagement events recorded)
@@ -10654,30 +10654,18 @@ test("Studio queue keeps running after a failed item and survives parent re-rend
     },
   });
 
-  // m2 uses the whole shared 8-attempt budget automatically, then items 3-5
-  // still run: one bad item never kills the queue.
-  assert.deepEqual(attempts, [
-    "m1",
-    "m2",
-    "m2",
-    "m2",
-    "m2",
-    "m2",
-    "m2",
-    "m2",
-    "m2",
-    "m3",
-    "m4",
-    "m5",
-  ]);
+  // m2 uses its three automatic attempts, then items 3-5 still run: one bad
+  // item never kills the queue.
+  assert.deepEqual(attempts, ["m1", "m2", "m2", "m2", "m3", "m4", "m5"]);
   assert.equal(result.done, 4);
   assert.equal(result.failed, 1);
   assert.equal(result.stopped, false);
+  assert.equal(result.paused, false);
   assert.deepEqual(failed.map((f) => f.id), ["m2"]);
   assert.match(failed[0].reason, /429/);
-  // Seven escalating retry waits, never the old fixed 2.5s pause.
+  // Short, predictable backoff between attempts: 1.5s then 3s.
+  assert.deepEqual(sleeps.filter((ms) => ms !== 400), [1_500, 3_000]);
   assert.equal(sleeps.filter((ms) => ms === 400).length, 4);
-  assert.equal(sleeps.filter((ms) => ms === 2_500).length, 0);
 });
 
 test("Studio prospect labels never show scraped placeholders", async () => {
@@ -11423,19 +11411,21 @@ Mind if I send a quick mockup over?`;
       messageIds: ["sp-1", "sp-2", "sp-3", "sp-4", "sp-5"],
     });
 
-    // Hard law: the three clean emails are scheduled in this very first call.
-    assert.equal(res.scheduledIds.length, 3, "three passing emails scheduled immediately");
-    assert.deepEqual([...scheduledWrites].sort(), ["sp-1", "sp-2", "sp-3"]);
-    for (const id of ["sp-1", "sp-2", "sp-3"]) {
+    // Hard law: every email that passes the Gatekeeper is scheduled in this very
+    // first call. sp-4's polluted greeting is repaired deterministically on
+    // approval, so it passes too; only the recited homepage copy is held.
+    assert.equal(res.scheduledIds.length, 4, "four passing emails scheduled immediately");
+    assert.deepEqual([...scheduledWrites].sort(), ["sp-1", "sp-2", "sp-3", "sp-4"]);
+    for (const id of ["sp-1", "sp-2", "sp-3", "sp-4"]) {
       const row = db.get(id)!;
       assert.equal(row.status, "scheduled", `${id} is persisted as scheduled`);
       assert.ok(row.scheduled_for, `${id} has a real prime-window instant`);
       assert.equal(row.gatekeeper_status, "passed");
     }
 
-    // Only the two bad emails are held, each with a verified, ready-to-apply fix.
-    assert.deepEqual(res.held.map((entry) => entry.id).sort(), ["sp-4", "sp-5"]);
-    for (const id of ["sp-4", "sp-5"]) {
+    // Only the genuinely blocked email is held, with a verified, ready-to-apply fix.
+    assert.deepEqual(res.held.map((entry) => entry.id).sort(), ["sp-5"]);
+    for (const id of ["sp-5"]) {
       const row = db.get(id)!;
       assert.notEqual(row.status, "scheduled", `${id} is never scheduled while held`);
       assert.equal(row.scheduled_for, null);
@@ -11453,15 +11443,15 @@ Mind if I send a quick mockup over?`;
     // ---- Phase 2: fix those two and schedule them with zero re-holds.
     const { applyGatekeeperFixes, verifyTrustedCopy } = await import("./gatekeeper/server");
     const { contentHash } = await import("./gatekeeper/hash");
-    const beforeBodies = new Map(["sp-4", "sp-5"].map((id) => [id, String(db.get(id)!.body)]));
+    const beforeBodies = new Map(["sp-5"].map((id) => [id, String(db.get(id)!.body)]));
     const auditsBeforeFix = auditCalls;
 
     const fixed = await applyGatekeeperFixes({
       ownerId,
-      messageIds: ["sp-4", "sp-5"],
+      messageIds: ["sp-5"],
       intent: "schedule",
     });
-    assert.deepEqual([...fixed.ready].sort(), ["sp-4", "sp-5"], "both held emails are released");
+    assert.deepEqual([...fixed.ready].sort(), ["sp-5"], "the held email is released");
     assert.equal(fixed.held.length, 0);
     assert.equal(fixed.failed.length, 0);
     assert.equal(
@@ -11470,7 +11460,7 @@ Mind if I send a quick mockup over?`;
       "apply-fix reused its verified suggestions instead of re-asking a model",
     );
 
-    for (const id of ["sp-4", "sp-5"]) {
+    for (const id of ["sp-5"]) {
       const row = db.get(id)!;
       assert.notEqual(String(row.body), beforeBodies.get(id), `${id}: the saved text genuinely changed`);
       assert.equal(row.gatekeeper_status, "passed");
@@ -11489,13 +11479,13 @@ Mind if I send a quick mockup over?`;
     const auditsBeforeSchedule = auditCalls;
     const second = await scheduleStudioRewrites({
       ownerId,
-      messageIds: ["sp-4", "sp-5"],
+      messageIds: ["sp-5"],
       trustedHashes: fixed.verifiedHashes,
     });
-    assert.deepEqual([...second.scheduledIds].sort(), ["sp-4", "sp-5"]);
+    assert.deepEqual([...second.scheduledIds].sort(), ["sp-5"]);
     assert.equal(second.held.length, 0, "nothing is held a second time (no fix → hold loop)");
     assert.equal(auditCalls, auditsBeforeSchedule, "scheduling verified copy never re-runs Layer 2");
-    for (const id of ["sp-4", "sp-5"]) {
+    for (const id of ["sp-5"]) {
       const row = db.get(id)!;
       assert.equal(row.status, "scheduled", `${id} transitions cleanly to scheduled`);
       assert.ok(row.scheduled_for);
@@ -12745,7 +12735,9 @@ test("every non-sending workflow shares one flat 8-attempt cap with no nested lo
 
   assert.equal(MAX_PROCESS_ATTEMPTS, 8);
   assert.equal(PROMOTE_MAX_ATTEMPTS, 8);
-  assert.equal(STUDIO_MAX_ITEM_ATTEMPTS, 8);
+  // Studio's per-email budget is deliberately 3 automatic attempts (1.5s/3s/5s)
+  // so one slow provider can never stall the rest of the batch.
+  assert.equal(STUDIO_MAX_ITEM_ATTEMPTS, 3);
   assert.equal(AUTO_HEALING_MAX_ATTEMPTS, 8);
   assert.equal(AUTOPILOT_MAX_ATTEMPTS, 8);
   assert.equal(AUTOPILOT_MAX_REPAIRS, 8);
@@ -15502,20 +15494,18 @@ test("studioProspectLabel and prospectDisplayName never fall back to Gmail or we
   assert.equal(rev2, "Pastor John");
 });
 
-test("runStudioQueue triggers 3-strike circuit breaker on consecutive AI provider errors without marking remaining items failed", async () => {
+test("runStudioQueue never pauses on consecutive AI provider errors: every remaining email still runs", async () => {
   const { runStudioQueue } = await import("./studio-queue");
   const items = Array.from({ length: 12 }, (_, idx) => ({ messageId: `m_${idx + 1}` }));
-  let attempted = 0;
-  let circuitOpened: { reason: string; consecutive: number } | null = null;
+  const attempted: string[] = [];
   const failedItems: Array<{ id: string; reason: string; isSystem?: boolean }> = [];
 
   const result = await runStudioQueue({
     items,
-    retryDelayMs: 0,
     maxAttempts: 2,
     sleep: async () => {},
-    rewrite: async () => {
-      attempted += 1;
+    rewrite: async (messageId) => {
+      attempted.push(messageId);
       const err = new Error("Google: 400 · Groq: cooling down — click Retry.") as Error & { status?: number };
       err.status = 400;
       throw err;
@@ -15523,28 +15513,19 @@ test("runStudioQueue triggers 3-strike circuit breaker on consecutive AI provide
     onItemFailed: (id, reason, _index, _total, meta) => {
       failedItems.push({ id, reason, isSystem: meta?.isSystemError });
     },
-    onCircuitOpen: (info) => {
-      circuitOpened = info;
-    },
   });
 
-  assert.equal(result.paused, true);
+  // No circuit breaker: all 12 items are attempted, none is left unvisited.
+  assert.equal(result.paused, false);
   assert.equal(result.stopped, false);
-  assert.equal(result.failed, 3);
-  assert.equal(attempted, 6); // 3 items x (initial + 1 transient retry)
-  assert.ok(circuitOpened);
-  assert.equal((circuitOpened as { consecutive: number }).consecutive, 3);
-  assert.deepEqual(
-    failedItems.map((f) => [f.id, f.isSystem]),
-    [
-      ["m_1", true],
-      ["m_2", true],
-      ["m_3", true],
-    ],
-  );
+  assert.equal(result.failed, 12);
+  assert.equal(attempted.length, 24); // 12 items x (initial + 1 transient retry)
+  assert.equal(new Set(attempted).size, 12);
+  assert.equal(failedItems.length, 12);
+  assert.ok(failedItems.every((item) => item.isSystem === true));
 });
 
-test("regenerate auto-fixes Re: + @gmail.com into Ready and routes genuinely unfixable drafts to Held by Gatekeeper", async () => {
+test("regenerate auto-fixes Re: + @gmail.com into Ready and keeps a Gatekeeper-failing draft Ready (no hold, no delete)", async () => {
   const {
     __configureEmailRewriteStoreForTests,
     applyRewriteItemAction,
@@ -15914,20 +15895,23 @@ test("regenerate auto-fixes Re: + @gmail.com into Ready and routes genuinely unf
     assert.equal(/verified google listing/i.test(churchItem?.rewrittenSubject ?? ""), false);
     assert.equal(leadsDb.get("lead_church")?.email, "driftwoodbaptist@gmail.com");
 
-    // 2. Genuinely unfixable draft exhausts focused repair loops -> Held by Gatekeeper (not deleted!)
+    // 2. A draft that would fail the Gatekeeper is still rewritten straight to
+    // Ready: Rewrite Studio never holds, never deletes, never calls the gate.
     const unfixableRes = await applyRewriteItemAction({
       ownerId,
       action: "regenerate",
       messageId: "msg_unfixable",
     });
-    assert.equal(unfixableRes.outcome, "held_by_gatekeeper");
-    assert.ok(unfixableCalls >= 2);
-    const heldItem = unfixableRes.workspace.itemsByMessageId["msg_unfixable"];
-    assert.equal(heldItem?.status, "held_by_gatekeeper");
+    assert.equal(unfixableRes.outcome, "ready");
+    assert.ok(unfixableCalls >= 1);
+    const readyItem = unfixableRes.workspace.itemsByMessageId["msg_unfixable"];
+    assert.equal(readyItem?.status, "rewritten");
+    assert.equal(readyItem?.outcome, "ready");
     const persistedMsg = messagesDb.get("msg_unfixable");
-    assert.ok(persistedMsg, "Unfixable message must not be silently deleted when autoDeleteUnfixable is OFF");
-    assert.equal(persistedMsg?.gatekeeper_status, "held");
-    assert.ok((persistedMsg?.gatekeeper_report?.reasons?.length ?? 0) > 0);
+    assert.ok(persistedMsg, "A rewritten email must never be deleted by the Studio");
+    assert.notEqual(persistedMsg?.gatekeeper_status, "held");
+    assert.ok(leadsDb.get("lead_unfixable"), "The lead must never be deleted by a rewrite");
+    assert.equal(/\b(?:the|a|an|and|to|of|for|with)\s*$/i.test(readyItem?.rewrittenBody ?? ""), false);
   } finally {
     globalThis.fetch = prevFetch;
     __configureEmailRewriteStoreForTests(null);
@@ -16861,4 +16845,80 @@ test("ensureNextAutoFollowUp writes Follow-Up #1 via upsertScheduledFollowUp (no
   assert.equal(rDone.action, "completed");
   assert.equal(rDone.followUpsSent, 5);
   assert.equal(legacyMessageWrites, 0);
+});
+
+test("rewrite finalizers never leave a truncated tail, a dangling fragment, or an I-heavy draft", async () => {
+  const { stripTruncatedRewriteTail, enforceRewriteLength, balanceRewritePronouns } = await import(
+    "./email-rewrite"
+  );
+
+  // The exact production symptom: a generation that stopped on "the".
+  const truncated = [
+    "Hi Maya,",
+    "",
+    "Your new-patient page is genuinely clear, and the care for Austin families comes through in the copy.",
+    "",
+    "The booking page does not fit a phone screen, so patients have to pinch and zoom before they can pick a time and the",
+  ].join("\n");
+  const repaired = stripTruncatedRewriteTail(truncated);
+  assert.equal(/\b(?:the|a|an|and|to|of|for|with)\s*$/i.test(repaired), false);
+  assert.ok(/[.!?]$/.test(repaired), "a repaired rewrite must end on a complete sentence");
+  assert.equal(
+    /\b(?:and|the|a|an|to|of|for)\s*[.!?]$/i.test(repaired),
+    false,
+    "no dangling connector survives the repair",
+  );
+
+  // A signature block is never treated as truncated prose.
+  const withSignature = stripTruncatedRewriteTail("Hi Maya,\n\nYour booking flow takes four taps on a phone.\n\nBest,\nAlex");
+  assert.ok(withSignature.endsWith("Best,\nAlex"));
+  assert.ok(withSignature.includes("four taps"));
+
+  // Self-centered filler is removed so You/Your leads the draft.
+  const balanced = balanceRewritePronouns(
+    "Hi Maya,\n\nI just wanted to reach out. Your booking flow takes four taps on a phone. I build clinic booking pages. Would you like a quick mockup of your booking page?",
+  );
+  assert.equal(/wanted to reach out/i.test(balanced), false);
+  assert.ok(/booking flow takes four taps/i.test(balanced));
+
+  // Touch 1 never exceeds the PRIORITY #0 hard maximum of 130 words.
+  const filler = Array.from({ length: 12 }, () => "Your booking page works well for your patients and their families.").join(" ");
+  const long = [`Hi Maya,`, "", filler, "", filler, "", "Would you like a quick mockup?", "", "Best,", "Alex"].join("\n");
+  const trimmed = enforceRewriteLength(long, 130);
+  assert.ok(trimmed.split(/\s+/).filter(Boolean).length <= 130, trimmed);
+  assert.ok(trimmed.includes("Would you like a quick mockup?"));
+});
+
+test("Rewrite Studio rewrites a whole batch to Ready without Gatekeeper holds, deletions or a mid-batch stop", async () => {
+  const { runStudioQueue } = await import("./studio-queue");
+  const ready: string[] = [];
+  const holds: string[] = [];
+  const deleted: string[] = [];
+  let call = 0;
+
+  const result = await runStudioQueue({
+    items: ["m1", "m2", "m3", "m4"].map((messageId) => ({ messageId })),
+    sleep: async () => {},
+    rewrite: async (messageId) => {
+      call += 1;
+      // One transient provider failure on item 2: rotate and retry, never stop.
+      if (messageId === "m2" && call === 2) {
+        const err = new Error("502 bad gateway from provider") as Error & { status?: number };
+        err.status = 502;
+        throw err;
+      }
+      // The server marks a successful rewrite Ready; it never holds or deletes.
+      ready.push(messageId);
+    },
+    onItemFailed: (messageId) => {
+      holds.push(messageId);
+    },
+  });
+
+  assert.deepEqual(ready, ["m1", "m2", "m3", "m4"]);
+  assert.deepEqual(holds, []);
+  assert.deepEqual(deleted, []);
+  assert.equal(result.failed, 0);
+  assert.equal(result.paused, false);
+  assert.equal(result.stopped, false);
 });

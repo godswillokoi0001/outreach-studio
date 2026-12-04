@@ -60,13 +60,13 @@ interface EmailRewriteWorkspaceProps {
   onOpenHeldByGatekeeper?: () => void;
 }
 
-type StatusFilter = "all" | "ready" | "pending" | "gatekeeper" | "retry";
+type StatusFilter = "all" | "ready" | "pending" | "retry";
 
 interface ActionResponse {
   workspace: EmailRewriteWorkspaceState;
   targetIds?: string[];
   updatedCount?: number;
-  outcome?: "ready" | "held_by_gatekeeper" | "auto_deleted";
+  outcome?: "ready" | "skipped" | "held_by_gatekeeper" | "auto_deleted";
   heldReason?: string | null;
   ok?: boolean;
   approvedIds?: string[];
@@ -144,7 +144,6 @@ export function EmailRewriteWorkspace({
   onApprovedMessages,
   onQueueCountChange,
   onBusyChange,
-  onOpenHeldByGatekeeper,
 }: EmailRewriteWorkspaceProps) {
   const toast = useToast();
 
@@ -167,10 +166,6 @@ export function EmailRewriteWorkspace({
   const [itemFailures, setItemFailures] = useState<
     Record<string, { reason: string; isSystemError: boolean }>
   >({});
-  /** Hard 3-strike circuit breaker banner when AI providers/system error repeatedly. */
-  const [circuitPaused, setCircuitPaused] = useState<{ reason: string; consecutive: number } | null>(
-    null,
-  );
   /** Gatekeeper hold reasons, keyed by message id (saved + approved, not scheduled). */
   const [holds, setHolds] = useState<Record<string, string[]>>({});
   const [queue, setQueue] = useState<{ index: number; total: number; messageId: string | null; label: string } | null>(
@@ -192,24 +187,6 @@ export function EmailRewriteWorkspace({
   // keeps the visible draft and shows this calm line instead of an error.
   const [healing, setHealing] = useState<AutoHealingStatus | null>(null);
   const healingAbortRef = useRef<AbortController | null>(null);
-  const [autoDeleteUnfixable, setAutoDeleteUnfixable] = useState(() => {
-    if (typeof window === "undefined") return false;
-    try {
-      return window.localStorage.getItem("rewrite:auto-delete-unfixable") === "true";
-    } catch {
-      return false;
-    }
-  });
-
-  const toggleAutoDeleteUnfixable = (enabled: boolean) => {
-    setAutoDeleteUnfixable(enabled);
-    try {
-      window.localStorage.setItem("rewrite:auto-delete-unfixable", String(enabled));
-    } catch {
-      /* local preference is optional */
-    }
-  };
-
   /**
    * The queue is owned by refs, not by React state. A re-render (or a state
    * update after any single item) can never cancel the run; only Stop or an
@@ -272,12 +249,13 @@ export function EmailRewriteWorkspace({
       const settled =
         item.status === "rewritten" ||
         item.status === "accepted" ||
+        item.status === "skipped" ||
         item.status === "held_by_gatekeeper";
       const effectiveStatus: RewriteItemStatus =
         localFailure && !settled
           ? localFailure.isSystemError
             ? "system_retry"
-            : "held_by_gatekeeper"
+            : "failed"
           : item.status;
       return {
         ...item,
@@ -297,21 +275,14 @@ export function EmailRewriteWorkspace({
   }, [rows.length, onQueueCountChange]);
 
   const counts = useMemo(() => {
-    const c = { ready: 0, pending: 0, gatekeeper: 0, retry: 0, saved: 0 };
+    const c = { ready: 0, pending: 0, retry: 0, saved: 0, skipped: 0 };
     for (const row of rows) {
       if (row.effectiveStatus === "rewritten") c.ready += 1;
       else if (row.effectiveStatus === "accepted") c.saved += 1;
-      else if (row.effectiveStatus === "system_retry") c.retry += 1;
-      else if (
-        row.effectiveStatus === "held_by_gatekeeper" ||
-        row.effectiveStatus === "failed" ||
-        row.effectiveStatus === "rejected" ||
-        row.effectiveStatus === "needs_attention"
-      ) {
-        c.gatekeeper += 1;
-      } else {
-        c.pending += 1;
-      }
+      else if (row.effectiveStatus === "skipped") c.skipped += 1;
+      else if (row.effectiveStatus === "pending") c.pending += 1;
+      // Anything else is a hard failure that survived every automatic retry.
+      else c.retry += 1;
     }
     return c;
   }, [rows]);
@@ -320,10 +291,9 @@ export function EmailRewriteWorkspace({
     if (statusFilter === "all") return rows;
     if (statusFilter === "ready") return rows.filter((r) => r.effectiveStatus === "rewritten");
     if (statusFilter === "pending") return rows.filter((r) => r.effectiveStatus === "pending");
-    if (statusFilter === "retry") return rows.filter((r) => r.effectiveStatus === "system_retry");
     return rows.filter(
       (r) =>
-        r.effectiveStatus === "held_by_gatekeeper" ||
+        r.effectiveStatus === "system_retry" ||
         r.effectiveStatus === "failed" ||
         r.effectiveStatus === "rejected" ||
         r.effectiveStatus === "needs_attention",
@@ -349,8 +319,7 @@ export function EmailRewriteWorkspace({
             r.effectiveStatus === "pending" ||
             r.effectiveStatus === "system_retry" ||
             r.effectiveStatus === "needs_attention" ||
-            r.effectiveStatus === "failed" ||
-            (r.effectiveStatus === "rewritten" && r.check?.passed === false),
+            r.effectiveStatus === "failed",
         )
         .map((r) => ({ messageId: r.messageId, label: r.label })),
     [rows],
@@ -400,20 +369,16 @@ export function EmailRewriteWorkspace({
   const startQueue = useCallback(
     async (
       targets: Array<{ messageId: string; label: string }>,
-      opts?: { instruction?: string; autoDeleteUnfixable?: boolean; holdFailures?: boolean },
+      opts?: { instruction?: string },
     ) => {
       if (targets.length === 0) return;
       const runId = activeRunIdRef.current + 1;
       activeRunIdRef.current = runId;
       stopRequestedRef.current = false;
       setError(null);
-      setCircuitPaused(null);
       setItemFailures({});
       setBusyAction("queue");
       setQueue({ index: 0, total: targets.length, messageId: null, label: targets[0]?.label ?? "" });
-      const holdRequests: Promise<unknown>[] = [];
-      let heldAny = false;
-
       const result = await runStudioQueue({
         items: targets.map((t) => ({ messageId: t.messageId })),
         shouldStop: () => stopRequestedRef.current || activeRunIdRef.current !== runId,
@@ -424,31 +389,19 @@ export function EmailRewriteWorkspace({
           setActiveMessageId(messageId);
         },
         rewrite: async (messageId, signal) => {
-          // Server regenerate runs verification, compact rewrite, $0 repairs,
-          // up to 3 focused Gatekeeper repair loops, and Held-by-Gatekeeper persistence.
+          // One rewrite: verification, generation, $0 repairs, saved draft. The
+          // Gatekeeper is never called here — it runs on Schedule/Send only.
           const res = await authedPost<ActionResponse>(
             "/api/ai/review-rewrite/action",
             {
               action: "regenerate",
               messageId,
               instruction: opts?.instruction || undefined,
-              autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
             },
             { retryTransient: false, signal },
           );
           if (activeRunIdRef.current !== runId) return;
           if (res.workspace) setWorkspace(res.workspace);
-          const current = res.workspace?.itemsByMessageId[messageId];
-          if (res.outcome === "held_by_gatekeeper" || current?.status === "held_by_gatekeeper") {
-            heldAny = true;
-          } else if (opts?.holdFailures && current?.status === "needs_attention") {
-            heldAny = true;
-            await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
-              action: "hold",
-              messageId,
-              reason: current.statusReason || "Rewrite failed Gatekeeper verification.",
-            });
-          }
           setItemFailures((prev) => {
             if (!prev[messageId]) return prev;
             const next = { ...prev };
@@ -460,34 +413,13 @@ export function EmailRewriteWorkspace({
           if (activeRunIdRef.current !== runId) return;
           const isSystemError = Boolean(meta?.isSystemError);
           setItemFailures((prev) => ({ ...prev, [messageId]: { reason, isSystemError } }));
-          if (!isSystemError && opts?.holdFailures) {
-            heldAny = true;
-            holdRequests.push(
-              authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
-                action: "hold",
-                messageId,
-                reason,
-              }).catch(() => undefined),
-            );
-          }
-        },
-        onCircuitOpen: ({ reason, consecutive }) => {
-          setCircuitPaused({ reason, consecutive });
         },
       });
 
-      if (opts?.holdFailures) {
-        await Promise.allSettled(holdRequests);
-      }
-      if (heldAny || opts?.holdFailures) {
-        await onAcceptedChanges();
-      }
       if (activeRunIdRef.current !== runId) return;
       setQueue(null);
       setBusyAction(null);
-      if (result.paused) {
-        toast.info("Rewrite Studio paused", result.pauseReason ?? "Temporary AI/provider errors reached the safety limit.");
-      } else if (result.stopped) {
+      if (result.stopped) {
         toast.info(
           "Queue stopped",
           `${result.done} rewritten · ${result.failed} failed. Nothing else was sent to the AI.`,
@@ -504,7 +436,7 @@ export function EmailRewriteWorkspace({
         );
       }
     },
-    [autoDeleteUnfixable, onAcceptedChanges, toast],
+    [toast],
   );
 
   const stopQueue = useCallback(() => {
@@ -516,7 +448,7 @@ export function EmailRewriteWorkspace({
    * the only rewrite entry: there is no scope/preflight modal in front of it.
    */
   const enqueueAndRun = useCallback(
-    async (ids: string[], opts?: { autoDeleteUnfixable?: boolean; holdFailures?: boolean }) => {
+    async (ids: string[]) => {
       const unique = Array.from(new Set(ids.filter(Boolean)));
       if (unique.length === 0) {
         setError("Select at least one email first.");
@@ -528,7 +460,6 @@ export function EmailRewriteWorkspace({
         const res = await authedPost<ActionResponse>("/api/ai/review-rewrite/action", {
           action: "enqueue",
           messageIds: unique,
-          autoDeleteUnfixable: opts?.autoDeleteUnfixable ?? autoDeleteUnfixable,
         });
         setWorkspace(res.workspace);
         const items = res.workspace.itemsByMessageId;
@@ -548,15 +479,13 @@ export function EmailRewriteWorkspace({
         }
         await startQueue(targets, {
           instruction: batchInstruction.trim() || undefined,
-          autoDeleteUnfixable: opts?.autoDeleteUnfixable,
-          holdFailures: opts?.holdFailures,
         });
       } catch (err) {
         setError(errorMessage(err));
         setBusyAction(null);
       }
     },
-    [autoDeleteUnfixable, batchInstruction, startQueue, toast],
+    [batchInstruction, startQueue, toast],
   );
 
   const loadNext = useCallback(
@@ -592,12 +521,7 @@ export function EmailRewriteWorkspace({
     if (!preflightTrigger) return;
     const ids = preflightTrigger.selectedIds ?? selectedIds;
     const t = window.setTimeout(() => {
-      if (ids.length > 0) {
-        void enqueueAndRun(ids, {
-          autoDeleteUnfixable: preflightTrigger.campaignBatch ? false : undefined,
-          holdFailures: preflightTrigger.campaignBatch,
-        });
-      }
+      if (ids.length > 0) void enqueueAndRun(ids);
       else void loadNext(BATCH_SIZES[0]);
     }, 0);
     return () => window.clearTimeout(t);
@@ -1055,7 +979,7 @@ export function EmailRewriteWorkspace({
       ? `${job.currentStep || "Rewriting…"} · ${job.progressPct}%`
       : rows.length === 0
         ? "Nothing queued — load a batch to start."
-        : `${counts.ready} ready · ${counts.pending} pending · ${counts.gatekeeper} sent to Gatekeeper${counts.retry > 0 ? ` · ${counts.retry} retry` : ""}`;
+        : `${counts.ready} ready · ${counts.pending} pending${counts.retry > 0 ? ` · ${counts.retry} needs retry` : ""}`;
 
   const progressPct = queueRunning
     ? Math.round(((Math.max(1, queue!.index) - 1) / Math.max(1, queue!.total)) * 100)
@@ -1063,12 +987,13 @@ export function EmailRewriteWorkspace({
       ? job.progressPct
       : null;
 
+  // Three always-on tabs, plus a quiet Needs Retry tab only when a hard
+  // failure survived every automatic attempt.
   const filterPills: Array<[StatusFilter, string, number]> = [
     ["all", "All", rows.length],
     ["ready", "Ready", counts.ready],
     ["pending", "Pending", counts.pending],
-    ["gatekeeper", "Sent to Gatekeeper", counts.gatekeeper],
-    ["retry", "System / Retry", counts.retry],
+    ...(counts.retry > 0 ? ([["retry", "Needs Retry", counts.retry]] as Array<[StatusFilter, string, number]>) : []),
   ];
 
   return (
@@ -1098,28 +1023,6 @@ export function EmailRewriteWorkspace({
             retrying={{ attempt: promotion.pass, maxAttempts: promotion.maxAttempts }}
             onStop={stopPromotion}
           />
-        </div>
-      )}
-
-      {circuitPaused && (
-        <div style={{ marginBottom: 12 }}>
-          <Banner tone="warn">
-            <div className="row" style={{ gap: 10, justifyContent: "space-between", alignItems: "center", width: "100%", flexWrap: "wrap" }}>
-              <span style={{ flex: "1 1 260px" }}>
-                <strong>Paused after {circuitPaused.consecutive} consecutive AI errors:</strong>{" "}
-                {circuitPaused.reason}. Click Resume when ready.
-              </span>
-              {retryTargets.length > 0 && !queueRunning && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => void enqueueAndRun(retryTargets.map((t) => t.messageId))}
-                >
-                  Resume ({retryTargets.length})
-                </button>
-              )}
-            </div>
-          </Banner>
         </div>
       )}
 
@@ -1161,14 +1064,6 @@ export function EmailRewriteWorkspace({
                 </div>
               </div>
               <div className="row" style={{ gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
-                <label className="tiny row" style={{ gap: 6, cursor: "pointer" }} title="Permanently remove only emails with a confirmed permanent contact blocker after all automatic recovery attempts">
-                  <input
-                    type="checkbox"
-                    checked={autoDeleteUnfixable}
-                    onChange={(event) => toggleAutoDeleteUnfixable(event.target.checked)}
-                  />
-                  Auto-delete unfixable emails: {autoDeleteUnfixable ? "ON" : "OFF"}
-                </label>
                 {queueRunning || promotion ? (
                   <button
                     type="button"
@@ -1459,34 +1354,6 @@ export function EmailRewriteWorkspace({
                     </button>
                   ))}
                 </div>
-
-                {statusFilter === "gatekeeper" && counts.gatekeeper > 0 && onOpenHeldByGatekeeper && (
-                  <div
-                    className="row"
-                    style={{
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 8,
-                      flexWrap: "wrap",
-                      padding: "8px 10px",
-                      marginBottom: 10,
-                      borderRadius: 8,
-                      border: "1px solid var(--line)",
-                      background: "var(--surface-2)",
-                    }}
-                  >
-                    <span className="tiny muted">
-                      These emails hit a verified blocker after auto-fix and were handed to Gatekeeper for human judgment.
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={onOpenHeldByGatekeeper}
-                    >
-                      Review in Held by Gatekeeper →
-                    </button>
-                  </div>
-                )}
 
                 {selectedQueueIds.length > 0 && (
                   <div
@@ -1870,9 +1737,8 @@ export function EmailRewriteWorkspace({
                                     ? "Waiting in queue…"
                                     : activeRow.effectiveStatus === "system_retry"
                                       ? "Temporary AI/network error — ready to retry"
-                                      : activeRow.effectiveStatus === "held_by_gatekeeper" ||
-                                          activeRow.effectiveStatus === "needs_attention"
-                                        ? "Sent to Held by Gatekeeper"
+                                      : activeRow.effectiveStatus === "skipped"
+                                        ? "Skipped — no usable email address"
                                         : "No rewrite yet"}
                               </div>
                               <div className="tiny muted" style={{ maxWidth: 380 }}>
@@ -2122,8 +1988,9 @@ function StatusBadge({
   if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Held" : "Ready"}</Badge>;
   if (status === "accepted") return <Badge tone="info">Saved</Badge>;
   if (status === "system_retry") return <Badge tone="warn">Retry</Badge>;
-  if (status === "held_by_gatekeeper" || status === "needs_attention" || status === "failed" || status === "rejected") {
-    return <Badge tone="bad">Gatekeeper</Badge>;
+  if (status === "skipped") return <Badge>Skipped</Badge>;
+  if (status === "failed" || status === "rejected" || status === "needs_attention" || status === "held_by_gatekeeper") {
+    return <Badge tone="bad">Needs Retry</Badge>;
   }
   return <Badge>Pending</Badge>;
 }
