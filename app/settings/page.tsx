@@ -589,12 +589,12 @@ export default function SettingsPage() {
           sub="Conservatively enforced to stay inside Gmail limits and anti-spam expectations."
         >
           <div className="grid grid-3">
-            <Field label="Daily send limit" hint="25/day is a safe ceiling for a regular Gmail account.">
+            <Field label="Daily send limit" hint="200/day default cap (1–500 allowed).">
               <input
                 className="input"
                 type="number"
                 min={1}
-                max={200}
+                max={500}
                 value={form.daily_limit}
                 onChange={(e) => set("daily_limit", Number(e.target.value))}
               />

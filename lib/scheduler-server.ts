@@ -27,6 +27,7 @@ import {
 } from "./outreach-utils";
 import { getSupabaseSettingsServer, supabaseServer } from "./supabase-server";
 import {
+  DEFAULT_DAILY_SEND_CAP,
   planEmailSchedule,
   snapFollowupToPrimeWindow,
   type ScheduleCandidate,
@@ -65,9 +66,10 @@ import {
 } from "./send-failure";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
-const STALE_LOCK_MS = 3 * 60_000;
-const WORKER_BATCH_SIZE = 8;
-const SEND_PAUSE_MS = 1_000;
+const MINUTE_MS = 60_000;
+const STALE_LOCK_MS = 5 * 60_000;
+const WORKER_BATCH_SIZE = 5;
+const SEND_PAUSE_MS = 400;
 /** Transient Gmail failures (429/5xx/timeout) are retried, never failed on strike 0. */
 const MAX_ATTEMPTS = 5;
 const RETRY_DELAY_MS = 10 * 60_000;
@@ -398,42 +400,80 @@ async function hydrateMessagesForRepair(
   }
 }
 
+/**
+ * 0-byte Postgres count of today's confirmed sent emails:
+ * `status = 'sent' AND sent_at >= startOfTodayUTC` using `{ count: 'exact', head: true }`.
+ */
+export async function countSentTodayExact(
+  ownerId: string,
+  clientOverride?: unknown,
+  now: Date = new Date(),
+): Promise<number | null> {
+  try {
+    const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+    const startOfTodayUtc = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    ).toISOString();
+    const { count, error } = await client
+      .from("messages")
+      .select("id", { count: "exact", head: true })
+      .eq("owner_id", ownerId)
+      .eq("status", "sent")
+      .gte("sent_at", startOfTodayUtc);
+    if (!error && typeof count === "number" && Number.isFinite(count)) {
+      return count;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   const client = requireClient();
-  const [leadsRes, campaignsRes, messagesRes, suppressionsRes, repliesRes, remoteSettings, autoFollowUpSettings] =
-    await Promise.all([
-      client.from("leads").select(SCHEDULER_LEAD_COLUMNS).eq("owner_id", ownerId).limit(5000),
-      client.from("campaigns").select(SCHEDULER_CAMPAIGN_COLUMNS).eq("owner_id", ownerId).limit(500),
-      client
-        .from("messages")
-        .select(SCHEDULER_MESSAGE_COLUMNS)
-        .eq("owner_id", ownerId)
-        .order("updated_at", { ascending: false })
-        .limit(2000),
-      client.from("suppressions").select("email").eq("owner_id", ownerId).limit(5000),
-      client.from("replies").select("lead_id, thread_id, received_at, classification").eq("owner_id", ownerId).limit(5000),
-      getSupabaseSettingsServer(ownerId).catch(() => null),
-      getAutoFollowUpSettings(ownerId).catch(() => undefined),
-    ]);
+  const now = new Date();
+  const [
+    leadsRes,
+    campaignsRes,
+    messagesRes,
+    suppressionsRes,
+    repliesRes,
+    remoteSettings,
+    autoFollowUpSettings,
+    exactSentToday,
+  ] = await Promise.all([
+    client.from("leads").select(SCHEDULER_LEAD_COLUMNS).eq("owner_id", ownerId).limit(5000),
+    client.from("campaigns").select(SCHEDULER_CAMPAIGN_COLUMNS).eq("owner_id", ownerId).limit(500),
+    client
+      .from("messages")
+      .select(SCHEDULER_MESSAGE_COLUMNS)
+      .eq("owner_id", ownerId)
+      .order("updated_at", { ascending: false })
+      .limit(2000),
+    client.from("suppressions").select("email").eq("owner_id", ownerId).limit(5000),
+    client.from("replies").select("lead_id, thread_id, received_at, classification").eq("owner_id", ownerId).limit(5000),
+    getSupabaseSettingsServer(ownerId).catch(() => null),
+    getAutoFollowUpSettings(ownerId).catch(() => undefined),
+    countSentTodayExact(ownerId, client, now),
+  ]);
 
   if (leadsRes.error) throw new Error(`Failed to load leads: ${leadsRes.error.message}`);
   if (campaignsRes.error) throw new Error(`Failed to load campaigns: ${campaignsRes.error.message}`);
   if (messagesRes.error) throw new Error(`Failed to load messages: ${messagesRes.error.message}`);
 
   const settings = remoteSettings ?? { ...DEFAULT_SETTINGS };
-  const now = new Date();
   const startOfTodayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
-  // The cap counts only verified sends: a row with a real Gmail id and a
-  // sent_at. Failed, held, bounced and stale `sent` rows never eat the budget
-  // or stop a healthy email behind them.
-  const sentToday = countVerifiedSentSince(
-    ((messagesRes.data ?? []) as Row[]).map((row) => ({
-      status: str(row.status),
-      gmail_id: row.gmail_id ? str(row.gmail_id) : null,
-      sent_at: iso(row.sent_at),
-    })),
-    new Date(startOfTodayUtc).getTime(),
-  );
+  const sentToday =
+    exactSentToday !== null
+      ? exactSentToday
+      : countVerifiedSentSince(
+          ((messagesRes.data ?? []) as Row[]).map((row) => ({
+            status: str(row.status),
+            gmail_id: row.gmail_id ? str(row.gmail_id) : null,
+            sent_at: iso(row.sent_at),
+          })),
+          new Date(startOfTodayUtc).getTime(),
+        );
 
   return {
     ownerId,
@@ -523,15 +563,33 @@ export async function scheduleEmailsForBestWindows(
     return { scheduled: 0, nextAt: null, rolledToNextDay: 0, info: "Nothing waiting to schedule." };
   }
 
-  // Exact minutes already promised to another email. A new batch must never
-  // land on a timestamp the queue already holds.
-  const bookedSlots = context.messages
-    .filter(
-      (message) =>
-        (message.status === "scheduled" || message.status === "sending") && message.scheduled_for,
-    )
-    .map((message) => message.scheduled_for as string)
-    .filter(Boolean);
+  // Exact minutes already promised to another email (checked directly in DB so
+  // even queues >2,000 rows never collide onto the same minute).
+  const bookedSlotSet = new Set(
+    context.messages
+      .filter(
+        (message) =>
+          (message.status === "scheduled" || message.status === "sending") && message.scheduled_for,
+      )
+      .map((message) => message.scheduled_for as string)
+      .filter(Boolean),
+  );
+  try {
+    const { data: liveBooked } = await requireClient()
+      .from("messages")
+      .select("scheduled_for")
+      .eq("owner_id", ownerId)
+      .in("status", ["scheduled", "sending"])
+      .not("scheduled_for", "is", null)
+      .limit(5000);
+    for (const row of (liveBooked ?? []) as Row[]) {
+      const slot = str(row.scheduled_for);
+      if (slot) bookedSlotSet.add(slot);
+    }
+  } catch {
+    /* non-blocking: context.messages fallback still protects active rows */
+  }
+  const bookedSlots = Array.from(bookedSlotSet);
 
   // Deliverability gate first: a guessed role address that its own site never
   // mentions is the exact class that bounced as "Address not found". It is held
@@ -1119,28 +1177,26 @@ export async function sendWithGmail(input: {
   }
 
   const nowIso = new Date().toISOString();
-  // One atomic write: the status, the Gmail id and `sent_at` move together, so a
-  // row can never read as sent without the id that proves it.
-  const { data: confirmed, error: confirmError } = await client
-    .from("messages")
-    .update({
-      status: "sent",
-      gmail_id: sentId,
-      thread_id: threadId || null,
-      sent_at: nowIso,
-      tracking_id: trackingId ?? message.id,
-      send_attempts: num(message.send_attempts, 0) + 1,
-      processing_started_at: null,
-      last_send_error: null,
-      error: null,
-      updated_at: nowIso,
-    } as never)
-    .eq("owner_id", input.ownerId)
-    .eq("id", message.id)
-    .select("status, gmail_id")
-    .single();
-  if (confirmError || !confirmed || (confirmed as Row).status !== "sent" || !str((confirmed as Row).gmail_id)) {
-    return { sent: false, retryable: false, error: confirmError?.message ?? "Database did not confirm status=sent with a Gmail message id." };
+  // Only post-send update + explicit error inspection + minimal fallback retry
+  // so a Gmail-sent message can NEVER stay stuck as 'scheduled' or 'sending'.
+  const persisted = await persistGmailSentStatus({
+    client,
+    ownerId: input.ownerId,
+    messageId: message.id,
+    sentId,
+    threadId: threadId || null,
+    trackingId: trackingId ?? message.id,
+    sendAttempts: num(message.send_attempts, 0) + 1,
+    nowIso,
+  });
+  if (!persisted.ok) {
+    return {
+      sent: false,
+      retryable: false,
+      gmailId: sentId,
+      threadId: threadId || undefined,
+      error: persisted.error ?? "Database did not confirm status=sent with a Gmail message id.",
+    };
   }
 
   await client
@@ -1165,6 +1221,87 @@ export async function sendWithGmail(input: {
   return { sent: true, retryable: false, gmailId: sentId, threadId: threadId || undefined };
 }
 
+/**
+ * Persist post-send status right after Gmail returns `sentId`.
+ * Explicitly checks `{ error }`; if the full update fails (e.g. schema drift or transient
+ * Postgres hiccup), immediately runs minimal `{ status: 'sent', sent_at, gmail_id }` and
+ * retries once after 500ms so Gmail-sent rows never stay stuck in 'scheduled'/'sending'.
+ */
+export async function persistGmailSentStatus(input: {
+  client: unknown;
+  ownerId: string;
+  messageId: string;
+  sentId: string;
+  threadId?: string | null;
+  trackingId?: string | null;
+  sendAttempts?: number;
+  nowIso?: string;
+  sleepFn?: (ms: number) => Promise<void>;
+}): Promise<{ ok: boolean; usedFallback: boolean; error?: string }> {
+  const db = input.client as NonNullable<typeof supabaseServer>;
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const wait = input.sleepFn ?? sleep;
+
+  try {
+    const { data: confirmed, error: confirmError } = await db
+      .from("messages")
+      .update({
+        status: "sent",
+        gmail_id: input.sentId,
+        thread_id: input.threadId || null,
+        sent_at: nowIso,
+        tracking_id: input.trackingId ?? input.messageId,
+        send_attempts: input.sendAttempts ?? 1,
+        processing_started_at: null,
+        last_send_error: null,
+        error: null,
+        updated_at: nowIso,
+      } as never)
+      .eq("owner_id", input.ownerId)
+      .eq("id", input.messageId)
+      .select("status, gmail_id")
+      .single();
+
+    if (!confirmError && confirmed && (confirmed as Row).status === "sent" && str((confirmed as Row).gmail_id)) {
+      return { ok: true, usedFallback: false };
+    }
+    console.warn(
+      `[scheduler] Primary post-send update failed for ${input.messageId}: ${confirmError?.message ?? "unconfirmed row"}`,
+    );
+  } catch (err) {
+    console.warn(
+      `[scheduler] Primary post-send update threw for ${input.messageId}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
+  const minimalPatch = {
+    status: "sent",
+    sent_at: nowIso,
+    gmail_id: input.sentId,
+  };
+
+  let lastFallbackError = "Minimal fallback update failed.";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await wait(500);
+    try {
+      const { error: fbErr } = await db
+        .from("messages")
+        .update(minimalPatch as never)
+        .eq("owner_id", input.ownerId)
+        .eq("id", input.messageId);
+      if (!fbErr) {
+        return { ok: true, usedFallback: true };
+      }
+      lastFallbackError = fbErr.message || lastFallbackError;
+    } catch (err) {
+      lastFallbackError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return { ok: false, usedFallback: true, error: lastFallbackError };
+}
+
 /* ------------------------------------------------------------------ */
 /* Worker                                                              */
 /* ------------------------------------------------------------------ */
@@ -1184,7 +1321,8 @@ export interface WorkerSummary {
 
 /**
  * Minimal indexed check before loading any owner context (`leads`, `campaigns`, `messages`, `knowledge`).
- * Queries strictly `messages.select("id")` with `.limit(1)` so idle cron ticks cost near-zero IO.
+ * Probes `.limit(1)` for either due `status = 'scheduled'` rows OR stale `status = 'sending'` locks (> 5 min old),
+ * so idle 1-minute cron ticks cost near-zero IO.
  */
 export async function hasDueScheduledMessages(
   now: Date = new Date(),
@@ -1193,15 +1331,91 @@ export async function hasDueScheduledMessages(
 ): Promise<boolean> {
   const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
   const nowIso = now.toISOString();
-  let query = client
+  const staleCutoffIso = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
+
+  let dueQuery = client
     .from("messages")
     .select("id")
     .eq("status", "scheduled")
     .lte("scheduled_for", nowIso);
-  if (onlyOwnerId) query = query.eq("owner_id", onlyOwnerId);
-  const { data, error } = await query.limit(1);
-  if (error) return true;
-  return Array.isArray(data) && data.length > 0;
+  if (onlyOwnerId) dueQuery = dueQuery.eq("owner_id", onlyOwnerId);
+
+  const probeDue = async () => {
+    const { data, error } = await dueQuery.limit(1);
+    if (error) return true;
+    return Array.isArray(data) && data.length > 0;
+  };
+
+  const probeStaleLock = async () => {
+    try {
+      let staleQuery = client
+        .from("messages")
+        .select("id")
+        .eq("status", "sending")
+        .lt("processing_started_at", staleCutoffIso);
+      if (onlyOwnerId) staleQuery = staleQuery.eq("owner_id", onlyOwnerId);
+      const { data, error } = await staleQuery.limit(1);
+      if (error) return false;
+      return Array.isArray(data) && data.length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const [hasDue, hasStale] = await Promise.all([probeDue(), probeStaleLock()]);
+  return hasDue || hasStale;
+}
+
+/**
+ * Hard anti-duplicate check: true if another row with the same
+ * `owner_id + lowercase(to_email) + subject` was already marked `'sent'` in the last 24h.
+ */
+export async function hasDuplicateSentMessageInWindow(input: {
+  ownerId: string;
+  messageId: string;
+  toEmail: string;
+  subject: string;
+  messages?: Pick<Message, "id" | "status" | "to_email" | "subject" | "sent_at">[];
+  clientOverride?: unknown;
+  now?: Date;
+}): Promise<boolean> {
+  const recipientLower = input.toEmail.trim().toLowerCase();
+  const subjectTrim = input.subject.trim();
+  if (!recipientLower || !subjectTrim) return false;
+
+  const nowMs = (input.now ?? new Date()).getTime();
+  const cutoff24hMs = nowMs - 24 * 60 * 60_000;
+  const cutoff24hIso = new Date(cutoff24hMs).toISOString();
+
+  if (Array.isArray(input.messages)) {
+    const memMatch = input.messages.some(
+      (m) =>
+        m.id !== input.messageId &&
+        m.status === "sent" &&
+        (m.to_email ?? "").trim().toLowerCase() === recipientLower &&
+        (m.subject ?? "").trim().toLowerCase() === subjectTrim.toLowerCase() &&
+        (!m.sent_at || Date.parse(m.sent_at) >= cutoff24hMs),
+    );
+    if (memMatch) return true;
+  }
+
+  try {
+    const db = (input.clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+    const { data, error } = await db
+      .from("messages")
+      .select("id")
+      .eq("owner_id", input.ownerId)
+      .eq("status", "sent")
+      .ilike("to_email", recipientLower)
+      .eq("subject", subjectTrim)
+      .gte("sent_at", cutoff24hIso)
+      .neq("id", input.messageId)
+      .limit(1);
+    if (!error && Array.isArray(data) && data.length > 0) return true;
+  } catch {
+    /* non-blocking: memory check above already ran */
+  }
+  return false;
 }
 
 async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Promise<string[]> {
@@ -1351,266 +1565,333 @@ export async function processScheduledBatch(
     for (let index = 0; index < claimed.length; index += 1) {
       const message = claimed[index];
       const client = requireClient();
-      const stop = scheduledStopReason(context, message);
-      if (stop) {
-        await client
-          .from("messages")
-          .update({
-            status: "cancelled",
-            error: stop,
-            last_send_error: stop,
-            processing_started_at: null,
-            updated_at: new Date().toISOString(),
-          } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-        summary.cancelled += 1;
-        continue;
-      }
+      try {
+        // Hard anti-duplicate guard #1: if gmail_id already exists on the row,
+        // NEVER send again — repair status directly to 'sent'.
+        if (message.gmail_id && String(message.gmail_id).trim()) {
+          const repairedSentAt = message.sent_at ?? new Date().toISOString();
+          await client
+            .from("messages")
+            .update({
+              status: "sent",
+              sent_at: repairedSentAt,
+              processing_started_at: null,
+              last_send_error: null,
+              error: null,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", message.id);
+          summary.skipped += 1;
+          continue;
+        }
 
-      const lead = context.leads.find((row) => row.id === message.lead_id) ?? null;
-      const deliverability = deliverabilityByMessage.get(message.id) ?? null;
-      if (deliverability?.recovered && deliverability.email && lead) {
-        lead.email = deliverability.email;
-        lead.email_norm = deliverability.email;
-        lead.email_verified = true;
-        console.info(
-          `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
+        const stop = scheduledStopReason(context, message);
+        if (stop) {
+          await client
+            .from("messages")
+            .update({
+              status: "cancelled",
+              error: stop,
+              last_send_error: stop,
+              processing_started_at: null,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", message.id);
+          summary.cancelled += 1;
+          continue;
+        }
+
+        const lead = context.leads.find((row) => row.id === message.lead_id) ?? null;
+        const deliverability = deliverabilityByMessage.get(message.id) ?? null;
+        if (deliverability?.recovered && deliverability.email && lead) {
+          lead.email = deliverability.email;
+          lead.email_norm = deliverability.email;
+          lead.email_verified = true;
+          console.info(
+            `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
+          );
+        }
+
+        if (!lead?.email) {
+          const diagnosis = classifySendFailure("Prospect has no email address.", {
+            email: message.to_email ?? null,
+            bouncedEmails: getLeadBouncedEmails(lead),
+          });
+          await markServerMessageFailed({ ownerId, message, diagnosis });
+          summary.failed += 1;
+          continue;
+        }
+
+        const targetRecipient = deliverability?.email ?? message.to_email ?? lead.email;
+        const recipientKey = duplicateScheduleKey(message, targetRecipient);
+        const duplicate = context.messages.some((other) =>
+          other.id !== message.id &&
+          (other.status === "sent" || (other.status === "scheduled" && other.scheduled_for && other.scheduled_for <= message.scheduled_for!)) &&
+          other.to_email &&
+          duplicateScheduleKey(other, other.to_email) === recipientKey,
         );
-      }
+        if (duplicate) {
+          const reason = "Duplicate scheduled email cancelled: an earlier recipient/campaign step already exists.";
+          await client.from("messages").update({ status: "cancelled", scheduled_for: null, error: reason, last_send_error: reason, processing_started_at: null, updated_at: new Date().toISOString() } as never).eq("owner_id", ownerId).eq("id", message.id);
+          summary.cancelled += 1;
+          continue;
+        }
 
-      if (!lead?.email) {
-        const diagnosis = classifySendFailure("Prospect has no email address.", {
-          email: message.to_email ?? null,
-          bouncedEmails: getLeadBouncedEmails(lead),
-        });
-        await markServerMessageFailed({ ownerId, message, diagnosis });
-        summary.failed += 1;
-        continue;
-      }
+        // Deliverability gate immediately before dispatch: if recovery found no
+        // valid email anywhere online, move straight to Failed with diagnosis.
+        if (deliverability && !deliverability.ok) {
+          const reason =
+            deliverability.reason === RECOVERY_NOT_FOUND_REASON
+              ? "No verified email found on website or online"
+              : deliverability.reason ?? RECOVERY_NOT_FOUND_REASON;
+          const diagnosis = classifySendFailure(reason, {
+            email: targetRecipient,
+            bouncedEmails: getLeadBouncedEmails(lead),
+          });
+          await markServerMessageFailed({ ownerId, message, diagnosis });
+          summary.failed += 1;
+          continue;
+        }
 
-      const recipientKey = duplicateScheduleKey(message, message.to_email ?? lead.email);
-      const duplicate = context.messages.some((other) =>
-        other.id !== message.id &&
-        (other.status === "sent" || (other.status === "scheduled" && other.scheduled_for && other.scheduled_for <= message.scheduled_for!)) &&
-        other.to_email &&
-        duplicateScheduleKey(other, other.to_email) === recipientKey,
-      );
-      if (duplicate) {
-        const reason = "Duplicate scheduled email cancelled: an earlier recipient/campaign step already exists.";
-        await client.from("messages").update({ status: "cancelled", scheduled_for: null, error: reason, last_send_error: reason, processing_started_at: null, updated_at: new Date().toISOString() } as never).eq("owner_id", ownerId).eq("id", message.id);
-        summary.cancelled += 1;
-        continue;
-      }
+        // Auto-fix immediately before dispatch.
+        const repairContext: ScheduledRepairContext = {
+          message: {
+            id: message.id,
+            lead_id: message.lead_id,
+            subject: message.subject,
+            body: message.body,
+            kind: message.kind,
+            status: message.status,
+          },
+          lead: lead as unknown as ScheduledRepairContext["lead"],
+          senderName: context.settings.sender_name,
+          senderCompany: context.settings.sender_company,
+          senderRole: context.settings.sender_role,
+        };
+        let repaired = repairScheduledCopy(repairContext);
+        if (!repaired.passed) repaired = await fastSelfHealScheduledCopy(repairContext);
 
-      // Deliverability gate immediately before dispatch: if recovery found no
-      // valid email anywhere online, move straight to Failed with diagnosis.
-      if (deliverability && !deliverability.ok) {
-        const reason =
-          deliverability.reason === RECOVERY_NOT_FOUND_REASON
-            ? "No verified email found on website or online"
-            : deliverability.reason ?? RECOVERY_NOT_FOUND_REASON;
-        const diagnosis = classifySendFailure(reason, {
-          email: message.to_email ?? lead.email,
-          bouncedEmails: getLeadBouncedEmails(lead),
-        });
-        await markServerMessageFailed({ ownerId, message, diagnosis });
-        summary.failed += 1;
-        continue;
-      }
+        if (!repaired.passed) {
+          const nowIso = new Date().toISOString();
+          const report = repaired.report ?? heldReportFor(repaired, repaired);
+          await client
+            .from("messages")
+            .update({
+              status: "approved",
+              scheduled_for: null,
+              schedule_timezone: null,
+              schedule_reason: null,
+              gatekeeper_status: "held",
+              gatekeeper_score: report.score ?? 0,
+              gatekeeper_report: report,
+              gatekeeper_checked_at: nowIso,
+              last_send_error: repaired.reasons[0] ?? "Held by the outreach protocol before sending.",
+              processing_started_at: null,
+              updated_at: nowIso,
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", message.id);
+          summary.skipped += 1;
+          continue;
+        }
 
-      // Auto-fix immediately before dispatch. A row marked "scheduled" is
-      // never trusted: deterministic cleanup runs first ($0), then the exact
-      // Gatekeeper + protocol rules, then — for copy a rewrite can still fix —
-      // one fast self-healing pass (<= 12s). A fixable email never fails here.
-      const repairContext: ScheduledRepairContext = {
-        message: {
-          id: message.id,
-          lead_id: message.lead_id,
-          subject: message.subject,
-          body: message.body,
-          kind: message.kind,
-          status: message.status,
-        },
-        lead: lead as unknown as ScheduledRepairContext["lead"],
-        senderName: context.settings.sender_name,
-        senderCompany: context.settings.sender_company,
-        senderRole: context.settings.sender_role,
-      };
-      let repaired = repairScheduledCopy(repairContext);
-      if (!repaired.passed) repaired = await fastSelfHealScheduledCopy(repairContext);
-
-      if (!repaired.passed) {
-        // Unfixable: park it on the Approved tab as held, with the reason and a
-        // ready suggestion. It is never marked failed for copy it cannot help.
-        const nowIso = new Date().toISOString();
-        const report = repaired.report ?? heldReportFor(repaired, repaired);
-        await client
-          .from("messages")
-          .update({
-            status: "approved",
-            scheduled_for: null,
-            schedule_timezone: null,
-            schedule_reason: null,
-            gatekeeper_status: "held",
-            gatekeeper_score: report.score ?? 0,
-            gatekeeper_report: report,
-            gatekeeper_checked_at: nowIso,
-            last_send_error: repaired.reasons[0] ?? "Held by the outreach protocol before sending.",
-            processing_started_at: null,
-            updated_at: nowIso,
-          } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-        summary.skipped += 1;
-        continue;
-      }
-
-      // Persist the repaired copy before it leaves, so the row and the inbox
-      // always show the same email.
-      if (repaired.body !== (message.body ?? "") || repaired.subject !== (message.subject ?? "")) {
-        await client
-          .from("messages")
-          .update({
-            subject: repaired.subject,
-            body: repaired.body,
-            gatekeeper_status: "passed",
-            gatekeeper_checked_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-      }
-
-      if (!accessToken) {
-        const reason = authLoadError || "Google is not connected for scheduled sends. Reconnect Gmail in Settings -> Integrations.";
-        await client
-          .from("messages")
-          .update({ status: "scheduled", processing_started_at: null, last_send_error: reason, error: reason, updated_at: new Date().toISOString() } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-        summary.blockedReason = reason;
-        summary.errors.push(`${lead.email}: ${reason}`);
-        continue;
-      }
-
-      if (context.sentToday >= context.settings.daily_limit) {
-        const campaign = message.campaign_id
-          ? context.campaigns.find((row) => row.id === message.campaign_id) ?? null
-          : null;
-        const snap = snapFollowupToPrimeWindow({
-          lead,
-          campaign,
-          earliestDueMs: now.getTime() + 20 * 60 * 60_000,
+        // Hard anti-duplicate guard #2: skip if identical owner + lowercase(to_email) + subject
+        // was already marked 'sent' in the last 24 hours.
+        const sentRecently = await hasDuplicateSentMessageInWindow({
+          ownerId,
+          messageId: message.id,
+          toEmail: targetRecipient,
+          subject: repaired.subject,
+          messages: context.messages,
+          clientOverride: client,
           now,
         });
-        await client
-          .from("messages")
-          .update({
-            status: "scheduled",
-            scheduled_for: snap.scheduledFor,
-            schedule_timezone: snap.timeZone,
-            schedule_reason: "Daily send cap reached — moved to the next prime window.",
-            processing_started_at: null,
-            updated_at: new Date().toISOString(),
-          } as never)
-          .eq("owner_id", ownerId)
-          .eq("id", message.id);
-        summary.rescheduled += 1;
-        continue;
-      }
-
-      const campaign = message.campaign_id
-        ? context.campaigns.find((row) => row.id === message.campaign_id) ?? null
-        : null;
-      let outcome: SendOutcome;
-      try {
-        outcome = await sendWithGmail({
-          ownerId,
-          accessToken,
-          message,
-          lead,
-          campaign,
-          settings: context.settings,
-          context,
-          approvedBody: repaired.body,
-          approvedSubject: repaired.subject,
-          // The verified address the engine recovered (or confirmed) for this
-          // row, so a repaired lead goes to the real mailbox immediately.
-          recipientEmail: deliverability?.email ?? undefined,
-        });
-      } catch (error) {
-        outcome = {
-          sent: false,
-          retryable: true,
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-
-      if (outcome.sent) {
-        summary.sent += 1;
-        context.sentToday += 1;
-        // Automatically chain the next same-thread follow-up (or stop at max).
-        try {
-          await triggerAutoFollowUpAfterSend({ ownerId, sentMessageId: message.id });
-        } catch {
-          /* best-effort: backfill also repairs on next sweep */
+        if (sentRecently) {
+          const dupReason = "Duplicate prevented: an identical email was already sent to this address in the last 24 hours.";
+          await client
+            .from("messages")
+            .update({
+              status: "cancelled",
+              scheduled_for: null,
+              error: dupReason,
+              last_send_error: dupReason,
+              processing_started_at: null,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", message.id);
+          summary.cancelled += 1;
+          continue;
         }
-        // Fallback for any pre-approved follow-up when auto-follow-up is off.
-        if (context.autoFollowUpSettings?.autoFollowUpEnabled === false) {
-          const nextApproved = context.messages.find(
-            (row) =>
-              row.lead_id === lead.id &&
-              row.kind === "followup" &&
-              row.status === "approved" &&
-              row.step > message.step,
-          );
-          if (nextApproved) {
-            try {
-              await scheduleFollowupForBestWindow(ownerId, nextApproved.id, {
-                lastSentAt: new Date().toISOString(),
-                cadenceDays: campaign?.config.followup_days?.[0],
-                now,
-              });
-            } catch {
-              /* best-effort: the follow-up stays approved */
-            }
-          }
+
+        // Persist the repaired copy before it leaves, so the row and the inbox
+        // always show the same email.
+        if (repaired.body !== (message.body ?? "") || repaired.subject !== (message.subject ?? "")) {
+          await client
+            .from("messages")
+            .update({
+              subject: repaired.subject,
+              body: repaired.body,
+              gatekeeper_status: "passed",
+              gatekeeper_checked_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", message.id);
         }
-      } else {
-        const nextAttempt = num(message.send_attempts, 0) + 1;
-        // Hard law: a failed row always carries a readable reason. An empty
-        // string here is what made "failed" rows with last_send_error = null
-        // impossible to diagnose.
-        const errorText = (outcome.error ?? "").trim() || "Send failed with no error detail returned.";
-        summary.errors.push(`${lead.email}: ${errorText}`);
-        if (outcome.retryable && nextAttempt < MAX_ATTEMPTS) {
+
+        if (!accessToken) {
+          const reason = authLoadError || "Google is not connected for scheduled sends. Reconnect Gmail in Settings -> Integrations.";
+          await client
+            .from("messages")
+            .update({ status: "scheduled", processing_started_at: null, last_send_error: reason, error: reason, updated_at: new Date().toISOString() } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", message.id);
+          summary.blockedReason = reason;
+          summary.errors.push(`${lead.email}: ${reason}`);
+          continue;
+        }
+
+        const effectiveDailyLimit = Math.max(1, context.settings.daily_limit || DEFAULT_DAILY_SEND_CAP);
+        if (context.sentToday >= effectiveDailyLimit) {
+          const campaign = message.campaign_id
+            ? context.campaigns.find((row) => row.id === message.campaign_id) ?? null
+            : null;
+          const snap = snapFollowupToPrimeWindow({
+            lead,
+            campaign,
+            earliestDueMs: now.getTime() + 20 * 60 * 60_000,
+            now,
+          });
           await client
             .from("messages")
             .update({
               status: "scheduled",
-              scheduled_for: new Date(now.getTime() + RETRY_DELAY_MS).toISOString(),
-              schedule_reason: `Retrying after a temporary Gmail error (try ${nextAttempt + 1} of ${MAX_ATTEMPTS}).`,
-              send_attempts: nextAttempt,
-              last_send_error: errorText,
+              scheduled_for: snap.scheduledFor,
+              schedule_timezone: snap.timeZone,
+              schedule_reason: "Daily send cap reached — moved to the next prime window.",
               processing_started_at: null,
               updated_at: new Date().toISOString(),
             } as never)
             .eq("owner_id", ownerId)
             .eq("id", message.id);
           summary.rescheduled += 1;
+          continue;
+        }
+
+        const campaign = message.campaign_id
+          ? context.campaigns.find((row) => row.id === message.campaign_id) ?? null
+          : null;
+        let outcome: SendOutcome;
+        try {
+          outcome = await sendWithGmail({
+            ownerId,
+            accessToken,
+            message,
+            lead,
+            campaign,
+            settings: context.settings,
+            context,
+            approvedBody: repaired.body,
+            approvedSubject: repaired.subject,
+            recipientEmail: deliverability?.email ?? undefined,
+          });
+        } catch (error) {
+          outcome = {
+            sent: false,
+            retryable: true,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+
+        if (outcome.sent) {
+          summary.sent += 1;
+          context.sentToday += 1;
+          context.messages.push({
+            ...message,
+            status: "sent",
+            gmail_id: outcome.gmailId ?? message.gmail_id ?? null,
+            to_email: targetRecipient,
+            subject: repaired.subject,
+            sent_at: now.toISOString(),
+          });
+          try {
+            await triggerAutoFollowUpAfterSend({ ownerId, sentMessageId: message.id });
+          } catch {
+            /* best-effort: backfill also repairs on next sweep */
+          }
+          if (context.autoFollowUpSettings?.autoFollowUpEnabled === false) {
+            const nextApproved = context.messages.find(
+              (row) =>
+                row.lead_id === lead.id &&
+                row.kind === "followup" &&
+                row.status === "approved" &&
+                row.step > message.step,
+            );
+            if (nextApproved) {
+              try {
+                await scheduleFollowupForBestWindow(ownerId, nextApproved.id, {
+                  lastSentAt: new Date().toISOString(),
+                  cadenceDays: campaign?.config.followup_days?.[0],
+                  now,
+                });
+              } catch {
+                /* best-effort: the follow-up stays approved */
+              }
+            }
+          }
         } else {
-          const diagnosis = classifySendFailure(errorText, {
-            email: deliverability?.email ?? lead.email,
-            bouncedEmails: getLeadBouncedEmails(lead),
+          const nextAttempt = num(message.send_attempts, 0) + 1;
+          const errorText = (outcome.error ?? "").trim() || "Send failed with no error detail returned.";
+          summary.errors.push(`${lead.email}: ${errorText}`);
+          if (outcome.retryable && nextAttempt < MAX_ATTEMPTS && !outcome.gmailId) {
+            await client
+              .from("messages")
+              .update({
+                status: "scheduled",
+                scheduled_for: new Date(now.getTime() + RETRY_DELAY_MS).toISOString(),
+                schedule_reason: `Retrying after a temporary Gmail error (try ${nextAttempt + 1} of ${MAX_ATTEMPTS}).`,
+                send_attempts: nextAttempt,
+                last_send_error: errorText,
+                processing_started_at: null,
+                updated_at: new Date().toISOString(),
+              } as never)
+              .eq("owner_id", ownerId)
+              .eq("id", message.id);
+            summary.rescheduled += 1;
+          } else {
+            const diagnosis = classifySendFailure(errorText, {
+              email: targetRecipient,
+              bouncedEmails: getLeadBouncedEmails(lead),
+            });
+            await markServerMessageFailed({
+              ownerId,
+              message,
+              diagnosis,
+              attempts: nextAttempt,
+            });
+            summary.failed += 1;
+          }
+        }
+      } catch (rowError) {
+        const rowErrMsg =
+          rowError instanceof Error ? rowError.message : String(rowError || "Unexpected send error");
+        summary.errors.push(`${message.id}: ${rowErrMsg}`);
+        summary.failed += 1;
+        try {
+          const diagnosis = classifySendFailure(rowErrMsg, {
+            email: message.to_email ?? null,
           });
           await markServerMessageFailed({
             ownerId,
             message,
             diagnosis,
-            attempts: nextAttempt,
+            attempts: num(message.send_attempts, 0) + 1,
           });
-          summary.failed += 1;
+        } catch {
+          /* non-blocking: proceed to next claimed row */
         }
       }
 
@@ -2249,6 +2530,103 @@ export async function reconcileSentMessagesWithGmail(
     bounced: bounced + purged.updatedMessages,
     purgedReplies: purged.purgedReplies,
     unconfirmedFailed,
+  };
+}
+
+export interface RepackScheduledResult {
+  ok: true;
+  repacked: number;
+  firstSendAt: string | null;
+  lastSendAt: string | null;
+}
+
+/**
+ * Re-pack genuinely unsent `status = 'scheduled'` rows (strictly `gmail_id IS NULL`)
+ * into clean 1-minute intervals starting from `now + 1 minute`, rolling any overflow past
+ * today's remaining `dailyCap` (default 200/day) onto subsequent UTC days at 1-minute gaps.
+ */
+export async function repackScheduledMessagesForOwner(input: {
+  ownerId: string;
+  now?: Date;
+  dailyCap?: number;
+  clientOverride?: unknown;
+  loadSettings?: (ownerId: string) => Promise<Settings | null>;
+}): Promise<RepackScheduledResult> {
+  const client = (input.clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  const now = input.now ?? new Date();
+  const nowMs = now.getTime();
+
+  const [rowsRes, settings, sentTodayExact] = await Promise.all([
+    client
+      .from("messages")
+      .select("id, status, gmail_id, scheduled_for, sent_at")
+      .eq("owner_id", input.ownerId)
+      .eq("status", "scheduled")
+      .is("gmail_id", null)
+      .order("scheduled_for", { ascending: true })
+      .limit(1000),
+    input.dailyCap
+      ? Promise.resolve(null)
+      : (input.loadSettings ?? getSupabaseSettingsServer)(input.ownerId).catch(() => null),
+    countSentTodayExact(input.ownerId, client, now),
+  ]);
+
+  if (rowsRes.error) {
+    throw new Error(`Could not load scheduled emails to repack: ${rowsRes.error.message}`);
+  }
+
+  const eligible = ((rowsRes.data ?? []) as Row[]).filter(
+    (row) => row.status === "scheduled" && !str(row.gmail_id) && !row.sent_at,
+  );
+  if (eligible.length === 0) {
+    return { ok: true, repacked: 0, firstSendAt: null, lastSendAt: null };
+  }
+
+  const dailyCap = Math.max(
+    1,
+    Math.round(input.dailyCap ?? settings?.daily_limit ?? DEFAULT_DAILY_SEND_CAP),
+  );
+  const usedToday = sentTodayExact ?? 0;
+
+  let slotMs = Math.ceil((nowMs + MINUTE_MS) / MINUTE_MS) * MINUTE_MS;
+  const usedByDay = new Map<string, number>();
+  const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+  if (usedToday > 0) usedByDay.set(todayKey, usedToday);
+
+  const plan: Array<{ id: string; scheduledFor: string }> = [];
+  for (const row of eligible) {
+    let dayKey = new Date(slotMs).toISOString().slice(0, 10);
+    while ((usedByDay.get(dayKey) ?? 0) >= dailyCap) {
+      const d = new Date(slotMs);
+      slotMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 9, 0, 0);
+      dayKey = new Date(slotMs).toISOString().slice(0, 10);
+    }
+    usedByDay.set(dayKey, (usedByDay.get(dayKey) ?? 0) + 1);
+    plan.push({ id: str(row.id), scheduledFor: new Date(slotMs).toISOString() });
+    slotMs += MINUTE_MS;
+  }
+
+  const nowIso = now.toISOString();
+  let updatedCount = 0;
+  for (const item of plan) {
+    const { error: updErr } = await client
+      .from("messages")
+      .update({
+        scheduled_for: item.scheduledFor,
+        updated_at: nowIso,
+      } as never)
+      .eq("owner_id", input.ownerId)
+      .eq("id", item.id)
+      .eq("status", "scheduled")
+      .is("gmail_id", null);
+    if (!updErr) updatedCount += 1;
+  }
+
+  return {
+    ok: true,
+    repacked: updatedCount,
+    firstSendAt: plan[0]?.scheduledFor ?? null,
+    lastSendAt: plan[plan.length - 1]?.scheduledFor ?? null,
   };
 }
 

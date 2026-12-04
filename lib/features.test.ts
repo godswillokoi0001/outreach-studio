@@ -7490,11 +7490,11 @@ test("scheduler staggers a church batch into Tue–Thu micro-slots, never one ti
   const sorted = [...stamps].sort().map((iso) => new Date(iso).getTime());
   for (let i = 1; i < sorted.length; i += 1) {
     const gapMinutes = (sorted[i] - sorted[i - 1]) / 60_000;
-    assert.ok(gapMinutes >= 3 && gapMinutes <= 8, `natural 3–8 minute gap (got ${gapMinutes})`);
+    assert.equal(gapMinutes, 1, `1-minute gap (got ${gapMinutes})`);
   }
   for (const sequence of [0, 1, 2, 3, 4, 5]) {
     const gap = staggerGapMinutes(sequence);
-    assert.ok(gap >= 3 && gap <= 8);
+    assert.equal(gap, 1);
   }
 });
 
@@ -9614,7 +9614,7 @@ test("schedule preview names the prime days, the daily cap and the stagger", () 
   const copy = describeScheduleBatch({ plan, dailyCap: 20, requested: 5, excludedCount: 1 });
   assert.match(copy, /^Scheduling 5 emails across (Tue|Wed|Thu)/);
   assert.match(copy, /\(20\/day cap\)/);
-  assert.match(copy, /staggered 3–8 min apart in each prospect's local time/);
+  assert.match(copy, /staggered 1 min apart in each prospect's local time/);
   assert.match(copy, /1 contact skipped/);
   const days = scheduledWeekdays(plan.entries);
   assert.equal(
@@ -12777,7 +12777,7 @@ test("the scheduler never claims sent without a Gmail id and never fails silentl
   const sentWrite = source.indexOf('status: "sent"');
   assert.ok(sentGuard > 0, "the sent-id guard must exist");
   assert.ok(sentWrite > sentGuard, "the sent write must come after the guard");
-  assert.match(source, /gmail_id: sentId,/);
+  assert.match(source, /gmail_id: (?:input\.)?sentId,/);
   assert.match(source, /sent_at: nowIso,/);
 
   // Every failed write carries a readable reason and a counted attempt.
@@ -13053,7 +13053,7 @@ test("the worker syncs bounces to failed, gates recipients and releases 3-minute
   const { readFileSync } = await import("node:fs");
   const source = readFileSync(new URL("./scheduler-server.ts", import.meta.url), "utf8");
 
-  assert.match(source, /STALE_LOCK_MS = 3 \* 60_000/);
+  assert.match(source, /STALE_LOCK_MS = 5 \* 60_000/);
   assert.match(source, /export async function syncGmailBounces/);
   assert.match(source, /from:mailer-daemon OR subject:"Delivery Status Notification"/);
   assert.match(source, /markServerMessageFailed/);
@@ -15964,9 +15964,10 @@ test("processScheduledBatch and hasDueScheduledMessages skip loadOwnerContext wh
   const { hasDueScheduledMessages, processScheduledBatch } = await import("./scheduler-server");
 
   const now = new Date("2026-12-03T15:00:00.000Z");
+  const queriedStatuses: string[] = [];
   let queriedSelect = "";
-  let queriedStatus = "";
   let queriedLte = "";
+  let queriedLt = "";
   let queriedLimit = 0;
 
   const emptyDueClient = {
@@ -15977,10 +15978,19 @@ test("processScheduledBatch and hasDueScheduledMessages skip loadOwnerContext wh
           queriedSelect = cols;
           return {
             eq: (_col: string, val: string) => {
-              queriedStatus = val;
+              queriedStatuses.push(val);
               return {
                 lte: (_lteCol: string, lteVal: string) => {
                   queriedLte = lteVal;
+                  return {
+                    limit: async (n: number) => {
+                      queriedLimit = n;
+                      return { data: [], error: null };
+                    },
+                  };
+                },
+                lt: (_ltCol: string, ltVal: string) => {
+                  queriedLt = ltVal;
                   return {
                     limit: async (n: number) => {
                       queriedLimit = n;
@@ -15999,8 +16009,10 @@ test("processScheduledBatch and hasDueScheduledMessages skip loadOwnerContext wh
   const hasDue = await hasDueScheduledMessages(now, undefined, emptyDueClient);
   assert.equal(hasDue, false);
   assert.equal(queriedSelect, "id");
-  assert.equal(queriedStatus, "scheduled");
+  assert.equal(queriedStatuses.includes("scheduled"), true);
+  assert.equal(queriedStatuses.includes("sending"), true);
   assert.equal(queriedLte, now.toISOString());
+  assert.ok(queriedLt.length > 0);
   assert.equal(queriedLimit, 1);
 
   let loadContextCalled = false;
@@ -16103,4 +16115,201 @@ test("owner_id is resolved from the verified session, never from a request paylo
   );
   assert.match(avatarRoute, /verifyRequest\(req\)/);
   assert.doesNotMatch(avatarRoute, /searchParams\.get\("ownerId"\)/);
+});
+
+test("1-min planner spacing, zero-collision bookedSlots, and 200/day cap rollover on #201", async () => {
+  const { DEFAULT_DAILY_SEND_CAP, planEmailSchedule } = await import("./scheduler-plan");
+  const { DEFAULT_SETTINGS } = await import("./types");
+
+  assert.equal(DEFAULT_DAILY_SEND_CAP, 200);
+  assert.equal(DEFAULT_SETTINGS.daily_limit, 200);
+
+  // Start inside Tuesday local window in Austin (CST) -> slots step cleanly by 1 minute.
+  const tuesdayWindow = new Date("2026-12-01T15:00:00.000Z"); // 9:00 AM Austin
+  const firstBatch = planEmailSchedule({
+    candidates: Array.from({ length: 4 }, (_, i) => ({
+      id: `b1-${i}`,
+      lead: { location: "Austin, TX", industry: "agency" },
+    })),
+    now: tuesdayWindow,
+    capacity: { usedToday: 0, dailyCap: DEFAULT_SETTINGS.daily_limit },
+  });
+  const firstTimes = firstBatch.entries.map((e) => new Date(e.scheduledFor).getTime());
+  assert.deepEqual(
+    firstTimes.map((t, i) => (i === 0 ? 0 : (t - firstTimes[i - 1]) / 60_000)),
+    [0, 1, 1, 1],
+  );
+
+  // Second batch avoids already-booked timestamps from firstBatch.
+  const secondBatch = planEmailSchedule({
+    candidates: [
+      { id: "b2-0", lead: { location: "Austin, TX", industry: "agency" } },
+      { id: "b2-1", lead: { location: "Austin, TX", industry: "agency" } },
+    ],
+    now: tuesdayWindow,
+    capacity: { usedToday: 4, dailyCap: DEFAULT_SETTINGS.daily_limit },
+    bookedSlots: firstBatch.entries.map((e) => e.scheduledFor),
+  });
+  const combined = [
+    ...firstBatch.entries.map((e) => e.scheduledFor),
+    ...secondBatch.entries.map((e) => e.scheduledFor),
+  ];
+  assert.equal(new Set(combined).size, 6);
+
+  // 201 candidates with usedToday=0 and dailyCap=200 rolls email #201 to the next day.
+  const rollover = planEmailSchedule({
+    candidates: Array.from({ length: 201 }, (_, i) => ({
+      id: `cap-${i}`,
+      lead: { location: "Austin, TX", industry: "agency" },
+    })),
+    now: tuesdayWindow,
+    capacity: { usedToday: 0, dailyCap: DEFAULT_DAILY_SEND_CAP },
+  });
+  assert.equal(rollover.entries.length, 201);
+  assert.ok(rollover.rolledToNextDay >= 1);
+  const days = new Set(rollover.entries.map((e) => e.scheduledFor.slice(0, 10)));
+  assert.ok(days.size >= 2);
+});
+
+test("persistGmailSentStatus falls back to minimal sent update with 500ms retry and anti-dup skips existing gmail_id", async () => {
+  const { hasDuplicateSentMessageInWindow, persistGmailSentStatus } = await import("./scheduler-server");
+
+  const patches: Record<string, unknown>[] = [];
+  let updateCall = 0;
+  let sleepMs = 0;
+
+  const mockClient = {
+    from: () => ({
+      update: (patch: Record<string, unknown>) => {
+        patches.push(patch);
+        updateCall += 1;
+        const currentCall = updateCall;
+        const finishChain = {
+          eq: () => finishChain,
+          select: () => finishChain,
+          single: async () =>
+            currentCall === 1
+              ? { data: null, error: { message: "simulated primary schema error" } }
+              : { data: { status: "sent", gmail_id: "gm_123" }, error: null },
+          then: (resolve: (v: { error: { message: string } | null }) => void) =>
+            resolve({ error: currentCall === 2 ? { message: "transient write failure" } : null }),
+        };
+        return finishChain;
+      },
+    }),
+  };
+
+  const persisted = await persistGmailSentStatus({
+    client: mockClient,
+    ownerId: "owner_1",
+    messageId: "msg_1",
+    sentId: "gm_123",
+    nowIso: "2026-12-04T00:05:00.000Z",
+    sleepFn: async (ms) => {
+      sleepMs = ms;
+    },
+  });
+
+  assert.equal(persisted.ok, true);
+  assert.equal(persisted.usedFallback, true);
+  assert.equal(sleepMs, 500);
+  assert.equal(patches.length, 3);
+  assert.deepEqual(patches[2], {
+    status: "sent",
+    sent_at: "2026-12-04T00:05:00.000Z",
+    gmail_id: "gm_123",
+  });
+
+  // 24h anti-duplicate check catches same owner + lowercase(to_email) + subject already marked 'sent'.
+  const isDup = await hasDuplicateSentMessageInWindow({
+    ownerId: "owner_1",
+    messageId: "msg_new",
+    toEmail: "Pastor@GraceChurch.org",
+    subject: "Sermon audio note",
+    now: new Date("2026-12-04T00:05:00.000Z"),
+    messages: [
+      {
+        id: "msg_prev",
+        status: "sent",
+        to_email: "pastor@gracechurch.org",
+        subject: "Sermon audio note",
+        sent_at: "2026-12-03T18:00:00.000Z",
+      },
+    ],
+  });
+  assert.equal(isDup, true);
+});
+
+test("repackScheduledMessagesForOwner repacks only status=scheduled with gmail_id=null into 1-min gaps", async () => {
+  const { repackScheduledMessagesForOwner } = await import("./scheduler-server");
+
+  const dbRows = [
+    { id: "m1", owner_id: "owner_r", status: "scheduled", gmail_id: null, scheduled_for: "2026-12-04T15:00:00.000Z", sent_at: null },
+    { id: "m2", owner_id: "owner_r", status: "scheduled", gmail_id: "gm_existing", scheduled_for: "2026-12-04T15:10:00.000Z", sent_at: null },
+    { id: "m3", owner_id: "owner_r", status: "sent", gmail_id: "gm_sent", scheduled_for: "2026-12-04T15:20:00.000Z", sent_at: "2026-12-04T00:01:00.000Z" },
+    { id: "m4", owner_id: "owner_r", status: "scheduled", gmail_id: null, scheduled_for: "2026-12-04T15:30:00.000Z", sent_at: null },
+  ];
+  const updatedRows = new Map<string, string>();
+  let sawIsGmailNull = false;
+
+  const mockClient = {
+    from: (table: string) => {
+      assert.equal(table, "messages");
+      return {
+        select: (_cols: string, opts?: { count?: string; head?: boolean }) => {
+          if (opts?.head) {
+            const countChain = {
+              eq: () => countChain,
+              gte: async () => ({ count: 0, error: null }),
+            };
+            return countChain;
+          }
+          const selChain = {
+            eq: () => selChain,
+            is: (col: string, val: unknown) => {
+              if (col === "gmail_id" && val === null) sawIsGmailNull = true;
+              return selChain;
+            },
+            order: () => selChain,
+            limit: async () => ({
+              // Simulate SQL filter (status='scheduled' AND gmail_id IS NULL) + defensive JS filter check
+              data: dbRows.filter((r) => r.status === "scheduled"),
+              error: null,
+            }),
+          };
+          return selChain;
+        },
+        update: (patch: { scheduled_for?: string }) => {
+          let targetId = "";
+          const updChain = {
+            eq: (col: string, val: string) => {
+              if (col === "id") targetId = val;
+              return updChain;
+            },
+            is: async () => {
+              if (patch.scheduled_for && targetId) updatedRows.set(targetId, patch.scheduled_for);
+              return { error: null };
+            },
+          };
+          return updChain;
+        },
+      };
+    },
+  };
+
+  const now = new Date("2026-12-04T01:00:00.000Z");
+  const res = await repackScheduledMessagesForOwner({
+    ownerId: "owner_r",
+    now,
+    dailyCap: 200,
+    clientOverride: mockClient,
+  });
+
+  assert.equal(sawIsGmailNull, true);
+  assert.equal(res.ok, true);
+  assert.equal(res.repacked, 2); // Only m1 and m4; m2 (has gmail_id) & m3 (sent) skipped
+  assert.equal(updatedRows.has("m2"), false);
+  assert.equal(updatedRows.has("m3"), false);
+  assert.equal(updatedRows.get("m1"), "2026-12-04T01:01:00.000Z");
+  assert.equal(updatedRows.get("m4"), "2026-12-04T01:02:00.000Z");
 });

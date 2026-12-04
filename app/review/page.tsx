@@ -221,7 +221,7 @@ export default function ReviewPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [emailFooter, setEmailFooter] = useState("");
   const [loading, setLoading] = useState(true);
-  const [dailyCap, setDailyCap] = useState(15);
+  const [dailyCap, setDailyCap] = useState(200);
   const [schedulePlan, setSchedulePlan] = useState<{
     ids: string[];
     summary: string;
@@ -260,7 +260,7 @@ export default function ReviewPage() {
       setCampaigns(c);
       setLeads(l);
       setMessages(m);
-      setDailyCap(settings.daily_limit ?? 15);
+      setDailyCap(settings.daily_limit ?? 200);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -282,7 +282,7 @@ export default function ReviewPage() {
         setLeads(l);
         setMessages(m);
         setEmailFooter(settings.email_footer ?? "");
-        setDailyCap(settings.daily_limit ?? 15);
+        setDailyCap(settings.daily_limit ?? 200);
         setLoading(false);
       },
       (err) => {
@@ -1307,6 +1307,41 @@ export default function ReviewPage() {
     await cancelSchedulesBulk([messageId], { mode: "cancel" });
   };
 
+  const repackScheduled = async () => {
+    const unsentCount = messages.filter(
+      (m) => m.status === "scheduled" && !m.gmail_id && (!campaign || m.campaign_id === campaign),
+    ).length;
+    if (unsentCount === 0) {
+      toast.info("Nothing to re-pack", "There are no unsent scheduled emails right now.");
+      return;
+    }
+    const ok = await confirmDialog({
+      title: "Re-pack scheduled queue to 1-min gaps?",
+      message: `Tightens ${unsentCount} unsent scheduled email${unsentCount === 1 ? "" : "s"} into exact 1-minute intervals starting 1 minute from now (overflowing past ${dailyCap}/day onto the next day). Anything already sent is skipped.`,
+      confirmLabel: `Re-pack ${unsentCount} Email${unsentCount === 1 ? "" : "s"}`,
+    });
+    if (!ok) return;
+    setBusy("repack");
+    setError(null);
+    try {
+      const res = await authedPost<{
+        ok: boolean;
+        repacked: number;
+        firstSendAt: string | null;
+        lastSendAt: string | null;
+      }>("/api/emails/repack-scheduled", {});
+      toast.success(
+        `Re-packed ${res.repacked} email${res.repacked === 1 ? "" : "s"} to 1-min gaps`,
+        res.firstSendAt ? `Next send starts in ~1 minute (${res.repacked} queued).` : undefined,
+      );
+      await reload();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const sendCancelledNow = async (messageId: string) => {
     setBusy(`send:${messageId}`);
     setError(null);
@@ -2013,23 +2048,53 @@ export default function ReviewPage() {
               scheduled={messages.filter((message) => message.status === "scheduled")}
             />
             <div className="filter-strip">
-            {tab === "scheduled" && dueScheduled.length > 0 && (
-              <div className="row" style={{ justifyContent: "space-between", gap: 10, padding: "8px 0 12px", color: "var(--bad, #b91c1c)" }}>
-                <span className="tiny strong">{dueScheduled.length} email{dueScheduled.length === 1 ? "" : "s"} due now</span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={busy !== null}
-                  onClick={() => {
-                    lastDueFlushAt.current = Date.now();
-                    void processDueScheduledSends(user.uid, { limit: 8 }).then((result) => {
-                      if (!result.ok && (result.blockedReason || result.skippedReason)) setError(result.blockedReason || result.skippedReason);
-                      void reload();
-                    }).catch((err) => setError(errorMessage(err)));
-                  }}
-                >
-                  Send Due Now ({dueScheduled.length})
-                </button>
+            {tab === "scheduled" && counts.scheduled > 0 && (
+              <div
+                className="row"
+                style={{
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 10,
+                  flexWrap: "wrap",
+                  padding: "8px 0 12px",
+                }}
+              >
+                <span className="tiny muted">
+                  {dueScheduled.length > 0 ? (
+                    <strong style={{ color: "var(--bad, #b91c1c)" }}>
+                      {dueScheduled.length} email{dueScheduled.length === 1 ? "" : "s"} due now ·{" "}
+                    </strong>
+                  ) : null}
+                  {counts.scheduled} queued in Scheduled (1-min intervals · {dailyCap}/day cap)
+                </span>
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy !== null}
+                    onClick={() => void repackScheduled()}
+                    title="Tighten all unsent scheduled emails into 1-minute intervals starting now + 1 minute"
+                  >
+                    <CalendarClock size={12} aria-hidden="true" />
+                    {busy === "repack" ? "Re-packing…" : "Re-pack to 1-Min Gaps"}
+                  </button>
+                  {dueScheduled.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        lastDueFlushAt.current = Date.now();
+                        void processDueScheduledSends(user.uid, { limit: 5 }).then((result) => {
+                          if (!result.ok && (result.blockedReason || result.skippedReason)) setError(result.blockedReason || result.skippedReason);
+                          void reload();
+                        }).catch((err) => setError(errorMessage(err)));
+                      }}
+                    >
+                      Send Due Now ({dueScheduled.length})
+                    </button>
+                  )}
+                </div>
               </div>
             )}
             <div className="row" style={{ paddingBottom: 14 }}>

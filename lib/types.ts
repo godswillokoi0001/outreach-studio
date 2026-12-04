@@ -406,7 +406,7 @@ export const DEFAULT_SETTINGS: Settings = {
   signature: "",
   email_footer: "",
   email_template: "executive_clean",
-  daily_limit: 25,
+  daily_limit: 200,
   campaign_limit: 50,
   interval_seconds: 45,
   send_window_start: 9,

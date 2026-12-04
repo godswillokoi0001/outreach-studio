@@ -41,7 +41,7 @@ const STRING_LIMITS: Record<string, number> = {
 };
 
 const NUMBER_RANGES: Record<string, [number, number]> = {
-  daily_limit: [1, 200],
+  daily_limit: [1, 500],
   campaign_limit: [1, 500],
   interval_seconds: [30, 900],
   send_window_start: [0, 23],

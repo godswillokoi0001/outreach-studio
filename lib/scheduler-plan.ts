@@ -59,10 +59,12 @@ export interface SchedulePlan {
 
 const MINUTE_MS = 60_000;
 const MAX_LOOKAHEAD_DAYS = 14;
+export const DEFAULT_DAILY_SEND_CAP = 200;
 
-/** 3–8 minute micro-slots, deterministic so the same batch always lands the same way. */
+/** Fixed 1-minute (60s) spacing between consecutive scheduled emails. */
 export function staggerGapMinutes(sequence: number): number {
-  return 3 + ((sequence * 7) % 6);
+  void sequence;
+  return 1;
 }
 
 /** Cumulative offset from the start of a window for slot `sequence`. */
@@ -152,12 +154,16 @@ export function planEmailSchedule(input: {
   // Every minute already booked by this owner is unavailable, so two batches
   // can never land on the same timestamp.
   const booked = new Set<string>();
+  const bookedMinutes = new Set<number>();
   for (const slot of input.bookedSlots ?? []) {
     if (!slot) continue;
     const ms = Date.parse(String(slot));
-    if (Number.isFinite(ms)) booked.add(new Date(ms).toISOString());
+    if (Number.isFinite(ms)) {
+      booked.add(new Date(ms).toISOString());
+      bookedMinutes.add(Math.floor(ms / MINUTE_MS));
+    }
   }
-  const dailyCap = Math.max(1, Math.round(input.capacity.dailyCap || 1));
+  const dailyCap = Math.max(1, Math.round(input.capacity.dailyCap || DEFAULT_DAILY_SEND_CAP));
   const respectCap = input.respectDailyCap !== false;
 
   const usedPerDay = new Map<string, number>();
@@ -178,10 +184,16 @@ export function planEmailSchedule(input: {
       // No invented timezone: use the sender's next sensible slot (now + 5 min),
       // stepping past any minute the queue already holds.
       let atMs = nowMs + 5 * MINUTE_MS;
-      for (let guard = 0; guard < 60 && booked.has(new Date(atMs).toISOString()); guard += 1) {
+      for (
+        let guard = 0;
+        guard < 600 &&
+        (booked.has(new Date(atMs).toISOString()) || bookedMinutes.has(Math.floor(atMs / MINUTE_MS)));
+        guard += 1
+      ) {
         atMs += MINUTE_MS;
       }
       booked.add(new Date(atMs).toISOString());
+      bookedMinutes.add(Math.floor(atMs / MINUTE_MS));
       entries.push({
         id: candidate.id,
         scheduledFor: new Date(atMs).toISOString(),
@@ -201,20 +213,22 @@ export function planEmailSchedule(input: {
       const windowKey = `${timeZone}|${dayKey(new Date(baseMs))}|${baseMs}`;
       const startSequence = takenPerWindow.get(windowKey) ?? sequence;
 
-      for (let probe = startSequence; probe < startSequence + 40; probe += 1) {
+      for (let probe = startSequence; probe < startSequence + 600; probe += 1) {
         const slot = slotInsideWindow(baseMs, probe, profile, timeZone);
         if (!slot.fitsWindow) break;
         const key = dayKey(new Date(slot.atMs));
         const used = usedPerDay.get(key) ?? 0;
         if (respectCap && used >= dailyCap) break;
         const slotIso = new Date(slot.atMs).toISOString();
-        if (booked.has(slotIso)) continue;
+        const slotMinute = Math.floor(slot.atMs / MINUTE_MS);
+        if (booked.has(slotIso) || bookedMinutes.has(slotMinute)) continue;
         if (entries.some((entry) => entry.scheduledFor === slotIso)) continue;
         chosen = slot.atMs;
         sequence = probe + 1;
         takenPerWindow.set(windowKey, sequence);
         usedPerDay.set(key, used + 1);
         booked.add(slotIso);
+        bookedMinutes.add(slotMinute);
         break;
       }
 
@@ -231,10 +245,16 @@ export function planEmailSchedule(input: {
     // but it also must not collide with an instant already booked.
     let atMs = chosen ?? nowMs + 2 * 60 * MINUTE_MS;
     if (chosen === null) {
-      for (let guard = 0; guard < 120 && booked.has(new Date(atMs).toISOString()); guard += 1) {
+      for (
+        let guard = 0;
+        guard < 600 &&
+        (booked.has(new Date(atMs).toISOString()) || bookedMinutes.has(Math.floor(atMs / MINUTE_MS)));
+        guard += 1
+      ) {
         atMs += MINUTE_MS;
       }
       booked.add(new Date(atMs).toISOString());
+      bookedMinutes.add(Math.floor(atMs / MINUTE_MS));
     }
     if (rolled) rolledToNextDay += 1;
     const copy = reasonFor({ atMs, timeZone, profile, sequence });
@@ -566,5 +586,5 @@ export function describeScheduleBatch(input: {
   const skipped = input.excludedCount ?? 0;
   const skippedCopy = skipped > 0 ? ` · ${skipped} contact${skipped === 1 ? "" : "s"} skipped` : "";
   const asked = input.requested > 0 && input.requested !== count ? ` of ${input.requested}` : "";
-  return `Scheduling ${count}${asked} email${count === 1 ? "" : "s"} across ${dayLabel} (${cap}/day cap) · staggered 3–8 min apart in each prospect's local time${skippedCopy}`;
+  return `Scheduling ${count}${asked} email${count === 1 ? "" : "s"} across ${dayLabel} (${cap}/day cap) · staggered 1 min apart in each prospect's local time${skippedCopy}`;
 }

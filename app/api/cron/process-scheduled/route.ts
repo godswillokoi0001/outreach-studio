@@ -3,7 +3,7 @@ import { timingSafeEqual } from "@/lib/crypto";
 import { hasDueScheduledMessages, processScheduledBatch } from "@/lib/scheduler-server";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 30;
+export const maxDuration = 60;
 export const runtime = "nodejs";
 
 /**
@@ -39,7 +39,7 @@ async function handle(req: NextRequest) {
   }
 
   const requested = Number(req.nextUrl.searchParams.get("limit"));
-  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 20) : 8;
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 20) : 5;
 
   try {
     const now = new Date();

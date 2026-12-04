@@ -389,7 +389,7 @@ export default function DashboardPage() {
                 <CountUp value={data.emails.sent} />
               </div>
               <div className="dash-kpi-note">
-                {derived.sentToday} today · cap {data.settings.daily_limit ?? 15}/day
+                {derived.sentToday} today · cap {data.settings.daily_limit ?? 200}/day
               </div>
             </article>
             <article className="dash-kpi">
