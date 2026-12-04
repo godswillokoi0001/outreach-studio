@@ -5,10 +5,12 @@ import { useEffect, useRef } from "react";
 import {
   BarChart3,
   BookOpen,
+  CheckSquare,
   ChevronRight,
   Clock,
   FileSpreadsheet,
   Flag,
+  LayoutGrid,
   LogOut,
   MessageSquare,
   Plug,
@@ -25,38 +27,35 @@ import {
 import { UserAvatar } from "@/components/UserAvatar";
 import { ThemeSegmented } from "@/components/ThemeToggle";
 
+/* Same two tiers as the desktop sidebar, same order, so a destination never
+   moves between the phone menu and the desktop rail. */
 const GROUPS: {
   label: string;
+  tier?: "core" | "supporting";
   items: { href: string; label: string; icon: React.ComponentType<{ size?: number }>; meta?: string }[];
 }[] = [
   {
-    label: "Outreach",
+    label: "Core outreach",
+    tier: "core",
     items: [
+      { href: "/", label: "Dashboard", icon: LayoutGrid },
+      { href: "/leads", label: "Leads", icon: Users },
+      { href: "/review", label: "Email review", icon: CheckSquare },
       { href: "/sent", label: "Sent emails", icon: Send },
       { href: "/conversations", label: "Conversations", icon: MessageSquare },
       { href: "/follow-ups", label: "Follow-ups", icon: Clock },
     ],
   },
   {
-    label: "Prospecting",
+    label: "Strategy & setup",
+    tier: "supporting",
     items: [
-      { href: "/campaigns", label: "Campaigns", icon: Flag },
       { href: "/research", label: "Prospect research", icon: Search },
-      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
-      { href: "/leads", label: "All leads", icon: Users },
-    ],
-  },
-  {
-    label: "Intelligence",
-    items: [
+      { href: "/campaigns", label: "Campaigns", icon: Flag },
       { href: "/growth-advisor", label: "Growth Advisor", icon: TrendingUp },
       { href: "/analytics", label: "Analytics", icon: BarChart3 },
       { href: "/knowledge", label: "Knowledge base", icon: BookOpen },
-    ],
-  },
-  {
-    label: "Account",
-    items: [
+      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
       { href: "/integrations", label: "Integrations", icon: Plug },
       { href: "/settings", label: "Settings", icon: Settings },
       { href: "/admin", label: "Admin Console", icon: ShieldCheck },

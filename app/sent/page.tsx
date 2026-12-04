@@ -1,11 +1,11 @@
 "use client";
 
-import { BrandLoader } from "@/components/BrandLoader";
+import Link from "next/link";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarClock, Loader2, RotateCcw, Send, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
+import { Badge, Card, EmptyState, ErrorBanner, LoadingState, Modal, Pager } from "@/components/ui";
 import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
@@ -463,7 +463,7 @@ export default function SentPage() {
       />
 
       <div className="stack">
-        {error && <Banner tone="bad">{error}</Banner>}
+        {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
         <UnderlineTabs
           ariaLabel="Sent email filters"
           value={tab}
@@ -593,15 +593,19 @@ export default function SentPage() {
             </div>
           )}
           {loading && messages.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              <BrandLoader />
-            </div>
+            <LoadingState label="Loading sent email…" lines={3} />
           ) : paged.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              <Empty title="Nothing here yet">
-                Approve emails in the review queue, then run &ldquo;Send approved&rdquo; from a campaign.
-              </Empty>
-            </div>
+            <EmptyState
+              title="Nothing sent yet"
+              actions={
+                <Link className="btn btn-sm btn-primary" href="/review">
+                  Open email review
+                </Link>
+              }
+            >
+              Only a message Gmail confirms appears here. Nothing is pending, so approve an email first and it shows up
+              in this tab.
+            </EmptyState>
           ) : (
             <>
             <div className="m-feed mobile-only">

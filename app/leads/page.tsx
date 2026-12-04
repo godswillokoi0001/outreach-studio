@@ -1,12 +1,10 @@
 "use client";
 
-import { BrandLoader } from "@/components/BrandLoader";
-
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { clearPageState, usePersistedPageState } from "@/lib/usePersistedPageState";
 import { Bot, Eye, Globe, Link2, Loader2, Phone, Plus, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, Empty, Field, Modal, Pager } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner, Field, LoadingState, Modal, Pager } from "@/components/ui";
 import { PageActionBar } from "@/components/ui/PageActionBar";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { confirmDialog, useToast } from "@/components/Feedback";
@@ -1004,7 +1002,7 @@ export default function LeadsPage() {
                   type="button"
                   className="btn btn-sm btn-ghost"
                   onClick={clearAllFilters}
-                  style={{ fontSize: 11.5, color: "var(--danger, #dc2626)" }}
+                  style={{ fontSize: 12, color: "var(--danger, #dc2626)" }}
                 >
                   Reset filters
                 </button>
@@ -1019,20 +1017,31 @@ export default function LeadsPage() {
           )}
           {error && (
             <div style={{ padding: "0 16px 12px" }}>
-              <Banner tone="bad">{error}</Banner>
+              <ErrorBanner onRetry={() => void load()}>{error}</ErrorBanner>
             </div>
           )}
 
           {loading && allLeads.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              <BrandLoader />
-            </div>
+            <LoadingState label="Loading prospects…" lines={3} />
           ) : paged.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              <Empty title="Nothing matches this view">
-                Try clearing a filter, or add your first prospect with &ldquo;Add lead&rdquo;.
-              </Empty>
-            </div>
+            <EmptyState
+              title={hasActiveFilters || query ? "Nothing matches this view" : "No prospects yet"}
+              actions={
+                <>
+                  {(hasActiveFilters || query) && (
+                    <button type="button" className="btn btn-sm" onClick={clearAllFilters}>
+                      Clear filters
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)}>
+                    Add lead
+                  </button>
+                </>
+              }
+            >
+              A search matches business, contact, email and location. Nothing was changed, so clearing a filter widens
+              the list straight away.
+            </EmptyState>
           ) : (
             <>
             <div className="mobile-only stack" style={{ gap: 10, padding: "0 12px 14px" }}>
@@ -1305,14 +1314,14 @@ export default function LeadsPage() {
 
       <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add prospect manually">
         <div className="grid grid-2">
-          <Field label="Business name">
+          <Field label="Business name" hint="Required: a business name or an email address.">
             <input
               className="input"
               value={newLead.business}
               onChange={(e) => setNewLead((p) => ({ ...p, business: e.target.value }))}
             />
           </Field>
-          <Field label="Email address">
+          <Field label="Email address" hint="Required: a business name or an email address.">
             <input
               className="input"
               type="email"
@@ -1320,21 +1329,21 @@ export default function LeadsPage() {
               onChange={(e) => setNewLead((p) => ({ ...p, email: e.target.value }))}
             />
           </Field>
-          <Field label="Contact name">
+          <Field label="Contact name (optional)">
             <input
               className="input"
               value={newLead.contact_name}
               onChange={(e) => setNewLead((p) => ({ ...p, contact_name: e.target.value }))}
             />
           </Field>
-          <Field label="Role">
+          <Field label="Role (optional)">
             <input
               className="input"
               value={newLead.role}
               onChange={(e) => setNewLead((p) => ({ ...p, role: e.target.value }))}
             />
           </Field>
-          <Field label="Website">
+          <Field label="Website (optional)">
             <input
               className="input"
               value={newLead.website}
@@ -1342,14 +1351,14 @@ export default function LeadsPage() {
               placeholder="https://example.com"
             />
           </Field>
-          <Field label="Industry">
+          <Field label="Industry (optional)">
             <input
               className="input"
               value={newLead.industry}
               onChange={(e) => setNewLead((p) => ({ ...p, industry: e.target.value }))}
             />
           </Field>
-          <Field label="Location">
+          <Field label="Location (optional)">
             <input
               className="input"
               value={newLead.location}
@@ -1371,7 +1380,7 @@ export default function LeadsPage() {
             </select>
           </Field>
         </div>
-        <Field label="Notes">
+        <Field label="Notes (optional)">
           <textarea
             className="textarea"
             value={newLead.notes}

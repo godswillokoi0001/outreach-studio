@@ -588,7 +588,7 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #333941; backgro
   color: var(--ink);
   line-height: 1.1;
 }
-.stat-note { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+.stat-note { font-size: 12px; color: var(--muted); margin-top: 4px; }
 
 /* --------------------------------------------------------------------------
    Buttons — obsidian primary, hairline secondary
@@ -686,7 +686,7 @@ html[data-theme="dark"] .btn-primary { color: #0d1014; }
 
 .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
 .label { font-size: 12px; font-weight: 500; color: var(--ink-2); letter-spacing: 0; }
-.hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.hint { font-size: 12px; color: var(--muted); line-height: 1.5; }
 
 .input, .select, .textarea {
   width: 100%;
@@ -762,7 +762,7 @@ table input[type="checkbox"] {
 }
 
 .num { font-variant-numeric: tabular-nums; }
-.tiny { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.tiny { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .strong { font-weight: 500; color: var(--ink); }
 .muted { color: var(--muted); }
 .nowrap { white-space: nowrap; }
@@ -829,7 +829,7 @@ table td.truncate, table td .truncate { display: block; }
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 1px 8px;
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .badge[data-tone="count"]::before, .count-chip::before { display: none; }
@@ -911,20 +911,27 @@ table td.truncate, table td .truncate { display: block; }
 .mobile-safe-tab[aria-selected="true"] .mobile-safe-tab-count,
 .mobile-safe-tab.active .mobile-safe-tab-count { background: transparent; color: var(--ink-2); }
 
-/* Segmented pill tabs: recessed track, solid ink active pill, tabular counts. */
+/* Every tab strip in the app: one quiet label row with a 2px underline.
+   No competing solid pills, no recessed track, so filters read the same
+   on every page and at every width. */
 .tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 4px;
+  display: flex;
+  align-items: stretch;
+  gap: 18px;
+  padding: 0;
   max-width: 100%;
   flex-wrap: nowrap;
   overflow-x: auto;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface-2);
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
   margin-bottom: 16px;
   scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
 }
 .tabs::-webkit-scrollbar { display: none; }
 .tab {
@@ -933,32 +940,37 @@ table td.truncate, table td .truncate { display: block; }
   gap: 6px;
   flex: 0 0 auto;
   white-space: nowrap;
-  min-height: 30px;
-  padding: 0 12px;
+  scroll-snap-align: start;
+  min-height: 38px;
+  padding: 0 1px 9px;
   font-size: 13px;
   font-weight: 500;
-  color: var(--ink-2);
-  border: 1px solid transparent;
-  border-radius: 8px;
+  line-height: 1;
+  color: var(--muted);
+  border: 0;
+  border-radius: 0;
   background: transparent;
   cursor: pointer;
-  transition: background var(--transition), color var(--transition);
+  transition: color var(--transition);
 }
-.tab:hover { color: var(--ink); background: var(--surface); }
+.tab:hover { color: var(--ink); background: transparent; }
 .tab.active,
 .tab[aria-selected="true"] {
-  background: #111318;
-  border-color: #111318;
-  color: #ffffff;
-  font-weight: 500;
-  box-shadow: 0 1px 2px rgba(17, 19, 24, 0.18);
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 0 var(--ink);
 }
 .tab.active .tab-count,
-.tab[aria-selected="true"] .tab-count { background: rgba(255, 255, 255, 0.18); color: #ffffff; }
+.tab[aria-selected="true"] .tab-count { background: transparent; color: var(--ink-2); }
 html[data-theme="dark"] .tab.active,
-html[data-theme="dark"] .tab[aria-selected="true"] { background: #ffffff; border-color: #ffffff; color: #111318; }
-html[data-theme="dark"] .tab.active .tab-count,
-html[data-theme="dark"] .tab[aria-selected="true"] .tab-count { background: rgba(17, 19, 24, 0.08); color: #111318; }
+html[data-theme="dark"] .tab[aria-selected="true"] {
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  box-shadow: inset 0 -2px 0 0 var(--ink);
+}
 
 /* --------------------------------------------------------------------------
    Empty, banner, progress, pager
@@ -1283,7 +1295,20 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
 }
 .dash-kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; }
 .dash-kpi-value { font-size: 30px; font-weight: 600; letter-spacing: -0.03em; margin-top: 6px; line-height: 1.05; font-variant-numeric: tabular-nums; }
-.dash-kpi-note { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
+.dash-kpi-note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.dash-kpi-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dash-kpi-period {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 
 .dash-split { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 18px; align-items: start; }
 
@@ -1511,7 +1536,7 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
     -webkit-backdrop-filter: none;
     border-top: 1px solid var(--line);
   }
-  .m-tab { font-size: 11.5px; font-weight: 500; letter-spacing: 0; color: var(--muted); gap: 2px; }
+  .m-tab { font-size: 12px; font-weight: 500; letter-spacing: 0; color: var(--muted); gap: 2px; }
   .m-tab[data-active="true"] { color: var(--ink); font-weight: 600; }
   .m-tab[data-active="true"]::before {
     content: "";
@@ -1571,17 +1596,19 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
-  height: 17px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: rgba(17, 19, 24, 0.06);
-  font-size: 11px;
+  min-width: 0;
+  height: auto;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 12px;
   line-height: 1;
-  color: var(--ink-2);
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
 }
+.tab.active .tab-count,
+.tab[aria-selected="true"] .tab-count { color: var(--ink-2); }
 
 /* DataTable shell: one bordered white surface, toolbar, body, footer. */
 .dt {
@@ -1926,9 +1953,10 @@ html[data-theme="dark"] .badge[data-tone="gold"]::before { background: #4fc3d9; 
 -------------------------------------------------------------------------- */
 
 .tiny { font-size: 12px; }
-.wk-chart-day { font-size: 11.5px; }
+.wk-chart-day { font-size: 12px; }
 .wk-feed-time,
-.inbox-thread-time { font-size: 11.5px; }
+.inbox-thread-time { font-size: 12px; }
+.mobile-safe-tab-count { font-size: 12px; }
 
 /* --------------------------------------------------------------------------
    Small controls — one hit area, one hover, one keyboard focus ring
@@ -1954,4 +1982,168 @@ textarea:focus-visible {
 /* Core outreach reads one step stronger than supporting destinations. */
 .sidebar .nav-link[data-tier="core"] .nav-text { color: #f1f5f9; }
 .sidebar .nav-link[data-tier="supporting"] .nav-text { color: #b6c2d2; }
+
+/* --------------------------------------------------------------------------
+   Section bands — a page reads in two tiers: what needs you, then the numbers.
+-------------------------------------------------------------------------- */
+
+.section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 0 10px;
+}
+.section-eyebrow {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+.section-note { font-size: 12px; color: var(--muted); }
+
+/* --------------------------------------------------------------------------
+   States — one empty, one loading, one error pattern on every page. An empty
+   state says why it is empty and offers the next step instead of a dead end.
+-------------------------------------------------------------------------- */
+
+.state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 40px 22px;
+  text-align: center;
+  color: var(--muted);
+}
+.state-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  margin-bottom: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.state-title { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.state-body { font-size: 12.5px; line-height: 1.55; max-width: 52ch; color: var(--muted); }
+.state-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.state-load {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 22px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.skeleton {
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--line-soft) 25%, var(--surface-2) 37%, var(--line-soft) 63%);
+  background-size: 400% 100%;
+  animation: ds-skeleton 1.4s ease-in-out infinite;
+}
+@keyframes ds-skeleton { from { background-position: 100% 50%; } to { background-position: 0 50%; } }
+
+/* A calm inline error: the reason, then one retry. Never a bare red wall. */
+.error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 13px;
+  border: 1px solid #f4ccd5;
+  border-radius: var(--radius-sm);
+  background: var(--bad-soft);
+  color: #9f1239;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.error-banner-text { flex: 1 1 200px; min-width: 0; }
+.error-banner-actions { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+
+/* A header with exactly one quiet action shows it as a label, never a lone ⋯. */
+.wk-action-solo { max-width: 100%; min-width: 0; }
+.wk-action-solo .truncate { min-width: 0; }
+.btn[data-tone="danger"] { color: var(--bad); }
+.btn[data-tone="danger"]:hover { background: var(--bad-soft); border-color: #e9aebc; }
+
+/* --------------------------------------------------------------------------
+   Touch — comfortable 38px hit areas on phones, compact on a pointer.
+-------------------------------------------------------------------------- */
+
+@media (pointer: coarse) {
+  .btn[aria-label],
+  .btn.icon-only,
+  .row-actions .btn,
+  .m-icon-btn,
+  .menu-trigger,
+  .action-more-icon,
+  .action-split-caret {
+    min-width: 38px;
+    min-height: 38px;
+  }
+  .row-actions { gap: 6px; }
+  .row-actions .btn { height: 38px; padding: 0 10px; }
+  .check input { width: 18px; height: 18px; margin-top: 1px; }
+}
+
+/* --------------------------------------------------------------------------
+   Dark mode parity — bordered surfaces, inputs, badges and menus stay legible
+   instead of washing out against the page.
+-------------------------------------------------------------------------- */
+
+html[data-theme="dark"] .card,
+html[data-theme="dark"] .dt,
+html[data-theme="dark"] .table-wrap {
+  border-color: var(--line);
+  background: var(--surface);
+}
+html[data-theme="dark"] .card .card { border-top-color: var(--line); }
+html[data-theme="dark"] .input,
+html[data-theme="dark"] .select,
+html[data-theme="dark"] .textarea {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+html[data-theme="dark"] .input::placeholder,
+html[data-theme="dark"] .textarea::placeholder { color: #7d858f; }
+html[data-theme="dark"] .input:focus,
+html[data-theme="dark"] .select:focus,
+html[data-theme="dark"] .textarea:focus {
+  border-color: #3f6f5f;
+  box-shadow: 0 0 0 3px rgba(45, 212, 172, 0.12);
+}
+html[data-theme="dark"] .btn:not(.btn-primary) {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-theme="dark"] .btn:not(.btn-primary):hover {
+  background: var(--surface-3, var(--surface-2));
+  border-color: #3a414b;
+}
+html[data-theme="dark"] .banner {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--ink-2);
+}
+html[data-theme="dark"] .banner[data-tone="ok"] { background: rgba(16, 185, 129, 0.12); border-color: #1d5c4a; color: #a7f3d0; }
+html[data-theme="dark"] .banner[data-tone="warn"] { background: rgba(245, 158, 11, 0.12); border-color: #6b4d1a; color: #fde68a; }
+html[data-theme="dark"] .banner[data-tone="bad"] { background: rgba(244, 63, 94, 0.12); border-color: #6d2b3b; color: #fecdd3; }
+html[data-theme="dark"] .banner[data-tone="info"] { background: var(--surface-2); border-color: var(--line); color: var(--ink-2); }
+html[data-theme="dark"] .badge[data-tone="count"],
+html[data-theme="dark"] .count-chip { background: var(--surface-2); border-color: var(--line); color: var(--ink-2); }
+html[data-theme="dark"] .empty-icon { background: var(--surface-2); border-color: var(--line); color: var(--muted); }
+html[data-theme="dark"] .state-icon { background: var(--surface-2); border-color: var(--line); }
 

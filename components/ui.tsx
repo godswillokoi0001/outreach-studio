@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import { CountUp } from "./motion/CountUp";
 
 export function Card({
@@ -246,5 +247,88 @@ export function Toggle({
         {hint && <span className="hint">{hint}</span>}
       </span>
     </label>
+  );
+}
+
+/**
+ * The one empty pattern: say why this view is empty, then offer the next step.
+ * Never a bare "Nothing here" that leaves the person with no move.
+ */
+export function EmptyState({
+  title,
+  children,
+  icon,
+  actions,
+}: {
+  title: string;
+  children?: ReactNode;
+  icon?: ReactNode;
+  actions?: ReactNode;
+}) {
+  return (
+    <div className="state" role="status">
+      {icon ? (
+        <div className="state-icon" aria-hidden="true">
+          {icon}
+        </div>
+      ) : null}
+      <div className="state-title">{title}</div>
+      {children ? <div className="state-body">{children}</div> : null}
+      {actions ? <div className="state-actions">{actions}</div> : null}
+    </div>
+  );
+}
+
+/** The one loading pattern: a quiet label with the place it will fill. */
+export function LoadingState({ label = "Loading…", lines = 0 }: { label?: string; lines?: number }) {
+  return (
+    <div className="state-load" role="status" aria-live="polite">
+      <Loader2 size={14} className="spin" aria-hidden="true" />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div>{label}</div>
+        {lines > 0 ? (
+          <div className="stack" style={{ gap: 6, marginTop: 8 }}>
+            {Array.from({ length: lines }).map((_, index) => (
+              <div
+                key={index}
+                className="skeleton"
+                style={{ height: 10, maxWidth: `${100 - index * 8}%` }}
+                aria-hidden="true"
+              />
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The one error pattern: the reason in plain words, then one retry. Destructive
+ * or repeated action stays out of the banner so a failure never becomes a wall.
+ */
+export function ErrorBanner({
+  children,
+  onRetry,
+  retryLabel = "Retry",
+  retrying,
+}: {
+  children: ReactNode;
+  onRetry?: () => void;
+  retryLabel?: string;
+  retrying?: boolean;
+}) {
+  return (
+    <div className="error-banner" role="alert">
+      <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0, marginTop: 1 }} />
+      <div className="error-banner-text">{children}</div>
+      {onRetry ? (
+        <div className="error-banner-actions">
+          <button type="button" className="btn btn-sm" onClick={onRetry} disabled={retrying}>
+            {retrying ? "Retrying…" : retryLabel}
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 }

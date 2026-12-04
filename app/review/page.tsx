@@ -1,6 +1,6 @@
 "use client";
 
-import { BrandLoader } from "@/components/BrandLoader";
+import Link from "next/link";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -27,7 +27,7 @@ import {
   useUserTimeZone,
   type SendSplit,
 } from "@/components/SendTimingPanel";
-import { Badge, Banner, Card, Empty, Modal, Pager } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner, LoadingState, Modal, Pager } from "@/components/ui";
 import { ActionSplitButton } from "@/components/ui/PageActionBar";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
@@ -1973,7 +1973,7 @@ export default function ReviewPage() {
       />
 
       <div className="stack">
-        {error && <Banner tone="bad">{error}</Banner>}
+        {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
         {autopilotMission &&
@@ -2374,17 +2374,22 @@ export default function ReviewPage() {
           </div>
 
           {loading && messages.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              <BrandLoader />
-            </div>
+            <LoadingState label="Loading the review queue…" lines={3} />
           ) : paged.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              <Empty title="Nothing in this view">
-                {tab === "missing_email"
-                  ? "Every email in this campaign has a deliverable address."
-                  : "Generate emails from the Prospect research or Campaigns page once prospects are qualified."}
-              </Empty>
-            </div>
+            <EmptyState
+              title={tab === "missing_email" ? "No missing addresses" : "Nothing in this view"}
+              actions={
+                tab === "missing_email" ? undefined : (
+                  <Link className="btn btn-sm" href="/research">
+                    Research prospects
+                  </Link>
+                )
+              }
+            >
+              {tab === "missing_email"
+                ? "Every email in this campaign has a deliverable address, so nothing needs chasing."
+                : "Email is written from qualified prospects. Nothing was changed, so research a lead and the draft appears here."}
+            </EmptyState>
           ) : (
             <>
             <div className="m-feed mobile-only">

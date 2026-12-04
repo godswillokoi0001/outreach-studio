@@ -11,7 +11,7 @@ import { LocationPicker } from "@/components/LocationPicker";
 import { BrandLoader } from "@/components/BrandLoader";
 import { DEFAULT_CRITERIA, INDUSTRY_OPTIONS, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
-import { Badge, Banner, Card, Empty, Field } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner, Field } from "@/components/ui";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { runWithAutoRetry } from "@/lib/resilience/client-runner";
@@ -399,9 +399,9 @@ export default function CampaignsPage() {
       />
 
       <div className="stack">
-        {failure && <Banner tone="bad">{failure}</Banner>}
+        {failure && <ErrorBanner>{failure}</ErrorBanner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
-        {error && <Banner tone="bad">{error}</Banner>}
+        {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
 
         {plannerOpen && (
           <Card
@@ -481,11 +481,26 @@ export default function CampaignsPage() {
 
         {!loading && enriched.length === 0 && (
           <Card>
-            <Empty title="No campaigns yet">
-              Press <strong>Plan a campaign</strong> above and describe what you want to achieve — or{" "}
-              <Link href="/sheets">import prospects</Link> first. A campaign is just a group of prospects with one
-              goal.
-            </Empty>
+            <EmptyState
+              title="No campaigns yet"
+              actions={
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => setPlannerOpen(true)}
+                  >
+                    Plan a campaign
+                  </button>
+                  <Link className="btn btn-sm" href="/sheets">
+                    Import prospects
+                  </Link>
+                </>
+              }
+            >
+              Nothing is running yet. A campaign is just a group of prospects with one goal, so nothing is
+              scheduled until you plan one.
+            </EmptyState>
           </Card>
         )}
 
