@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Empty, Modal, Stat } from "@/components/ui";
+import { Badge, Banner, Empty, ErrorBanner, LoadingState, Modal, Stat } from "@/components/ui";
 import { toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
 import { stripTrackingPixels } from "@/lib/email-format";
@@ -111,6 +111,19 @@ export default function FollowupsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabKey>("active");
+  // Named explicitly so an overdue row never renders a different minute on the
+  // server and the client (a hydration mismatch would flash the whole table).
+  const [nowMs, setNowMs] = useState<number | null>(null);
+  useEffect(() => {
+    const tick = () => setNowMs(Date.now());
+    // First tick lands after paint, so the table never re-renders mid-hydration.
+    const first = window.setTimeout(tick, 0);
+    const timer = window.setInterval(tick, 60_000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(timer);
+    };
+  }, []);
   const [busyLeadId, setBusyLeadId] = useState<string | null>(null);
 
   // Settings popover / modal state
@@ -420,16 +433,7 @@ export default function FollowupsPage() {
           </div>
         </Banner>
       )}
-      {error && (
-        <Banner tone="bad">
-          <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10 }}>
-            <span>{error}</span>
-            <button type="button" className="btn btn-sm" onClick={() => void loadView(false)} disabled={loading}>
-              Retry
-            </button>
-          </div>
-        </Banner>
-      )}
+      {error && <ErrorBanner onRetry={() => void loadView(false)}>{error}</ErrorBanner>}
 
       {!settings.autoFollowUpEnabled && (
         <Banner tone="warn">
@@ -522,9 +526,7 @@ export default function FollowupsPage() {
         </div>
 
         {loading && !view ? (
-          <div style={{ padding: "36px 12px", textAlign: "center", color: "var(--muted)" }}>
-            Loading automatic follow-up schedule…
-          </div>
+          <LoadingState label="Loading automatic follow-up schedule…" lines={3} />
         ) : tab === "active" ? (
           activeRows.length === 0 ? (
             <Empty title="No active automatic follow-ups">
@@ -593,7 +595,14 @@ export default function FollowupsPage() {
                             </div>
                           ) : (
                             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                              <span style={{ fontWeight: 600, fontSize: 13 }}>{userLocalExact}</span>
+                              <span className="row" style={{ gap: 6, alignItems: "center" }}>
+                                <span style={{ fontWeight: 600, fontSize: 13 }}>{userLocalExact}</span>
+                                {nowMs !== null &&
+                                row.scheduledFor &&
+                                new Date(row.scheduledFor).getTime() < nowMs ? (
+                                  <Badge tone="bad">Overdue</Badge>
+                                ) : null}
+                              </span>
                               {prospectLocalLabel && (
                                 <span style={{ fontSize: 12, color: "var(--muted)" }}>
                                   {prospectLocalLabel} · Sends automatically

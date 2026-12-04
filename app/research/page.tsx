@@ -20,7 +20,7 @@ import { BatchRunner } from "@/components/Runner";
 import { BrandLoader } from "@/components/BrandLoader";
 import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
-import { Badge, Banner, Card, Empty } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner } from "@/components/ui";
 import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
@@ -717,7 +717,7 @@ export default function ResearchPage() {
       />
 
       <div className="stack">
-        {error && <Banner tone="bad">{error}</Banner>}
+        {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
         <Card title="Research queue" sub="Runs in small, resumable batches so nothing is lost if you close the tab.">
@@ -742,10 +742,17 @@ export default function ResearchPage() {
           </div>
 
           {!campaignId ? (
-            <Empty title="Select a campaign">
-              Research is scoped to a campaign so results stay grouped and every prospect can be traced back to the
-              outreach it belongs to.
-            </Empty>
+            <EmptyState
+              title="Select a campaign"
+              actions={
+                <Link className="btn btn-sm btn-primary" href="/campaigns">
+                  New campaign
+                </Link>
+              }
+            >
+              Nothing is selected yet, so research is paused. Results stay grouped per campaign and every prospect
+              can be traced back to the outreach it belongs to.
+            </EmptyState>
           ) : (
             <>
               <div className="row" style={{ marginBottom: 14 }}>

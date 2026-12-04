@@ -32,6 +32,9 @@ export function WorkspaceHeader({
   children?: ReactNode;
 }) {
   const hasActions = Boolean(primary || secondary || (more && more.length > 0));
+  // One quiet action behind an overflow menu would leave a lone "⋯" on a row of
+  // its own on a phone, so surface it as a labelled action instead.
+  const soloAction = !primary && !secondary && more?.length === 1 ? more[0] : null;
   return (
     <header className="wk-head relative-layer">
       <div className="wk-head-main">
@@ -43,7 +46,20 @@ export function WorkspaceHeader({
           <div className="wk-actions action-layer">
             {primary}
             {secondary}
-            {more && more.length > 0 && <MoreActionsMenu items={more} />}
+            {soloAction ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost wk-action-solo"
+                data-tone={soloAction.tone}
+                disabled={soloAction.disabled}
+                title={soloAction.title}
+                onClick={soloAction.onSelect}
+              >
+                <span className="truncate">{soloAction.label}</span>
+              </button>
+            ) : (
+              more && more.length > 0 && <MoreActionsMenu items={more} />
+            )}
           </div>
         )}
       </div>

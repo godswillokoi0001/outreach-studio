@@ -41,7 +41,13 @@ export async function GET(req: NextRequest) {
         headers: { Accept: "image/*" },
       });
       if (!upstream.ok) {
-        return new NextResponse(null, { status: 502 });
+        // No usable photo upstream: answer "no avatar" so the UI falls back to
+        // initials quietly, and cache the miss briefly instead of retrying the
+        // upstream fetch on every page load.
+        return new NextResponse(null, {
+          status: 404,
+          headers: { "Cache-Control": "public, max-age=60" },
+        });
       }
       const contentType = upstream.headers.get("content-type") || "image/jpeg";
       const bytes = await upstream.arrayBuffer();
@@ -57,7 +63,10 @@ export async function GET(req: NextRequest) {
       clearTimeout(timer);
     }
   } catch {
-    return new NextResponse(null, { status: 502 });
+    return new NextResponse(null, {
+      status: 404,
+      headers: { "Cache-Control": "public, max-age=60" },
+    });
   }
 }
 

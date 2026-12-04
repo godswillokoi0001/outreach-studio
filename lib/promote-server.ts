@@ -116,7 +116,15 @@ export interface PromoteDeps {
     ownerId: string,
     ids: string[],
   ) => Promise<
-    Array<{ id: string; status?: string; scheduled_for: string | null; schedule_timezone: string | null; schedule_reason: string | null }>
+    Array<{
+      id: string;
+      status?: string;
+      scheduled_for: string | null;
+      schedule_timezone: string | null;
+      schedule_reason: string | null;
+      gatekeeper_status?: string | null;
+      last_send_error?: string | null;
+    }>
   >;
 }
 
@@ -140,7 +148,7 @@ function defaultDeps(): PromoteDeps {
       if (!supabaseServer || ids.length === 0) return [];
       const { data } = await supabaseServer
         .from("messages")
-        .select("id, status, scheduled_for, schedule_timezone, schedule_reason")
+        .select("id, status, scheduled_for, schedule_timezone, schedule_reason, gatekeeper_status, last_send_error")
         .eq("owner_id", ownerId)
         .in("id", ids);
       return ((data ?? []) as Record<string, unknown>[]).map((row) => ({
@@ -149,6 +157,8 @@ function defaultDeps(): PromoteDeps {
         scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
         schedule_timezone: row.schedule_timezone ? String(row.schedule_timezone) : null,
         schedule_reason: row.schedule_reason ? String(row.schedule_reason) : null,
+        gatekeeper_status: row.gatekeeper_status ? String(row.gatekeeper_status) : null,
+        last_send_error: row.last_send_error ? String(row.last_send_error) : null,
       }));
     },
   };
@@ -621,9 +631,18 @@ export async function resolveAndPromote(input: {
           (scheduledRow?.status === "scheduled" || scheduledRow?.status === undefined) &&
           Boolean(scheduledRow?.scheduled_for);
         if (!isScheduled) {
+          // The scheduler holds a row on purpose when its copy or recipient
+          // cannot pass (the exact reason is already written on the row), so a
+          // protocol hold is never reported as a database failure. Only a row
+          // with no hold reason at all is a real database error.
+          const exactReason = scheduledRow?.last_send_error?.trim() ?? "";
+          const heldByProtocol =
+            scheduledRow?.gatekeeper_status === "held" || Boolean(exactReason);
           await hold(
             item,
-            `Database did not confirm status=scheduled with scheduled_for after scheduling (${plan.info || "no scheduler confirmation"}).`,
+            heldByProtocol
+              ? `Held before scheduling: ${exactReason || "the outreach protocol did not pass this copy."}`
+              : `Database did not confirm status=scheduled with scheduled_for after scheduling (${plan.info || "no scheduler confirmation"}).`,
             savedSubject,
             savedBody,
           );

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, CalendarClock, Check, Clock, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner, Stat } from "@/components/ui";
 import { BrandLoader } from "@/components/BrandLoader";
 import { CountUp } from "@/components/motion/CountUp";
 import { ClearActivityModal } from "@/components/ClearActivityModal";
@@ -240,7 +240,7 @@ export default function DashboardPage() {
 
   return (
     <main className="page">
-      {error && <Banner tone="bad">{error}</Banner>}
+      {error && <ErrorBanner onRetry={() => void loadData()}>{error}</ErrorBanner>}
 
       {loading && !data && <BrandLoader fullScreen />}
 
@@ -326,6 +326,15 @@ export default function DashboardPage() {
             </div>
           </header>
 
+          {(data.followupsDue > 0 ||
+            !profileCompleteness.isEssentialsComplete ||
+            profileCompleteness.score < 100) && (
+            <div className="section-head">
+              <span className="section-eyebrow">Needs your attention</span>
+              <span className="section-note">Replies, reviews and follow-ups move the number first</span>
+            </div>
+          )}
+
           {data.followupsDue > 0 && (
             <Banner tone="warn">
               <div
@@ -382,9 +391,17 @@ export default function DashboardPage() {
             </Banner>
           )}
 
+          <div className="section-head">
+            <span className="section-eyebrow">Performance</span>
+            <span className="section-note">All time, unless the card says otherwise</span>
+          </div>
+
           <section className="dash-kpis rise" aria-label="Workspace overview">
             <article className="dash-kpi">
-              <div className="dash-kpi-label">Emails sent</div>
+              <div className="dash-kpi-label">
+                <span>Emails sent</span>
+                <span className="dash-kpi-period">All time</span>
+              </div>
               <div className="dash-kpi-value">
                 <CountUp value={data.emails.sent} />
               </div>
@@ -393,7 +410,10 @@ export default function DashboardPage() {
               </div>
             </article>
             <article className="dash-kpi">
-              <div className="dash-kpi-label">Open rate</div>
+              <div className="dash-kpi-label">
+                <span>Open rate</span>
+                <span className="dash-kpi-period">All time</span>
+              </div>
               <div className="dash-kpi-value">
                 <CountUp
                   value={derived.openRate}
@@ -406,7 +426,10 @@ export default function DashboardPage() {
               </div>
             </article>
             <article className="dash-kpi">
-              <div className="dash-kpi-label">Replies</div>
+              <div className="dash-kpi-label">
+                <span>Replies</span>
+                <span className="dash-kpi-period">All time</span>
+              </div>
               <div className="dash-kpi-value">
                 <CountUp value={data.replies.total} />
               </div>
@@ -415,13 +438,21 @@ export default function DashboardPage() {
               </div>
             </article>
             <article className="dash-kpi">
-              <div className="dash-kpi-label">Active follow-ups</div>
+              <div className="dash-kpi-label">
+                <span>Active follow-ups</span>
+                <span className="dash-kpi-period">Live</span>
+              </div>
               <div className="dash-kpi-value">
                 <CountUp value={data.followupsDue} />
               </div>
               <div className="dash-kpi-note">Sequences running automatically</div>
             </article>
           </section>
+
+          <div className="section-head">
+            <span className="section-eyebrow">Today&rsquo;s work</span>
+            <span className="section-note">Queue, sends and pipeline</span>
+          </div>
 
           <div className="dash-split rise rise-1">
             <Card
@@ -470,9 +501,16 @@ export default function DashboardPage() {
               }
             >
               {data.activity.length === 0 ? (
-                <Empty title="No activity yet">
-                  Imports, research, approvals and sends are logged here.
-                </Empty>
+                <EmptyState
+                  title="No activity yet"
+                  actions={
+                    <Link className="btn btn-sm" href="/sheets">
+                      Import prospects
+                    </Link>
+                  }
+                >
+                  Imports, research, approvals and sends are logged here as you work, so this fills itself in.
+                </EmptyState>
               ) : (
                 <ul className="wk-feed">
                   {data.activity.slice(0, 8).map((item, index) => (
@@ -522,10 +560,17 @@ export default function DashboardPage() {
             }
           >
             {data.campaigns.length === 0 ? (
-              <Empty title="No campaigns yet">
-                Nothing here yet. Plan one from the <Link href="/campaigns">campaigns page</Link> and this fills
-                itself in.
-              </Empty>
+              <EmptyState
+                title="No campaigns yet"
+                actions={
+                  <Link className="btn btn-sm" href="/campaigns">
+                    Open campaigns
+                  </Link>
+                }
+              >
+                A campaign is one group of prospects with one goal. Nothing is running yet, so plan the first one to
+                see it here.
+              </EmptyState>
             ) : (
               <>
               <div className="mobile-only stack" style={{ gap: 10 }}>
@@ -595,9 +640,16 @@ export default function DashboardPage() {
               }
             >
               {data.sends.length === 0 ? (
-                <Empty title="Nothing sent yet">
-                  No sends yet. Approved emails show up here once Gmail confirms them.
-                </Empty>
+                <EmptyState
+                  title="Nothing sent yet"
+                  actions={
+                    <Link className="btn btn-sm" href="/review">
+                      Review emails
+                    </Link>
+                  }
+                >
+                  Gmail confirms each send. Approve an email first and it appears in this chart.
+                </EmptyState>
               ) : (
                 <>
                   <div className="wk-chart" aria-hidden="true">
@@ -667,15 +719,26 @@ export default function DashboardPage() {
 
       {!loading && !data && (
         <div className="stack" style={{ marginTop: 18 }}>
-          <Empty title="This screen could not load">
-            The workspace data did not arrive. Check your connection and try again — nothing was changed.
-            <div className="row" style={{ marginTop: 12, justifyContent: "center" }}>
-              <button type="button" className="btn btn-sm" onClick={() => window.location.reload()}>
-                <RotateCcw size={13} aria-hidden="true" />
-                Try again
-              </button>
-            </div>
-          </Empty>
+          <EmptyState
+            title="This screen could not load"
+            actions={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void loadData()}
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  Try again
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => window.location.reload()}>
+                  Reload the page
+                </button>
+              </>
+            }
+          >
+            The workspace data did not arrive. Nothing was changed, so retrying is safe.
+          </EmptyState>
         </div>
       )}
     </main>
