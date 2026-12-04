@@ -2183,7 +2183,11 @@ main.page .geo-label,
 main.page .geo-hint,
 main.page .mini-action,
 main.page .mini-rows li span,
-main.page .detail-settings span { font-size: 12px; }
+main.page .detail-settings span,
+main.page .dl-row-meta-label,
+main.page .dl-row-meta-value,
+main.page .followups-pulse-meta span,
+main.page .inbox-thread-snip { font-size: 12px; }
 
 main.page table th { font-size: 12px; }
 
