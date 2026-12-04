@@ -730,6 +730,7 @@ export async function scheduleEmailsForBestWindows(
   });
 
   let scheduled = 0;
+  let dbFailed = 0;
   for (const entry of plan.entries) {
     const repaired = repairedById.get(entry.id);
     const scheduledMessage = schedulable.find((message) => message.id === entry.id);
@@ -757,10 +758,56 @@ export async function scheduleEmailsForBestWindows(
       .select("id, status, scheduled_for")
       .single();
     if (error) {
-      console.warn("[scheduler] could not schedule", entry.id, error.message);
+      // One optional metadata column must never cost a valid queue slot: retry the
+      // bare minimum so status=scheduled + scheduled_for always commits.
+      console.warn(
+        "[scheduler] rich schedule update failed, retrying minimal",
+        entry.id,
+        error.code,
+        error.message,
+      );
+      const minimal = await client
+        .from("messages")
+        .update({
+          status: "scheduled",
+          scheduled_for: entry.scheduledFor,
+          updated_at: nowIso,
+        } as never)
+        .eq("owner_id", ownerId)
+        .eq("id", entry.id)
+        .select("id, status, scheduled_for")
+        .single();
+      const minimalResult = minimal as unknown as {
+        data?: Row | null;
+        error?: { code?: string; message?: string } | null;
+      };
+      const minimalRow = minimalResult.data ?? null;
+      if (
+        !minimalResult.error &&
+        minimalRow &&
+        minimalRow.status === "scheduled" &&
+        Boolean(minimalRow.scheduled_for)
+      ) {
+        scheduled += 1;
+      } else {
+        dbFailed += 1;
+        // Keep the real database error on the row so the review queue can offer a
+        // retry instead of calling the email deletable.
+        const exact = minimalResult.error ?? error;
+        console.warn("[scheduler] could not schedule", entry.id, exact.code, exact.message);
+        await client
+          .from("messages")
+          .update({
+            last_send_error: `DB error ${exact.code ?? ""}: ${exact.message}`.trim().slice(0, 500),
+            updated_at: nowIso,
+          } as never)
+          .eq("owner_id", ownerId)
+          .eq("id", entry.id);
+      }
     } else if (saved && (saved as Row).status === "scheduled" && Boolean((saved as Row).scheduled_for)) {
       scheduled += 1;
     } else {
+      dbFailed += 1;
       console.warn("[scheduler] database did not confirm scheduled transition", entry.id);
     }
   }
@@ -778,10 +825,9 @@ export async function scheduleEmailsForBestWindows(
     scheduled,
     nextAt: plan.nextAt,
     rolledToNextDay: plan.rolledToNextDay,
-    info:
-      scheduled === 1
-        ? "1 email queued for its local prime window."
-        : `${scheduled} emails queued for their local prime windows.`,
+    info: `${scheduled === 1 ? "1 email queued for its local prime window." : `${scheduled} emails queued for their local prime windows.`}${
+      dbFailed ? ` ${dbFailed} could not be written to the database (system error) and can be retried.` : ""
+    }`,
   };
 }
 

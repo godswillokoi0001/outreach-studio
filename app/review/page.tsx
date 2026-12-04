@@ -574,7 +574,14 @@ export default function ReviewPage() {
     () =>
       selectedIds.filter((id) => {
         const row = inCampaign.find((m) => m.id === id);
-        return Boolean(row && row.status !== "sent" && row.status !== "sending");
+        if (!row) return false;
+        // A queued or protocol-held email is never a delete candidate: deleting it
+        // would throw away a valid send or hide the reason it needs a human.
+        if (row.status === "scheduled" || row.status === "sending" || row.status === "sent") {
+          return false;
+        }
+        if (row.gatekeeper_status === "held") return false;
+        return true;
       }),
     [inCampaign, selectedIds],
   );
