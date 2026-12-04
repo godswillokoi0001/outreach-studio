@@ -476,7 +476,7 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #333941; backgro
 .page-head > div:first-child { min-width: 0; }
 
 .page-eyebrow {
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--muted);
@@ -2146,4 +2146,34 @@ html[data-theme="dark"] .badge[data-tone="count"],
 html[data-theme="dark"] .count-chip { background: var(--surface-2); border-color: var(--line); color: var(--ink-2); }
 html[data-theme="dark"] .empty-icon { background: var(--surface-2); border-color: var(--line); color: var(--muted); }
 html[data-theme="dark"] .state-icon { background: var(--surface-2); border-color: var(--line); }
+
+/* --------------------------------------------------------------------------
+   Readability floor, part two — secondary campaign and workspace text holds the
+   same 12px minimum as the rest of the app, even where an older layer set 9-11px.
+   Uppercase micro labels keep their tracking, they just stop shrinking.
+-------------------------------------------------------------------------- */
+
+main.page .camp-list-head,
+main.page .camp-row-status,
+main.page .camp-row-meta,
+main.page .camp-row-next,
+main.page .detail-meta,
+main.page .detail-sub-link,
+main.page .pipe-label,
+main.page .pipe-note,
+main.page .next-eyebrow,
+main.page .next-eta,
+main.page .mini-meta,
+main.page .mini-badge,
+main.page .pick-meta,
+main.page .wk-row-hint,
+main.page .wk-setup-hint,
+main.page .wk-bar-label,
+main.page .wk-bar-value,
+main.page .wk-foot-note { font-size: 12px; }
+
+main.page .detail-sub,
+main.page .add-prospects-head .detail-sub { font-size: 12px; }
+
+main.page table th { font-size: 12px; }
 
