@@ -2182,7 +2182,8 @@ main.page .criteria-chip,
 main.page .geo-label,
 main.page .geo-hint,
 main.page .mini-action,
-main.page .mini-rows li span { font-size: 12px; }
+main.page .mini-rows li span,
+main.page .detail-settings span { font-size: 12px; }
 
 main.page table th { font-size: 12px; }
 
