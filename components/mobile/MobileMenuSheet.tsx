@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useEffect, useRef } from "react";
 import {
   BarChart3,
   BookOpen,
@@ -33,7 +34,7 @@ const GROUPS: {
     items: [
       { href: "/sent", label: "Sent emails", icon: Send },
       { href: "/conversations", label: "Conversations", icon: MessageSquare },
-      { href: "/followups", label: "Follow-ups", icon: Clock },
+      { href: "/follow-ups", label: "Follow-ups", icon: Clock },
     ],
   },
   {
@@ -89,12 +90,70 @@ export function MobileMenuSheet({
   onSignOut: () => void;
   counts: { review: number; replies: number; followups: number };
 }) {
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  // A sheet that declares itself modal must behave like one: focus moves into it,
+  // Tab stays inside, Escape closes, and focus returns to the trigger on close.
+  useEffect(() => {
+    if (!open) return undefined;
+    restoreFocusRef.current = (document.activeElement as HTMLElement | null) ?? null;
+
+    const focusable = () => {
+      const sheet = sheetRef.current;
+      if (!sheet) return [];
+      return Array.from(
+        sheet.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => element.offsetParent !== null);
+    };
+
+    focusable()[0]?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = focusable();
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      const inside = Boolean(active && sheetRef.current?.contains(active));
+      if (event.shiftKey && (!inside || active === first)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (!inside || active === last)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = previousOverflow;
+      restoreFocusRef.current?.focus?.();
+    };
+  }, [open]);
+
   if (!open) return null;
 
   return (
     <>
       <div className="m-sheet-backdrop" onClick={onClose} role="presentation" />
-      <div className="m-sheet" role="dialog" aria-modal="true" aria-label="Menu">
+      <div ref={sheetRef} className="m-sheet" role="dialog" aria-modal="true" aria-label="Menu">
         <div className="m-sheet-head">
           <span className="m-sheet-title">Menu</span>
           <button

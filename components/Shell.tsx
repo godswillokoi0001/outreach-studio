@@ -72,6 +72,9 @@ import { MobileMenuSheet } from "./mobile/MobileMenuSheet";
 
 const NAV_STATE_KEY = "os:nav:collapsed";
 
+/** Core outreach (the daily work) reads one step stronger than supporting pages. */
+const CORE_GROUPS = new Set(["CORE", "OUTREACH"]);
+
 const NAV = [
   {
     group: "CORE",
@@ -661,6 +664,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                     onClick={() => setOpen(false)}
                     title={collapsed ? item.label : undefined}
                     data-agent-nav={item.href}
+                    data-tier={CORE_GROUPS.has(group.group) ? "core" : "supporting"}
                   >
                     {active && (
                       <span className="nav-pill" />
@@ -1040,6 +1044,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
       <MobileTabBar
         reviewCount={counts.review}
+        inboxCount={counts.replies}
         menuOpen={menuOpen}
         onMenu={() => setMenuOpen((value) => !value)}
       />

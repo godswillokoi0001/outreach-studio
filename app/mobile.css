@@ -140,10 +140,17 @@ canvas {
     line-height: 1.15;
   }
 
-  /* Long explanatory walls above tables and forms are noise on a phone. */
+  /* Page context stays readable on a phone: a short description explains what
+     the screen does. It is clamped to three lines, never hidden outright. */
   .page-sub,
   .page-eyebrow {
-    display: none !important;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+    margin-top: 2px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--ink-2);
   }
 
   .page-head .row-end {

@@ -1511,7 +1511,7 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
     -webkit-backdrop-filter: none;
     border-top: 1px solid var(--line);
   }
-  .m-tab { font-size: 10.5px; font-weight: 500; letter-spacing: 0; color: var(--muted); gap: 2px; }
+  .m-tab { font-size: 11.5px; font-weight: 500; letter-spacing: 0; color: var(--muted); gap: 2px; }
   .m-tab[data-active="true"] { color: var(--ink); font-weight: 600; }
   .m-tab[data-active="true"]::before {
     content: "";
@@ -1918,4 +1918,40 @@ html[data-theme="dark"] .badge[data-tone="gold"]::before { background: #4fc3d9; 
 
 /* Long prospect replies wrap instead of scrolling sideways on a phone. */
 .inbox-message { overflow-wrap: anywhere; word-break: break-word; }
+
+/* --------------------------------------------------------------------------
+   Readability floor — secondary and metadata text never drops below 12px, so
+   confidence labels, sources and issue descriptions stay readable (also on a
+   phone). Only decorative numerals stay smaller.
+-------------------------------------------------------------------------- */
+
+.tiny { font-size: 12px; }
+.wk-chart-day { font-size: 11.5px; }
+.wk-feed-time,
+.inbox-thread-time { font-size: 11.5px; }
+
+/* --------------------------------------------------------------------------
+   Small controls — one hit area, one hover, one keyboard focus ring
+-------------------------------------------------------------------------- */
+
+.btn:focus-visible,
+.nav-link:focus-visible,
+.m-icon-btn:focus-visible,
+.m-tab:focus-visible,
+.operator-fab:focus-visible,
+.menu-trigger:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* An icon-only button still offers a 32px+ target. */
+.btn[aria-label] { min-width: 32px; }
+.btn[aria-label] { min-height: 32px; }
+
+/* Core outreach reads one step stronger than supporting destinations. */
+.sidebar .nav-link[data-tier="core"] .nav-text { color: #f1f5f9; }
+.sidebar .nav-link[data-tier="supporting"] .nav-text { color: #b6c2d2; }
 

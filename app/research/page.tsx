@@ -98,7 +98,7 @@ function ContactRow({
         style={{
           padding: "1px 6px",
           borderRadius: 4,
-          fontSize: 10,
+          fontSize: 12,
           fontWeight: 600,
           background:
             status === "Verified"
@@ -119,10 +119,10 @@ function ContactRow({
       {isFound && sourceUrl ? (
         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
           <a className="prospect-source-link" href={sourceUrl} target="_blank" rel="noreferrer" title={`Source: ${sourceUrl}${dateFound ? ` · Found ${dateFound}` : ""}`}>
-            <ExternalLink size={10} aria-hidden="true" />
+            <ExternalLink size={13} aria-hidden="true" />
             <span className="sr-only">Source for {fieldLabel}</span>
           </a>
-          {dateFound && <span className="tiny muted" style={{ fontSize: 9.5 }}>({dateFound})</span>}
+          {dateFound && <span className="tiny muted" style={{ fontSize: 12 }}>({dateFound})</span>}
         </span>
       ) : null}
     </div>
@@ -257,14 +257,14 @@ function ProspectCard({
                     borderRadius: 4,
                     background: "var(--surface, #fff)",
                     border: "1px solid var(--line)",
-                    fontSize: 11,
+                    fontSize: 12,
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                     <span className="strong">{c.name}</span>
                     <span
                       style={{
-                        fontSize: 9.5,
+                        fontSize: 11.5,
                         fontWeight: 700,
                         textTransform: "uppercase",
                         color: c.status === "met" ? "var(--ok)" : c.status === "not_met" ? "var(--bad)" : "var(--warn)",
@@ -273,21 +273,21 @@ function ProspectCard({
                       {c.status.replace("_", " ")}
                     </span>
                   </div>
-                  {c.evidence && <div className="tiny muted" style={{ marginTop: 2, fontSize: 10 }}>{c.evidence}</div>}
+                  {c.evidence && <div className="tiny muted" style={{ marginTop: 2, fontSize: 12 }}>{c.evidence}</div>}
                 </div>
               ))}
             </div>
           )}
 
           {review.weaknesses_and_risks && review.weaknesses_and_risks.length > 0 && (
-            <div style={{ marginTop: 6, fontSize: 11, color: "var(--ink-2)" }}>
+            <div style={{ marginTop: 6, fontSize: 12, color: "var(--ink-2)" }}>
               <span className="strong" style={{ color: "var(--bad)" }}>Risks / Weaknesses: </span>
               {review.weaknesses_and_risks.join("; ")}
             </div>
           )}
 
           {review.missing_information && review.missing_information.length > 0 && (
-            <div style={{ marginTop: 4, fontSize: 11, color: "var(--muted)" }}>
+            <div style={{ marginTop: 4, fontSize: 12, color: "var(--muted)" }}>
               <span className="strong">Missing info: </span>
               {review.missing_information.join("; ")}
             </div>
@@ -398,7 +398,7 @@ function ProspectCard({
                     <ExternalLink size={11} aria-hidden="true" />
                     <span>{social.platform || "Profile"}</span>
                     {social.verification_status && (
-                      <span className="tiny muted" style={{ fontSize: 9.5 }}>({social.verification_status})</span>
+                      <span className="tiny muted" style={{ fontSize: 12 }}>({social.verification_status})</span>
                     )}
                   </a>
                 ))}
