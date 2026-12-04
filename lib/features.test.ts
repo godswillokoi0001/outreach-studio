@@ -152,7 +152,7 @@ import {
   REVIEW_CHAT_INPUT_TOKEN_LIMIT,
   REVIEW_CHAT_HISTORY_TURNS,
 } from "./review-chat";
-import type { Campaign, CampaignConfig, Lead, Message, Reply, ResearchResult, Settings } from "./types";
+import type { Campaign, CampaignConfig, Lead, Message, Reply, ResearchResult, ScheduledFollowUp, Settings } from "./types";
 import { GatewayProviderError } from "./llm/providers";
 import {
   encryptGatewayKey,
@@ -662,8 +662,8 @@ test("Phase 7 (1 & 2): GlobalKnowledgeService caches in RAM across requests (1 D
 
   // 5 consecutive reads (including parallel calls) trigger only ONE DB read
   const [m1, m2] = await Promise.all([getGlobalKnowledgeModules(), getGlobalKnowledgeModules()]);
-  const m3 = await getGlobalKnowledgeModules();
-  const m4 = await getGlobalKnowledgeModules();
+  await getGlobalKnowledgeModules();
+  await getGlobalKnowledgeModules();
   const m5 = await getGlobalKnowledgeModules();
   assert.equal(dbFetchCount, 1);
   assert.equal(m1.size, 4);
@@ -16312,4 +16312,447 @@ test("repackScheduledMessagesForOwner repacks only status=scheduled with gmail_i
   assert.equal(updatedRows.has("m3"), false);
   assert.equal(updatedRows.get("m1"), "2026-12-04T01:01:00.000Z");
   assert.equal(updatedRows.get("m4"), "2026-12-04T01:02:00.000Z");
+});
+
+test("Strict initial vs follow-up isolation across DATA_COLUMNS, Review Studio, and claimDueFollowUps", async () => {
+  const { DATA_COLUMNS } = await import("./data-write");
+  const { isInitialOutreachMessage } = await import("./types");
+  const { filterReviewableMessageIds } = await import("./email-rewrite");
+  const { resolveBulkApproveIds } = await import("./store");
+  const { claimDueFollowUps } = await import("./scheduler-server");
+
+  // scheduled_followups is cleanly allowlisted with all migrated columns
+  const cols = DATA_COLUMNS.scheduled_followups as readonly string[];
+  for (const requiredCol of [
+    "id",
+    "owner_id",
+    "lead_id",
+    "parent_message_id",
+    "followup_step",
+    "thread_id",
+    "in_reply_to_message_id",
+    "status",
+    "scheduled_for",
+    "last_send_error",
+    "gmail_id",
+    "sent_at",
+  ]) {
+    assert.equal(cols.includes(requiredCol), true, `Missing column ${requiredCol} on scheduled_followups`);
+  }
+
+  // Review / Rewrite Studio / Approve strictly filter to Initial emails ONLY
+  const mixed = [
+    { id: "m_init", kind: "initial" as const, step: 1, status: "pending_approval" as const, campaign_id: "c1" },
+    { id: "m_fu_kind", kind: "followup" as const, step: 2, status: "pending_approval" as const, campaign_id: "c1" },
+    { id: "m_fu_step", kind: "initial" as const, step: 2, status: "pending_approval" as const, campaign_id: "c1" },
+    { id: "m_fu_parent", kind: "initial" as const, step: 1, parent_message_id: "m_init", status: "pending_approval" as const, campaign_id: "c1" },
+    { id: "m_reply", kind: "reply" as const, step: 1, status: "draft" as const, campaign_id: "c1" },
+  ];
+  assert.equal(isInitialOutreachMessage(mixed[0]), true);
+  assert.equal(isInitialOutreachMessage(mixed[1]), false);
+  assert.equal(isInitialOutreachMessage(mixed[2]), false);
+  assert.equal(isInitialOutreachMessage(mixed[3]), false);
+  assert.equal(isInitialOutreachMessage(mixed[4]), false);
+
+  assert.deepEqual(filterReviewableMessageIds(mixed, "all", []), ["m_init"]);
+  assert.deepEqual(resolveBulkApproveIds(mixed, mixed.map((m) => m.id)), ["m_init"]);
+
+  // claimDueFollowUps claims exclusively via claim_scheduled_followups RPC
+  let rpcName = "";
+  let rpcArgs: Record<string, unknown> = {};
+  const rpcClient = {
+    rpc: async (name: string, args: Record<string, unknown>) => {
+      rpcName = name;
+      rpcArgs = args;
+      return {
+        data: [
+          {
+            id: "fu_1",
+            owner_id: "owner_iso",
+            lead_id: "lead_1",
+            campaign_id: "camp_1",
+            parent_message_id: "m_init",
+            followup_step: 1,
+            to_email: "pastor@grace.org",
+            subject: "Re: Quick question about Grace Church",
+            body: "Hi Pastor Sam,\n\nChecking in gently.\n\nWarmly,\nAlex",
+            thread_id: "thr_99",
+            in_reply_to_message_id: "<init@knowrevo.site>",
+            status: "sending",
+            scheduled_for: "2026-12-04T15:00:00.000Z",
+            send_attempts: 0,
+            created_at: "2026-12-03T15:00:00.000Z",
+            updated_at: "2026-12-04T15:00:00.000Z",
+          },
+        ],
+        error: null,
+      };
+    },
+  };
+  const claimed = await claimDueFollowUps("owner_iso", 5, new Date("2026-12-04T15:01:00.000Z"), rpcClient);
+  assert.equal(rpcName, "claim_scheduled_followups");
+  assert.equal(rpcArgs.p_owner_id, "owner_iso");
+  assert.equal(claimed.length, 1);
+  assert.equal(claimed[0]?.followup_step, 1);
+  assert.equal(claimed[0]?.thread_id, "thr_99");
+});
+
+test("Lane 2 sends follow-ups verbatim with threadId preserved, commits with fallback retry, and never touches initial messages", async () => {
+  const { sendFollowUpWithGmail, persistFollowUpSentStatus, processDueFollowUps } = await import("./scheduler-server");
+  const { DEFAULT_SETTINGS } = await import("./types");
+
+  const lead = {
+    id: "l_fu",
+    campaign_id: "c_fu",
+    business: "St. Jude Parish",
+    contact_name: "Pastor David",
+    email: "david@stjude.org",
+    email_norm: "david@stjude.org",
+    location: "Dallas, TX",
+    status: "followup_pending",
+    score: 90,
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:00:00Z",
+  } as Lead;
+
+  const followUp = {
+    id: "fu_exact_1",
+    owner_id: "owner_fu",
+    lead_id: lead.id,
+    campaign_id: "c_fu",
+    parent_message_id: "msg_init_1",
+    followup_step: 2,
+    to_email: "david@stjude.org",
+    // Intentionally unconventional phrasing/subject that Initial-Email Gatekeeper would block/alter;
+    // Lane 2 MUST send follow-ups VERBATIM as saved!
+    subject: "Re: Verified Google listing follow-up note",
+    body: "Custom verbatim follow-up note without canonical rewrite!\nLet me know if you saw the quick homepage idea.",
+    thread_id: "thr_parent_777",
+    in_reply_to_message_id: "<msg_init_1@knowrevo.site>",
+    status: "sending" as const,
+    scheduled_for: "2026-12-04T14:00:00.000Z",
+    schedule_timezone: "America/Chicago",
+    schedule_reason: "Due now",
+    processing_started_at: "2026-12-04T14:00:00.000Z",
+    send_attempts: 0,
+    last_send_error: null,
+    gmail_id: null,
+    sent_at: null,
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-04T14:00:00Z",
+  };
+
+  let capturedPayload: { raw?: string; threadId?: string } = {};
+  const updatedTables: string[] = [];
+
+  const mockClient = {
+    from: (table: string) => {
+      updatedTables.push(table);
+      return {
+        update: () => {
+          const chain = {
+            eq: () => chain,
+            select: () => chain,
+            single: async () => ({ data: { status: "sent", gmail_id: "gm_fu_777" }, error: null }),
+            then: (resolve: (v: { error: null }) => void) => resolve({ error: null }),
+          };
+          return chain;
+        },
+        insert: async () => ({ error: null }),
+      };
+    },
+  };
+
+  const outcome = await sendFollowUpWithGmail({
+    ownerId: "owner_fu",
+    accessToken: "tok_abc",
+    followUp,
+    lead,
+    settings: { ...DEFAULT_SETTINGS, sender_email: "alex@knowrevo.site", sender_name: "Alex" },
+    context: {
+      ownerId: "owner_fu",
+      settings: { ...DEFAULT_SETTINGS, sender_email: "alex@knowrevo.site", sender_name: "Alex" },
+      leads: [lead],
+      campaigns: [],
+      messages: [
+        {
+          id: "msg_init_1",
+          lead_id: lead.id,
+          campaign_id: "c_fu",
+          step: 1,
+          kind: "initial",
+          subject: "Quick idea",
+          body: "Initial body",
+          angle: null,
+          rationale: null,
+          service: null,
+          status: "sent",
+          gmail_id: "gm_init_1",
+          thread_id: "thr_parent_777",
+          rfc_message_id: "<msg_init_1@knowrevo.site>",
+          sent_at: "2026-12-01T10:00:00Z",
+          error: null,
+          approved_at: null,
+          created_at: "2026-12-01T10:00:00Z",
+          updated_at: "2026-12-01T10:00:00Z",
+        },
+      ],
+      suppressions: new Set(),
+      replies: [],
+      sentToday: 0,
+    },
+    clientOverride: mockClient,
+    fetchFn: (async (_url: unknown, init?: RequestInit) => {
+      capturedPayload = JSON.parse(String(init?.body ?? "{}")) as { raw?: string; threadId?: string };
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ id: "gm_fu_777", threadId: "thr_parent_777" }),
+      } as Response;
+    }) as typeof fetch,
+  });
+
+  assert.equal(outcome.sent, true);
+  assert.equal(outcome.gmailId, "gm_fu_777");
+  assert.equal(outcome.threadId, "thr_parent_777");
+  assert.equal(capturedPayload.threadId, "thr_parent_777");
+
+  // Decode raw RFC822 MIME to verify Re: subject + In-Reply-To + References + verbatim body preserved
+  const rawStr = Buffer.from(capturedPayload.raw ?? "", "base64url").toString("utf8");
+  assert.match(rawStr, /Subject: Re: Verified Google listing follow-up note/);
+  assert.match(rawStr, /In-Reply-To: <msg_init_1@knowrevo\.site>/);
+  assert.match(rawStr, /References: <msg_init_1@knowrevo\.site>/);
+  const { decodeOutboundMime } = await import("./email-mime");
+  const decoded = decodeOutboundMime(rawStr);
+  assert.ok(decoded.text.includes("Custom verbatim follow-up note without canonical rewrite!"));
+  assert.equal(updatedTables.includes("scheduled_followups"), true);
+
+  // Verify fallback retry when primary follow-up update fails
+  const fuPatches: Record<string, unknown>[] = [];
+  let fuCalls = 0;
+  let waited = 0;
+  const fallbackRes = await persistFollowUpSentStatus({
+    ownerId: "owner_fu",
+    followUpId: "fu_exact_1",
+    sentId: "gm_fu_777",
+    nowIso: "2026-12-04T14:01:00.000Z",
+    sleepFn: async (ms) => {
+      waited = ms;
+    },
+    client: {
+      from: () => ({
+        update: (p: Record<string, unknown>) => {
+          fuPatches.push(p);
+          fuCalls += 1;
+          const idx = fuCalls;
+          const chain = {
+            eq: () => chain,
+            select: () => chain,
+            single: async () => ({ data: null, error: { message: "primary error" } }),
+            then: (resolve: (v: { error: { message: string } | null }) => void) =>
+              resolve({ error: idx === 2 ? { message: "transient err" } : null }),
+          };
+          return chain;
+        },
+      }),
+    },
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.usedFallback, true);
+  assert.equal(waited, 500);
+  assert.deepEqual(fuPatches[2], {
+    status: "sent",
+    sent_at: "2026-12-04T14:01:00.000Z",
+    gmail_id: "gm_fu_777",
+  });
+
+  // processDueFollowUps chains step 2 -> triggerAutoFollowUpAfterSend({ sentFollowUpId })
+  const chainedCalls: Array<{ ownerId: string; sentMessageId?: string; sentFollowUpId?: string }> = [];
+  const laneSummary = await processDueFollowUps({
+    now: new Date("2026-12-04T14:01:00.000Z"),
+    ownerId: "owner_fu",
+    deps: {
+      hasDue: async () => true,
+      releaseLocks: async () => 0,
+      dueOwners: async () => ["owner_fu"],
+      loadContext: async () => ({
+        ownerId: "owner_fu",
+        settings: { ...DEFAULT_SETTINGS, sender_email: "alex@knowrevo.site" },
+        autoFollowUpSettings: { autoFollowUpEnabled: true, maxFollowUps: 5, cadenceDays: [1, 3, 5, 7, 14] },
+        leads: [lead],
+        campaigns: [],
+        messages: [],
+        suppressions: new Set(),
+        replies: [],
+        sentToday: 0,
+      }),
+      claimFollowUps: async () => [followUp],
+      loadToken: async () => "tok_abc",
+      sendFollowUp: async () => ({ sent: true, retryable: false, gmailId: "gm_fu_777", threadId: "thr_parent_777" }),
+      triggerNextFollowUp: async (args) => {
+        chainedCalls.push(args);
+        return null;
+      },
+      clientOverride: mockClient,
+    },
+  });
+  assert.equal(laneSummary.sent, 1);
+  assert.equal(laneSummary.followupsProcessed, 1);
+  assert.deepEqual(chainedCalls, [{ ownerId: "owner_fu", sentFollowUpId: "fu_exact_1" }]);
+});
+
+test("0-egress guard probes BOTH messages and scheduled_followups and exits with no_due_items when both empty", async () => {
+  const { hasDueScheduledWork, processScheduledBatch } = await import("./scheduler-server");
+
+  const probedTables: string[] = [];
+  const emptyBothClient = {
+    from: (table: string) => {
+      probedTables.push(table);
+      const chain = {
+        select: () => chain,
+        eq: () => chain,
+        lte: () => chain,
+        lt: () => chain,
+        limit: async () => ({ data: [], error: null }),
+      };
+      return chain;
+    },
+  };
+
+  const work = await hasDueScheduledWork(new Date("2026-12-04T14:00:00.000Z"), undefined, emptyBothClient);
+  assert.equal(work.initialDue, false);
+  assert.equal(work.followupsDue, false);
+  assert.equal(work.anyDue, false);
+  assert.equal(probedTables.includes("messages"), true);
+  assert.equal(probedTables.includes("scheduled_followups"), true);
+
+  let heavyLoaded = false;
+  const res = await processScheduledBatch({
+    now: new Date("2026-12-04T14:00:00.000Z"),
+    deps: {
+      hasDueWork: async () => work,
+      loadContext: async () => {
+        heavyLoaded = true;
+        throw new Error("Must not load context when both tables are empty");
+      },
+    },
+  });
+  assert.equal(res.skippedReason, "no_due_items");
+  assert.equal(res.initialProcessed, 0);
+  assert.equal(res.followupsProcessed, 0);
+  assert.equal(heavyLoaded, false);
+});
+
+test("ensureNextAutoFollowUp writes Follow-Up #1 via upsertScheduledFollowUp (not messages) and chains #1..#5", async () => {
+  const { ensureNextAutoFollowUp, DEFAULT_AUTO_FOLLOWUP_SETTINGS } = await import("./followups/auto-sequence");
+  const { DEFAULT_SETTINGS } = await import("./types");
+
+  const lead = {
+    id: "lead_table_seq",
+    campaign_id: "camp_1",
+    business: "Bethel Chapel",
+    contact_name: "Pastor Mark",
+    contact_name_verified: true,
+    email: "mark@bethel.org",
+    email_norm: "mark@bethel.org",
+    location: "Austin, TX",
+    status: "sent",
+    score: 88,
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-01T10:00:00Z",
+  } as Lead;
+
+  const initialMsg: Message = {
+    id: "m_init_only",
+    lead_id: lead.id,
+    campaign_id: "camp_1",
+    step: 1,
+    kind: "initial",
+    subject: "Quick homepage idea",
+    body: "Hi Pastor Mark,\n\nSharing a note.\n\nWarmly,\nAlex",
+    angle: "",
+    rationale: "",
+    service: null,
+    status: "sent",
+    gmail_id: "gm_init_only",
+    thread_id: "thr_only",
+    rfc_message_id: "<m_init_only@knowrevo.site>",
+    sent_at: "2026-12-08T15:00:00Z",
+    error: null,
+    approved_at: null,
+    created_at: "2026-12-08T15:00:00Z",
+    updated_at: "2026-12-08T15:00:00Z",
+  };
+
+  let legacyMessageWrites = 0;
+  const tableFollowUps: ScheduledFollowUp[] = [];
+  const deps = {
+    upsertMessage: async () => {
+      legacyMessageWrites += 1;
+    },
+    cancelMessages: async () => undefined,
+    upsertScheduledFollowUp: async (_o: string, fu: ScheduledFollowUp) => {
+      tableFollowUps.push(fu);
+    },
+    cancelScheduledFollowUps: async () => undefined,
+    updateLeadStatus: async () => undefined,
+  };
+
+  // Trigger FU #1 after initial -> writes to scheduled_followups (step 1), 0 writes to messages!
+  const r1 = await ensureNextAutoFollowUp({
+    ownerId: "owner_1",
+    lead,
+    parentMessage: initialMsg,
+    settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
+    autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
+    allLeadMessages: [initialMsg],
+    leadFollowUps: [],
+    deps,
+    now: new Date("2026-12-08T15:01:00Z"),
+  });
+  assert.equal(legacyMessageWrites, 0);
+  assert.equal(r1.action, "scheduled");
+  assert.equal(r1.scheduledFollowUp?.followup_step, 1);
+  assert.equal(r1.scheduledFollowUp?.parent_message_id, "m_init_only");
+  assert.equal(r1.scheduledFollowUp?.thread_id, "thr_only");
+  assert.equal(r1.scheduledFollowUp?.in_reply_to_message_id, "<m_init_only@knowrevo.site>");
+
+  // Mark FU#1..FU#5 sent, verify #5 stops automatically
+  for (let idx = 0; idx < 4; idx += 1) {
+    const prev = tableFollowUps[tableFollowUps.length - 1]!;
+    prev.status = "sent";
+    prev.gmail_id = `gm_fu_${idx + 1}`;
+    prev.sent_at = prev.scheduled_for!;
+    const rNext = await ensureNextAutoFollowUp({
+      ownerId: "owner_1",
+      lead,
+      parentMessage: initialMsg,
+      settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
+      autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
+      allLeadMessages: [initialMsg],
+      leadFollowUps: [...tableFollowUps],
+      deps,
+      now: new Date(Date.parse(prev.sent_at!) + 60_000),
+    });
+    assert.equal(rNext.action, "scheduled");
+    assert.equal(rNext.scheduledFollowUp?.followup_step, idx + 2);
+  }
+  const fifth = tableFollowUps[4]!;
+  fifth.status = "sent";
+  fifth.gmail_id = "gm_fu_5";
+  fifth.sent_at = fifth.scheduled_for!;
+  const rDone = await ensureNextAutoFollowUp({
+    ownerId: "owner_1",
+    lead,
+    parentMessage: initialMsg,
+    settings: { ...DEFAULT_SETTINGS, sender_name: "Alex" },
+    autoSettings: DEFAULT_AUTO_FOLLOWUP_SETTINGS,
+    allLeadMessages: [initialMsg],
+    leadFollowUps: [...tableFollowUps],
+    deps,
+    now: new Date(Date.parse(fifth.sent_at!) + 60_000),
+  });
+  assert.equal(rDone.action, "completed");
+  assert.equal(rDone.followUpsSent, 5);
+  assert.equal(legacyMessageWrites, 0);
 });

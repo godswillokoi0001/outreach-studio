@@ -296,6 +296,8 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
         "id, owner_id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, to_email, created_at, updated_at",
       )
       .eq("owner_id", ownerId)
+      .neq("kind", "followup")
+      .lte("step", 1)
       .order("created_at", { ascending: false }),
     supabaseServer
       .from("leads")

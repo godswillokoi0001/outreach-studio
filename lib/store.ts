@@ -107,7 +107,11 @@ export class BulkApproveError extends Error {
  * Missing or empty `ids` throws instead of falling through to "every row".
  */
 export function resolveBulkApproveIds(
-  rows: Pick<Message, "id" | "status" | "campaign_id">[],
+  rows: (Pick<Message, "id" | "status" | "campaign_id"> & {
+    kind?: Message["kind"];
+    step?: number | null;
+    parent_message_id?: string | null;
+  })[],
   ids: string[] | null | undefined,
   campaignId?: string | null,
 ): string[] {
@@ -117,6 +121,13 @@ export function resolveBulkApproveIds(
   }
   const wanted = new Set(requested);
   return rows
+    .filter(
+      (m) =>
+        m.kind !== "followup" &&
+        m.kind !== "reply" &&
+        !m.parent_message_id &&
+        (m.step === undefined || m.step === null || Number(m.step) <= 1),
+    )
     .filter((m) => m.status === "pending_approval")
     .filter((m) => wanted.has(m.id))
     .filter((m) => !campaignId || m.campaign_id === campaignId)
@@ -1720,6 +1731,7 @@ export async function recordSendSuccess(
   lead: Lead,
   gmailId: string,
   threadId: string,
+  rfcMessageId?: string | null,
 ): Promise<void> {
   // `sent` is a claim about Gmail: without a real message id it is not sent.
   if (!gmailId?.trim()) {
@@ -1732,6 +1744,7 @@ export async function recordSendSuccess(
       status: "sent",
       gmail_id: clampStr(gmailId, 200),
       thread_id: clampStr(threadId, 200),
+      ...(rfcMessageId ? { rfc_message_id: clampStr(rfcMessageId, 240) } : {}),
       sent_at: nowIso,
       ...(message.tracking_id ? { tracking_id: message.tracking_id } : {}),
       scheduled_for: null,

@@ -32,7 +32,16 @@ import {
   snapFollowupToPrimeWindow,
   type ScheduleCandidate,
 } from "./scheduler-plan";
-import { DEFAULT_SETTINGS, type Campaign, type Lead, type Message, type Settings } from "./types";
+import {
+  DEFAULT_SETTINGS,
+  isInitialOutreachMessage,
+  type Campaign,
+  type Lead,
+  type Message,
+  type ScheduledFollowUp,
+  type ScheduledFollowUpStatus,
+  type Settings,
+} from "./types";
 import {
   fastSelfHealScheduledCopy,
   heldReportFor,
@@ -54,6 +63,10 @@ import {
   backfillAutoFollowUpsForOwner,
   getAutoFollowUpSettings,
   isFollowUpPausedMessage,
+  migrateLegacyFollowUpsForOwner,
+  MIGRATED_FOLLOWUP_MARKER,
+  SCHEDULED_FOLLOWUP_COLUMNS,
+  scheduledFollowUpFromRow,
   triggerAutoFollowUpAfterSend,
   type AutoFollowUpSettings,
 } from "./followups/auto-sequence";
@@ -401,27 +414,48 @@ async function hydrateMessagesForRepair(
 }
 
 /**
- * 0-byte Postgres count of today's confirmed sent emails:
+ * 0-byte Postgres count of today's confirmed sent emails across BOTH
+ * `public.messages` (initial) and `public.scheduled_followups` (follow-ups):
  * `status = 'sent' AND sent_at >= startOfTodayUTC` using `{ count: 'exact', head: true }`.
  */
 export async function countSentTodayExact(
   ownerId: string,
   clientOverride?: unknown,
   now: Date = new Date(),
+  options: { includeFollowUps?: boolean } = {},
 ): Promise<number | null> {
   try {
     const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
     const startOfTodayUtc = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
     ).toISOString();
-    const { count, error } = await client
+    const shouldCheckFollowUps = options.includeFollowUps ?? !clientOverride;
+
+    const msgPromise = client
       .from("messages")
       .select("id", { count: "exact", head: true })
       .eq("owner_id", ownerId)
       .eq("status", "sent")
       .gte("sent_at", startOfTodayUtc);
-    if (!error && typeof count === "number" && Number.isFinite(count)) {
-      return count;
+
+    const fuPromise = shouldCheckFollowUps
+      ? Promise.resolve(
+          client
+            .from("scheduled_followups")
+            .select("id", { count: "exact", head: true })
+            .eq("owner_id", ownerId)
+            .eq("status", "sent")
+            .gte("sent_at", startOfTodayUtc),
+        ).catch(() => ({ count: 0, error: null }))
+      : Promise.resolve({ count: 0, error: null });
+
+    const [msgRes, fuRes] = await Promise.all([msgPromise, fuPromise]);
+    if (!msgRes.error && typeof msgRes.count === "number" && Number.isFinite(msgRes.count)) {
+      const fuCount =
+        !fuRes.error && typeof fuRes.count === "number" && Number.isFinite(fuRes.count)
+          ? fuRes.count
+          : 0;
+      return msgRes.count + fuCount;
     }
     return null;
   } catch {
@@ -527,6 +561,7 @@ export async function scheduleEmailsForBestWindows(
   const campaignMap = new Map(context.campaigns.map((campaign) => [campaign.id, campaign]));
 
   const targets = context.messages
+    .filter((message) => isInitialOutreachMessage(message))
     .filter((message) => statuses.has(message.status))
     .filter((message) => !options.campaignId || message.campaign_id === options.campaignId)
     .filter((message) => !wantedIds || wantedIds.has(message.id))
@@ -575,14 +610,29 @@ export async function scheduleEmailsForBestWindows(
       .filter(Boolean),
   );
   try {
-    const { data: liveBooked } = await requireClient()
-      .from("messages")
-      .select("scheduled_for")
-      .eq("owner_id", ownerId)
-      .in("status", ["scheduled", "sending"])
-      .not("scheduled_for", "is", null)
-      .limit(5000);
-    for (const row of (liveBooked ?? []) as Row[]) {
+    const [liveBookedMsgs, liveBookedFollowUps] = await Promise.all([
+      requireClient()
+        .from("messages")
+        .select("scheduled_for")
+        .eq("owner_id", ownerId)
+        .in("status", ["scheduled", "sending"])
+        .not("scheduled_for", "is", null)
+        .limit(5000),
+      Promise.resolve(
+        requireClient()
+          .from("scheduled_followups")
+          .select("scheduled_for")
+          .eq("owner_id", ownerId)
+          .in("status", ["scheduled", "sending"])
+          .not("scheduled_for", "is", null)
+          .limit(5000),
+      ).catch(() => ({ data: [] })),
+    ]);
+    for (const row of ((liveBookedMsgs.data ?? []) as Row[])) {
+      const slot = str(row.scheduled_for);
+      if (slot) bookedSlotSet.add(slot);
+    }
+    for (const row of ((liveBookedFollowUps.data ?? []) as Row[])) {
       const slot = str(row.scheduled_for);
       if (slot) bookedSlotSet.add(slot);
     }
@@ -829,7 +879,7 @@ export async function scheduleFollowupForBestWindow(
 /* Atomic locking                                                      */
 /* ------------------------------------------------------------------ */
 
-/** Put rows abandoned by a dead worker back in the queue. */
+/** Put initial email rows abandoned by a dead worker back in the queue. */
 export async function releaseStaleLocks(now: Date = new Date()): Promise<number> {
   const client = requireClient();
   const cutoff = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
@@ -837,11 +887,33 @@ export async function releaseStaleLocks(now: Date = new Date()): Promise<number>
     .from("messages")
     .update({ status: "scheduled", processing_started_at: null } as never)
     .eq("status", "sending")
+    .eq("kind", "initial")
     .lt("processing_started_at", cutoff)
     .not("scheduled_for", "is", null)
     .select("id");
   if (error) {
-    console.warn("[scheduler] stale lock release failed:", error.message);
+    console.warn("[scheduler] stale initial lock release failed:", error.message);
+    return 0;
+  }
+  return ((data ?? []) as Row[]).length;
+}
+
+/** Put follow-up rows abandoned by a dead worker back in `public.scheduled_followups`. */
+export async function releaseStaleFollowUpLocks(
+  now: Date = new Date(),
+  clientOverride?: unknown,
+): Promise<number> {
+  const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  const cutoff = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
+  const { data, error } = await client
+    .from("scheduled_followups")
+    .update({ status: "scheduled", processing_started_at: null } as never)
+    .eq("status", "sending")
+    .lt("processing_started_at", cutoff)
+    .not("scheduled_for", "is", null)
+    .select("id");
+  if (error) {
+    console.warn("[scheduler] stale follow-up lock release failed:", error.message);
     return 0;
   }
   return ((data ?? []) as Row[]).length;
@@ -861,11 +933,32 @@ export async function claimDueMessages(
   } as never);
   const rpcRows = data as unknown as Row[] | null;
   if (!error && Array.isArray(rpcRows) && rpcRows.length > 0) {
-    return rpcRows.map(messageFromRow);
+    const mapped = rpcRows.map(messageFromRow);
+    const initials: Message[] = [];
+    const legacyFollowUpIds: string[] = [];
+    for (const row of mapped) {
+      if (isInitialOutreachMessage(row)) {
+        initials.push(row);
+      } else {
+        legacyFollowUpIds.push(row.id);
+      }
+    }
+    if (legacyFollowUpIds.length > 0) {
+      await client
+        .from("messages")
+        .update({
+          status: "scheduled",
+          processing_started_at: null,
+          updated_at: nowIso,
+        } as never)
+        .eq("owner_id", ownerId)
+        .in("id", legacyFollowUpIds);
+      await migrateLegacyFollowUpsForOwner(ownerId, client).catch(() => undefined);
+    }
+    if (initials.length > 0) return initials;
   }
 
-  // Migration not applied yet: still claim atomically, one row at a time, and
-  // only when the status is unchanged since the read.
+  // Migration not applied yet or only follow-ups matched RPC: claim ONLY initial emails atomically.
   if (error && !/claim_scheduled_messages|schema cache|function/i.test(error.message)) {
     console.warn("[scheduler] claim rpc failed:", error.message);
   }
@@ -874,6 +967,8 @@ export async function claimDueMessages(
     .select("id")
     .eq("owner_id", ownerId)
     .eq("status", "scheduled")
+    .eq("kind", "initial")
+    .lte("step", 1)
     .lte("scheduled_for", nowIso)
     .order("scheduled_for", { ascending: true })
     .limit(limit);
@@ -886,10 +981,62 @@ export async function claimDueMessages(
       .eq("owner_id", ownerId)
       .eq("id", str(row.id))
       .eq("status", "scheduled")
+      .eq("kind", "initial")
       .select("id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, schedule_timezone, schedule_reason, processing_started_at, send_attempts, last_send_error, to_email, tracking_id, opened_at, last_opened_at, open_count, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, created_at, updated_at");
     if (updateError) continue;
     const claimedRow = ((updated ?? []) as Row[])[0];
     if (claimedRow) claimed.push(messageFromRow(claimedRow));
+  }
+  return claimed;
+}
+
+/** Claim due follow-ups strictly from `public.scheduled_followups` via `claim_scheduled_followups()`. */
+export async function claimDueFollowUps(
+  ownerId: string,
+  limit = WORKER_BATCH_SIZE,
+  now: Date = new Date(),
+  clientOverride?: unknown,
+): Promise<ScheduledFollowUp[]> {
+  const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  const nowIso = now.toISOString();
+  try {
+    const { data, error } = await client.rpc("claim_scheduled_followups", {
+      p_owner_id: ownerId,
+      p_limit: limit,
+      p_now: nowIso,
+    } as never);
+    const rpcRows = data as unknown as Row[] | null;
+    if (!error && Array.isArray(rpcRows)) {
+      return rpcRows.map(scheduledFollowUpFromRow);
+    }
+    if (error && !/claim_scheduled_followups|schema cache|function/i.test(error.message)) {
+      console.warn("[scheduler] claim_scheduled_followups rpc failed:", error.message);
+    }
+  } catch {
+    /* fallback below */
+  }
+
+  const { data: dueRows, error: dueError } = await client
+    .from("scheduled_followups")
+    .select("id")
+    .eq("owner_id", ownerId)
+    .eq("status", "scheduled")
+    .lte("scheduled_for", nowIso)
+    .order("scheduled_for", { ascending: true })
+    .limit(limit);
+  if (dueError) throw new Error(`Unable to find due scheduled follow-ups: ${dueError.message}`);
+  const claimed: ScheduledFollowUp[] = [];
+  for (const row of (dueRows ?? []) as Row[]) {
+    const { data: updated, error: updateError } = await client
+      .from("scheduled_followups")
+      .update({ status: "sending", processing_started_at: nowIso } as never)
+      .eq("owner_id", ownerId)
+      .eq("id", str(row.id))
+      .eq("status", "scheduled")
+      .select(SCHEDULED_FOLLOWUP_COLUMNS);
+    if (updateError) continue;
+    const claimedRow = ((updated ?? []) as Row[])[0];
+    if (claimedRow) claimed.push(scheduledFollowUpFromRow(claimedRow));
   }
   return claimed;
 }
@@ -1185,6 +1332,7 @@ export async function sendWithGmail(input: {
     messageId: message.id,
     sentId,
     threadId: threadId || null,
+    rfcMessageId,
     trackingId: trackingId ?? message.id,
     sendAttempts: num(message.send_attempts, 0) + 1,
     nowIso,
@@ -1233,6 +1381,7 @@ export async function persistGmailSentStatus(input: {
   messageId: string;
   sentId: string;
   threadId?: string | null;
+  rfcMessageId?: string | null;
   trackingId?: string | null;
   sendAttempts?: number;
   nowIso?: string;
@@ -1249,6 +1398,7 @@ export async function persistGmailSentStatus(input: {
         status: "sent",
         gmail_id: input.sentId,
         thread_id: input.threadId || null,
+        ...(input.rfcMessageId ? { rfc_message_id: input.rfcMessageId } : {}),
         sent_at: nowIso,
         tracking_id: input.trackingId ?? input.messageId,
         send_attempts: input.sendAttempts ?? 1,
@@ -1314,6 +1464,8 @@ export interface WorkerSummary {
   cancelled: number;
   failed: number;
   skipped: number;
+  initialProcessed?: number;
+  followupsProcessed?: number;
   skippedReason?: string;
   errors: string[];
   blockedReason?: string | null;
@@ -1364,6 +1516,105 @@ export async function hasDueScheduledMessages(
 
   const [hasDue, hasStale] = await Promise.all([probeDue(), probeStaleLock()]);
   return hasDue || hasStale;
+}
+
+/** 0-egress indexed probe strictly for Initial emails (`public.messages` with `kind = 'initial'`). */
+export async function hasDueScheduledInitialMessages(
+  now: Date = new Date(),
+  onlyOwnerId?: string,
+  clientOverride?: unknown,
+): Promise<boolean> {
+  const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  const nowIso = now.toISOString();
+  const staleCutoffIso = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
+
+  const probeDue = async () => {
+    let q = client
+      .from("messages")
+      .select("id")
+      .eq("status", "scheduled")
+      .eq("kind", "initial")
+      .lte("scheduled_for", nowIso);
+    if (onlyOwnerId) q = q.eq("owner_id", onlyOwnerId);
+    const { data, error } = await q.limit(1);
+    if (error) return true;
+    return Array.isArray(data) && data.length > 0;
+  };
+
+  const probeStaleLock = async () => {
+    try {
+      let q = client
+        .from("messages")
+        .select("id")
+        .eq("status", "sending")
+        .eq("kind", "initial")
+        .lt("processing_started_at", staleCutoffIso);
+      if (onlyOwnerId) q = q.eq("owner_id", onlyOwnerId);
+      const { data, error } = await q.limit(1);
+      if (error) return false;
+      return Array.isArray(data) && data.length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const [hasDue, hasStale] = await Promise.all([probeDue(), probeStaleLock()]);
+  return hasDue || hasStale;
+}
+
+/** 0-egress indexed probe strictly for Follow-Ups (`public.scheduled_followups`). */
+export async function hasDueScheduledFollowUps(
+  now: Date = new Date(),
+  onlyOwnerId?: string,
+  clientOverride?: unknown,
+): Promise<boolean> {
+  const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  const nowIso = now.toISOString();
+  const staleCutoffIso = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
+
+  const probeDue = async () => {
+    let q = client
+      .from("scheduled_followups")
+      .select("id")
+      .eq("status", "scheduled")
+      .lte("scheduled_for", nowIso);
+    if (onlyOwnerId) q = q.eq("owner_id", onlyOwnerId);
+    const { data, error } = await q.limit(1);
+    if (error) return true;
+    return Array.isArray(data) && data.length > 0;
+  };
+
+  const probeStaleLock = async () => {
+    try {
+      let q = client
+        .from("scheduled_followups")
+        .select("id")
+        .eq("status", "sending")
+        .lt("processing_started_at", staleCutoffIso);
+      if (onlyOwnerId) q = q.eq("owner_id", onlyOwnerId);
+      const { data, error } = await q.limit(1);
+      if (error) return false;
+      return Array.isArray(data) && data.length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const [hasDue, hasStale] = await Promise.all([probeDue(), probeStaleLock()]);
+  return hasDue || hasStale;
+}
+
+/** Combined 0-egress probe across BOTH isolated queues (`messages` initial AND `scheduled_followups`). */
+export async function hasDueScheduledWork(
+  now: Date = new Date(),
+  onlyOwnerId?: string,
+  clientOverride?: unknown,
+): Promise<{ initialDue: boolean; followupsDue: boolean; anyDue: boolean }> {
+  const [initialDue, followupsDue] = await Promise.all([
+    hasDueScheduledInitialMessages(now, onlyOwnerId, clientOverride),
+    hasDueScheduledFollowUps(now, onlyOwnerId, clientOverride),
+  ]);
+  return { initialDue, followupsDue, anyDue: initialDue || followupsDue };
 }
 
 /**
@@ -1424,6 +1675,32 @@ async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Prom
     .from("messages")
     .select("owner_id")
     .eq("status", "scheduled")
+    .eq("kind", "initial")
+    .lte("scheduled_for", now.toISOString());
+  if (onlyOwnerId) query = query.eq("owner_id", onlyOwnerId);
+  const { data } = await query
+    .order("scheduled_for", { ascending: true })
+    .limit(Math.max(limit * 8, 40));
+  const owners: string[] = [];
+  for (const row of (data ?? []) as Row[]) {
+    const owner = str(row.owner_id);
+    if (owner && !owners.includes(owner)) owners.push(owner);
+    if (owners.length >= 25) break;
+  }
+  return owners;
+}
+
+async function dueFollowUpOwnerIds(
+  now: Date,
+  limit: number,
+  onlyOwnerId?: string,
+  clientOverride?: unknown,
+): Promise<string[]> {
+  const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  let query = client
+    .from("scheduled_followups")
+    .select("owner_id")
+    .eq("status", "scheduled")
     .lte("scheduled_for", now.toISOString());
   if (onlyOwnerId) query = query.eq("owner_id", onlyOwnerId);
   const { data } = await query
@@ -1439,21 +1716,333 @@ async function dueOwnerIds(now: Date, limit: number, onlyOwnerId?: string): Prom
 }
 
 /**
- * One small pass of the queue. Six emails, a short pause between sends, and
- * every row claimed before Gmail is called — so overlapping runs never
- * double-send and the whole pass stays inside a serverless timeout.
+ * Persist `status = 'sent'` on `public.scheduled_followups` immediately after Gmail confirms.
+ * Falls back to minimal `{ status: 'sent', sent_at, gmail_id }` with 500ms retry so
+ * Gmail-sent follow-ups can NEVER stay stuck in `'scheduled'` or `'sending'`.
  */
-export async function processScheduledBatch(
+export async function persistFollowUpSentStatus(input: {
+  client: unknown;
+  ownerId: string;
+  followUpId: string;
+  sentId: string;
+  threadId?: string | null;
+  sendAttempts?: number;
+  nowIso?: string;
+  sleepFn?: (ms: number) => Promise<void>;
+}): Promise<{ ok: boolean; usedFallback: boolean; error?: string }> {
+  const db = input.client as NonNullable<typeof supabaseServer>;
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const wait = input.sleepFn ?? sleep;
+
+  try {
+    const { data: confirmed, error: confirmError } = await db
+      .from("scheduled_followups")
+      .update({
+        status: "sent",
+        gmail_id: input.sentId,
+        ...(input.threadId ? { thread_id: input.threadId } : {}),
+        sent_at: nowIso,
+        send_attempts: input.sendAttempts ?? 1,
+        processing_started_at: null,
+        last_send_error: null,
+        updated_at: nowIso,
+      } as never)
+      .eq("owner_id", input.ownerId)
+      .eq("id", input.followUpId)
+      .select("status, gmail_id")
+      .single();
+
+    if (!confirmError && confirmed && (confirmed as Row).status === "sent" && str((confirmed as Row).gmail_id)) {
+      return { ok: true, usedFallback: false };
+    }
+    console.warn(
+      `[scheduler] Primary follow-up sent update failed for ${input.followUpId}: ${confirmError?.message ?? "unconfirmed row"}`,
+    );
+  } catch (err) {
+    console.warn(
+      `[scheduler] Primary follow-up sent update threw for ${input.followUpId}:`,
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
+  const minimalPatch = {
+    status: "sent",
+    sent_at: nowIso,
+    gmail_id: input.sentId,
+  };
+
+  let lastFallbackError = "Minimal follow-up fallback update failed.";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await wait(500);
+    try {
+      const { error: fbErr } = await db
+        .from("scheduled_followups")
+        .update(minimalPatch as never)
+        .eq("owner_id", input.ownerId)
+        .eq("id", input.followUpId);
+      if (!fbErr) {
+        return { ok: true, usedFallback: true };
+      }
+      lastFallbackError = fbErr.message || lastFallbackError;
+    } catch (err) {
+      lastFallbackError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return { ok: false, usedFallback: true, error: lastFallbackError };
+}
+
+/** Pre-send safety check exclusively for follow-up rows in `public.scheduled_followups`. */
+export function scheduledFollowUpStopReason(
+  context: OwnerContext,
+  followUp: Pick<ScheduledFollowUp, "lead_id" | "campaign_id" | "thread_id" | "followup_step">,
+): { reason: string; stopStatus: ScheduledFollowUpStatus } | null {
+  const lead = context.leads.find((row) => row.id === followUp.lead_id);
+  if (!lead) {
+    return {
+      reason: "Stopped automatically — prospect record is gone.",
+      stopStatus: "cancelled",
+    };
+  }
+
+  const replied =
+    lead.status === "replied" ||
+    context.replies.some(
+      (reply) =>
+        String(reply.classification ?? "").toLowerCase() !== "bounce" &&
+        (reply.lead_id === lead.id || (followUp.thread_id && reply.thread_id === followUp.thread_id)),
+    );
+  if (replied) {
+    return { reason: "Stopped automatically — prospect replied", stopStatus: "stopped_replied" };
+  }
+
+  const hasBouncedMsg = context.messages.some(
+    (m) =>
+      m.lead_id === lead.id &&
+      (m.status === "bounced" ||
+        (m.status === "failed" &&
+          /bounce|address not found|undeliverable|550\s+5\.1\.1/i.test(`${m.last_send_error ?? ""} ${m.error ?? ""}`))),
+  );
+  if (lead.status === "bounced" || hasBouncedMsg) {
+    return { reason: "Stopped automatically — address bounced", stopStatus: "stopped_bounced" };
+  }
+
+  if (lead.do_not_contact) {
+    return { reason: "Stopped automatically — marked do not contact", stopStatus: "cancelled" };
+  }
+  if (lead.status === "unsubscribed" || lead.status === "suppressed") {
+    return { reason: "Stopped automatically — prospect opted out", stopStatus: "cancelled" };
+  }
+  if (lead.status === "converted") {
+    return { reason: "Stopped automatically — prospect converted", stopStatus: "cancelled" };
+  }
+  if (lead.status === "disqualified") {
+    return { reason: "Stopped automatically — prospect disqualified", stopStatus: "cancelled" };
+  }
+
+  const email = (lead.email_norm || lead.email || "").toLowerCase();
+  if (email && context.suppressions.has(email)) {
+    return { reason: "Stopped automatically — address is on the suppression list", stopStatus: "cancelled" };
+  }
+
+  const campaign = followUp.campaign_id
+    ? context.campaigns.find((row) => row.id === followUp.campaign_id)
+    : null;
+  if (campaign && campaign.status !== "approved" && campaign.status !== "running") {
+    return { reason: `Stopped automatically — campaign is ${campaign.status}`, stopStatus: "cancelled" };
+  }
+
+  return null;
+}
+
+/**
+ * Send one follow-up from `public.scheduled_followups` VERBATIM via Gmail API.
+ * Never passes through initial-email Rewrite, initial-email Gatekeeper, or copy repair.
+ * Always attaches `threadId`, `In-Reply-To`, and `References` from the parent email thread.
+ */
+export async function sendFollowUpWithGmail(input: {
+  ownerId: string;
+  accessToken: string;
+  followUp: ScheduledFollowUp;
+  lead: Lead;
+  settings: Settings;
+  context: OwnerContext;
+  clientOverride?: unknown;
+  fetchFn?: typeof fetch;
+}): Promise<SendOutcome> {
+  const { followUp, lead, settings, context } = input;
+  const senderEmail = settings.sender_email?.trim() || "";
+  if (!senderEmail) {
+    return { sent: false, retryable: false, error: "No sender email is saved in Settings." };
+  }
+  const recipient = sanitizeRecipientEmail(followUp.to_email ?? lead.email);
+  if (!recipient) {
+    return {
+      sent: false,
+      retryable: false,
+      error: `Prospect email is missing or invalid: "${String(followUp.to_email ?? lead.email ?? "").slice(0, 120)}".`,
+    };
+  }
+
+  const parentMsg = context.messages.find(
+    (m) =>
+      (followUp.parent_message_id && m.id === followUp.parent_message_id) ||
+      (m.lead_id === lead.id && isInitialOutreachMessage(m) && m.status === "sent"),
+  );
+  const resolvedThreadId = (followUp.thread_id || parentMsg?.thread_id || "").trim() || null;
+  const resolvedInReplyTo = (followUp.in_reply_to_message_id || parentMsg?.rfc_message_id || "").trim() || null;
+
+  const exactSubject =
+    followUp.subject.trim() ||
+    `Re: ${parentMsg?.subject?.replace(/^(?:\s*re:\s*)+/i, "") || "Quick question"}`;
+  const exactBody = followUp.body;
+
+  const origin = publicOrigin();
+  const templateInput = {
+    body: exactBody,
+    footer: [settings.email_footer, settings.signature].filter(Boolean).join("\n\n"),
+    template: normalizeEmailTemplate(settings.email_template),
+    appUrl: origin,
+    senderName: settings.sender_name,
+    senderRole: settings.sender_role,
+    senderCompany: settings.sender_company,
+  };
+  const rfcMessageId = createRfcMessageId(followUp.id, senderEmail);
+  const deliverability = checkSendingTierDeliverability({
+    tier: resolveUserSendingTier(senderEmail),
+    subject: exactSubject,
+    body: exactBody,
+    isColdTouch1: false,
+  });
+
+  const raw = buildRawEmail({
+    to: recipient,
+    from: senderEmail,
+    fromName: settings.sender_name || settings.sender_company || senderEmail,
+    subject: exactSubject,
+    body: exactBody,
+    rfcMessageId,
+    inReplyTo: resolvedInReplyTo,
+    references: resolvedInReplyTo,
+    htmlBody: buildOutgoingEmailHtml(templateInput),
+    plainBody: buildOutgoingEmailText(templateInput),
+    openPixelUrl: null,
+    plainTextOnly: deliverability.preferPlainText,
+  });
+
+  const doFetch = input.fetchFn ?? fetch;
+  const res = await doFetch(`${GMAIL_API}/messages/send`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${input.accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      raw: encodeBase64Url(raw),
+      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+    }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(GMAIL_TIMEOUT_MS),
+  });
+
+  const text = await res.text().catch(() => "");
+  if (!res.ok) {
+    let detail = `Gmail send failed (${res.status}).`;
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string } };
+      detail = parsed.error?.message ?? detail;
+    } catch {
+      /* keep HTTP status detail */
+    }
+    return { sent: false, retryable: res.status === 429 || res.status >= 500, error: detail };
+  }
+
+  let sentId = "";
+  let threadId = resolvedThreadId ?? "";
+  try {
+    const parsed = JSON.parse(text) as { id?: string; threadId?: string };
+    sentId = typeof parsed.id === "string" ? parsed.id.trim() : "";
+    threadId = parsed.threadId ?? threadId;
+  } catch {
+    sentId = "";
+  }
+
+  if (!sentId) {
+    return {
+      sent: false,
+      retryable: false,
+      error: "Gmail returned no message id, so this follow-up was not confirmed as sent.",
+    };
+  }
+
+  const client = (input.clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
+  const nowIso = new Date().toISOString();
+  const persisted = await persistFollowUpSentStatus({
+    client,
+    ownerId: input.ownerId,
+    followUpId: followUp.id,
+    sentId,
+    threadId: threadId || null,
+    sendAttempts: num(followUp.send_attempts, 0) + 1,
+    nowIso,
+  });
+
+  if (!persisted.ok) {
+    return {
+      sent: false,
+      retryable: false,
+      gmailId: sentId,
+      threadId: threadId || undefined,
+      error: persisted.error ?? "Database did not confirm follow-up status=sent.",
+    };
+  }
+
+  await client
+    .from("leads")
+    .update({
+      status: "followup_pending",
+      last_contacted_at: nowIso,
+      updated_at: nowIso,
+    } as never)
+    .eq("owner_id", input.ownerId)
+    .eq("id", lead.id);
+
+  try {
+    await client.from("send_logs").insert({
+      id: randomId("snd"),
+      owner_id: input.ownerId,
+      lead_id: lead.id,
+      message_id: followUp.parent_message_id ?? followUp.id,
+      status: "sent",
+      at: nowIso,
+    } as never);
+  } catch {
+    /* non-blocking */
+  }
+
+  return { sent: true, retryable: false, gmailId: sentId, threadId: threadId || undefined };
+}
+
+/**
+ * LANE 1 WORKER — Initial Emails ONLY (`public.messages`).
+ * Never processes or sends follow-ups. Automatically queues Follow-Up #1
+ * into `public.scheduled_followups` after each confirmed initial send.
+ */
+export async function processDueInitialEmails(
   options: {
     limit?: number;
     now?: Date;
     ownerId?: string;
     sessionAccessToken?: string | null;
+    syncPerOwner?: (ownerId: string, summary: WorkerSummary) => Promise<void>;
     deps?: {
       hasDue?: (now: Date, ownerId?: string) => Promise<boolean>;
       releaseLocks?: (now: Date) => Promise<number>;
       dueOwners?: (now: Date, limit: number, ownerId?: string) => Promise<string[]>;
       loadContext?: (ownerId: string) => Promise<OwnerContext>;
+      claimMessages?: (ownerId: string, limit: number, now: Date) => Promise<Message[]>;
+      sendGmail?: typeof sendWithGmail;
+      triggerFollowUp?: typeof triggerAutoFollowUpAfterSend;
     };
   } = {},
 ): Promise<WorkerSummary> {
@@ -1467,49 +2056,32 @@ export async function processScheduledBatch(
     cancelled: 0,
     failed: 0,
     skipped: 0,
+    initialProcessed: 0,
     errors: [],
     blockedReason: null,
   };
 
-  const checkDue = options.deps?.hasDue ?? ((d: Date, oid?: string) => hasDueScheduledMessages(d, oid));
+  const checkDue = options.deps?.hasDue ?? ((d: Date, oid?: string) => hasDueScheduledInitialMessages(d, oid));
   if (!(await checkDue(now, options.ownerId))) {
-    summary.skippedReason = "no_due_messages";
+    summary.skippedReason = "no_due_initial_emails";
     return summary;
   }
 
   const releaseLocks = options.deps?.releaseLocks ?? releaseStaleLocks;
   const listDueOwners = options.deps?.dueOwners ?? dueOwnerIds;
   const loadCtx = options.deps?.loadContext ?? loadOwnerContext;
+  const claimFn = options.deps?.claimMessages ?? claimDueMessages;
+  const sendFn = options.deps?.sendGmail ?? sendWithGmail;
+  const triggerFuFn = options.deps?.triggerFollowUp ?? triggerAutoFollowUpAfterSend;
 
   summary.released = await releaseLocks(now);
 
   let remaining = limit;
   for (const ownerId of await listDueOwners(now, limit, options.ownerId)) {
     if (remaining <= 0) break;
-    let synced = { bounced: 0 };
-    // Sync bounces, genuine human replies, and auto-follow-up backfill right
-    // before claiming due work so replies/bounces cancel queued follow-ups first.
-    try {
-      synced = await reconcileSentMessagesWithGmail(ownerId, { force: true });
-      if (synced.bounced > 0) {
-        summary.errors.push(`${ownerId}: ${synced.bounced} bounced recipient(s) marked do-not-contact.`);
-      }
-    } catch (error) {
-      summary.errors.push(
-        `${ownerId}: bounce sync failed — ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
 
-    try {
-      await syncGmailRepliesForOwner(ownerId, { force: true });
-    } catch {
-      /* non-blocking: reply sync best-effort on cron */
-    }
-
-    try {
-      await backfillAutoFollowUpsForOwner(ownerId);
-    } catch {
-      /* non-blocking */
+    if (options.syncPerOwner) {
+      await options.syncPerOwner(ownerId, summary);
     }
 
     let context: OwnerContext;
@@ -1519,7 +2091,8 @@ export async function processScheduledBatch(
       summary.errors.push(`${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
-    const claimed = await claimDueMessages(ownerId, remaining, now);
+
+    const claimed = await claimFn(ownerId, remaining, now);
     if (claimed.length === 0) continue;
     summary.claimed += claimed.length;
     remaining -= claimed.length;
@@ -1528,7 +2101,7 @@ export async function processScheduledBatch(
       ownerId,
       claimed.map((m) => m.lead_id),
       context.leads,
-    );
+    ).catch(() => undefined);
 
     let accessToken: string | null = null;
     let authLoadError = "";
@@ -1542,9 +2115,6 @@ export async function processScheduledBatch(
       summary.errors.push(`${ownerId}: ${summary.blockedReason}`);
     }
 
-    // One parallel verify-or-recover pass over the claimed rows. A verified
-    // address resolves in milliseconds (MX only); a guessed one may crawl the
-    // site, so the rows share one 8s budget instead of paying it each.
     const deliverabilityByMessage = new Map<string, VerifyRecoverResult | null>();
     await Promise.all(
       claimed.map(async (message) => {
@@ -1566,8 +2136,23 @@ export async function processScheduledBatch(
       const message = claimed[index];
       const client = requireClient();
       try {
-        // Hard anti-duplicate guard #1: if gmail_id already exists on the row,
-        // NEVER send again — repair status directly to 'sent'.
+        if (!isInitialOutreachMessage(message)) {
+          await client
+            .from("messages")
+            .update({
+              status: "cancelled",
+              scheduled_for: null,
+              processing_started_at: null,
+              error: MIGRATED_FOLLOWUP_MARKER,
+              last_send_error: MIGRATED_FOLLOWUP_MARKER,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", message.id);
+          summary.skipped += 1;
+          continue;
+        }
+
         if (message.gmail_id && String(message.gmail_id).trim()) {
           const repairedSentAt = message.sent_at ?? new Date().toISOString();
           await client
@@ -1609,9 +2194,6 @@ export async function processScheduledBatch(
           lead.email = deliverability.email;
           lead.email_norm = deliverability.email;
           lead.email_verified = true;
-          console.info(
-            `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
-          );
         }
 
         if (!lead?.email) {
@@ -1639,8 +2221,6 @@ export async function processScheduledBatch(
           continue;
         }
 
-        // Deliverability gate immediately before dispatch: if recovery found no
-        // valid email anywhere online, move straight to Failed with diagnosis.
         if (deliverability && !deliverability.ok) {
           const reason =
             deliverability.reason === RECOVERY_NOT_FOUND_REASON
@@ -1655,7 +2235,6 @@ export async function processScheduledBatch(
           continue;
         }
 
-        // Auto-fix immediately before dispatch.
         const repairContext: ScheduledRepairContext = {
           message: {
             id: message.id,
@@ -1697,8 +2276,6 @@ export async function processScheduledBatch(
           continue;
         }
 
-        // Hard anti-duplicate guard #2: skip if identical owner + lowercase(to_email) + subject
-        // was already marked 'sent' in the last 24 hours.
         const sentRecently = await hasDuplicateSentMessageInWindow({
           ownerId,
           messageId: message.id,
@@ -1726,8 +2303,6 @@ export async function processScheduledBatch(
           continue;
         }
 
-        // Persist the repaired copy before it leaves, so the row and the inbox
-        // always show the same email.
         if (repaired.body !== (message.body ?? "") || repaired.subject !== (message.subject ?? "")) {
           await client
             .from("messages")
@@ -1786,7 +2361,7 @@ export async function processScheduledBatch(
           : null;
         let outcome: SendOutcome;
         try {
-          outcome = await sendWithGmail({
+          outcome = await sendFn({
             ownerId,
             accessToken,
             message,
@@ -1808,38 +2383,22 @@ export async function processScheduledBatch(
 
         if (outcome.sent) {
           summary.sent += 1;
+          summary.initialProcessed = (summary.initialProcessed ?? 0) + 1;
           context.sentToday += 1;
           context.messages.push({
             ...message,
             status: "sent",
             gmail_id: outcome.gmailId ?? message.gmail_id ?? null,
+            thread_id: outcome.threadId ?? message.thread_id ?? null,
             to_email: targetRecipient,
             subject: repaired.subject,
             sent_at: now.toISOString(),
           });
-          try {
-            await triggerAutoFollowUpAfterSend({ ownerId, sentMessageId: message.id });
-          } catch {
-            /* best-effort: backfill also repairs on next sweep */
-          }
-          if (context.autoFollowUpSettings?.autoFollowUpEnabled === false) {
-            const nextApproved = context.messages.find(
-              (row) =>
-                row.lead_id === lead.id &&
-                row.kind === "followup" &&
-                row.status === "approved" &&
-                row.step > message.step,
-            );
-            if (nextApproved) {
-              try {
-                await scheduleFollowupForBestWindow(ownerId, nextApproved.id, {
-                  lastSentAt: new Date().toISOString(),
-                  cadenceDays: campaign?.config.followup_days?.[0],
-                  now,
-                });
-              } catch {
-                /* best-effort: the follow-up stays approved */
-              }
+          if (outcome.threadId || message.thread_id) {
+            try {
+              await triggerFuFn({ ownerId, sentMessageId: message.id });
+            } catch {
+              /* best-effort: backfill also queues missing Follow-Up #1 */
             }
           }
         } else {
@@ -1891,13 +2450,459 @@ export async function processScheduledBatch(
             attempts: num(message.send_attempts, 0) + 1,
           });
         } catch {
-          /* non-blocking: proceed to next claimed row */
+          /* non-blocking */
         }
       }
 
       if (index < claimed.length - 1) await sleep(SEND_PAUSE_MS);
     }
   }
+
+  return summary;
+}
+
+/**
+ * LANE 2 WORKER — Dedicated Follow-Up Queue (`public.scheduled_followups`).
+ * Claims strictly via `claim_scheduled_followups()`, NEVER runs initial-email Rewrite
+ * or initial-email Gatekeeper, sends verbatim inside the parent Gmail thread,
+ * guarantees post-send DB commit with minimal retry, and auto-chains up to step 5.
+ */
+export async function processDueFollowUps(
+  options: {
+    limit?: number;
+    now?: Date;
+    ownerId?: string;
+    sessionAccessToken?: string | null;
+    syncPerOwner?: (ownerId: string, summary: WorkerSummary) => Promise<void>;
+    deps?: {
+      hasDue?: (now: Date, ownerId?: string) => Promise<boolean>;
+      releaseLocks?: (now: Date) => Promise<number>;
+      dueOwners?: (now: Date, limit: number, ownerId?: string) => Promise<string[]>;
+      loadContext?: (ownerId: string) => Promise<OwnerContext>;
+      claimFollowUps?: (ownerId: string, limit: number, now: Date) => Promise<ScheduledFollowUp[]>;
+      sendFollowUp?: typeof sendFollowUpWithGmail;
+      triggerNextFollowUp?: typeof triggerAutoFollowUpAfterSend;
+      loadToken?: (ownerId: string) => Promise<string | null>;
+      clientOverride?: unknown;
+    };
+  } = {},
+): Promise<WorkerSummary> {
+  const now = options.now ?? new Date();
+  const limit = Math.max(1, Math.min(options.limit ?? WORKER_BATCH_SIZE, 25));
+  const summary: WorkerSummary = {
+    released: 0,
+    claimed: 0,
+    sent: 0,
+    rescheduled: 0,
+    cancelled: 0,
+    failed: 0,
+    skipped: 0,
+    followupsProcessed: 0,
+    errors: [],
+    blockedReason: null,
+  };
+
+  const client = (options.deps?.clientOverride ?? supabaseServer) as NonNullable<typeof supabaseServer> | null;
+  const checkDue = options.deps?.hasDue ?? ((d: Date, oid?: string) => hasDueScheduledFollowUps(d, oid, client));
+  if (!(await checkDue(now, options.ownerId))) {
+    summary.skippedReason = "no_due_followups";
+    return summary;
+  }
+
+  const releaseLocks = options.deps?.releaseLocks ?? ((d: Date) => releaseStaleFollowUpLocks(d, client));
+  const listDueOwners =
+    options.deps?.dueOwners ?? ((d: Date, l: number, oid?: string) => dueFollowUpOwnerIds(d, l, oid, client));
+  const loadCtx = options.deps?.loadContext ?? loadOwnerContext;
+  const claimFn =
+    options.deps?.claimFollowUps ?? ((oid: string, l: number, d: Date) => claimDueFollowUps(oid, l, d, client));
+  const sendFn = options.deps?.sendFollowUp ?? sendFollowUpWithGmail;
+  const triggerFuFn = options.deps?.triggerNextFollowUp ?? triggerAutoFollowUpAfterSend;
+  const loadTokenFn = options.deps?.loadToken ?? loadGoogleAccessToken;
+
+  summary.released = await releaseLocks(now);
+
+  let remaining = limit;
+  for (const ownerId of await listDueOwners(now, limit, options.ownerId)) {
+    if (remaining <= 0) break;
+
+    if (options.syncPerOwner) {
+      await options.syncPerOwner(ownerId, summary);
+    }
+
+    let context: OwnerContext;
+    try {
+      context = await loadCtx(ownerId);
+    } catch (error) {
+      summary.errors.push(`${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+
+    const claimed = await claimFn(ownerId, remaining, now);
+    if (claimed.length === 0) continue;
+    summary.claimed += claimed.length;
+    remaining -= claimed.length;
+
+    let accessToken: string | null = null;
+    let authLoadError = "";
+    try {
+      accessToken = await loadTokenFn(ownerId);
+      if (!accessToken && options.sessionAccessToken) accessToken = options.sessionAccessToken;
+    } catch (error) {
+      authLoadError = error instanceof Error ? error.message : String(error);
+      if (options.sessionAccessToken) accessToken = options.sessionAccessToken;
+      summary.blockedReason = authLoadError || "Google is not connected for scheduled follow-ups. Reconnect Gmail in Settings -> Integrations.";
+      summary.errors.push(`${ownerId}: ${summary.blockedReason}`);
+    }
+
+    const db = client ?? requireClient();
+
+    for (let index = 0; index < claimed.length; index += 1) {
+      const followUp = claimed[index];
+      try {
+        if (followUp.gmail_id && String(followUp.gmail_id).trim()) {
+          await persistFollowUpSentStatus({
+            client: db,
+            ownerId,
+            followUpId: followUp.id,
+            sentId: followUp.gmail_id,
+            threadId: followUp.thread_id,
+            sendAttempts: Math.max(1, num(followUp.send_attempts, 1)),
+            nowIso: followUp.sent_at ?? now.toISOString(),
+          });
+          summary.skipped += 1;
+          continue;
+        }
+
+        const stop = scheduledFollowUpStopReason(context, followUp);
+        if (stop) {
+          await db
+            .from("scheduled_followups")
+            .update({
+              status: stop.stopStatus,
+              scheduled_for: null,
+              processing_started_at: null,
+              last_send_error: stop.reason,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", followUp.id);
+          summary.cancelled += 1;
+          continue;
+        }
+
+        const maxFollowUps = context.autoFollowUpSettings?.maxFollowUps ?? 5;
+        if (followUp.followup_step > maxFollowUps) {
+          await db
+            .from("scheduled_followups")
+            .update({
+              status: "cancelled",
+              scheduled_for: null,
+              processing_started_at: null,
+              last_send_error: `Sequence complete (max ${maxFollowUps} follow-ups)`,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", followUp.id);
+          summary.cancelled += 1;
+          continue;
+        }
+
+        const lead = context.leads.find((row) => row.id === followUp.lead_id) ?? null;
+        if (!lead) {
+          const errorText = "Prospect record not found.";
+          const nextAttempt = num(followUp.send_attempts, 0) + 1;
+          await db
+            .from("scheduled_followups")
+            .update({
+              status: "failed",
+              scheduled_for: null,
+              processing_started_at: null,
+              last_send_error: errorText,
+              send_attempts: nextAttempt,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", followUp.id);
+          summary.failed += 1;
+          continue;
+        }
+
+        if (!accessToken) {
+          const reason = authLoadError || "Google is not connected for scheduled follow-ups. Reconnect Gmail in Settings -> Integrations.";
+          await db
+            .from("scheduled_followups")
+            .update({
+              status: "scheduled",
+              processing_started_at: null,
+              last_send_error: reason,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", followUp.id);
+          summary.blockedReason = reason;
+          summary.errors.push(`${lead.email ?? followUp.id}: ${reason}`);
+          continue;
+        }
+
+        const effectiveDailyLimit = Math.max(1, context.settings.daily_limit || DEFAULT_DAILY_SEND_CAP);
+        if (context.sentToday >= effectiveDailyLimit) {
+          const campaign = followUp.campaign_id
+            ? context.campaigns.find((row) => row.id === followUp.campaign_id) ?? null
+            : null;
+          const snap = snapFollowupToPrimeWindow({
+            lead,
+            campaign,
+            earliestDueMs: now.getTime() + 20 * 60 * 60_000,
+            now,
+          });
+          await db
+            .from("scheduled_followups")
+            .update({
+              status: "scheduled",
+              scheduled_for: snap.scheduledFor,
+              schedule_timezone: snap.timeZone,
+              schedule_reason: "Daily send cap reached — moved to the next prime window.",
+              processing_started_at: null,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", followUp.id);
+          summary.rescheduled += 1;
+          continue;
+        }
+
+        let outcome: SendOutcome;
+        try {
+          outcome = await sendFn({
+            ownerId,
+            accessToken,
+            followUp,
+            lead,
+            settings: context.settings,
+            context,
+            clientOverride: db,
+          });
+        } catch (err) {
+          outcome = {
+            sent: false,
+            retryable: true,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        if (outcome.sent) {
+          summary.sent += 1;
+          summary.followupsProcessed = (summary.followupsProcessed ?? 0) + 1;
+          context.sentToday += 1;
+          if (followUp.followup_step < maxFollowUps) {
+            try {
+              await triggerFuFn({ ownerId, sentFollowUpId: followUp.id });
+            } catch {
+              /* non-blocking: backfill handles missing steps */
+            }
+          }
+        } else {
+          const nextAttempt = num(followUp.send_attempts, 0) + 1;
+          const errorText = (outcome.error ?? "").trim() || "Follow-up send failed with no error detail returned.";
+          summary.errors.push(`${followUp.to_email ?? lead.email ?? followUp.id}: ${errorText}`);
+          if (outcome.retryable && nextAttempt < MAX_ATTEMPTS && !outcome.gmailId) {
+            await db
+              .from("scheduled_followups")
+              .update({
+                status: "scheduled",
+                scheduled_for: new Date(now.getTime() + RETRY_DELAY_MS).toISOString(),
+                schedule_reason: `Retrying after a temporary Gmail error (try ${nextAttempt + 1} of ${MAX_ATTEMPTS}).`,
+                send_attempts: nextAttempt,
+                last_send_error: errorText,
+                processing_started_at: null,
+                updated_at: new Date().toISOString(),
+              } as never)
+              .eq("owner_id", ownerId)
+              .eq("id", followUp.id);
+            summary.rescheduled += 1;
+          } else {
+            await db
+              .from("scheduled_followups")
+              .update({
+                status: "failed",
+                scheduled_for: null,
+                send_attempts: nextAttempt,
+                last_send_error: errorText,
+                processing_started_at: null,
+                updated_at: new Date().toISOString(),
+              } as never)
+              .eq("owner_id", ownerId)
+              .eq("id", followUp.id);
+            summary.failed += 1;
+          }
+        }
+      } catch (rowError) {
+        const errorText =
+          rowError instanceof Error ? rowError.message : String(rowError || "Unexpected follow-up error");
+        const nextAttempt = num(followUp.send_attempts, 0) + 1;
+        summary.errors.push(`${followUp.id}: ${errorText}`);
+        summary.failed += 1;
+        try {
+          await db
+            .from("scheduled_followups")
+            .update({
+              status: "failed",
+              scheduled_for: null,
+              send_attempts: nextAttempt,
+              last_send_error: errorText,
+              processing_started_at: null,
+              updated_at: new Date().toISOString(),
+            } as never)
+            .eq("owner_id", ownerId)
+            .eq("id", followUp.id);
+        } catch {
+          /* non-blocking */
+        }
+      }
+
+      if (index < claimed.length - 1) await sleep(SEND_PAUSE_MS);
+    }
+  }
+
+  return summary;
+}
+
+/**
+ * Dual-lane scheduled worker called by `/api/cron/process-scheduled` and `/api/emails/process-due`:
+ *   1. Runs 0-egress indexed probes across BOTH `public.messages` and `public.scheduled_followups`.
+ *   2. Syncs Gmail bounces & human replies once per due owner before claiming.
+ *   3. Runs Lane 1 (`processDueInitialEmails`) and Lane 2 (`processDueFollowUps`) completely isolated.
+ */
+export async function processScheduledBatch(
+  options: {
+    limit?: number;
+    now?: Date;
+    ownerId?: string;
+    sessionAccessToken?: string | null;
+    deps?: {
+      hasDue?: (now: Date, ownerId?: string) => Promise<boolean>;
+      hasDueWork?: (
+        now: Date,
+        ownerId?: string,
+      ) => Promise<{ initialDue: boolean; followupsDue: boolean; anyDue: boolean }>;
+      releaseLocks?: (now: Date) => Promise<number>;
+      dueOwners?: (now: Date, limit: number, ownerId?: string) => Promise<string[]>;
+      loadContext?: (ownerId: string) => Promise<OwnerContext>;
+      runInitialLane?: typeof processDueInitialEmails;
+      runFollowUpLane?: typeof processDueFollowUps;
+    };
+  } = {},
+): Promise<WorkerSummary> {
+  const now = options.now ?? new Date();
+  const limit = Math.max(1, Math.min(options.limit ?? WORKER_BATCH_SIZE, 25));
+  const summary: WorkerSummary = {
+    released: 0,
+    claimed: 0,
+    sent: 0,
+    rescheduled: 0,
+    cancelled: 0,
+    failed: 0,
+    skipped: 0,
+    initialProcessed: 0,
+    followupsProcessed: 0,
+    errors: [],
+    blockedReason: null,
+  };
+
+  if (options.deps?.hasDue) {
+    if (!(await options.deps.hasDue(now, options.ownerId))) {
+      summary.skippedReason = "no_due_messages";
+      return summary;
+    }
+  } else {
+    const probe = options.deps?.hasDueWork
+      ? await options.deps.hasDueWork(now, options.ownerId)
+      : await hasDueScheduledWork(now, options.ownerId);
+    if (!probe.anyDue) {
+      summary.skippedReason = "no_due_items";
+      return summary;
+    }
+  }
+
+  const syncedOwners = new Set<string>();
+  const syncPerOwner = async (ownerId: string, laneSummary: WorkerSummary) => {
+    if (syncedOwners.has(ownerId)) return;
+    syncedOwners.add(ownerId);
+    try {
+      const synced = await reconcileSentMessagesWithGmail(ownerId, { force: true });
+      if (synced.bounced > 0) {
+        laneSummary.errors.push(`${ownerId}: ${synced.bounced} bounced recipient(s) marked do-not-contact.`);
+      }
+    } catch (error) {
+      laneSummary.errors.push(
+        `${ownerId}: bounce sync failed — ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      await syncGmailRepliesForOwner(ownerId, { force: true });
+    } catch {
+      /* non-blocking */
+    }
+    try {
+      await migrateLegacyFollowUpsForOwner(ownerId);
+      await backfillAutoFollowUpsForOwner(ownerId);
+    } catch {
+      /* non-blocking */
+    }
+  };
+
+  const initialLaneFn = options.deps?.runInitialLane ?? processDueInitialEmails;
+  const followUpLaneFn = options.deps?.runFollowUpLane ?? processDueFollowUps;
+
+  const initialSummary = await initialLaneFn({
+    limit,
+    now,
+    ownerId: options.ownerId,
+    sessionAccessToken: options.sessionAccessToken,
+    syncPerOwner,
+    deps: {
+      ...(options.deps?.hasDue ? { hasDue: options.deps.hasDue } : {}),
+      ...(options.deps?.releaseLocks ? { releaseLocks: options.deps.releaseLocks } : {}),
+      ...(options.deps?.dueOwners ? { dueOwners: options.deps.dueOwners } : {}),
+      ...(options.deps?.loadContext ? { loadContext: options.deps.loadContext } : {}),
+    },
+  });
+
+  const remainingForFollowUps = Math.max(0, limit - initialSummary.claimed);
+  const followupsSummary =
+    remainingForFollowUps > 0
+      ? await followUpLaneFn({
+          limit: remainingForFollowUps,
+          now,
+          ownerId: options.ownerId,
+          sessionAccessToken: options.sessionAccessToken,
+          syncPerOwner,
+          deps: options.deps?.loadContext ? { loadContext: options.deps.loadContext } : undefined,
+        })
+      : {
+          released: 0,
+          claimed: 0,
+          sent: 0,
+          rescheduled: 0,
+          cancelled: 0,
+          failed: 0,
+          skipped: 0,
+          followupsProcessed: 0,
+          errors: [] as string[],
+          blockedReason: null,
+        };
+
+  summary.released = initialSummary.released + followupsSummary.released;
+  summary.claimed = initialSummary.claimed + followupsSummary.claimed;
+  summary.sent = initialSummary.sent + followupsSummary.sent;
+  summary.rescheduled = initialSummary.rescheduled + followupsSummary.rescheduled;
+  summary.cancelled = initialSummary.cancelled + followupsSummary.cancelled;
+  summary.failed = initialSummary.failed + followupsSummary.failed;
+  summary.skipped = initialSummary.skipped + followupsSummary.skipped;
+  summary.initialProcessed = initialSummary.sent;
+  summary.followupsProcessed = followupsSummary.sent;
+  summary.errors = [...initialSummary.errors, ...followupsSummary.errors];
+  summary.blockedReason = initialSummary.blockedReason ?? followupsSummary.blockedReason ?? null;
 
   return summary;
 }
@@ -1923,8 +2928,9 @@ export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSumm
   const leadMap = new Map(context.leads.map((lead) => [lead.id, lead]));
   const targets = context.messages.filter(
     (message) =>
-      (message.status === "failed" && (num(message.send_attempts, 0) === 0 || !message.last_send_error)) ||
-      (message.gatekeeper_status === "held" && message.status === "approved"),
+      isInitialOutreachMessage(message) &&
+      ((message.status === "failed" && (num(message.send_attempts, 0) === 0 || !message.last_send_error)) ||
+        (message.gatekeeper_status === "held" && message.status === "approved")),
   );
 
   await Promise.all([
@@ -2559,16 +3565,17 @@ export async function repackScheduledMessagesForOwner(input: {
   const [rowsRes, settings, sentTodayExact] = await Promise.all([
     client
       .from("messages")
-      .select("id, status, gmail_id, scheduled_for, sent_at")
+      .select("id, kind, step, status, gmail_id, scheduled_for, sent_at")
       .eq("owner_id", input.ownerId)
       .eq("status", "scheduled")
+      .eq("kind", "initial")
       .is("gmail_id", null)
       .order("scheduled_for", { ascending: true })
       .limit(1000),
     input.dailyCap
       ? Promise.resolve(null)
       : (input.loadSettings ?? getSupabaseSettingsServer)(input.ownerId).catch(() => null),
-    countSentTodayExact(input.ownerId, client, now),
+    countSentTodayExact(input.ownerId, client, now, { includeFollowUps: !input.clientOverride }),
   ]);
 
   if (rowsRes.error) {
@@ -2576,7 +3583,12 @@ export async function repackScheduledMessagesForOwner(input: {
   }
 
   const eligible = ((rowsRes.data ?? []) as Row[]).filter(
-    (row) => row.status === "scheduled" && !str(row.gmail_id) && !row.sent_at,
+    (row) =>
+      row.status === "scheduled" &&
+      !str(row.gmail_id) &&
+      !row.sent_at &&
+      (!row.kind || row.kind === "initial") &&
+      (!row.step || num(row.step, 1) <= 1),
   );
   if (eligible.length === 0) {
     return { ok: true, repacked: 0, firstSendAt: null, lastSendAt: null };

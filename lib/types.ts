@@ -264,6 +264,51 @@ export interface Message {
   updated_at: string;
 }
 
+export type ScheduledFollowUpStatus =
+  | "scheduled"
+  | "sending"
+  | "sent"
+  | "failed"
+  | "stopped_replied"
+  | "stopped_bounced"
+  | "cancelled";
+
+export interface ScheduledFollowUp {
+  id: string;
+  owner_id?: string;
+  lead_id: string;
+  campaign_id: string | null;
+  parent_message_id: string | null;
+  followup_step: number;
+  to_email: string | null;
+  subject: string;
+  body: string;
+  thread_id: string | null;
+  in_reply_to_message_id: string | null;
+  status: ScheduledFollowUpStatus;
+  scheduled_for: string | null;
+  schedule_timezone: string | null;
+  schedule_reason: string | null;
+  processing_started_at: string | null;
+  send_attempts: number;
+  last_send_error: string | null;
+  gmail_id: string | null;
+  sent_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** True ONLY for first-touch initial outreach emails (never follow-ups or replies). */
+export function isInitialOutreachMessage(
+  m: { kind?: string | null; step?: number | null; parent_message_id?: string | null } | null | undefined,
+): boolean {
+  if (!m) return false;
+  if (m.kind === "followup" || m.kind === "reply") return false;
+  if (m.parent_message_id) return false;
+  if (m.step !== undefined && m.step !== null && Number(m.step) >= 2) return false;
+  return true;
+}
+
 export interface Campaign {
   id: string;
   ownerId?: string;

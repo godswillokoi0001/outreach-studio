@@ -13,6 +13,7 @@ export default defineConfig([
     "build/**",
     "node_modules/**",
     ".playwright-cli/**",
+    "_reference/**",
     "next-env.d.ts",
   ]),
 ]);

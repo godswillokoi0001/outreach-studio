@@ -103,6 +103,7 @@ function gatekeeperStore(): GatekeeperStore {
         .from("messages")
         .select("id, owner_id, lead_id, subject, body, kind, status")
         .eq("owner_id", ownerId)
+        .neq("kind", "followup")
         .in("id", ids);
       if (error) throw new Error(`Could not read the selected emails: ${error.message}`);
       return (data ?? []) as Record<string, unknown>[];
@@ -495,7 +496,7 @@ export async function inspectGatekeeperBatch(input: {
 
   for (const id of ids) {
     const message = messages.get(id);
-    if (!message) continue;
+    if (!message || message.kind === "followup") continue;
     const inspection = await checkOne({
       ownerId: input.ownerId,
       message,

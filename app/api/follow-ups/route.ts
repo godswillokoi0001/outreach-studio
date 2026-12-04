@@ -3,26 +3,18 @@ import { handleApiError } from "@/lib/api-helpers";
 import {
   buildAutoFollowUpsView,
   buildSameThreadSubject,
+  CANCELLED_MANUAL_MARKER,
   getAutoFollowUpSettings,
-  PAUSED_REASON_MARKER,
   STOPPED_MANUAL_MARKER,
   triggerAutoFollowUpAfterSend,
 } from "@/lib/followups/auto-sequence";
-import { enforceSingleCanonicalSignOff } from "@/lib/outreach-rules";
 import { snapFollowupToPrimeWindow } from "@/lib/scheduler-plan";
 import { verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
-import type { Campaign, Lead, Settings } from "@/lib/types";
-import { DEFAULT_SETTINGS } from "@/lib/types";
+import type { Campaign, Lead } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
-
-function isMissingColumnErr(err: unknown): boolean {
-  const msg = String((err as { message?: string } | null)?.message ?? "").toLowerCase();
-  const code = String((err as { code?: string } | null)?.code ?? "").toLowerCase();
-  return code === "42703" || code === "pgrst204" || (msg.includes("column") && msg.includes("does not exist"));
-}
 
 export async function GET(req: NextRequest) {
   try {
@@ -41,20 +33,23 @@ export async function POST(req: NextRequest) {
   try {
     const user = await verifyRequest(req);
     const body = (await req.json().catch(() => ({}))) as {
-      action?: "on_send" | "update_message" | "pause" | "resume" | "stop";
+      action?: "on_send" | "update_message" | "cancel" | "retry" | "pause" | "resume" | "stop";
       messageId?: string;
+      followUpId?: string;
       leadId?: string;
       subject?: string;
       body?: string;
+      scheduledFor?: string;
     };
 
     if (body.action === "on_send") {
-      if (!body.messageId) {
-        return NextResponse.json({ error: "messageId is required." }, { status: 400 });
+      if (!body.messageId && !body.followUpId) {
+        return NextResponse.json({ error: "messageId or followUpId is required." }, { status: 400 });
       }
       const result = await triggerAutoFollowUpAfterSend({
         ownerId: user.ownerId,
         sentMessageId: body.messageId,
+        sentFollowUpId: body.followUpId,
       });
       return NextResponse.json({ ok: true, result });
     }
@@ -64,174 +59,137 @@ export async function POST(req: NextRequest) {
     }
 
     const nowIso = new Date().toISOString();
+    const targetId = String(body.followUpId ?? body.messageId ?? "").trim();
 
     if (body.action === "update_message") {
-      const messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
       const nextBodyRaw = typeof body.body === "string" ? body.body.trim() : "";
       const nextSubjectRaw = typeof body.subject === "string" ? body.subject.trim() : "";
-      if (!messageId || !nextBodyRaw) {
-        return NextResponse.json({ error: "messageId and non-empty body are required." }, { status: 400 });
+      if (!targetId || !nextBodyRaw) {
+        return NextResponse.json({ error: "followUpId and non-empty body are required." }, { status: 400 });
       }
 
-      const { data: settingsRow } = await supabaseServer
-        .from("settings")
-        .select("sender_name, sender_company, sender_role")
-        .eq("owner_id", user.ownerId)
-        .maybeSingle();
-      const settings: Settings = {
-        ...DEFAULT_SETTINGS,
-        ...((settingsRow as Partial<Settings> | null) ?? {}),
-      };
-      const cleanBody = enforceSingleCanonicalSignOff(nextBodyRaw, settings.sender_name || "", {
-        company: settings.sender_company,
-        role: settings.sender_role,
-      });
-      const cleanSubject = nextSubjectRaw ? buildSameThreadSubject(nextSubjectRaw) : undefined;
-
+      // Follow-up edits are stored VERBATIM in `public.scheduled_followups`
+      // and sent as saved — never rewritten or altered by initial-email rules.
       const patch: Record<string, unknown> = {
-        body: cleanBody,
+        body: nextBodyRaw,
         updated_at: nowIso,
       };
-      if (cleanSubject) patch.subject = cleanSubject;
+      if (nextSubjectRaw) {
+        patch.subject = buildSameThreadSubject(nextSubjectRaw);
+      }
+      if (typeof body.scheduledFor === "string" && body.scheduledFor.trim()) {
+        const parsedMs = Date.parse(body.scheduledFor);
+        if (Number.isFinite(parsedMs)) {
+          patch.scheduled_for = new Date(parsedMs).toISOString();
+        }
+      }
 
       const { error } = await supabaseServer
-        .from("messages")
+        .from("scheduled_followups")
         .update(patch as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", messageId)
-        .in("status", ["scheduled", "approved", "pending_approval"]);
+        .eq("id", targetId)
+        .in("status", ["scheduled", "failed"]);
       if (error) throw new Error(error.message);
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });
     }
 
-    if (body.action === "pause") {
-      const messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
-      if (!messageId) {
-        return NextResponse.json({ error: "messageId is required." }, { status: 400 });
+    if (body.action === "cancel" || body.action === "pause") {
+      if (!targetId) {
+        return NextResponse.json({ error: "followUpId is required." }, { status: 400 });
       }
-
-      const basePatch = {
-        status: "approved",
-        scheduled_for: null,
-        schedule_timezone: null,
-        schedule_reason: PAUSED_REASON_MARKER,
-        processing_started_at: null,
-        updated_at: nowIso,
-      };
       const { error } = await supabaseServer
-        .from("messages")
-        .update({ ...basePatch, gatekeeper_report: { autoFollowUpPaused: true } } as never)
+        .from("scheduled_followups")
+        .update({
+          status: "cancelled",
+          scheduled_for: null,
+          processing_started_at: null,
+          last_send_error: CANCELLED_MANUAL_MARKER,
+          updated_at: nowIso,
+        } as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", messageId)
-        .eq("kind", "followup")
-        .in("status", ["scheduled", "approved"]);
-      if (error) {
-        if (!isMissingColumnErr(error)) throw new Error(error.message);
-        const retry = await supabaseServer
-          .from("messages")
-          .update(basePatch as never)
-          .eq("owner_id", user.ownerId)
-          .eq("id", messageId)
-          .eq("kind", "followup")
-          .in("status", ["scheduled", "approved"]);
-        if (retry.error) throw new Error(retry.error.message);
-      }
+        .eq("id", targetId)
+        .in("status", ["scheduled", "failed"]);
+      if (error) throw new Error(error.message);
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });
     }
 
-    if (body.action === "resume") {
-      const messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
-      if (!messageId) {
-        return NextResponse.json({ error: "messageId is required." }, { status: 400 });
+    if (body.action === "retry" || body.action === "resume") {
+      if (!targetId) {
+        return NextResponse.json({ error: "followUpId is required." }, { status: 400 });
       }
 
-      const { data: msgRow, error: msgErr } = await supabaseServer
-        .from("messages")
-        .select("id, lead_id, campaign_id, step")
+      const { data: fuRow, error: fuErr } = await supabaseServer
+        .from("scheduled_followups")
+        .select("id, lead_id, campaign_id, followup_step, status")
         .eq("owner_id", user.ownerId)
-        .eq("id", messageId)
-        .eq("kind", "followup")
+        .eq("id", targetId)
         .maybeSingle();
-      if (msgErr) throw new Error(msgErr.message);
-      if (!msgRow) {
-        return NextResponse.json({ error: "Follow-up message not found." }, { status: 404 });
+      if (fuErr) throw new Error(fuErr.message);
+      if (!fuRow) {
+        return NextResponse.json({ error: "Scheduled follow-up not found." }, { status: 404 });
       }
 
-      const leadId = String((msgRow as { lead_id?: string }).lead_id ?? "");
-      const campaignId = (msgRow as { campaign_id?: string | null }).campaign_id ?? null;
-      const step = Number((msgRow as { step?: number }).step ?? 2);
+      const leadId = String((fuRow as { lead_id?: string }).lead_id ?? "");
+      const campaignId = (fuRow as { campaign_id?: string | null }).campaign_id ?? null;
+      const step = Number((fuRow as { followup_step?: number }).followup_step ?? 1);
+      const wasFailed = String((fuRow as { status?: string }).status ?? "") === "failed";
 
-      const [leadRes, campRes, sentRes, autoSettings] = await Promise.all([
-        supabaseServer
-          .from("leads")
-          .select("id, business, location, category, tags, status")
-          .eq("owner_id", user.ownerId)
-          .eq("id", leadId)
-          .maybeSingle(),
-        campaignId
-          ? supabaseServer
-              .from("campaigns")
-              .select("id, send_window_start, send_window_end, send_days")
-              .eq("owner_id", user.ownerId)
-              .eq("id", campaignId)
-              .maybeSingle()
-          : Promise.resolve({ data: null }),
-        supabaseServer
-          .from("messages")
-          .select("sent_at")
-          .eq("owner_id", user.ownerId)
-          .eq("lead_id", leadId)
-          .eq("status", "sent")
-          .not("gmail_id", "is", null)
-          .order("sent_at", { ascending: false })
-          .limit(1),
-        getAutoFollowUpSettings(user.ownerId),
-      ]);
+      let scheduledFor = new Date(Date.now() + 60_000).toISOString();
+      let scheduleTimezone: string | null = null;
+      let scheduleReason: string | null = "Retrying follow-up on next minute tick.";
 
-      const lead = (leadRes.data ?? { id: leadId }) as Lead;
-      const campaign = (campRes.data ?? null) as Campaign | null;
-      const latestSentAt = (sentRes.data?.[0] as { sent_at?: string } | undefined)?.sent_at ?? "";
-      const followupIdx = Math.max(0, step - 2);
-      const gapDays = autoSettings.cadenceDays[followupIdx] ?? 3;
-      const baseMs = Date.parse(latestSentAt);
-      const earliestDueMs = Number.isFinite(baseMs)
-        ? Math.max(Date.now() + 2 * 60_000, baseMs + gapDays * 86_400_000)
-        : Date.now() + 2 * 60_000;
+      if (!wasFailed) {
+        const [leadRes, campRes, autoSettings] = await Promise.all([
+          supabaseServer
+            .from("leads")
+            .select("id, business, location, industry, status")
+            .eq("owner_id", user.ownerId)
+            .eq("id", leadId)
+            .maybeSingle(),
+          campaignId
+            ? supabaseServer
+                .from("campaigns")
+                .select("id, config")
+                .eq("owner_id", user.ownerId)
+                .eq("id", campaignId)
+                .maybeSingle()
+            : Promise.resolve({ data: null }),
+          getAutoFollowUpSettings(user.ownerId),
+        ]);
+        const lead = (leadRes.data ?? { id: leadId }) as Lead;
+        const campaign = (campRes.data ?? null) as Campaign | null;
+        const gapDays = autoSettings.cadenceDays[Math.max(0, step - 1)] ?? 3;
+        const snap = snapFollowupToPrimeWindow({
+          lead,
+          campaign,
+          earliestDueMs: Math.max(Date.now() + 2 * 60_000, Date.now() + gapDays * 60_000),
+          now: new Date(),
+        });
+        scheduledFor = snap.scheduledFor;
+        scheduleTimezone = snap.timeZone;
+        scheduleReason = snap.reason;
+      }
 
-      const snap = snapFollowupToPrimeWindow({
-        lead,
-        campaign,
-        earliestDueMs,
-        now: new Date(),
-      });
-
-      const resumePatch = {
-        status: "scheduled",
-        scheduled_for: snap.scheduledFor,
-        schedule_timezone: snap.timeZone,
-        schedule_reason: snap.reason,
-        processing_started_at: null,
-        error: null,
-        updated_at: nowIso,
-      };
       const { error: upErr } = await supabaseServer
-        .from("messages")
-        .update({ ...resumePatch, gatekeeper_report: null } as never)
+        .from("scheduled_followups")
+        .update({
+          status: "scheduled",
+          scheduled_for: scheduledFor,
+          ...(scheduleTimezone ? { schedule_timezone: scheduleTimezone } : {}),
+          schedule_reason: scheduleReason,
+          processing_started_at: null,
+          last_send_error: null,
+          updated_at: nowIso,
+        } as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", messageId);
-      if (upErr) {
-        if (!isMissingColumnErr(upErr)) throw new Error(upErr.message);
-        const retry = await supabaseServer
-          .from("messages")
-          .update(resumePatch as never)
-          .eq("owner_id", user.ownerId)
-          .eq("id", messageId);
-        if (retry.error) throw new Error(retry.error.message);
-      }
+        .eq("id", targetId)
+        .in("status", ["failed", "cancelled", "scheduled"]);
+      if (upErr) throw new Error(upErr.message);
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });
@@ -250,20 +208,17 @@ export async function POST(req: NextRequest) {
         .eq("id", leadId);
 
       await supabaseServer
-        .from("messages")
+        .from("scheduled_followups")
         .update({
-          status: "failed",
+          status: "cancelled",
           scheduled_for: null,
-          schedule_timezone: null,
-          schedule_reason: null,
           processing_started_at: null,
-          error: STOPPED_MANUAL_MARKER,
+          last_send_error: STOPPED_MANUAL_MARKER,
           updated_at: nowIso,
         } as never)
         .eq("owner_id", user.ownerId)
         .eq("lead_id", leadId)
-        .eq("kind", "followup")
-        .in("status", ["pending_approval", "approved", "scheduled", "sending"]);
+        .in("status", ["scheduled", "sending", "failed"]);
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });

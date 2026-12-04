@@ -1,5 +1,5 @@
 import { findUnresolvedPlaceholders, stripUnresolvedPlaceholders } from "./outreach-utils";
-import type { Message } from "./types";
+import { isInitialOutreachMessage, type Message } from "./types";
 
 export type RewriteScope = "all" | "selected" | "unapproved";
 
@@ -526,12 +526,12 @@ export function rewriteStatusTone(
 }
 
 export function filterReviewableMessageIds(
-  messages: Pick<Message, "id" | "kind" | "status">[],
+  messages: Array<Pick<Message, "id" | "kind" | "status"> & { step?: number | null; parent_message_id?: string | null }>,
   scope: RewriteScope,
   selectedIds: string[],
 ): string[] {
   const reviewable = messages.filter(
-    (m) => !(m.kind === "reply" && m.status === "draft") && m.status !== "sent" && m.status !== "sending",
+    (m) => isInitialOutreachMessage(m) && m.status !== "sent" && m.status !== "sending",
   );
   if (scope === "selected") {
     const chosen = new Set(selectedIds);

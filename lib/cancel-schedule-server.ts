@@ -45,6 +45,8 @@ function defaultDeps(): CancelScheduleDeps {
         .from("messages")
         .select("id, lead_id, status, subject, body, to_email, approved_at, scheduled_for")
         .eq("owner_id", ownerId)
+        .neq("kind", "followup")
+        .lte("step", 1)
         .in("status", ["scheduled", "cancelled"]);
       if (ids && ids.length > 0) {
         query = query.in("id", ids);

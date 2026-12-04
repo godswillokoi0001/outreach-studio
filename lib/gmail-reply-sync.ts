@@ -76,6 +76,14 @@ export interface ReplySyncDeps {
   loadDismissedReplyIds: (ownerId: string) => Promise<Set<string>>;
   insertReply: (ownerId: string, row: Record<string, unknown>) => Promise<void>;
   cancelFollowups: (ownerId: string, leadId: string, messageIds: string[], reason: string, nowIso: string) => Promise<number>;
+  stopScheduledFollowUps?: (
+    ownerId: string,
+    leadId: string,
+    threadId: string | null,
+    status: "stopped_replied" | "cancelled",
+    reason: string,
+    nowIso: string,
+  ) => Promise<number>;
   updateLeadStatus: (ownerId: string, leadId: string, status: string, nowIso: string) => Promise<void>;
   insertAuditLog: (ownerId: string, row: Record<string, unknown>) => Promise<void>;
   reconcileBounces: (ownerId: string, token: string, bounces: DetectedBounceNoticeInput[]) => Promise<void>;
@@ -265,6 +273,25 @@ function defaultDeps(): ReplySyncDeps {
         .eq("owner_id", ownerId)
         .in("id", messageIds)
         .select("id");
+      return (data ?? []).length;
+    },
+    stopScheduledFollowUps: async (ownerId, leadId, threadId, status, reason, nowIso) => {
+      if (!supabaseServer) return 0;
+      let query = supabaseServer
+        .from("scheduled_followups")
+        .update({
+          status,
+          scheduled_for: null,
+          processing_started_at: null,
+          last_send_error: reason,
+          updated_at: nowIso,
+        } as never)
+        .eq("owner_id", ownerId)
+        .in("status", ["scheduled", "sending"]);
+      query = threadId
+        ? query.or(`lead_id.eq.${leadId},thread_id.eq.${threadId}`)
+        : query.eq("lead_id", leadId);
+      const { data } = await query.select("id");
       return (data ?? []).length;
     },
     updateLeadStatus: async (ownerId, leadId, status, nowIso) => {
@@ -457,6 +484,17 @@ export async function syncGmailRepliesForOwner(
       for (const m of messages) {
         if (cancellableIds.includes(m.id)) m.status = "cancelled";
       }
+    }
+
+    if (deps.stopScheduledFollowUps) {
+      cancelledFollowups += await deps.stopScheduledFollowUps(
+        ownerId,
+        matchedLead.id,
+        full.threadId ?? null,
+        isOptOut ? "cancelled" : "stopped_replied",
+        isOptOut ? "Stopped automatically — prospect opted out" : "Stopped automatically — prospect replied",
+        nowIso,
+      ).catch(() => 0);
     }
 
     const nextStatus = isOptOut ? "unsubscribed" : "replied";

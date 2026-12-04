@@ -98,7 +98,7 @@ import {
 } from "@/lib/research-batch";
 import { runResearchBatch } from "@/lib/research-batch-client";
 import { formatInTimeZone, resolveLeadTimezone } from "@/lib/send-timing";
-import type { Campaign, Lead, Message, ReResearchResponse } from "@/lib/types";
+import { isInitialOutreachMessage, type Campaign, type Lead, type Message, type ReResearchResponse } from "@/lib/types";
 import { LeadResearchModal } from "@/components/LeadResearchModal";
 import {
   clearEmailDraft,
@@ -121,13 +121,13 @@ interface MessageRow extends Message {
 
 const TABS = [
   ["pending_approval", "Awaiting approval"],
-  ["approved", "Approved"],
+  ["approved", "Approved Initial Emails"],
   ["held", "Held by Gatekeeper"],
-  ["scheduled", "Scheduled"],
+  ["scheduled", "Scheduled Initial Emails"],
   ["sent", "Sent"],
   ["cancelled,failed,bounced", "Failed"],
   ["missing_email", "Missing email (cannot send)"],
-  ["all", "All emails"],
+  ["all", "All initial emails"],
 ] as const;
 
 const PAGE_SIZE = 20;
@@ -430,12 +430,16 @@ export default function ReviewPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, [drawerMode, closeDrawer]);
 
+  const initialMessages = useMemo(
+    () => messages.filter((m) => isInitialOutreachMessage(m)),
+    [messages],
+  );
+
   const rows: MessageRow[] = useMemo(() => {
     const leadMap = new Map(leads.map((l) => [l.id, l]));
-    // Reply drafts belong to Conversations; showing them here would invite a
-    // duplicate answer to the same prospect.
-    return messages
-      .filter((m) => !(m.kind === "reply" && m.status === "draft"))
+    // Initial first-touch emails ONLY: follow-ups live exclusively in /follow-ups
+    // (`public.scheduled_followups`) and replies live in Conversations.
+    return initialMessages
       .map((m) => {
         const lead = leadMap.get(m.lead_id);
         return {
@@ -461,7 +465,7 @@ export default function ReviewPage() {
           }),
         };
       });
-  }, [messages, leads, campaigns]);
+  }, [initialMessages, leads, campaigns]);
 
   const inCampaign = useMemo(
     () => (campaign ? rows.filter((m) => m.campaign_id === campaign) : rows),
@@ -543,7 +547,7 @@ export default function ReviewPage() {
   // Live send-window read for exactly what is about to go out (approved only;
   // the scheduled queue already has its own windows).
   const sendTiming = useSendTiming({
-    messages,
+    messages: initialMessages,
     leads,
     campaigns,
     campaignId: campaign || undefined,
@@ -1751,9 +1755,9 @@ export default function ReviewPage() {
   return (
     <main className="page">
       <WorkspaceHeader
-        eyebrow="Outreach"
+        eyebrow="Initial Emails ONLY"
         title="Review queue"
-        summary="Read, edit and approve. Nothing sends until you say so."
+        summary="Initial first-touch outreach only. Follow-ups run separately in /follow-ups."
         primary={
             tab === "cancelled,failed,bounced" && fixableFailedIds.length > 0 ? (
               <button
@@ -2041,11 +2045,11 @@ export default function ReviewPage() {
         <Card tight>
           <div style={{ padding: "12px 16px 0" }}>
             <SendWindowStrip
-              messages={messages}
+              messages={initialMessages}
               leads={leads}
               campaigns={campaigns}
               campaignId={campaign || undefined}
-              scheduled={messages.filter((message) => message.status === "scheduled")}
+              scheduled={initialMessages.filter((message) => message.status === "scheduled")}
             />
             <div className="filter-strip">
             {tab === "scheduled" && counts.scheduled > 0 && (

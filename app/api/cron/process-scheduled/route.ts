@@ -1,21 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { timingSafeEqual } from "@/lib/crypto";
-import { hasDueScheduledMessages, processScheduledBatch } from "@/lib/scheduler-server";
+import { hasDueScheduledWork, processScheduledBatch } from "@/lib/scheduler-server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 export const runtime = "nodejs";
 
 /**
- * Scheduled-send worker.
+ * Scheduled-send worker (two strictly isolated lanes behind the single URL):
+ *   - Lane 1 (`processDueInitialEmails`): initial emails in `public.messages`
+ *   - Lane 2 (`processDueFollowUps`): follow-ups in `public.scheduled_followups`
  *
- * Vercel Hobby rejects sub-daily crons at deploy time, so this route is not
- * wired into vercel.json. Call it every 10 minutes from GitHub Actions or every
- * 2 minutes from cron-job.org (see Admin → Scheduled sends), always with
- * `Authorization: Bearer $CRON_SECRET`.
- *
- * GET is accepted for services that can only issue a GET, with the exact same
- * secret check. There is no unauthenticated path.
+ * Uses the same `/api/cron/process-scheduled` URL and `CRON_SECRET` auth so
+ * `cron-job.org` needs zero changes.
  */
 function authorized(req: NextRequest): boolean {
   const secret = process.env.CRON_SECRET?.trim() ?? "";
@@ -43,17 +40,36 @@ async function handle(req: NextRequest) {
 
   try {
     const now = new Date();
-    const hasDue = await hasDueScheduledMessages(now);
-    if (!hasDue) {
+    const work = await hasDueScheduledWork(now);
+    if (!work.anyDue) {
       return NextResponse.json(
-        { ok: true, processed: 0, skippedReason: "no_due_messages", at: now.toISOString() },
+        {
+          ok: true,
+          initialProcessed: 0,
+          followupsProcessed: 0,
+          processed: 0,
+          skippedReason: "no_due_items",
+          at: now.toISOString(),
+        },
         { headers: { "Cache-Control": "no-store" } },
       );
     }
 
-    const summary = await processScheduledBatch({ limit, now });
+    const summary = await processScheduledBatch({
+      limit,
+      now,
+      deps: {
+        hasDueWork: async () => work,
+      },
+    });
     return NextResponse.json(
-      { ok: true, ...summary, at: new Date().toISOString() },
+      {
+        ok: true,
+        initialProcessed: summary.initialProcessed ?? 0,
+        followupsProcessed: summary.followupsProcessed ?? 0,
+        ...summary,
+        at: new Date().toISOString(),
+      },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {

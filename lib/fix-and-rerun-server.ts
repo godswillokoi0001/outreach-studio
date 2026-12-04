@@ -57,7 +57,7 @@ import {
   zonedParts,
 } from "./send-timing";
 import { supabaseServer } from "./supabase-server";
-import type { Campaign, Lead, Message, Settings } from "./types";
+import { isInitialOutreachMessage, type Campaign, type Lead, type Message, type Settings } from "./types";
 
 export interface FixAndRerunScheduledItem {
   id: string;
@@ -334,6 +334,7 @@ export async function fixAndRerunFailedMessages(input: {
       : null;
 
   const targets = context.messages.filter((m) => {
+    if (!isInitialOutreachMessage(m)) return false;
     if (wantedIds && !wantedIds.has(m.id)) return false;
     return m.status === "failed" || m.status === "bounced";
   });

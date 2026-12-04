@@ -232,6 +232,7 @@ export interface RawEmailInput {
   body: string;
   rfcMessageId: string;
   inReplyTo?: string | null;
+  references?: string | null;
   /** Absolute URL of the 1x1 open-tracking pixel. Omit to disable tracking pixel. */
   openPixelUrl?: string | null;
   /** True for Free Gmail / Starter cold outreach to send pure text/plain. */

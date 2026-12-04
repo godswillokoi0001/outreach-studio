@@ -45,7 +45,7 @@ import {
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
 import { supabaseServer } from "./supabase-server";
-import type { Lead, Message } from "./types";
+import { isInitialOutreachMessage, type Lead, type Message } from "./types";
 
 export const PROMOTE_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
 /** A short cooldown between self-healing passes, honoured by the client. */
@@ -387,6 +387,11 @@ export async function resolveAndPromote(input: {
 
     if (!message) {
       await hold(item, "Email not found", undefined, undefined, { permanent: true });
+      continue;
+    }
+    if (!isInitialOutreachMessage(message)) {
+      alreadyFinalizedIds.push(id);
+      delete nextItems[id];
       continue;
     }
     // 1. Finalized rows are reported, never rewritten and never written.

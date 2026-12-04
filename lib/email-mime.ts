@@ -19,6 +19,7 @@ export interface OutboundEmailMimeInput {
   body: string;
   rfcMessageId: string;
   inReplyTo?: string | null;
+  references?: string | null;
   openPixelUrl?: string | null;
   htmlBody?: string;
   plainBody?: string;
@@ -122,6 +123,7 @@ export function formatOutboundEmailMime(input: OutboundEmailMimeInput): string {
     `X-Outreach-Message-Id: ${input.rfcMessageId.replace(/[<>]/g, "")}`,
     `Content-Type: multipart/alternative; boundary="${boundary}"`,
   ];
+  if (input.references) headers.splice(7, 0, `References: ${input.references}`);
   if (input.inReplyTo) headers.splice(7, 0, `In-Reply-To: ${input.inReplyTo}`);
 
   const textPart = [

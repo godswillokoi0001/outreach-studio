@@ -37,6 +37,12 @@ export const DATA_COLUMNS: Record<string, string[]> = {
     "last_send_error", "to_email", "tracking_id", "opened_at", "last_opened_at", "open_count",
     "created_at", "updated_at",
   ],
+  scheduled_followups: [
+    "id", "owner_id", "lead_id", "campaign_id", "parent_message_id", "followup_step",
+    "to_email", "subject", "body", "thread_id", "in_reply_to_message_id", "status",
+    "scheduled_for", "schedule_timezone", "schedule_reason", "processing_started_at",
+    "send_attempts", "last_send_error", "gmail_id", "sent_at", "created_at", "updated_at",
+  ],
   replies: [
     "id", "owner_id", "lead_id", "thread_id", "gmail_id", "from_email", "subject",
     "snippet", "body", "received_at", "classification", "summary",

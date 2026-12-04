@@ -3,12 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
   Eye,
-  Pause,
-  Play,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings2,
   SlidersHorizontal,
@@ -25,12 +25,13 @@ import { scheduleLabel } from "@/lib/scheduler-plan";
 import type {
   AutoFollowUpActiveRow,
   AutoFollowUpCompletedRow,
+  AutoFollowUpFailedRow,
   AutoFollowUpSettings,
   AutoFollowUpStoppedRow,
   AutoFollowUpsViewPayload,
 } from "@/lib/followups/auto-sequence";
 
-type TabKey = "active" | "completed" | "stopped";
+type TabKey = "active" | "completed" | "stopped" | "failed";
 
 const DEFAULT_LOCAL_SETTINGS: AutoFollowUpSettings = {
   autoFollowUpEnabled: true,
@@ -67,7 +68,7 @@ function formatStopReasonLabel(reason: AutoFollowUpStoppedRow["reason"]): { labe
     case "Do not contact":
       return { label: "Do Not Contact", tone: "warn" };
     default:
-      return { label: "Stopped Manually", tone: "muted" };
+      return { label: reason === "Cancelled" ? "Cancelled" : "Stopped Manually", tone: "muted" };
   }
 }
 
@@ -196,33 +197,50 @@ export default function FollowupsPage() {
   }
 
   async function handleAction(
-    action: "pause" | "resume" | "stop",
+    action: "cancel" | "stop",
     row: AutoFollowUpActiveRow,
   ) {
-    if (action === "stop") {
-      const label = row.business || row.email || "this prospect";
-      if (!window.confirm(`Stop automatic follow-ups permanently for ${label}?`)) return;
+    const label = row.business || row.email || "this prospect";
+    if (action === "stop" && !window.confirm(`Stop automatic follow-ups permanently for ${label}?`)) {
+      return;
+    }
+    if (action === "cancel" && !window.confirm(`Cancel Follow-Up Step ${row.nextFollowUpNumber} of ${row.maxFollowUps} for ${label}?`)) {
+      return;
     }
     setBusyLeadId(row.leadId);
     try {
       const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
         action,
+        followUpId: row.nextMessageId,
         messageId: row.nextMessageId,
         leadId: row.leadId,
       });
       setView(next);
-      if (action === "stop" && selectedLeadId === row.leadId) {
+      if (selectedLeadId === row.leadId) {
         setSelectedLeadId(null);
       }
-      const actionMsg =
-        action === "pause"
-          ? "Follow-up paused."
-          : action === "resume"
-            ? "Follow-up resumed in automatic schedule."
-            : "Automatic follow-ups stopped for this prospect.";
-      toast({ tone: "ok", title: actionMsg });
+      toast({
+        tone: "ok",
+        title: action === "cancel" ? "Follow-up cancelled." : "Automatic follow-ups stopped for this prospect.",
+      });
     } catch (err) {
       toast({ tone: "bad", title: "Could not update follow-up", message: errorMessage(err) });
+    } finally {
+      setBusyLeadId(null);
+    }
+  }
+
+  async function handleRetryFailed(row: AutoFollowUpFailedRow) {
+    setBusyLeadId(row.followUpId);
+    try {
+      const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+        action: "retry",
+        followUpId: row.followUpId,
+      });
+      setView(next);
+      toast({ tone: "ok", title: "Follow-up re-queued", message: "Moved back to Scheduled Follow-Ups." });
+    } catch (err) {
+      toast({ tone: "bad", title: "Could not retry follow-up", message: errorMessage(err) });
     } finally {
       setBusyLeadId(null);
     }
@@ -237,12 +255,13 @@ export default function FollowupsPage() {
     try {
       const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
         action: "update_message",
+        followUpId: selectedRow.nextMessageId,
         messageId: selectedRow.nextMessageId,
         subject: editSubject.trim(),
         body: editBody.trim(),
       });
       setView(next);
-      toast({ tone: "ok", title: "Next follow-up message updated." });
+      toast({ tone: "ok", title: "Follow-up saved cleanly (will send verbatim)." });
     } catch (err) {
       toast({ tone: "bad", title: "Could not save message", message: errorMessage(err) });
     } finally {
@@ -257,6 +276,7 @@ export default function FollowupsPage() {
       if (editBody.trim() !== selectedRow.body.trim() || editSubject.trim() !== selectedRow.subject.trim()) {
         await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
           action: "update_message",
+          followUpId: selectedRow.nextMessageId,
           messageId: selectedRow.nextMessageId,
           subject: editSubject.trim(),
           body: editBody.trim(),
@@ -264,7 +284,7 @@ export default function FollowupsPage() {
       }
       const res = await authedPost<{ ok: boolean; error?: string; blockedReason?: string; gmailId?: string }>(
         "/api/follow-ups/send-now",
-        { messageId: selectedRow.nextMessageId },
+        { followUpId: selectedRow.nextMessageId, messageId: selectedRow.nextMessageId },
         { attachWorkspace: true },
       );
       if (!res.ok) throw new Error(res.blockedReason || res.error || "Gmail did not confirm the send.");
@@ -284,7 +304,7 @@ export default function FollowupsPage() {
     try {
       const res = await authedPost<{ ok: boolean; error?: string; blockedReason?: string }>(
         "/api/follow-ups/send-now",
-        { messageId: row.nextMessageId },
+        { followUpId: row.nextMessageId, messageId: row.nextMessageId },
         { attachWorkspace: true },
       );
       if (!res.ok) throw new Error(res.blockedReason || res.error || "Gmail did not confirm the send.");
@@ -321,6 +341,7 @@ export default function FollowupsPage() {
   const activeRows = view?.active ?? [];
   const completedRows = view?.completed ?? [];
   const stoppedRows = view?.stopped ?? [];
+  const failedRows = view?.failed ?? [];
   const dueRows = activeRows.filter((row) => !row.paused && row.scheduledFor && Date.parse(row.scheduledFor) <= clockMs);
 
   useEffect(() => {
@@ -461,7 +482,7 @@ export default function FollowupsPage() {
               className={tab === "active" ? "btn btn-sm btn-primary" : "btn btn-sm"}
               onClick={() => setTab("active")}
             >
-              Active Auto-Sequence ({view?.stats.activeCount ?? 0})
+              Scheduled Follow-Ups ({view?.stats.activeCount ?? 0})
             </button>
             <button
               type="button"
@@ -470,7 +491,7 @@ export default function FollowupsPage() {
               className={tab === "completed" ? "btn btn-sm btn-primary" : "btn btn-sm"}
               onClick={() => setTab("completed")}
             >
-              Completed ({view?.stats.completedCount ?? 0})
+              Sent / Completed ({view?.stats.completedCount ?? 0})
             </button>
             <button
               type="button"
@@ -480,6 +501,15 @@ export default function FollowupsPage() {
               onClick={() => setTab("stopped")}
             >
               Stopped ({view?.stats.stoppedCount ?? 0})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "failed"}
+              className={tab === "failed" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+              onClick={() => setTab("failed")}
+            >
+              Failed ({view?.stats.failedCount ?? 0})
             </button>
           </div>
 
@@ -541,9 +571,12 @@ export default function FollowupsPage() {
                           </div>
                         </td>
 
-                        <td style={{ minWidth: 140 }}>
+                        <td style={{ minWidth: 150 }}>
                           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                             <span style={{ fontWeight: 600, fontSize: 13 }}>
+                              Step {row.nextFollowUpNumber} of {row.maxFollowUps}
+                            </span>
+                            <span style={{ fontSize: 12, color: "var(--muted)" }}>
                               {row.followUpsSent} of {row.maxFollowUps} sent
                             </span>
                             <StepDots sent={row.followUpsSent} total={row.maxFollowUps} />
@@ -607,35 +640,24 @@ export default function FollowupsPage() {
                               <Send size={12} />
                               Send Now
                             </button>
-                            {row.paused ? (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={isBusy}
-                                onClick={() => void handleAction("resume", row)}
-                              >
-                                <Play size={12} />
-                                Resume
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={isBusy}
-                                onClick={() => void handleAction("pause", row)}
-                              >
-                                <Pause size={12} />
-                                Pause
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={isBusy}
+                              onClick={() => void handleAction("cancel", row)}
+                            >
+                              <X size={12} />
+                              Cancel
+                            </button>
                             <button
                               type="button"
                               className="btn btn-sm"
                               disabled={isBusy}
                               onClick={() => void handleAction("stop", row)}
+                              title="Stop all future follow-ups for this prospect"
                             >
                               <Square size={12} />
-                              Stop
+                              Stop Prospect
                             </button>
                           </div>
                         </td>
@@ -648,9 +670,9 @@ export default function FollowupsPage() {
           )
         ) : tab === "completed" ? (
           completedRows.length === 0 ? (
-            <Empty title="No completed sequences yet">
+            <Empty title="No sent or completed follow-ups yet">
               <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
-                Prospects who receive all {settings.maxFollowUps} automatic follow-ups appear here and stop automatically.
+                Follow-ups sent from your queue and prospects reaching all {settings.maxFollowUps} of {settings.maxFollowUps} steps appear here.
               </p>
             </Empty>
           ) : (
@@ -660,7 +682,7 @@ export default function FollowupsPage() {
                   <tr>
                     <th>Prospect</th>
                     <th>Progress</th>
-                    <th>Last Follow-Up Sent</th>
+                    <th>Sent Follow-Up Timestamps</th>
                     <th>Status</th>
                   </tr>
                 </thead>
@@ -676,15 +698,34 @@ export default function FollowupsPage() {
                       </td>
                       <td>
                         <span style={{ fontWeight: 600 }}>
-                          {row.followUpsSent} of {row.maxFollowUps} sent
+                          {row.completedAll
+                            ? `${row.maxFollowUps} of ${row.maxFollowUps} completed`
+                            : `${row.followUpsSent} of ${row.maxFollowUps} sent`}
                         </span>
                       </td>
-                      <td>{formatExactDateTime(row.lastSentAt, userTimeZone)}</td>
                       <td>
-                        <Badge tone="muted">
-                          <CheckCircle2 size={12} style={{ marginRight: 4 }} />
-                          Stopped Automatically (Max Reached)
-                        </Badge>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 12 }}>
+                          {row.sentItems?.length ? (
+                            row.sentItems.map((item) => (
+                              <span key={item.id}>
+                                <strong>Step {item.followupStep}:</strong>{" "}
+                                {formatExactDateTime(item.sentAt, userTimeZone)}
+                              </span>
+                            ))
+                          ) : (
+                            <span>{formatExactDateTime(row.lastSentAt, userTimeZone)}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        {row.completedAll ? (
+                          <Badge tone="ok">
+                            <CheckCircle2 size={12} style={{ marginRight: 4 }} />
+                            {row.maxFollowUps} of {row.maxFollowUps} completed
+                          </Badge>
+                        ) : (
+                          <Badge tone="muted">In Progress</Badge>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -692,10 +733,51 @@ export default function FollowupsPage() {
               </table>
             </div>
           )
-        ) : stoppedRows.length === 0 ? (
-          <Empty title="No stopped sequences">
+        ) : tab === "stopped" ? (
+          stoppedRows.length === 0 ? (
+            <Empty title="No stopped sequences">
+              <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
+                Prospects who reply, bounce, opt out, or are cancelled appear here.
+              </p>
+            </Empty>
+          ) : (
+            <div className="table-wrap">
+              <table className="table" style={{ width: "100%" }}>
+                <thead>
+                  <tr>
+                    <th>Prospect</th>
+                    <th>Follow-Ups Sent</th>
+                    <th>Stop Reason</th>
+                    <th>Stopped At</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stoppedRows.map((row: AutoFollowUpStoppedRow) => {
+                    const meta = formatStopReasonLabel(row.reason);
+                    return (
+                      <tr key={row.leadId}>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{row.business || row.email || "Prospect"}</div>
+                          <div style={{ fontSize: 12, color: "var(--muted)" }}>{row.email}</div>
+                        </td>
+                        <td>
+                          {row.followUpsSent} / {row.maxFollowUps}
+                        </td>
+                        <td>
+                          <Badge tone={meta.tone}>{meta.label}</Badge>
+                        </td>
+                        <td>{formatExactDateTime(row.stoppedAt, userTimeZone)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : failedRows.length === 0 ? (
+          <Empty title="No failed follow-ups">
             <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
-              Prospects who reply, bounce, opt out, or are stopped manually appear here.
+              Any follow-up that fails to send appears here with its exact error and a Retry button.
             </p>
           </Empty>
         ) : (
@@ -704,27 +786,47 @@ export default function FollowupsPage() {
               <thead>
                 <tr>
                   <th>Prospect</th>
-                  <th>Follow-Ups Sent</th>
-                  <th>Stop Reason</th>
-                  <th>Stopped At</th>
+                  <th>Step</th>
+                  <th>Subject</th>
+                  <th>Error</th>
+                  <th style={{ textAlign: "right" }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {stoppedRows.map((row: AutoFollowUpStoppedRow) => {
-                  const meta = formatStopReasonLabel(row.reason);
+                {failedRows.map((row: AutoFollowUpFailedRow) => {
+                  const isBusy = busyLeadId === row.followUpId;
                   return (
-                    <tr key={row.leadId}>
+                    <tr key={row.followUpId}>
                       <td>
                         <div style={{ fontWeight: 600 }}>{row.business || row.email || "Prospect"}</div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>{row.email}</div>
                       </td>
                       <td>
-                        {row.followUpsSent} / {row.maxFollowUps}
+                        <Badge tone="bad">Step {row.followupStep} of {row.maxFollowUps}</Badge>
                       </td>
-                      <td>
-                        <Badge tone={meta.tone}>{meta.label}</Badge>
+                      <td style={{ maxWidth: 260 }}>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>{row.subject}</div>
+                        <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                          Attempts: {row.sendAttempts}
+                        </div>
                       </td>
-                      <td>{formatExactDateTime(row.stoppedAt, userTimeZone)}</td>
+                      <td style={{ maxWidth: 340 }}>
+                        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--bad, #b91c1c)" }}>
+                          <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                          <span>{row.lastSendError}</span>
+                        </div>
+                      </td>
+                      <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={isBusy}
+                          onClick={() => void handleRetryFailed(row)}
+                        >
+                          <RotateCcw size={12} />
+                          Retry
+                        </button>
+                      </td>
                     </tr>
                   );
                 })}

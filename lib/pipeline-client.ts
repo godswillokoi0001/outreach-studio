@@ -684,7 +684,7 @@ export async function runSendBatch(
         },
         { requireWorkspace: true },
       );
-      await recordSendSuccess(uid, msg, lead, sent.id, sent.threadId);
+      await recordSendSuccess(uid, msg, lead, sent.id, sent.threadId, rfcMessageId);
       await authedPost("/api/follow-ups", { action: "on_send", messageId: msg.id }, { silent: true }).catch(() => undefined);
       sentLeadSteps.add(dupStepKey);
       if (msg.campaign_id) {
@@ -957,7 +957,7 @@ export async function sendMessageNow(
       },
       { requireWorkspace: true },
     );
-    await recordSendSuccess(uid, msg, lead, sent.id, sent.threadId);
+    await recordSendSuccess(uid, msg, lead, sent.id, sent.threadId, rfcMessageId);
     await authedPost("/api/follow-ups", { action: "on_send", messageId: msg.id }, { silent: true }).catch(() => undefined);
     const warnNote = delivCheck.warnings.length ? ` Deliverability note: ${delivCheck.warnings[0]}` : "";
     return { processed: 1, info: `Sent to ${lead.email}.${warnNote}` };
