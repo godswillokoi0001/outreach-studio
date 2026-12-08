@@ -1,5 +1,6 @@
 import type { SearchProviderId, SearchResetCycle } from "@/lib/llm/types";
 import { SEARCH_PROVIDER_CATALOG, getSearchProviderMeta } from "@/lib/llm/types";
+import { capJsonPayload, MAX_CACHE_PAYLOAD_BYTES } from "@/lib/data-write";
 import { supabaseServer } from "@/lib/supabase-server";
 
 export type CacheEntryKind = "search" | "site" | "pagespeed" | "contact";
@@ -302,8 +303,12 @@ export async function setCachedSearchEnrichment<T>(
   const ttl = TTL_MS[kind];
   const expMs = Date.now() + ttl;
   const expiresAtIso = new Date(expMs).toISOString();
+  // A cache row is a lookup hint, not a document store: 8 KB ceiling, and no
+  // inline base64 images. Search results with raw HTML are truncated here once
+  // instead of being transferred on every read for a week.
+  const bounded = capJsonPayload(payload, MAX_CACHE_PAYLOAD_BYTES);
 
-  memCache.set(cacheKey, { kind, payload, expiresAtMs: expMs });
+  memCache.set(cacheKey, { kind, payload: bounded, expiresAtMs: expMs });
   if (memCache.size > 400) {
     const firstKey = memCache.keys().next().value;
     if (firstKey) memCache.delete(firstKey);
@@ -315,7 +320,7 @@ export async function setCachedSearchEnrichment<T>(
         {
           cache_key: cacheKey,
           kind,
-          payload,
+          payload: bounded,
           expires_at: expiresAtIso,
           created_at: new Date().toISOString(),
         } as never,

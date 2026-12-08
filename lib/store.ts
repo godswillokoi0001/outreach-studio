@@ -32,7 +32,11 @@ import { randomId } from "./crypto";
 import { bestSendTimeInsight, evaluateSendTiming } from "./send-timing";
 import { buildFollowupBoard } from "./followups";
 import { sanitizeId, stripUnresolvedPlaceholders, clampReqStr, clampStr, computeAnalyticsMetrics, computeDashboardStats, defaultCampaignConfig, findFollowupCandidatesFromData, getLocalSendParts } from "./outreach-utils";
-import { INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES } from "./data-write";
+import {
+  INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES,
+  MAX_LIST_LIMIT,
+  listColumns,
+} from "./data-write";
 import { classifySendFailure, mergeDiagnosisIntoGatekeeperReport } from "./send-failure";
 import { authedPost } from "./client";
 import {
@@ -649,7 +653,10 @@ function mapCampaign(id: string, data: Record<string, unknown>): Campaign {
 export async function listCampaigns(uid: string): Promise<Campaign[]> {
   const path = `users/${uid}/campaigns`;
   try {
-    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)));
+    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
+      columns: listColumns("campaigns"),
+      limit: MAX_LIST_LIMIT,
+    });
     return snap.docs
       .map((d) => mapCampaign(d.id, d.data()))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -790,10 +797,13 @@ function mapLead(id: string, data: Record<string, unknown>): Lead {
 export async function listLeads(uid: string, options?: { force?: boolean }): Promise<Lead[]> {
   const path = `users/${uid}/leads`;
   try {
-    const snap = await getDocs(
-      query(collection(db, path), where("ownerId", "==", uid)),
-      options?.force ? { force: true } : undefined,
-    );
+    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
+      // Explicit SQL projection: research blobs are never part of a list read,
+      // and the page is bounded so a large table cannot stream wholesale.
+      columns: listColumns("leads"),
+      limit: MAX_LIST_LIMIT,
+      ...(options?.force ? { force: true } : {}),
+    });
     return snap.docs
       .map((d) => mapLead(d.id, d.data()))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
@@ -844,6 +854,7 @@ export async function listLeadIndex(uid: string): Promise<Lead[]> {
         "created_at",
         "updated_at",
       ],
+      limit: MAX_LIST_LIMIT,
     });
     return snap.docs.map((d) => mapLead(d.id, d.data()));
   } catch (err) {
@@ -1368,6 +1379,7 @@ export async function listMessages(
   try {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
       force: options.force,
+      limit: MAX_LIST_LIMIT,
     });
     return snap.docs
       .map((d) => mapMessage(d.id, d.data()))
@@ -1991,7 +2003,9 @@ function mapReply(id: string, data: Record<string, unknown>): Reply {
 export async function listReplies(uid: string): Promise<Reply[]> {
   const path = `users/${uid}/replies`;
   try {
-    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)));
+    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
+      limit: MAX_LIST_LIMIT,
+    });
     return snap.docs
       .map((d) => mapReply(d.id, d.data()))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));

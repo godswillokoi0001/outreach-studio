@@ -345,8 +345,13 @@ function ShellInner({ children }: { children: ReactNode }) {
     };
     tick();
     const timer = window.setInterval(tick, 30_000);
+    // Rapid tab switching resumes at most once every 5 seconds.
+    let lastResumeAt = 0;
     const onVisible = () => {
-      if (document.visibilityState === "visible") void fetchAlerts();
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastResumeAt < 5_000) return;
+      lastResumeAt = Date.now();
+      void fetchAlerts();
     };
     const onRefreshed = () => void fetchAlerts();
     document.addEventListener("visibilitychange", onVisible);
@@ -381,9 +386,18 @@ function ShellInner({ children }: { children: ReactNode }) {
     };
     const initialTimer = window.setTimeout(() => void syncReplies(), 4_000);
     const interval = window.setInterval(() => void syncReplies(), 90_000);
+    let lastResumeAt = 0;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastResumeAt < 5_000) return;
+      lastResumeAt = Date.now();
+      void syncReplies();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearTimeout(initialTimer);
       window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [uid, fetchAlerts]);
 

@@ -175,6 +175,8 @@ export default function AdminPage() {
       void loadNotificationsSummary();
     }, 0);
     const timer = window.setInterval(() => {
+      // A background admin tab does not need notification counts.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void loadNotificationsSummary();
     }, 60_000);
     return () => {

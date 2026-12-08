@@ -230,8 +230,10 @@ export interface ReadOptions {
   columns?: readonly string[];
   /** Server-side ordering, e.g. "created_at.desc". */
   order?: string;
-  /** Maximum rows to return. */
+  /** Maximum rows to return (server caps this; lists page with `offset`). */
   limit?: number;
+  /** Rows to skip for the next page of a list read. */
+  offset?: number;
   /** Skip the cache (pollers use this so they always see new rows). */
   force?: boolean;
   /** How often an `onSnapshot` listener re-reads, in milliseconds. */
@@ -263,7 +265,7 @@ function cacheKey(table: string, path: string, options?: ReadOptions): string {
     : options?.excludeCategoryPrefixes?.length
       ? options.excludeCategoryPrefixes.join(",")
       : "default";
-  return `${owner}|${table}|${options?.columns?.join(",") ?? "*"}|${options?.order ?? ""}|${options?.limit ?? ""}|${filterFlag}`;
+  return `${owner}|${table}|${options?.columns?.join(",") ?? "*"}|${options?.order ?? ""}|${options?.limit ?? ""}|${options?.offset ?? ""}|${filterFlag}`;
 }
 
 /** Drops cached rows for a table (all column variants). */
@@ -305,6 +307,7 @@ async function readRows(table: string, options?: ReadOptions): Promise<Record<st
   if (options?.columns?.length) params.set("columns", options.columns.join(","));
   if (options?.order) params.set("order", options.order);
   if (options?.limit && options.limit > 0) params.set("limit", String(options.limit));
+  if (options?.offset && options.offset > 0) params.set("offset", String(options.offset));
   if (options?.excludeCategoryPrefixes?.length) {
     params.set("exclude_category_prefix", options.excludeCategoryPrefixes.join(","));
   }
@@ -356,6 +359,25 @@ export async function getDocs(ref: CollectionReference, options?: ReadOptions): 
 
   pendingReads.set(key, request);
   return snapshotFromRows(ref, await request);
+}
+
+/**
+ * A badge count without downloading rows: one HEAD request returns `count`.
+ * Navbars and tab badges use this instead of reading a table and calling
+ * `.length`, which transferred every row just to render a number.
+ */
+export async function countDocs(
+  ref: CollectionReference,
+  options?: { status?: string },
+): Promise<number> {
+  const params = new URLSearchParams({ table: ref.table, count: "1" });
+  if (options?.status) params.set("status", options.status);
+  try {
+    const data = await api<{ count?: number }>(`/api/data?${params.toString()}`);
+    return typeof data.count === "number" ? data.count : 0;
+  } catch {
+    return 0;
+  }
 }
 
 export async function getDoc(ref: DocumentReference): Promise<DocumentSnapshot> {
@@ -477,8 +499,14 @@ export function onSnapshot(
 
   void tick();
   const timer = setInterval(() => void tick(), options?.pollMs ?? POLL_INTERVAL_MS);
+  // Rapid tab switching must not turn into a burst of table reads: a resume
+  // read only happens when the last one is at least 5s old.
+  let lastTickAt = Date.now();
   const onVisible = () => {
-    if (!document.hidden) void tick();
+    if (document.hidden) return;
+    if (Date.now() - lastTickAt < 5_000) return;
+    lastTickAt = Date.now();
+    void tick();
   };
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisible);
 

@@ -939,7 +939,11 @@ export function DashboardChat({
       }
     };
     void look();
-    const id = window.setInterval(() => void look(), 12_000);
+    const id = window.setInterval(() => {
+      // No background chatter: a hidden tab stops reading the live summary.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void look();
+    }, 12_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);

@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Database,
+  Download,
   HardDrive,
   MemoryStick,
   RefreshCw,
@@ -60,7 +61,27 @@ interface DbHealthPayload {
   };
   vm: { configured: boolean; ramPct: number | null; swapPct: number | null; cpuPct: number | null; note: string };
   migrationRequired: boolean;
+  egress?: {
+    totalBytes: number;
+    totalCalls: number;
+    warnings: number;
+    thresholdBytes: number;
+    endpoints: {
+      endpoint: string;
+      calls: number;
+      totalBytes: number;
+      maxBytes: number;
+      warnings: number;
+      lastAt: string;
+    }[];
+  };
   note?: string;
+}
+
+function kb(bytes: number): string {
+  if (bytes >= 1048576) return `${Math.round((bytes / 1048576) * 100) / 100} MB`;
+  if (bytes >= 1024) return `${Math.round((bytes / 1024) * 10) / 10} KB`;
+  return `${bytes} B`;
 }
 
 function pctTone(value: number): "bad" | "warn" | "ok" | undefined {
@@ -77,6 +98,7 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
   const [pruning, setPruning] = useState(false);
   const [pruneResult, setPruneResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [backingUp, setBackingUp] = useState(false);
 
   const loadHealth = useCallback(async () => {
     setLoading(true);
@@ -127,6 +149,28 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
       setError(err instanceof Error ? err.message : "Cleanup failed.");
     } finally {
       setPruning(false);
+    }
+  };
+
+  const downloadBackup = async () => {
+    setBackingUp(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/admin/backup", { credentials: "same-origin", cache: "no-store" });
+      if (!res.ok) throw new Error(`Backup failed (HTTP ${res.status}).`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `outreach-studio-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Backup failed.");
+    } finally {
+      setBackingUp(false);
     }
   };
 
@@ -308,6 +352,85 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
             ]}
           />
         </div>
+      </Card>
+
+      <Card
+        title="Egress watch"
+        sub="Every read this server has served since it started, with anything over 100 KB flagged."
+        actions={
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn btn-sm" onClick={() => void loadDbHealth()} disabled={dbLoading}>
+              <RefreshCw size={12} /> Refresh
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => void downloadBackup()} disabled={backingUp}>
+              <Download size={12} /> {backingUp ? "Building backup…" : "Download JSON backup"}
+            </button>
+          </div>
+        }
+      >
+        <div className="grid grid-3" style={{ gap: 12, marginBottom: 14 }}>
+          <div className="stat">
+            <div className="stat-label">Rows sent</div>
+            <div className="stat-value">{kb(db?.egress?.totalBytes ?? 0)}</div>
+            <div className="stat-note">{(db?.egress?.totalCalls ?? 0).toLocaleString()} reads this process</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">Oversized reads</div>
+            <div className="stat-value">{db?.egress?.warnings ?? 0}</div>
+            <div className="stat-note">Above {kb(db?.egress?.thresholdBytes ?? 102400)} — investigate if this grows</div>
+          </div>
+          <div className="stat">
+            <div className="stat-label">Portable backup</div>
+            <div className="stat-value">JSON</div>
+            <div className="stat-note">leads, campaigns, knowledge, messages & settings</div>
+          </div>
+        </div>
+        <ResponsiveDataList
+          rows={db?.egress?.endpoints ?? []}
+          getKey={(e) => e.endpoint}
+          ariaLabel="Heaviest database endpoints"
+          empty={
+            <p className="tiny muted" style={{ margin: 0 }}>
+              No reads recorded yet. Hydrate a screen and refresh.
+            </p>
+          }
+          columns={[
+            { key: "endpoint", header: "Endpoint", primary: true, render: (e) => e.endpoint },
+            {
+              key: "total",
+              header: "Total",
+              align: "right",
+              side: true,
+              meta: true,
+              width: "110px",
+              render: (e) => kb(e.totalBytes),
+            },
+            {
+              key: "calls",
+              header: "Reads",
+              align: "right",
+              meta: true,
+              width: "90px",
+              render: (e) => e.calls.toLocaleString(),
+            },
+            {
+              key: "max",
+              header: "Largest",
+              align: "right",
+              meta: true,
+              width: "110px",
+              render: (e) => kb(e.maxBytes),
+            },
+            {
+              key: "warnings",
+              header: "Warnings",
+              align: "right",
+              meta: true,
+              width: "100px",
+              render: (e) => (e.warnings > 0 ? <Badge tone="warn">{e.warnings}</Badge> : "0"),
+            },
+          ]}
+        />
       </Card>
 
       <Card

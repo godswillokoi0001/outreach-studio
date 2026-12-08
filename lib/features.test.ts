@@ -16922,3 +16922,139 @@ test("Rewrite Studio rewrites a whole batch to Ready without Gatekeeper holds, d
   assert.equal(result.paused, false);
   assert.equal(result.stopped, false);
 });
+
+test("list reads are hard-paginated and /api/data never streams an unbounded table", async () => {
+  const {
+    DEFAULT_LIST_LIMIT,
+    MAX_LIST_LIMIT,
+    resolveListWindow,
+  } = await import("./data-write");
+
+  const defaults = resolveListWindow(null, null);
+  assert.equal(defaults.limit, DEFAULT_LIST_LIMIT);
+  assert.equal(defaults.offset, 0);
+  assert.deepEqual([defaults.from, defaults.to], [0, DEFAULT_LIST_LIMIT - 1]);
+
+  const page = resolveListWindow("50", "100");
+  assert.deepEqual([page.limit, page.offset], [50, 100]);
+  assert.deepEqual([page.from, page.to], [100, 149]);
+
+  // A caller cannot ask for an unbounded page.
+  assert.equal(resolveListWindow("999999", null).limit, MAX_LIST_LIMIT);
+  assert.equal(resolveListWindow("-5", "-9").limit, DEFAULT_LIST_LIMIT);
+  assert.equal(resolveListWindow("-5", "-9").offset, 0);
+
+  const routeSrc = readFileSync("app/api/data/route.ts", "utf8");
+  assert.ok(routeSrc.includes("resolveListWindow(params.get(\"limit\"), params.get(\"offset\"))"));
+  assert.ok(routeSrc.includes("scoped.range(window.from, window.to)"));
+  assert.equal(/limit\s*:\s*null/.test(routeSrc), false);
+  assert.ok(routeSrc.includes('select("id", { count: "exact", head: true })'));
+  assert.ok(routeSrc.includes("recordEgressSample"));
+});
+
+test("search cache payloads are capped at 8 KB and oversized inline images are stripped", async () => {
+  const {
+    MAX_CACHE_PAYLOAD_BYTES,
+    MAX_STORED_INLINE_IMAGE_BYTES,
+    capJsonPayload,
+    stripOversizedInlineImages,
+    utf8ByteLength,
+  } = await import("./data-write");
+
+  assert.equal(MAX_CACHE_PAYLOAD_BYTES, 8 * 1024);
+  assert.equal(MAX_STORED_INLINE_IMAGE_BYTES, 35 * 1024);
+
+  const huge = {
+    results: Array.from({ length: 20 }, (_, i) => ({
+      title: `result ${i}`,
+      snippet: "x".repeat(2000),
+      raw_html: `<html>${"y".repeat(5000)}</html>`,
+    })),
+    screenshot: `data:image/png;base64,${"A".repeat(60_000)}`,
+  };
+  assert.ok(utf8ByteLength(huge) > MAX_CACHE_PAYLOAD_BYTES);
+  const capped = capJsonPayload(huge);
+  assert.ok(utf8ByteLength(capped) <= MAX_CACHE_PAYLOAD_BYTES);
+  assert.equal(JSON.stringify(capped).includes("data:image"), false);
+
+  const small = { ok: true, count: 3 };
+  assert.deepEqual(capJsonPayload(small), small);
+
+  // leads.research keeps text, drops only base64 images over 35 KB.
+  const bigImage = `data:image/png;base64,${"B".repeat(40 * 1024)}`;
+  const smallImage = "data:image/png;base64,AAAA";
+  const research = {
+    summary: "kept",
+    screenshot: bigImage,
+    thumbnail: smallImage,
+    issues: [{ issue: "kept", proof: bigImage }],
+  };
+  const stripped = stripOversizedInlineImages(research);
+  assert.equal(stripped.summary, "kept");
+  assert.equal(stripped.issues[0].issue, "kept");
+  assert.equal(stripped.issues[0].proof.startsWith("[inline image removed"), true);
+  assert.equal(stripped.screenshot.startsWith("[inline image removed"), true);
+  assert.equal(stripped.thumbnail, smallImage);
+
+  // The cache setter stores the bounded payload, never the raw one.
+  const { setCachedSearchEnrichment, getCachedSearchEnrichment } = await import(
+    "./search/quotaAndCache"
+  );
+  const key = `test-cache-${Date.now()}`;
+  await setCachedSearchEnrichment(key, "search", huge);
+  const stored = await getCachedSearchEnrichment<Record<string, unknown>>(key);
+  assert.ok(stored);
+  assert.ok(utf8ByteLength(stored) <= MAX_CACHE_PAYLOAD_BYTES);
+
+  // The research writer strips before the row reaches Postgres.
+  const researchSrc = readFileSync("lib/research.ts", "utf8");
+  assert.ok(researchSrc.includes("stripOversizedInlineImages(research)"));
+  const dataRouteSrc = readFileSync("app/api/data/route.ts", "utf8");
+  assert.ok(dataRouteSrc.includes("stripOversizedInlineImages(cleaned.research)"));
+});
+
+test("egress telemetry warns above 100 KB and reports the heaviest endpoints first", async () => {
+  const {
+    EGRESS_WARN_BYTES,
+    __resetEgressTelemetryForTests,
+    getEgressReport,
+    recordEgressSample,
+  } = await import("./data-write");
+
+  __resetEgressTelemetryForTests();
+  assert.equal(EGRESS_WARN_BYTES, 100 * 1024);
+
+  const warnings: unknown[][] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args);
+  };
+  try {
+    recordEgressSample("/api/data?table=leads&list", 12_000);
+    recordEgressSample("/api/data?table=leads&list", 9_000);
+    recordEgressSample("/api/data?table=knowledge&list", 250_000);
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0][0], "[EGRESS_WARN] oversized read");
+  const report = getEgressReport();
+  assert.equal(report.totalBytes, 271_000);
+  assert.equal(report.totalCalls, 3);
+  assert.equal(report.warnings, 1);
+  assert.equal(report.endpoints[0].endpoint, "/api/data?table=knowledge&list");
+  assert.equal(report.endpoints[0].maxBytes, 250_000);
+  assert.equal(report.endpoints[1].calls, 2);
+  __resetEgressTelemetryForTests();
+});
+
+test("getKnowledgeBundle caches for 60s with in-flight dedupe and SQL-level internal exclusion", async () => {
+  const storeSrc = readFileSync("lib/store.ts", "utf8");
+  assert.ok(storeSrc.includes("const KNOWLEDGE_BUNDLE_TTL_MS = 60_000;"));
+  assert.ok(storeSrc.includes("knowledgeBundleCache"));
+  assert.ok(storeSrc.includes("pendingKnowledgeBundles"));
+  assert.ok(storeSrc.includes("excludeCategoryPrefixes: INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES"));
+  assert.ok(/invalidateKnowledgeBundleCache\(uid\);/.test(storeSrc));
+  assert.ok(readFileSync("lib/db-client.ts", "utf8").includes("exclude_category_prefix"));
+});

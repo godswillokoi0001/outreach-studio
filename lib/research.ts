@@ -10,6 +10,7 @@ import {
 import { getLeadBouncedEmails } from "./send-failure";
 import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./micro-research";
 import { supabaseServer } from "./supabase-server";
+import { stripOversizedInlineImages } from "./data-write";
 import { isFetchableUrl } from "./outreach-utils";
 import { sanitizeContactName, sanitizeContactNameKeepingTitle } from "./contact-name";
 import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
@@ -538,9 +539,13 @@ export async function ensureFreshResearchForDraft(
 
     if (options?.persist !== false && supabaseServer) {
       try {
+        // Screenshots can arrive as inline base64 data URLs. Anything over 35 KB
+        // is dropped before the row is written so Postgres never accumulates
+        // multi-megabyte strings that every later read has to transfer.
+        const storable = stripOversizedInlineImages(research);
         await supabaseServer
           .from("leads")
-          .update({ research, research_at: stamp, research_ok: researchOk } as never)
+          .update({ research: storable, research_at: stamp, research_ok: researchOk } as never)
           .eq("id", lead.id)
           .eq("owner_id", ownerId);
       } catch {

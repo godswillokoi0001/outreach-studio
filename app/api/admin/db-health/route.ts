@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
 import { requireAdmin } from "@/lib/platform/admin-auth";
 import { appendAdminAuditLog } from "@/lib/platform/store-server";
+import { getEgressReport } from "@/lib/data-write";
 import { supabaseServer } from "@/lib/supabase-server";
 
 export const dynamic = "force-dynamic";
@@ -42,6 +43,21 @@ interface DbHealthPayload {
     note: string;
   };
   migrationRequired: boolean;
+  /** In-process read-size telemetry (heaviest endpoints first). */
+  egress?: {
+    totalBytes: number;
+    totalCalls: number;
+    warnings: number;
+    thresholdBytes: number;
+    endpoints: {
+      endpoint: string;
+      calls: number;
+      totalBytes: number;
+      maxBytes: number;
+      warnings: number;
+      lastAt: string;
+    }[];
+  };
   note?: string;
 }
 
@@ -131,6 +147,7 @@ export async function GET(req: NextRequest) {
           server,
           vm,
           migrationRequired: false,
+          egress: getEgressReport(),
           note: "Supabase is not configured on this deployment.",
         } satisfies DbHealthPayload,
         { headers: { "Cache-Control": "private, no-store, max-age=0" } },
@@ -157,6 +174,7 @@ export async function GET(req: NextRequest) {
           server,
           vm,
           migrationRequired: true,
+          egress: getEgressReport(),
           note: `Database telemetry RPC unavailable (${error?.message ?? "no data"}). Apply supabase/migrations/20261130010000_admin_db_health_rpc.sql in Supabase, then refresh.`,
         } satisfies DbHealthPayload,
         { headers: { "Cache-Control": "private, no-store, max-age=0" } },
@@ -202,6 +220,7 @@ export async function GET(req: NextRequest) {
       server,
       vm,
       migrationRequired: false,
+      egress: getEgressReport(),
     };
 
     return NextResponse.json(payload, {

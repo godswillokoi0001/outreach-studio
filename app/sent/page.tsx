@@ -141,8 +141,11 @@ export default function SentPage() {
   // showing "Not yet" until the page is reloaded by hand.
   useEffect(() => {
     let active = true;
+    let lastRefreshAt = 0;
     const refresh = () => {
       if (document.hidden) return;
+      if (Date.now() - lastRefreshAt < 5_000) return;
+      lastRefreshAt = Date.now();
       listOpenEvents(user.uid)
         .then((next) => {
           if (active) setOpens(next);

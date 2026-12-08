@@ -12,12 +12,16 @@ import {
   normalizeWritePayload,
   partialSaveResponse,
   recordDroppedColumn,
+  recordEgressSample,
   resolveColumns,
   resolveDataTable,
+  resolveListWindow,
   slimListColumns,
   slimListRow,
   resolveOrder,
+  stripOversizedInlineImages,
   unsupportedColumnFromError,
+  utf8ByteLength,
   type DataRow,
 } from "@/lib/data-write";
 
@@ -79,6 +83,11 @@ async function upsertRow(
 ): Promise<string[]> {
   if (!supabaseServer) throw new AuthError("Supabase is not configured on this deployment.", 503);
   let cleaned: Row = buildOwnedWriteRow(table, id, ownerId, values);
+  // A research payload with an inline screenshot would store megabytes in the
+  // row. Strip oversized base64 images before the write reaches Postgres.
+  if (table === "leads" && cleaned.research && typeof cleaned.research === "object") {
+    cleaned = { ...cleaned, research: stripOversizedInlineImages(cleaned.research) };
+  }
   let droppedColumns: string[] = [];
   let lastSaveError: { message: string } | null = null;
 
@@ -136,14 +145,35 @@ export async function GET(req: NextRequest) {
       ? resolveColumns(table, params.get("columns"))
       : slimListColumns(table, params.get("columns"));
     const order = resolveOrder(table, params.get("order"));
-    const requestedLimit = Number(params.get("limit"));
-    const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
-      ? Math.min(Math.floor(requestedLimit), 5000)
-      : null;
+    const window = resolveListWindow(params.get("limit"), params.get("offset"));
 
     if (id) assertSafeClientRecordId(id);
 
     const includeInternal = params.get("include_internal") === "1";
+
+    // Badge counts ask for a number, never for rows: one HEAD count keeps the
+    // response tiny no matter how large the table is.
+    if (!id && params.get("count") === "1") {
+      let countQuery = supabaseServer
+        .from(table as never)
+        .select("id", { count: "exact", head: true })
+        .eq("owner_id", user.ownerId);
+      if (table === "knowledge" && !includeInternal) {
+        countQuery = countQuery
+          .not("id", "like", "system_%")
+          .not("id", "like", "growth_advisor_%")
+          .not("id", "like", "adm_log_%");
+      }
+      const statusFilter = params.get("status");
+      if (statusFilter) countQuery = countQuery.eq("status", statusFilter);
+      const { count, error } = await countQuery;
+      if (error) throw new Error(`Could not count ${table}: ${error.message}`);
+      recordEgressSample(`/api/data?table=${table}&count=1`, 64);
+      return NextResponse.json(
+        { count: count ?? 0 },
+        { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+      );
+    }
 
     let rows: Row[] = [];
     let activeColumns = columns;
@@ -166,7 +196,8 @@ export async function GET(req: NextRequest) {
       }
 
       if (order) scoped = scoped.order(order.column, { ascending: order.ascending });
-      if (limit) scoped = scoped.limit(limit);
+      // Explicit, bounded page: a list read can never stream an unbounded table.
+      if (!id) scoped = scoped.range(window.from, window.to);
 
       const { data, error } = await scoped;
       if (!error) {
@@ -211,12 +242,20 @@ export async function GET(req: NextRequest) {
         !rowId.startsWith("adm_log_")
       );
     });
-    return NextResponse.json(
-      id
-        ? { row: rows[0] ?? null }
-        : { rows: rows.map((row) => slimListRow(table, row)) },
-      { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+    const body = id
+      ? { row: rows[0] ?? null }
+      : {
+          rows: rows.map((row) => slimListRow(table, row)),
+          limit: window.limit,
+          offset: window.offset,
+        };
+    recordEgressSample(
+      `/api/data?table=${table}${id ? "&id" : "&list"}`,
+      utf8ByteLength(body),
     );
+    return NextResponse.json(body, {
+      headers: { "Cache-Control": "private, no-store, max-age=0" },
+    });
   } catch (err) {
     return handleApiError(err);
   }

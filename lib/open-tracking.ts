@@ -192,6 +192,22 @@ function toTracked(row: Row): TrackedMessage {
  * inboxes carry `owner`/`message` query params. `tracking_id` is written at
  * send time, and legacy rows resolve by `id`.
  */
+/** Retry a pixel lookup without `sender_ip_hash` when the column is missing. */
+async function selectTrackedMessage(
+  columns: string,
+  fallbackColumns: string,
+  run: (cols: string) => PromiseLike<{ data: unknown; error?: { message?: string; code?: string } | null }>,
+): Promise<Row[]> {
+  const first = await run(columns);
+  if (!first.error) return ((first.data ?? []) as Row[]);
+  const message = String(first.error.message ?? "");
+  if (!/sender_ip_hash/.test(message) && first.error.code !== "42703") {
+    return ((first.data ?? []) as Row[]);
+  }
+  const second = await run(fallbackColumns);
+  return ((second.data ?? []) as Row[]);
+}
+
 export async function findTrackedMessage(input: {
   trackingId?: string | null;
   ownerId?: string | null;
@@ -201,32 +217,43 @@ export async function findTrackedMessage(input: {
     return testDeps.findMessage(input);
   }
   if (!supabaseServer) return null;
+  const client = supabaseServer;
+  // `sender_ip_hash` is an optional column: a database that has not run that
+  // migration must still answer the pixel instead of failing with a 400. The
+  // fallback projection omits it and the row is treated as "no stored IP".
   const columns = "id, owner_id, lead_id, subject, sent_at, sender_ip_hash, opened_at, last_opened_at, open_count";
+  const fallbackColumns = "id, owner_id, lead_id, subject, sent_at, opened_at, last_opened_at, open_count";
   try {
     if (input.ownerId && input.messageId) {
-      const { data } = await supabaseServer
-        .from("messages")
-        .select(columns)
-        .eq("owner_id", input.ownerId)
-        .eq("id", input.messageId)
-        .maybeSingle();
-      if (data) return toTracked(data as Row);
+      const rows = await selectTrackedMessage(columns, fallbackColumns, (cols) =>
+        client
+          .from("messages")
+          .select(cols)
+          .eq("owner_id", input.ownerId as string)
+          .eq("id", input.messageId as string)
+          .limit(1),
+      );
+      if (rows[0]) return toTracked(rows[0]);
     }
     const trackingId = input.trackingId?.trim();
     if (!trackingId) return null;
-    const byTracking = await supabaseServer
-      .from("messages")
-      .select(columns)
-      .eq("tracking_id", trackingId)
-      .limit(1);
-    const tracked = ((byTracking.data ?? []) as Row[])[0];
+    const byTracking = await selectTrackedMessage(columns, fallbackColumns, (cols) =>
+      client
+        .from("messages")
+        .select(cols)
+        .eq("tracking_id", trackingId)
+        .limit(1),
+    );
+    const tracked = byTracking[0];
     if (tracked) return toTracked(tracked);
-    const byId = await supabaseServer
-      .from("messages")
-      .select(columns)
-      .eq("id", trackingId)
-      .limit(1);
-    const legacy = ((byId.data ?? []) as Row[])[0];
+    const byId = await selectTrackedMessage(columns, fallbackColumns, (cols) =>
+      client
+        .from("messages")
+        .select(cols)
+        .eq("id", trackingId)
+        .limit(1),
+    );
+    const legacy = byId[0];
     return legacy ? toTracked(legacy) : null;
   } catch {
     return null;

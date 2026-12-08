@@ -159,6 +159,14 @@ export function isStatementTimeoutError(error: { code?: unknown; message?: unkno
  * A single row (`?id=…`) still returns everything, so a research drawer can
  * load its heavy payload on demand.
  */
+/** The explicit column array a list read should request for a table. */
+export function listColumns(table: string): string[] {
+  const omitted = new Set(LIST_OMITTED_COLUMNS[table] ?? []);
+  const keep = (DATA_COLUMNS[table] ?? []).filter((column) => !omitted.has(column));
+  if (keep.length > 0 && !keep.includes("id")) keep.unshift("id");
+  return keep;
+}
+
 export function slimListColumns(table: string, raw: string | null): string {
   const requested = resolveColumns(table, raw);
   if (requested !== "*") return requested;
@@ -338,6 +346,203 @@ export function logDroppedColumns(
     operation,
     droppedColumns,
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* Pagination (list routes never read an unbounded table)              */
+/* ------------------------------------------------------------------ */
+
+/** Rows a list read returns when the caller does not ask for a page. */
+export const DEFAULT_LIST_LIMIT = 500;
+/** Hard ceiling for one list read — larger screens must page with `offset`. */
+export const MAX_LIST_LIMIT = 1000;
+
+export interface ListWindow {
+  limit: number;
+  offset: number;
+  /** PostgREST `.range(from, to)` bounds (inclusive). */
+  from: number;
+  to: number;
+}
+
+/** Parse `limit` / `offset` into a bounded `.range(from, to)` window. */
+export function resolveListWindow(
+  rawLimit: string | number | null,
+  rawOffset: string | number | null,
+): ListWindow {
+  const parsedLimit = Number(rawLimit);
+  const parsedOffset = Number(rawOffset);
+  const limit =
+    Number.isFinite(parsedLimit) && parsedLimit > 0
+      ? Math.min(Math.floor(parsedLimit), MAX_LIST_LIMIT)
+      : DEFAULT_LIST_LIMIT;
+  const offset =
+    Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.floor(parsedOffset) : 0;
+  return { limit, offset, from: offset, to: offset + limit - 1 };
+}
+
+/* ------------------------------------------------------------------ */
+/* Payload caps (Postgres never stores multi-MB blobs)                 */
+/* ------------------------------------------------------------------ */
+
+/** Largest inline base64 image allowed inside `leads.research`. */
+export const MAX_STORED_INLINE_IMAGE_BYTES = 35 * 1024;
+/** Largest JSON payload allowed in one `search_enrichment_cache` row. */
+export const MAX_CACHE_PAYLOAD_BYTES = 8 * 1024;
+
+export function utf8ByteLength(value: unknown): number {
+  const text = typeof value === "string" ? value : JSON.stringify(value ?? null);
+  if (!text) return 0;
+  return new TextEncoder().encode(text).length;
+}
+
+const INLINE_IMAGE = /^data:image\/[a-z0-9.+-]+;base64,/i;
+
+/**
+ * Remove inline base64 images larger than 35 KB from a research object so a
+ * single screenshot can never add megabytes to `leads.research`.
+ */
+export function stripOversizedInlineImages<T>(value: T, depth = 0): T {
+  if (depth > 8) return value;
+  if (typeof value === "string") {
+    return (INLINE_IMAGE.test(value) && value.length > MAX_STORED_INLINE_IMAGE_BYTES
+      ? `[inline image removed: ${Math.round(value.length / 1024)} KB]`
+      : value) as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripOversizedInlineImages(item, depth + 1)) as T;
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = stripOversizedInlineImages(child, depth + 1);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/**
+ * Shrink an arbitrary payload until its JSON form fits `maxBytes`.
+ * Inline data URLs are dropped outright; long strings, arrays and deep objects
+ * are progressively truncated, and a payload that still cannot fit becomes a
+ * tiny truncation marker rather than an unbounded Postgres row.
+ */
+export function capJsonPayload<T>(payload: T, maxBytes = MAX_CACHE_PAYLOAD_BYTES): T {
+  if (utf8ByteLength(payload) <= maxBytes) return stripInlineImages(payload);
+  for (const maxString of [4000, 2000, 1000, 500, 200, 80, 20]) {
+    const candidate = shrinkPayload(payload, maxString, 0);
+    if (utf8ByteLength(candidate) <= maxBytes) return candidate as T;
+  }
+  return { truncated: true } as T;
+}
+
+function stripInlineImages<T>(value: T, depth = 0): T {
+  if (depth > 8) return value;
+  if (typeof value === "string") {
+    return (INLINE_IMAGE.test(value) ? "[inline image removed]" : value) as T;
+  }
+  if (Array.isArray(value)) return value.map((item) => stripInlineImages(item, depth + 1)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = stripInlineImages(child, depth + 1);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function shrinkPayload(value: unknown, maxString: number, depth: number): unknown {
+  if (depth > 7) return undefined;
+  if (typeof value === "string") {
+    if (INLINE_IMAGE.test(value)) return "[inline image removed]";
+    return value.length > maxString ? `${value.slice(0, maxString)}…` : value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 25)
+      .map((item) => shrinkPayload(item, maxString, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      const cleaned = shrinkPayload(child, maxString, depth + 1);
+      if (cleaned !== undefined) out[key] = cleaned;
+    }
+    return out;
+  }
+  return value;
+}
+
+/* ------------------------------------------------------------------ */
+/* Egress telemetry                                                    */
+/* ------------------------------------------------------------------ */
+
+/** A single read larger than this is suspicious and worth a warning. */
+export const EGRESS_WARN_BYTES = 100 * 1024;
+
+export interface EgressSample {
+  endpoint: string;
+  calls: number;
+  totalBytes: number;
+  maxBytes: number;
+  warnings: number;
+  lastAt: string;
+}
+
+const egressSamples = new Map<string, EgressSample>();
+
+/**
+ * Record the byte size of one read. Logs `[EGRESS_WARN]` above 100 KB and
+ * keeps a small per-endpoint aggregate for Admin → System Health.
+ */
+export function recordEgressSample(endpoint: string, bytes: number): void {
+  if (!endpoint || !Number.isFinite(bytes) || bytes < 0) return;
+  const current = egressSamples.get(endpoint) ?? {
+    endpoint,
+    calls: 0,
+    totalBytes: 0,
+    maxBytes: 0,
+    warnings: 0,
+    lastAt: new Date().toISOString(),
+  };
+  current.calls += 1;
+  current.totalBytes += bytes;
+  current.maxBytes = Math.max(current.maxBytes, bytes);
+  current.lastAt = new Date().toISOString();
+  if (bytes > EGRESS_WARN_BYTES) {
+    current.warnings += 1;
+    console.warn("[EGRESS_WARN] oversized read", {
+      endpoint,
+      bytes,
+      kb: Math.round(bytes / 1024),
+    });
+  }
+  egressSamples.set(endpoint, current);
+}
+
+/** Heaviest endpoints first — the fastest way to spot a new leak. */
+export function getEgressReport(limit = 10): {
+  totalBytes: number;
+  totalCalls: number;
+  warnings: number;
+  thresholdBytes: number;
+  endpoints: EgressSample[];
+} {
+  const endpoints = Array.from(egressSamples.values()).sort((a, b) => b.totalBytes - a.totalBytes);
+  return {
+    totalBytes: endpoints.reduce((sum, e) => sum + e.totalBytes, 0),
+    totalCalls: endpoints.reduce((sum, e) => sum + e.calls, 0),
+    warnings: endpoints.reduce((sum, e) => sum + e.warnings, 0),
+    thresholdBytes: EGRESS_WARN_BYTES,
+    endpoints: endpoints.slice(0, limit),
+  };
+}
+
+export function __resetEgressTelemetryForTests(): void {
+  egressSamples.clear();
 }
 
 /**
