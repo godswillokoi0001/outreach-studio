@@ -11,6 +11,8 @@ cookies.txt
 .env
 .env.*
 !.env.example
+# One-time Supabase -> Supabase migration credentials (never commit)
+.env.migration
 .dev.vars
 .dev.vars.*
 _reference/
