@@ -283,7 +283,7 @@ export default function IntegrationsPage() {
               Manage keys &amp; models
             </Link>
             <span className="tiny">
-              Keys are stored in your private Firebase record and sent only to the provider you pick.
+              Keys are stored encrypted in your private account record and sent only to the provider you pick.
             </span>
           </div>
         </Card>
@@ -292,7 +292,7 @@ export default function IntegrationsPage() {
           <ul className="stack" style={{ listStyle: "none", padding: 0, margin: 0, gap: 8, fontSize: 13 }}>
             <li className="row" style={{ gap: 8 }}>
               <ShieldCheck size={15} style={{ color: "var(--accent)" }} />
-              <span>Every API route verifies your Firebase session token before running AI or Workspace actions.</span>
+              <span>Every API route verifies your signed-in session before it runs any AI or Google action.</span>
             </li>
             <li className="row" style={{ gap: 8 }}>
               <CheckCircle2 size={15} style={{ color: "var(--accent)" }} />

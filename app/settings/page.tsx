@@ -320,15 +320,25 @@ export default function SettingsPage() {
       <WorkspaceHeader
         eyebrow="Setup"
         title="Settings"
-        summary="Sending identity, limits and compliance. These rules are enforced before every Gmail dispatch."
+        summary="Profile, sign-in, sending identity, limits and compliance. Every rule here is enforced before a Gmail dispatch."
       />
+
+      <nav className="settings-nav" aria-label="Settings sections">
+        <a href="#profile">Profile</a>
+        <a href="#sign-in">Sign-in</a>
+        <a href="#sender">Sender</a>
+        <a href="#sending">Sending rules</a>
+        <a href="#suppression">Suppression</a>
+        <a href="#ai-engine">AI engine</a>
+        <a href="#data">Data</a>
+      </nav>
 
       <div className="stack">
         {failure && <Banner tone="bad">{failure}</Banner>}
         {loading && <BrandLoader />}
 
-        <div className="grid grid-2" style={{ gap: 14 }}>
-          <Card title="Profile picture" sub="Shown in header, sidebar, onboarding and chat.">
+        <div className="grid grid-2 settings-top" style={{ gap: 14 }}>
+          <Card id="profile" title="Profile picture" sub="Shown in header, sidebar, onboarding and chat.">
             <div className="row" style={{ gap: 14, alignItems: "center", flexWrap: "wrap" }}>
               <UserAvatar
                 photoURL={user.photoURL}
@@ -379,6 +389,7 @@ export default function SettingsPage() {
           </Card>
 
           <Card
+            id="sign-in"
             title={user.hasPassword ? "Change password" : "Set password"}
             sub="Sign in with email & password in addition to Google Sign-In."
           >
@@ -413,7 +424,7 @@ export default function SettingsPage() {
           </Card>
         </div>
 
-        <Card title="Sender identity" sub="Used in every email and in the signature.">
+        <Card id="sender" title="Sender identity" sub="Used in every email and in the signature.">
           <div className="grid grid-3">
             <Field label="Your name">
               <input
@@ -585,6 +596,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="sending"
           title="Sending controls"
           sub="Conservatively enforced to stay inside Gmail limits and anti-spam expectations."
         >
@@ -698,7 +710,7 @@ export default function SettingsPage() {
           </div>
         </Card>
 
-        <Card title="Suppression list" sub="Contacts who must never be emailed again, including automatic opt-outs.">
+        <Card id="suppression" title="Suppression list" sub="Contacts who must never be emailed again, including automatic opt-outs.">
           <div className="row" style={{ marginBottom: 12 }}>
             <input
               className="input"
@@ -801,6 +813,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="data"
           title="Data"
           sub="Settings and your AI key live in your database (Supabase) behind your Google sign-in. Pipeline records live in Supabase under the same account."
         >

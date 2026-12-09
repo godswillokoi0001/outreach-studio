@@ -216,6 +216,9 @@ export function Pager({
   onPage: (page: number) => void;
 }) {
   const pages = Math.max(1, Math.ceil(total / pageSize));
+  // A pager over an empty list is noise ("0 of 0 · 1 / 1"). The empty state
+  // already explains the view.
+  if (total === 0) return null;
   return (
     <div className="pager">
       <span>

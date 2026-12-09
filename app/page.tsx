@@ -21,6 +21,29 @@ import { formatInTimeZone } from "@/lib/send-timing";
 
 type DashboardData = Awaited<ReturnType<typeof loadDashboardBundle>>;
 
+/**
+ * Consecutive identical log rows (six "reply deleted" in a row) read as one
+ * line with a count, not six identical lines.
+ */
+function collapseActivity(rows: { action: string; created_at: string }[]) {
+  const out: { action: string; created_at: string; count: number }[] = [];
+  for (const row of rows) {
+    const previous = out[out.length - 1];
+    if (previous && previous.action === row.action) {
+      previous.count += 1;
+      continue;
+    }
+    out.push({ ...row, count: 1 });
+  }
+  return out.slice(0, 8);
+}
+
+/** "reply_deleted" reads as "Reply deleted", not lower case log text. */
+function activityLabel(action: string): string {
+  const text = action.replace(/_/g, " ").trim();
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+}
+
 export default function DashboardPage() {
   const { user, workspaceToken, reconnectWorkspace } = useAuth();
   const [data, setData] = useState<DashboardData | null>(null);
@@ -218,6 +241,7 @@ export default function DashboardPage() {
       focus,
       summary,
       setup,
+      setupDone: setup.filter((step) => step.done).length,
       needs,
       freshAccount: data.leads.total === 0 && data.campaigns.length === 0,
       incompleteSetup: setup.some((step) => !step.done),
@@ -368,30 +392,70 @@ export default function DashboardPage() {
             </div>
           </header>
 
-          {(data.followupsDue > 0 ||
-            !profileCompleteness.isEssentialsComplete ||
-            profileCompleteness.score < 100) && (
-            <div className="section-head">
-              <span className="section-eyebrow">Needs your attention</span>
-              <span className="section-note">Replies, reviews and follow-ups move the number first</span>
-            </div>
+          {derived.incompleteSetup && (
+            <section className="card setup-card" aria-labelledby="setup-title">
+              <div className="setup-card-head">
+                <div>
+                  <div className="page-eyebrow">Get started</div>
+                  <h2 id="setup-title" className="setup-title">
+                    {derived.freshAccount ? "Four steps to your first send" : "Finish your workspace setup"}
+                  </h2>
+                  <p className="setup-sub">
+                    {derived.freshAccount
+                      ? "Your workspace is empty and ready. Do these four things once, and every prospect then moves through research, review and sending."
+                      : `${derived.setupDone} of 4 complete. Finish the rest so new prospects move through the pipeline on their own.`}
+                  </p>
+                  {!profileCompleteness.isEssentialsComplete && (
+                    <p className="setup-sub setup-warning">
+                      {profileCompleteness.missingEssentials.length} essential profile detail
+                      {profileCompleteness.missingEssentials.length === 1 ? " is" : "s are"} missing:{" "}
+                      {profileCompleteness.missingEssentials.join(", ")}.{" "}
+                      <Link href="/onboarding" className="setup-inline-link">
+                        Add them
+                      </Link>
+                    </p>
+                  )}
+                </div>
+                <span className="setup-count num" aria-label={`${derived.setupDone} of 4 steps complete`}>
+                  {derived.setupDone}
+                  <span>/4</span>
+                </span>
+              </div>
+              <div className="progress-track" data-determinate="true" aria-hidden="true">
+                <span style={{ width: `${(derived.setupDone / 4) * 100}%` }} />
+              </div>
+              <ol className="setup-list">
+                {derived.setup.map((step, index) => (
+                  <li key={step.href}>
+                    <Link className="setup-step" href={step.href} data-done={step.done}>
+                      <span className="setup-step-index" aria-hidden="true">
+                        {step.done ? <Check size={12} /> : index + 1}
+                      </span>
+                      <span className="setup-step-copy">
+                        <span className="setup-step-title">{step.title}</span>
+                        <span className="setup-step-hint">{step.hint}</span>
+                      </span>
+                      <span className="setup-step-state">{step.done ? "Done" : "Start"}</span>
+                      <ArrowRight size={14} className="setup-step-arrow" aria-hidden="true" />
+                    </Link>
+                  </li>
+                ))}
+              </ol>
+            </section>
           )}
 
           {data.followupsDue > 0 && (
             <Banner tone="warn">
-              <div
-                className="row"
-                style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}
-              >
-                <div style={{ flex: 1, minWidth: 200 }}>
-                  <strong style={{ fontSize: 13.5 }}>
+              <div className="row dash-notice" style={{ justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                <div className="dash-notice-copy">
+                  <Link href="/followups" className="dash-notice-title">
                     {data.followupsDue} follow-up{data.followupsDue === 1 ? "" : "s"} due today
-                  </strong>
+                  </Link>
                   <div className="tiny">
                     No reply yet, so these are ready for the next touch. A reply stops the sequence on its own.
                   </div>
                 </div>
-                <Link href="/followups" className="btn btn-primary btn-sm" style={{ minHeight: 44 }}>
+                <Link href="/followups" className="btn btn-primary btn-sm">
                   Open follow-ups
                   <ArrowRight size={13} />
                 </Link>
@@ -399,40 +463,8 @@ export default function DashboardPage() {
             </Banner>
           )}
 
-          {(!profileCompleteness.isEssentialsComplete || profileCompleteness.score < 100) && (
-            <Banner tone={profileCompleteness.isEssentialsComplete ? "info" : "warn"}>
-              <div
-                className="row"
-                style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}
-              >
-                <div style={{ flex: 1, minWidth: 220 }}>
-                  <div className="row" style={{ gap: 8, alignItems: "center", marginBottom: 4 }}>
-                    <strong style={{ fontSize: 13.5 }}>
-                      Profile completeness: {profileCompleteness.score}%
-                    </strong>
-                    {!profileCompleteness.isEssentialsComplete && (
-                      <Badge tone="warn">Essentials missing</Badge>
-                    )}
-                  </div>
-                  <div className="tiny">
-                    {profileCompleteness.missingEssentials.length > 0
-                      ? `Complete essentials (${profileCompleteness.missingEssentials.join(", ")}) for sharper Growth Advisor & outreach results.`
-                      : `Looking good! Add optional details (${profileCompleteness.missingNiceToHave.slice(0, 3).join(", ")}) to reach 100%.`}
-                  </div>
-                </div>
-                <div className="row" style={{ gap: 8 }}>
-                  <Link href="/onboarding" className="btn btn-primary btn-sm">
-                    Complete your profile
-                    <ArrowRight size={13} />
-                  </Link>
-                  <Link href="/knowledge" className="btn btn-sm">
-                    Knowledge base
-                  </Link>
-                </div>
-              </div>
-            </Banner>
-          )}
-
+          {!derived.freshAccount && (
+            <>
           <div className="section-head">
             <span className="section-eyebrow">Performance</span>
             <span className="section-note">All time, unless the card says otherwise</span>
@@ -490,7 +522,11 @@ export default function DashboardPage() {
               <div className="dash-kpi-note">Sequences running automatically</div>
             </article>
           </section>
+            </>
+          )}
 
+          {!derived.freshAccount && (
+            <>
           <div className="section-head">
             <span className="section-eyebrow">Today&rsquo;s work</span>
             <span className="section-note">Queue, sends and pipeline</span>
@@ -555,7 +591,7 @@ export default function DashboardPage() {
                 </EmptyState>
               ) : (
                 <ul className="wk-feed">
-                  {data.activity.slice(0, 8).map((item, index) => (
+                  {collapseActivity(data.activity).map((item, index) => (
                     <li key={`${item.created_at}-${index}`}>
                       <span className="wk-feed-time">
                         {new Date(item.created_at).toLocaleString(undefined, {
@@ -565,7 +601,10 @@ export default function DashboardPage() {
                           minute: "2-digit",
                         })}
                       </span>
-                      <span className="wk-feed-text">{item.action.replace(/_/g, " ")}</span>
+                      <span className="wk-feed-text">
+                        {activityLabel(item.action)}
+                        {item.count > 1 ? ` ×${item.count}` : ""}
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -573,23 +612,7 @@ export default function DashboardPage() {
             </Card>
           </div>
 
-          {derived.incompleteSetup && (
-            <Card
-              title={derived.freshAccount ? "Get set up in four steps" : "Finish your setup"}
-              sub="Each step is optional to look at, but the pipeline only runs when all four are done."
-            >
-              <div className="wk-setup">
-                {derived.setup.map((step, index) => (
-                  <Link key={step.href} href={step.href} className="wk-setup-step" data-done={step.done}>
-                    <span className="wk-setup-n">{step.done ? <Check size={11} /> : index + 1}</span>
-                    <span>
-                      <span className="wk-setup-title">{step.title}</span>
-                      <span className="wk-setup-hint">{step.hint}</span>
-                    </span>
-                  </Link>
-                ))}
-              </div>
-            </Card>
+            </>
           )}
 
           <Card

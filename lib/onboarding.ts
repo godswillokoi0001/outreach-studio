@@ -247,8 +247,10 @@ export function computeOnboardingCompleteness(
   const missingEssentials = checks.filter((c) => c.essential && !c.filled).map((c) => c.label);
   const missingNiceToHave = checks.filter((c) => !c.essential && !c.filled).map((c) => c.label);
 
-  // If user directly filled structured KB sections even if onboarding fields were short, credit them cleanly
-  if (structuredKb && structuredKb.sections.length >= 6) {
+  // If user directly filled structured KB sections even if onboarding fields were short, credit them cleanly.
+  // The lift only applies once every essential is present: a profile must never show 100% while the
+  // dashboard still says essentials are missing.
+  if (structuredKb && structuredKb.sections.length >= 6 && missingEssentials.length === 0) {
     const nonEmptySections = structuredKb.sections.filter(
       (s) => s.content.trim() && !/^not provided\.?$/i.test(s.content.trim()),
     ).length;

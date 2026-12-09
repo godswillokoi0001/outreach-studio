@@ -2,9 +2,10 @@
 
 import { BrandLoader } from "@/components/BrandLoader";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, Empty, Stat } from "@/components/ui";
+import { Badge, Banner, Card, Empty, EmptyState, Stat } from "@/components/ui";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
@@ -116,8 +117,28 @@ export default function AnalyticsPage() {
         {failure && <Banner tone="bad">{failure}</Banner>}
         {loading && !data && <BrandLoader />}
 
-        {data && (
+                {data && data.totals.leads === 0 && data.delivery.sent === 0 && data.totals.replies === 0 ? (
+          <Card title="No numbers to measure yet" sub="This page fills in from real leads, sends and replies.">
+            <EmptyState
+              title="Your first campaign starts the data"
+              actions={
+                <>
+                  <Link className="btn btn-sm btn-primary" href="/sheets">
+                    Import prospects
+                  </Link>
+                  <Link className="btn btn-sm" href="/campaigns">
+                    Plan a campaign
+                  </Link>
+                </>
+              }
+            >
+              Import a prospect list, research and approve the first emails, and this page will show the funnel, reply
+              types and campaign performance from recorded activity only.
+            </EmptyState>
+          </Card>
+        ) : data && (
           <>
+
             <div className="grid grid-auto">
               <Stat label="Leads" value={data.totals.leads} note={`${data.totals.campaigns} campaigns`} />
               <Stat label="Emails sent" value={data.delivery.sent} note={`${data.delivery.failed} failed`} />

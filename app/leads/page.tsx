@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { clearPageState, usePersistedPageState } from "@/lib/usePersistedPageState";
 import { Bot, Eye, Globe, Link2, Loader2, Phone, Plus, SlidersHorizontal, Trash2, X } from "lucide-react";
@@ -1016,20 +1017,26 @@ export default function LeadsPage() {
             <EmptyState
               title={hasActiveFilters || query ? "Nothing matches this view" : "No prospects yet"}
               actions={
-                <>
-                  {(hasActiveFilters || query) && (
-                    <button type="button" className="btn btn-sm" onClick={clearAllFilters}>
-                      Clear filters
-                    </button>
-                  )}
-                  <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)}>
-                    Add lead
+                hasActiveFilters || query ? (
+                  <button type="button" className="btn btn-sm" onClick={clearAllFilters}>
+                    Clear filters
                   </button>
-                </>
+                ) : (
+                  <>
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)}>
+                      <Plus size={13} aria-hidden="true" />
+                      Add a prospect
+                    </button>
+                    <Link className="btn btn-sm" href="/sheets">
+                      Import from Sheets
+                    </Link>
+                  </>
+                )
               }
             >
-              A search matches business, contact, email and location. Nothing was changed, so clearing a filter widens
-              the list straight away.
+              {hasActiveFilters || query
+                ? "A search matches business, contact, email and location. Nothing was changed, so clearing a filter widens the list straight away."
+                : "Add a prospect by hand, or import a list from Google Sheets. Research and email drafting start as soon as a prospect is in the workspace."}
             </EmptyState>
           ) : (
             <>
