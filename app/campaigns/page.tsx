@@ -86,6 +86,7 @@ export default function CampaignsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [plannerOpen, setPlannerOpen] = useState(false);
+  const [startWith, setStartWith] = useState<"unassigned" | "recent" | "empty">("unassigned");
   const [selectedId, setSelectedId] = usePersistedPageState<string>("campaigns:selected", "");
   const fullInstructionRef = useRef("");
 
@@ -176,6 +177,19 @@ export default function CampaignsPage() {
   }, [campaigns, leads, messages, replies]);
 
   const selected = enriched.find((c) => c.id === selectedId) ?? enriched[0] ?? null;
+
+  const unassignedCount = useMemo(
+    () => leads.filter((l) => !l.campaign_id && l.status === "new").length,
+    [leads],
+  );
+  const recentCount = useMemo(
+    () =>
+      [...leads]
+        .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
+        .slice(0, 50)
+        .filter((l) => !l.campaign_id && l.status === "new").length,
+    [leads],
+  );
 
   const makePlan = async () => {
     if (instruction.trim().length < 8 && !criteria.industry) return;
@@ -272,8 +286,17 @@ export default function CampaignsPage() {
             `Campaign created, but sheet import hit an issue: ${errorMessage(sheetErr)}. You can import via the Google Sheets page.`,
           );
         }
-      } else {
+      } else if (startWith === "unassigned") {
         importedCount = await assignLeadsToCampaign(user.uid, campaign.id, plan.config);
+      } else if (startWith === "recent") {
+        const recent = [...leads]
+          .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
+          .filter((l) => !l.campaign_id && l.status === "new")
+          .slice(0, plan.config.lead_count)
+          .map((l) => l.id);
+        importedCount = recent.length
+          ? await addLeadsToCampaign(user.uid, campaign.id, recent)
+          : 0;
       }
 
       setNotice(
@@ -393,7 +416,7 @@ export default function CampaignsPage() {
             type="button"
           >
             <Plus size={13} />
-            {plannerOpen ? "Hide planner" : "Plan a campaign"}
+            {plannerOpen ? "Hide planner" : "New campaign"}
           </button>
         }
       />
@@ -417,6 +440,42 @@ export default function CampaignsPage() {
                 busy={busy !== null}
               />
             </div>
+            <Field label="Start with">
+              <div className="row" role="radiogroup" aria-label="Start with">
+                <label className="check">
+                  <input
+                    type="radio"
+                    name="start-with"
+                    checked={startWith === "unassigned"}
+                    onChange={() => setStartWith("unassigned")}
+                  />
+                  <span>Unassigned prospects ({unassignedCount})</span>
+                </label>
+                <label className="check">
+                  <input
+                    type="radio"
+                    name="start-with"
+                    checked={startWith === "recent"}
+                    onChange={() => setStartWith("recent")}
+                  />
+                  <span>Most recently added ({recentCount})</span>
+                </label>
+                <label className="check">
+                  <input
+                    type="radio"
+                    name="start-with"
+                    checked={startWith === "empty"}
+                    onChange={() => setStartWith("empty")}
+                  />
+                  <span>Start empty</span>
+                </label>
+              </div>
+              <div className="tiny" style={{ marginTop: 4 }}>
+                {startWith === "unassigned" && "Uses prospects with no campaign yet that match the plan."}
+                {startWith === "recent" && "Uses the newest unassigned prospects first, up to the plan limit. Prospects already in a campaign stay where they are."}
+                {startWith === "empty" && "Creates the campaign with no prospects. Add prospects after creation."}
+              </div>
+            </Field>
             <div style={{ marginTop: 12 }}>
               <textarea
                 className="textarea"
@@ -490,7 +549,7 @@ export default function CampaignsPage() {
                     className="btn btn-sm btn-primary"
                     onClick={() => setPlannerOpen(true)}
                   >
-                    Plan a campaign
+                    New campaign
                   </button>
                   <Link className="btn btn-sm" href="/sheets">
                     Import prospects
@@ -498,8 +557,7 @@ export default function CampaignsPage() {
                 </>
               }
             >
-              Nothing is running yet. A campaign is just a group of prospects with one goal, so nothing is
-              scheduled until you plan one.
+              Start a campaign with prospects that have no campaign yet. Pick a goal, and the plan will assign them automatically.
             </EmptyState>
           </Card>
         )}
