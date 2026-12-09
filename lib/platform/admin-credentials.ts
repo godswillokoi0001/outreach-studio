@@ -236,14 +236,53 @@ async function readAllAdminAccountsRaw(): Promise<{ accounts: AdminAccountRecord
     .from("admin_accounts")
     .select("*")
     .order("created_at", { ascending: true });
-  if (!error && Array.isArray(data)) {
-    return {
-      accounts: data.map((r) => mapSqlAccountRow(r as Record<string, unknown>)),
-      useSql: true,
-    };
+  if (!error && Array.isArray(data) && data.length > 0) {
+    // Verify the rows have the expected columns; if not, fall back to knowledge.
+    const first = data[0] as Record<string, unknown>;
+    const hasExpectedColumns =
+      "id" in first &&
+      "email" in first &&
+      "totp_enabled" in first &&
+      "totp_secret_encrypted" in first;
+    if (hasExpectedColumns) {
+      return {
+        accounts: data.map((r) => mapSqlAccountRow(r as Record<string, unknown>)),
+        useSql: true,
+      };
+    }
+  }
+  // Fall back to knowledge store (bootstrap accounts, etc.)
+  const fallbackAccounts = await readFallbackAccounts();
+  // Also read knowledge for any additional admin accounts not in SQL.
+  if (supabaseServer) {
+    try {
+      const { data: kb } = await supabaseServer
+        .from("knowledge")
+        .select("content")
+        .eq("id", DOC_ADMIN_ACCOUNTS)
+        .eq("owner_id", PLATFORM_ADMIN_OWNER)
+        .maybeSingle();
+      const raw = (kb as { content?: string } | null)?.content;
+      if (raw) {
+        let parsed: AdminAccountRecord[] = [];
+        try {
+          parsed = JSON.parse(raw) as AdminAccountRecord[];
+        } catch {
+          /* ignore */
+        }
+        // Merge: keep SQL accounts (empty or bad schema) and append knowledge accounts,
+        // avoiding duplicates by email.
+        const existingEmails = new Set(fallbackAccounts.map((a) => a.email));
+        for (const kn of parsed) {
+          if (!existingEmails.has(kn.email)) {
+            fallbackAccounts.push(kn);
+          }
+        }
+      }
+    } catch {}
   }
   return {
-    accounts: await readFallbackAccounts(),
+    accounts: fallbackAccounts,
     useSql: false,
   };
 }
@@ -344,9 +383,15 @@ export async function getOrCreateAdminAccountTotpSecret(admin: AdminAccountRecor
       const dec = decryptSecret(admin.totpSecretEncrypted);
       if (dec) return dec;
     } catch {
-      /* regenerate below */
+      // Do NOT overwrite the existing secret on decryption failure.
+      // The secret is lost and must be recovered via the recovery procedure.
+      throw new Error(
+        "TOTP secret could not be decrypted. The enrolled authenticator is out of sync. "+
+        "Use the server-side recovery procedure to reset 2FA enrollment."
+      );
     }
   }
+  // No existing secret -> create a new one.
   const secret = generateTotpSecret();
   await saveAdminAccountRecord({
     ...admin,

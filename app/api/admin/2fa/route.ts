@@ -255,12 +255,14 @@ export async function POST(req: NextRequest) {
     let verified = false;
     let usedBackupCode = false;
     let newlyGeneratedBackupCodes: string[] | undefined;
+    let decryptionFailed = false;
 
     if (account.totpSecretEncrypted && isSixDigit) {
       try {
         const secret = decryptSecret(account.totpSecretEncrypted);
         verified = verifyTotpCode(secret, compactDigits);
       } catch {
+        decryptionFailed = true;
         verified = false;
       }
     } else if (account.totpEnabled && rawCode) {
@@ -283,8 +285,24 @@ export async function POST(req: NextRequest) {
           { status: 429, headers: { "Retry-After": String(fail.retryAfterSeconds) } },
         );
       }
+      if (decryptionFailed) {
+        return NextResponse.json(
+          {
+            error:
+              "Your stored authenticator secret could not be read. " +
+              "Your authenticator may no longer match the server. " +
+              "Use the server recovery procedure to reset 2FA, or sign in with a backup code if you have one.",
+          },
+          { status: 401, headers: { "Cache-Control": "private, no-store, max-age=0" } },
+        );
+      }
       return NextResponse.json(
-        { error: "Invalid verification code. Please check your authenticator app or backup code." },
+        {
+          error:
+            "Invalid verification code. Make sure:",
+          hint:
+            "1) The 6 digits are from the correct Knowrevo Admin entry in your app. 2) Your phone clock is set to automatic. 3) The code is the latest one shown. If this is a new setup, scan the QR again and delete the old entry.",
+        },
         { status: 401, headers: { "Cache-Control": "private, no-store, max-age=0" } },
       );
     }
