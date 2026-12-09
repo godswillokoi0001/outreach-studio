@@ -10,6 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
 
@@ -192,12 +193,12 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                     <strong>{item.title}</strong>
                     {item.message ? <span>{item.message}</span> : null}
                     {item.href ? (
-                      <a
+                      <Link
                         href={item.href}
                         style={{ fontWeight: 600, textDecoration: "underline", color: "inherit" }}
                       >
                         {item.hrefLabel ?? "Open →"}
-                      </a>
+                      </Link>
                     ) : null}
                   </div>
                   <button type="button" aria-label="Dismiss" onClick={() => dismiss(item.id)}>

@@ -5,7 +5,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, CalendarClock, Check, Clock, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, EmptyState, ErrorBanner, Stat } from "@/components/ui";
-import { BrandLoader } from "@/components/BrandLoader";
 import { CountUp } from "@/components/motion/CountUp";
 import { ClearActivityModal } from "@/components/ClearActivityModal";
 import { errorMessage } from "@/lib/client";
@@ -242,7 +241,50 @@ export default function DashboardPage() {
     <main className="page">
       {error && <ErrorBanner onRetry={() => void loadData()}>{error}</ErrorBanner>}
 
-      {loading && !data && <BrandLoader fullScreen />}
+      {loading && !data && (
+        <div className="wk" aria-busy="true" aria-label="Loading your workspace">
+          <header className="wk-head">
+            <div className="wk-head-main" style={{ maxWidth: 620 }}>
+              <div className="skeleton" style={{ height: 10, width: 82 }} />
+              <div className="skeleton" style={{ height: 30, width: "58%", marginTop: 14 }} />
+              <div className="skeleton" style={{ height: 12, width: "94%", marginTop: 14 }} />
+              <div className="skeleton" style={{ height: 12, width: "66%", marginTop: 7 }} />
+              <div className="row" style={{ marginTop: 20 }}>
+                <div className="skeleton" style={{ height: 36, width: 152 }} />
+                <div className="skeleton" style={{ height: 36, width: 126 }} />
+              </div>
+            </div>
+          </header>
+
+          <div className="section-head">
+            <div className="skeleton" style={{ height: 10, width: 96 }} />
+          </div>
+
+          <section className="dash-kpis">
+            {[0, 1, 2, 3].map((index) => (
+              <div className="dash-kpi" key={index}>
+                <div className="skeleton" style={{ height: 10, width: 78 }} />
+                <div className="skeleton" style={{ height: 30, width: 86, marginTop: 12 }} />
+                <div className="skeleton" style={{ height: 10, width: "72%", marginTop: 12 }} />
+              </div>
+            ))}
+          </section>
+
+          <div className="dash-split">
+            {[0, 1].map((index) => (
+              <div className="card" key={index}>
+                <div className="skeleton" style={{ height: 12, width: 148 }} />
+                <div className="skeleton" style={{ height: 10, width: 210, marginTop: 8 }} />
+                <div className="stack" style={{ gap: 14, marginTop: 22 }}>
+                  {[0, 1, 2, 3].map((row) => (
+                    <div className="skeleton" key={row} style={{ height: 34 }} />
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {data && derived && (
         <div className="wk">

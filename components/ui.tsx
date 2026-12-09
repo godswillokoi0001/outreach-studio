@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2, X } from "lucide-react";
 import { CountUp } from "./motion/CountUp";
 
 export function Card({
@@ -180,11 +180,17 @@ export function Modal({
             exit={{ opacity: 0, y: 12, scale: 0.98 }}
             transition={{ type: "spring", stiffness: 340, damping: 30 }}
           >
-            <div className="row">
-              <h2 style={{ fontSize: 17 }}>{title}</h2>
+            <div className="row modal-head">
+              <h2>{title}</h2>
               <div className="row-end">
-                <button className="btn btn-ghost btn-sm" onClick={onClose} type="button" aria-label="Close dialog">
-                  ✕
+                <button
+                  className="btn btn-ghost btn-sm icon-only"
+                  onClick={onClose}
+                  type="button"
+                  aria-label="Close dialog"
+                  title="Close"
+                >
+                  <X size={15} aria-hidden="true" />
                 </button>
               </div>
             </div>

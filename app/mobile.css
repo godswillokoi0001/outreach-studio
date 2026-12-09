@@ -158,37 +158,8 @@ canvas {
     flex: 0 0 auto;
   }
 
-  /* One scrollable chip row instead of three wrapped rows of buttons. */
-  .tabs {
-    display: flex;
-    flex-wrap: nowrap;
-    gap: 8px;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    margin: 0 -16px;
-    padding: 2px 16px 12px;
-    white-space: nowrap;
-  }
-  .tabs::-webkit-scrollbar {
-    display: none;
-  }
-  .tab {
-    flex: 0 0 auto;
-    min-height: 36px;
-    padding: 7px 14px;
-    border-radius: 999px;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    font-size: 13px;
-    font-weight: 600;
-  }
-  .tab.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
+  /* Tab strips are styled once, in design.css: one underline row that
+     scrolls sideways. No competing pill styles live here. */
 
   /* Inputs must never trigger iOS zoom. */
   input,

@@ -9,6 +9,7 @@ import {
   signOut as signOutSupabase,
   subscribeAuthState,
   supabaseBrowser,
+  supabaseConfigured,
   type AppUser,
 } from "@/lib/auth";
 import {
@@ -129,8 +130,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [workspaceEmail, setWorkspaceEmail] = useState<string | null>(null);
   const [workspacePersistent, setWorkspacePersistent] = useState(false);
   const [workspaceIssue, setWorkspaceIssue] = useState<WorkspaceIssue | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [authError, setAuthError] = useState<string | null>(null);
+  // A deployment without Supabase credentials starts settled, with the reason
+  // already shown: asking the placeholder client for a session never resolves.
+  const [loading, setLoading] = useState(supabaseConfigured);
+  const [authError, setAuthError] = useState<string | null>(
+    supabaseConfigured
+      ? null
+      : "Sign-in is not configured for this deployment. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to the environment, then redeploy.",
+  );
   const [signingIn, setSigningIn] = useState(false);
 
   const hydrateWorkspace = useCallback(async () => {
@@ -144,6 +151,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
+
+    if (!supabaseConfigured) {
+      return () => {
+        active = false;
+      };
+    }
 
     const applySession = async (session: Session | null) => {
       if (!active) return;

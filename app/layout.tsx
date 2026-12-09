@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Inter, Manrope } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import "./theme.css";
 import "./loaders.css";
@@ -18,18 +18,26 @@ import { AuthProvider } from "@/components/AuthProvider";
 import { FeedbackProvider } from "@/components/Feedback";
 import { MotionProvider } from "@/components/motion/MotionProvider";
 
-const manrope = Manrope({
-  subsets: ["latin"],
+// Fonts are served from this repository, not fetched from Google at build time.
+// A network hiccup at build time must never break a production deploy, and the
+// browser gets the files from our own origin. Both files are the Latin variable
+// cuts, so every weight in the design system comes from one request each.
+const manrope = localFont({
+  src: "./fonts/manrope-latin-var.woff2",
   display: "swap",
-  weight: ["400", "500", "600", "700", "800"],
+  weight: "400 800",
+  style: "normal",
   variable: "--font-manrope",
+  fallback: ["ui-sans-serif", "system-ui", "-apple-system", "Segoe UI", "sans-serif"],
 });
 
-const inter = Inter({
-  subsets: ["latin"],
+const inter = localFont({
+  src: "./fonts/inter-latin-var.woff2",
   display: "swap",
-  weight: ["400", "500", "600", "700"],
+  weight: "400 700",
+  style: "normal",
   variable: "--font-inter",
+  fallback: ["ui-sans-serif", "system-ui", "-apple-system", "Segoe UI", "sans-serif"],
 });
 
 export const metadata: Metadata = {

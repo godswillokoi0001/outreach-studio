@@ -661,9 +661,9 @@ function ShellInner({ children }: { children: ReactNode }) {
             </AnimatePresence>
           </button>
         </div>
-        <nav className="nav">
+        <nav className="nav" aria-label="Workspace">
           {NAV.map((group) => (
-            <div key={group.group}>
+            <div key={group.group} role="group" aria-label={group.group.toLowerCase()}>
               <div className="nav-group-label">{group.group}</div>
               {group.items.map((item) => {
                 const active =
@@ -677,6 +677,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                     className={`nav-link${active ? " active" : ""}`}
                     onClick={() => setOpen(false)}
                     title={collapsed ? item.label : undefined}
+                    aria-current={active ? "page" : undefined}
                     data-agent-nav={item.href}
                     data-tier={CORE_GROUPS.has(group.group) ? "core" : "supporting"}
                   >
@@ -693,6 +694,22 @@ function ShellInner({ children }: { children: ReactNode }) {
           ))}
         </nav>
         <div className="sidebar-foot">
+          {workspaceReady ? (
+            <button
+              type="button"
+              className="gmail-status"
+              data-connected={workspaceToken ? "true" : "false"}
+              onClick={() => void reconnectWorkspace()}
+              title={
+                workspaceToken
+                  ? `Gmail and Sheets are connected${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Click to reconnect.`
+                  : "Grant Google access to send email and sync replies."
+              }
+            >
+              <span className="dot" aria-hidden="true" />
+              <span>{workspaceToken ? "Gmail & Sheets connected" : "Connect Google"}</span>
+            </button>
+          ) : null}
           <Link
             href="/settings"
             className="nav-link"

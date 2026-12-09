@@ -35,7 +35,6 @@ export default function LeadsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [status, setStatus, resetStatus] = usePersistedPageState<string>("leads:status", "all");
   const [campaignFilter, setCampaignFilter, resetCampaign] = usePersistedPageState<string>("leads:campaign", "all");
   const [campaignFilters, setCampaignFilters] = useState<string[]>([]);
   const [qualFilter, setQualFilter] = useState<"all" | "qualified" | "not_qualified" | "needs_review">("all");
@@ -202,12 +201,6 @@ export default function LeadsPage() {
         if (!isNeedsReview) return false;
       }
 
-      // Legacy single status dropdown if status !== 'all'
-      if (status !== "all") {
-        const allowedStatuses = new Set(status.split(","));
-        if (!allowedStatuses.has(l.status)) return false;
-      }
-
       // 3. Location filter
       if (loc && !(l.location ?? "").toLowerCase().includes(loc)) {
         return false;
@@ -300,7 +293,6 @@ export default function LeadsPage() {
     campaignFilters,
     campaignFilter,
     qualFilter,
-    status,
     locationFilter,
     industryFilter,
     companySizeFilter,
@@ -315,7 +307,6 @@ export default function LeadsPage() {
   ]);
 
   const clearAllFilters = () => {
-    setStatus("all");
     setCampaignFilter("all");
     setCampaignFilters([]);
     setQualFilter("all");
@@ -334,14 +325,12 @@ export default function LeadsPage() {
     setPage(1);
     setSelected(null);
     setSelectedLeadId(null);
-    resetStatus();
     resetCampaign();
     resetSearch();
     resetPage();
   };
 
   const hasActiveFilters = Boolean(
-    status !== "all" ||
     campaignFilter !== "all" ||
     campaignFilters.length > 0 ||
     qualFilter !== "all" ||
