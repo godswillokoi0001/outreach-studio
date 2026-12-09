@@ -151,7 +151,8 @@ export function shouldDisableThinking(feature: string | undefined, taskType: str
   if (
     feature?.startsWith("compose") ||
     feature?.startsWith("rewrite") ||
-    feature?.startsWith("email_rewrite")
+    feature?.startsWith("email_rewrite") ||
+    feature === "growth_advisor"
   ) {
     return true;
   }
