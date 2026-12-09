@@ -1,23 +1,20 @@
 -- Migration: Admin 2FA recovery columns + audit log support + recovery procedure
--- 1. Add status column to admin_accounts (default active)
+-- Note: migration 20261201000000 already adds backup_codes_hashes to admin_accounts.
+-- This migration adds the status column, populates backup_codes_hashes from knowledge,
+-- and provides a safe recovery procedure for locked-out administrators.
+
+-- 1. Add status column to admin_accounts (default active, check constraint)
 ALTER TABLE IF EXISTS public.admin_accounts
   ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active'
   CHECK (status in ('active', 'suspended'));
 
--- 2. Add backup_codes_hashes column to admin_accounts (JSONB, default '[]')
-ALTER TABLE IF EXISTS public.admin_accounts
-  ADD COLUMN IF NOT EXISTS backup_codes_hashes jsonb NOT NULL DEFAULT '[]'::jsonb;
-
--- 3. Add index for fast status lookups
-CREATE INDEX IF NOT EXISTS admin_accounts_status_idx
-  ON public.admin_accounts (status);
-
--- 4. Ensure existing rows get the default status value
+-- 2. Ensure existing rows get the default status value
 UPDATE public.admin_accounts
 SET status = 'active'
 WHERE status IS NULL;
 
--- 5. Populate backup_codes_hashes from knowledge fallback if empty (one-time migration)
+-- 3. Populate backup_codes_hashes from knowledge fallback if empty (one-time migration)
+--    (idempotent: only copies if the column is still at default '[]')
 DO $$
 DECLARE
   acct Record;
@@ -25,7 +22,7 @@ DECLARE
   kb_accounts jsonb;
   found_match boolean;
 BEGIN
-  FOR acct IN SELECT id, email, totp_secret_encrypted, totp_enabled FROM public.admin_accounts LOOP
+  FOR acct IN SELECT id, email, backup_codes_hashes FROM public.admin_accounts LOOP
     -- Check if backup_codes_hashes is still default (empty jsonb)
     IF acct.backup_codes_hashes IS NULL OR acct.backup_codes_hashes = '[]'::jsonb THEN
       -- Try to read from knowledge table fallback
@@ -38,7 +35,7 @@ BEGIN
         found_match := false;
         kb_accounts := kb_content::jsonb;
         -- Look for matching email in knowledge store
-        FOREACH ak IN SELECT * FROM jsonb_array_elements(kb_accounts) AS ak(id text, email text, totp_enabled boolean, totp_secret_encrypted text, backup_codes_hashes jsonb) LOOP
+        FOREACH ak IN SELECT * FROM jsonb_array_elements(kb_accounts) AS ak(id text, email text, backup_codes_hashes jsonb) LOOP
           IF ak.email = acct.email THEN
             -- Copy backup_codes_hashes from knowledge fallback
             UPDATE public.admin_accounts
@@ -64,17 +61,12 @@ BEGIN
   END LOOP;
 END $$;
 
--- 6. Grant permissions
+-- 4. Grant permissions
 GRANT ALL ON public.admin_accounts TO service_role;
 
--- 7. Recovery procedure: reset 2FA enrollment for a specific admin email.
---    This is a parameterized SQL script intended to be run once by an operator
---    with service-role access. It verifies the account, clears TOTP enrollment,
---    invalidates login challenges, and records the action in the audit log.
---
---    Usage (via psql or Supabase SQL editor):
---    CALL admin_reset_2fa('censusokoi515@gmail.com');
---
+-- 5. Recovery procedure: reset 2FA enrollment for a specific admin email.
+--    Intended to be called once by an operator with service-role access via
+--    Supabase SQL editor or psql:  CALL admin_reset_2fa('censusokoi515@gmail.com');
 --    Safety: only modifies the matching row; preserves email, password hash,
 --    role, and all other data. Does NOT disable 2FA permanently — the admin
 --    can re-enroll a new authenticator after this reset.
@@ -82,25 +74,24 @@ CREATE OR REPLACE FUNCTION admin_reset_2fa(admin_email text)
 RETURNS void AS $$
 DECLARE
   target_id text;
-  target_account admin_accounts%ROWTYPE;
   now_ts timestamptz := now();
 BEGIN
-  -- Verify the account exists and is the rightful admin
-  SELECT * INTO target_account
+  -- Verify the account exists and is the rightful admin (exact match, case-insensitive)
+  SELECT id INTO target_id
   FROM admin_accounts
-  WHERE email = admin_email;
+  WHERE lower(email) = lower(admin_email);
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Admin account with email % not found.', admin_email;
   END IF;
 
-  target_id := target_account.id;
-
-  -- Invalidate outstanding login challenges (clear attempts for this admin)
+  -- Invalidate outstanding login challenges / rate-limiting state.
+  -- The SQL table stores the raw identifier (email); delete it.
   DELETE FROM admin_login_attempts
   WHERE identifier = admin_email;
 
-  -- Clear the TOTP enrollment: preserve the account row but reset 2FA fields
+  -- Clear the TOTP enrollment: preserve the account row but reset 2FA fields.
+  -- totp_secret_encrypted is set to empty string (code treats as "no secret").
   UPDATE admin_accounts
   SET
     totp_enabled = false,
@@ -110,15 +101,22 @@ BEGIN
     updated_at = now_ts
   WHERE id = target_id;
 
-  -- Record in audit log
-  INSERT INTO admin_audit_logs (id, owner_id, action, entity, entity_id, detail, created_at)
+  -- Record in audit log (audit_logs has id, owner_id, action, entity, entity_id, detail, created_at)
+  INSERT INTO audit_logs (id, owner_id, action, entity, entity_id, detail, created_at)
   VALUES (
     'recv2fa_' || encode(gen_random_bytes(3), 'hex'),
     '__platform_admin__',
     'admin_2fa_reset',
     'admin_account',
     target_id,
-    jsonb_build_object('action', 'admin_2fa_reset', 'email', admin_email, 'initiated_by', 'server_recovery'),
+    jsonb_build_object(
+      'actorId', 'server_recovery',
+      'actorEmail', admin_email,
+      'actorRole', 'super_admin',
+      'action', 'admin_2fa_reset',
+      'targetEmail', admin_email,
+      'initiatedBy', 'server_recovery'
+    ),
     now_ts
   );
 
@@ -126,5 +124,5 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
 
--- 8. Grant execute on the recovery function to service_role
+-- 6. Grant execute on the recovery function to service_role
 GRANT EXECUTE ON FUNCTION admin_reset_2fa(text) TO service_role;
