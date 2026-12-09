@@ -2,6 +2,7 @@
 
 import { BrandLoader } from "@/components/BrandLoader";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Lightbulb, Save, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
@@ -639,7 +640,7 @@ export default function ConversationsPage() {
               </Empty>
             </div>
           ) : (
-            <div className="inbox" data-view={mobileThread ? "thread" : "list"}>
+            <div className="inbox" data-view={mobileThread ? "thread" : "list"} data-with-context={activeReply ? "true" : "false"}>
               <div className="inbox-list" role="list">
                 {paged.map((row) => (
                   <button
@@ -896,6 +897,59 @@ export default function ConversationsPage() {
                   </>
                 )}
               </div>
+
+              {activeReply ? (
+                <aside className="inbox-context" aria-label="Prospect context">
+                  <div>
+                    <div className="inbox-context-label">Prospect</div>
+                    <div className="inbox-context-row">
+                      <strong>{displayNameFor(activeReply)}</strong>
+                      <span>{activeReply.from_email ?? "No email recorded"}</span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="inbox-context-label">Classification</div>
+                    <div className="inbox-context-row">
+                      <span>
+                        <Badge tone={stoppedReplyIds.has(activeReply.id) ? "bad" : classTone(activeReply.classification)}>
+                          {stoppedReplyIds.has(activeReply.id)
+                            ? "Stopped"
+                            : CLASS_LABELS[activeReply.classification ?? "other"] ?? "Other"}
+                        </Badge>
+                      </span>
+                      <span>{activeReply.handled ? "Marked handled" : "Still needs an answer"}</span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="inbox-context-label">Details</div>
+                    <div className="inbox-context-row">
+                      <strong>Received</strong>
+                      <span>{fmtDate(activeReply.received_at)}</span>
+                    </div>
+                    {activeReply.industry ? (
+                      <div className="inbox-context-row" style={{ marginTop: 8 }}>
+                        <strong>Industry</strong>
+                        <span>{activeReply.industry}</span>
+                      </div>
+                    ) : null}
+                    <div className="inbox-context-row" style={{ marginTop: 8 }}>
+                      <strong>Emails in thread</strong>
+                      <span>{activeReply.lead_id ? threads[activeReply.lead_id]?.length ?? 0 : 0} recorded</span>
+                    </div>
+                  </div>
+                  <div style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+                    <Link
+                      href={`/leads?q=${encodeURIComponent(activeReply.from_email ?? activeReply.business ?? "")}`}
+                      className="btn btn-sm"
+                    >
+                      Open prospect
+                    </Link>
+                    <Link href="/campaigns" className="btn btn-sm btn-ghost">
+                      View campaign
+                    </Link>
+                  </div>
+                </aside>
+              ) : null}
             </div>
           )}
         </Card>

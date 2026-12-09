@@ -63,6 +63,18 @@ export default function LeadsPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // The command palette opens this screen with `?q=`, so the search the person
+  // typed there is already applied instead of being retyped here.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const initial = new URLSearchParams(window.location.search).get("q");
+    if (!initial) return;
+    setSearch(initial);
+    setQuery(initial);
+    setPage(1);
+    window.history.replaceState(null, "", window.location.pathname);
+  }, [setSearch, setQuery, setPage]);
+
   const [addOpen, setAddOpen] = useState(false);
   const [newLead, setNewLead] = useState({
     business: "",

@@ -323,12 +323,30 @@ export default function SettingsPage() {
         summary="Sending identity, limits and compliance. These rules are enforced before every Gmail dispatch."
       />
 
-      <div className="stack">
+      <div className="settings-layout">
+        <nav className="settings-rail" aria-label="Settings sections">
+          <div className="settings-rail-label">Account</div>
+          <a href="#settings-profile">Profile &amp; access</a>
+          <div className="settings-rail-label">Sending</div>
+          <a href="#settings-identity">Sender identity</a>
+          <a href="#settings-footer">Footer &amp; signature</a>
+          <a href="#settings-sending">Limits &amp; timing</a>
+          <div className="settings-rail-label">Safety</div>
+          <a href="#settings-suppression">Suppression list</a>
+          <div className="settings-rail-label">Intelligence</div>
+          <a href="#ai-engine">AI engine</a>
+          <a href="#settings-operator">Operator</a>
+          <div className="settings-rail-label">Workspace</div>
+          <a href="#settings-knowledge">Knowledge profile</a>
+          <a href="#settings-data">Data &amp; audit</a>
+        </nav>
+
+        <div className="settings-body">
         {failure && <Banner tone="bad">{failure}</Banner>}
         {loading && <BrandLoader />}
 
         <div className="grid grid-2" style={{ gap: 14 }}>
-          <Card title="Profile picture" sub="Shown in header, sidebar, onboarding and chat.">
+          <Card id="settings-profile" title="Profile picture" sub="Shown in header, sidebar, onboarding and chat.">
             <div className="row" style={{ gap: 14, alignItems: "center", flexWrap: "wrap" }}>
               <UserAvatar
                 photoURL={user.photoURL}
@@ -379,6 +397,7 @@ export default function SettingsPage() {
           </Card>
 
           <Card
+            id="settings-password"
             title={user.hasPassword ? "Change password" : "Set password"}
             sub="Sign in with email & password in addition to Google Sign-In."
           >
@@ -413,7 +432,7 @@ export default function SettingsPage() {
           </Card>
         </div>
 
-        <Card title="Sender identity" sub="Used in every email and in the signature.">
+        <Card id="settings-identity" title="Sender identity" sub="Used in every email and in the signature.">
           <div className="grid grid-3">
             <Field label="Your name">
               <input
@@ -455,6 +474,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="settings-footer"
           title="Email footer & signature"
           sub="One footer and template, applied to every email you send — initial outreach, follow-ups and replies."
         >
@@ -535,6 +555,7 @@ export default function SettingsPage() {
         </div>
 
         <Card
+          id="settings-operator"
           title="Operator"
           sub="How the assistant behaves in your workspace."
         >
@@ -585,6 +606,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="settings-sending"
           title="Sending controls"
           sub="Conservatively enforced to stay inside Gmail limits and anti-spam expectations."
         >
@@ -698,7 +720,7 @@ export default function SettingsPage() {
           </div>
         </Card>
 
-        <Card title="Suppression list" sub="Contacts who must never be emailed again, including automatic opt-outs.">
+        <Card id="settings-suppression" title="Suppression list" sub="Contacts who must never be emailed again, including automatic opt-outs.">
           <div className="row" style={{ marginBottom: 12 }}>
             <input
               className="input"
@@ -757,6 +779,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="settings-knowledge"
           title="Knowledge Base & Onboarding Profile"
           sub="Your structured business Knowledge Base powers Growth Advisor, Analyse, Prospect Research, and Outreach."
         >
@@ -801,6 +824,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="settings-data"
           title="Data"
           sub="Settings and your AI key live in your database (Supabase) behind your Google sign-in. Pipeline records live in Supabase under the same account."
         >
@@ -813,6 +837,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="settings-activity"
           title="Recent activity log"
           sub="Audit trail entries recorded across your workspace. Clearing logs does not delete leads, campaigns, or analysis results."
           actions={
@@ -837,6 +862,7 @@ export default function SettingsPage() {
           uid={user.uid}
           onCleared={() => {}}
         />
+        </div>
       </div>
     </main>
   );

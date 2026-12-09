@@ -13,6 +13,8 @@ import "./responsive.css";
 import "./mobile.css";
 // The design system loads last so its tokens and primitives own every surface.
 import "./design.css";
+// The experience layer (shell, colours, page compositions) loads after it.
+import "./redesign.css";
 import { THEME_SCRIPT } from "@/lib/theme";
 import { AuthProvider } from "@/components/AuthProvider";
 import { FeedbackProvider } from "@/components/Feedback";

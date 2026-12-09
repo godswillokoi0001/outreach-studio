@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   useCallback,
@@ -11,33 +10,21 @@ import {
   type ReactNode,
 } from "react";
 import {
-  BarChart3,
   Bell,
   Bot,
-  BookOpen,
   CheckCircle2,
   CheckSquare,
   Clock,
   Eye,
-  FileSpreadsheet,
-  Flag,
-  LayoutGrid,
   LogOut,
   Menu as MenuIcon,
   MessageSquare,
   MoreHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
   Plug,
   RefreshCw,
-  Search,
-  Send,
   Settings,
-  TrendingUp,
-  Users,
   X,
 } from "lucide-react";
-import { AnimatePresence, motion } from "framer-motion";
 import { initAiConfig } from "@/lib/ai-client";
 import { errorMessage, authedGet, authedPost } from "@/lib/client";
 import type { OnboardingState } from "@/lib/onboarding";
@@ -51,10 +38,11 @@ import {
 } from "@/lib/signals";
 import type { AlertsFeedPayload, UserAlertItem } from "@/lib/notifications-server";
 import { runSendBatch, runSyncBatch } from "@/lib/pipeline-client";
+import { PAGE_TITLES, navItemFor } from "@/lib/navigation";
 import { useAuth } from "./AuthProvider";
 import type { ClientAnnouncement } from "@/lib/auth";
 import { BrandLoader } from "./BrandLoader";
-import { BrandLockup, BrandMark } from "./BrandMark";
+import { BrandLockup } from "./BrandMark";
 import { Menu, MenuItem, MenuSeparator } from "./Menu";
 import { Badge } from "./ui";
 import { ThemeToggle } from "./ThemeToggle";
@@ -69,48 +57,10 @@ import { useToast } from "./Feedback";
 import { MobileHeader } from "./mobile/MobileHeader";
 import { MobileTabBar } from "./mobile/MobileTabBar";
 import { MobileMenuSheet } from "./mobile/MobileMenuSheet";
+import { ShellFrame } from "./workspace/ShellFrame";
+import { CommandPalette } from "./workspace/CommandPalette";
 
 const NAV_STATE_KEY = "os:nav:collapsed";
-
-/** Core outreach (the daily work) reads one step stronger than supporting pages. */
-const CORE_GROUPS = new Set(["CORE", "OUTREACH"]);
-
-const NAV = [
-  {
-    group: "CORE",
-    items: [
-      { href: "/", label: "Dashboard", icon: LayoutGrid },
-      { href: "/leads", label: "Leads", icon: Users },
-    ],
-  },
-  {
-    group: "OUTREACH",
-    items: [
-      { href: "/review", label: "Email review", icon: CheckSquare },
-      { href: "/sent", label: "Sent emails", icon: Send },
-      { href: "/conversations", label: "Conversations", icon: MessageSquare },
-      { href: "/follow-ups", label: "Follow-ups", icon: Clock },
-    ],
-  },
-  {
-    group: "STRATEGY",
-    items: [
-      { href: "/research", label: "Prospect research", icon: Search },
-      { href: "/campaigns", label: "Campaigns", icon: Flag },
-      { href: "/growth-advisor", label: "Growth Advisor", icon: TrendingUp },
-      { href: "/analytics", label: "Analytics", icon: BarChart3 },
-      { href: "/knowledge", label: "Knowledge base", icon: BookOpen },
-    ],
-  },
-  {
-    group: "SETUP",
-    items: [
-      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
-      { href: "/integrations", label: "Integrations", icon: Plug },
-      { href: "/settings", label: "Settings", icon: Settings },
-    ],
-  },
-];
 
 interface SignalToast {
   id: string;
@@ -167,6 +117,7 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [counts, setCounts] = useState({ review: 0, replies: 0, followups: 0 });
@@ -240,6 +191,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     window.addEventListener("knowrevo:onboarding-completed", onDone);
     return () => window.removeEventListener("knowrevo:onboarding-completed", onDone);
   }, []);
+
   const pushSignal = useCallback((signal: Omit<SignalToast, "id">) => {
     const id = `${signal.kind}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setSignals((current) => [...current.slice(-2), { ...signal, id }]);
@@ -447,13 +399,16 @@ function ShellInner({ children }: { children: ReactNode }) {
     return () => cancelAnimationFrame(frame);
   }, []);
 
-  const toggleNav = () => {
+  const toggleNav = useCallback(() => {
     setCollapsed((current) => {
       const next = !current;
       window.localStorage.setItem(NAV_STATE_KEY, next ? "collapsed" : "expanded");
       return next;
     });
-  };
+  }, []);
+
+  const openPalette = useCallback(() => setPaletteOpen(true), []);
+  const closeMobileNav = useCallback(() => setOpen(false), []);
 
   // Opening the screen that lists an activity marks it seen.
   useEffect(() => {
@@ -549,43 +504,15 @@ function ShellInner({ children }: { children: ReactNode }) {
     };
   }, [user?.uid, workspaceToken]);
 
-  const badgeFor = (href: string): number | null => {
-    if (href === "/review") return counts.review || null;
-    if (href === "/conversations") return counts.replies || null;
-    if (href === "/follow-ups") return counts.followups || null;
-    return null;
-  };
-
   const unreadAlertsCount = alertsFeed?.unreadCount ?? 0;
-
   const displayName = user.displayName || user.email || "Signed in";
-  const currentSection = NAV.flatMap((group) => group.items).find((item) =>
-    item.href === "/" ? pathname === "/" : pathname.startsWith(item.href),
-  );
-
-  // Concise phone header titles: one or two words, never a breadcrumb.
-  const MOBILE_TITLES: Record<string, string> = {
-    "/": "Knowrevo",
-    "/leads": "Leads",
-    "/review": "Review",
-    "/campaigns": "Campaigns",
-    "/research": "Research",
-    "/growth-advisor": "Advisor",
-    "/conversations": "Inbox",
-    "/followups": "Follow-ups",
-    "/sent": "Sent",
-    "/analytics": "Analytics",
-    "/knowledge": "Knowledge",
-    "/integrations": "Integrations",
-    "/settings": "Settings",
-    "/sheets": "Sheets",
-  };
+  const here = navItemFor(pathname);
   const mobileTitle =
-    Object.entries(MOBILE_TITLES).find(([href]) =>
+    Object.entries(PAGE_TITLES).find(([href]) =>
       href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`),
-    )?.[1] ?? currentSection?.label ?? "Knowrevo";
+    )?.[1] ?? here?.item.label ?? "Knowrevo";
 
-  // Distraction-free onboarding wrapper (no header bar, no sidebar, no chatbot icon — zero flash on enter or exit).
+  // Distraction-free onboarding wrapper (no rail, no top bar, no chatbot).
   if (isOnboardingRoute) {
     return (
       <div
@@ -611,7 +538,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     );
   }
 
-  // Never flash dashboard chrome or chatbot before onboarding status is verified for new sign-ups.
+  // Never flash dashboard chrome or chatbot before onboarding status is verified.
   if (!onboardingChecked || !onboardingDone) {
     return <BrandLoader fullScreen />;
   }
@@ -621,421 +548,334 @@ function ShellInner({ children }: { children: ReactNode }) {
     return <>{children}</>;
   }
 
-  return (
-    <div className="app" data-collapsed={collapsed ? "true" : "false"}>
-      <aside className={`sidebar${open ? " open" : ""}`}>
-        <div className="brand">
-          {collapsed ? (
-            <BrandMark tone="dark" size={22} className="brand-collapsed-mark" />
-          ) : (
-            <BrandLockup tone="dark" size={24} subtitle="Knowledge-powered outreach" />
-          )}
-          <button
-            className="sidebar-close"
-            onClick={() => setOpen(false)}
-            type="button"
-            aria-label="Close navigation"
-            title="Close menu"
-          >
-            <X size={15} />
-          </button>
-          <button
-            className="sidebar-toggle"
-            onClick={toggleNav}
-            type="button"
-            aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
-            aria-expanded={!collapsed}
-            title={collapsed ? "Expand menu" : "Collapse menu"}
-          >
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.span
-                key={collapsed ? "open" : "close"}
-                initial={{ rotate: -90, opacity: 0, scale: 0.75 }}
-                animate={{ rotate: 0, opacity: 1, scale: 1 }}
-                exit={{ rotate: 90, opacity: 0, scale: 0.75 }}
-                transition={{ duration: 0.18, ease: "easeOut" }}
-                style={{ display: "grid", placeItems: "center" }}
-              >
-                {collapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
-              </motion.span>
-            </AnimatePresence>
-          </button>
-        </div>
-        <nav className="nav">
-          {NAV.map((group) => (
-            <div key={group.group}>
-              <div className="nav-group-label">{group.group}</div>
-              {group.items.map((item) => {
-                const active =
-                  pathname === item.href || (item.href !== "/" && pathname.startsWith(item.href));
-                const count = badgeFor(item.href);
-                const ItemIcon = item.icon;
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className={`nav-link${active ? " active" : ""}`}
-                    onClick={() => setOpen(false)}
-                    title={collapsed ? item.label : undefined}
-                    data-agent-nav={item.href}
-                    data-tier={CORE_GROUPS.has(group.group) ? "core" : "supporting"}
-                  >
-                    {active && (
-                      <span className="nav-pill" />
-                    )}
-                    <ItemIcon className="nav-icon" size={16} strokeWidth={1.7} aria-hidden="true" />
-                    <span className="nav-text">{item.label}</span>
-                    {count ? <span className="nav-count">{count}</span> : null}
-                  </Link>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
-        <div className="sidebar-foot">
-          <Link
-            href="/settings"
-            className="nav-link"
-            title={collapsed ? `${displayName} · Profile & Settings` : undefined}
-            style={{ width: "100%" }}
-          >
-            <UserAvatar photoURL={user.photoURL} name={displayName} email={user.email} size={28} />
-            <span className="nav-text" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {displayName}
-            </span>
-          </Link>
-        </div>
-      </aside>
+  const topbarActions = (
+    <>
+      {syncNote ? (
+        <span className="topbar-note" title={syncNote}>
+          {syncNote}
+        </span>
+      ) : null}
+
+      {!workspaceReady ? null : workspaceToken ? (
+        <span
+          className="badge"
+          data-tone="ok"
+          title={
+            workspacePersistent
+              ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} — stays connected across reloads`
+              : `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} for this session`
+          }
+        >
+          <CheckCircle2 size={12} aria-hidden="true" />
+          <span className="nowrap desktop-only">
+            {workspaceEmail ? workspaceEmail.split("@")[0] : "Google"}
+          </span>
+        </span>
+      ) : (
+        <button
+          className="btn btn-sm btn-primary"
+          onClick={() => void reconnectWorkspace()}
+          type="button"
+          title="Grant Google Sheets and Gmail access"
+        >
+          <Plug size={13} aria-hidden="true" />
+          Connect Google
+        </button>
+      )}
 
       <button
-        className="sidebar-scrim"
+        className="btn btn-sm"
+        onClick={() => void runSync()}
+        disabled={syncing}
         type="button"
-        aria-label="Close navigation"
-        tabIndex={open ? 0 : -1}
-        onClick={() => setOpen(false)}
-      />
+        aria-label={syncing ? "Syncing replies" : "Sync replies"}
+        title="Sync replies from Gmail"
+      >
+        <RefreshCw size={13} aria-hidden="true" className={syncing ? "spin" : undefined} />
+        <span className="desktop-only">{syncing ? "Syncing…" : "Sync"}</span>
+      </button>
 
-      <div className="main" data-refresh={refreshKey} data-agent-page>
-        <MobileHeader
-          title={mobileTitle}
-          brand={pathname === "/"}
-          backHref={pathname === "/" ? undefined : "/"}
-          end={
-            <>
-              <button
-                type="button"
-                className="m-icon-btn m-icon-btn-round"
-                onClick={() => void runSync()}
-                disabled={syncing}
-                aria-label={syncing ? "Syncing replies" : "Sync replies"}
-              >
-                <RefreshCw size={17} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="m-icon-btn m-icon-btn-round"
-                onClick={() => setMenuOpen(true)}
-                aria-label="Open menu"
-                aria-expanded={menuOpen}
-              >
-                <UserAvatar
-                  photoURL={user.photoURL}
-                  name={displayName}
-                  email={user.email}
-                  size={36}
-                />
-              </button>
-            </>
-          }
-        />
+      <span className="topbar-sep" aria-hidden="true" />
 
-        <header className="topbar desktop-only">
-          <button
-            className="topbar-burger"
-            onClick={() => setOpen((v) => !v)}
-            type="button"
-            aria-label={open ? "Close navigation" : "Open navigation"}
-            aria-expanded={open}
-            title="Navigation"
-          >
-            <MenuIcon size={17} />
-          </button>
-          <div className="topbar-crumb">
-            <span className="topbar-crumb-muted">Knowrevo</span>
-            <span className="topbar-crumb-sep">/</span>
-            <span className="topbar-title">{currentSection?.label ?? "Dashboard"}</span>
-          </div>
-          <div className="topbar-spacer" />
-          <div className="topbar-actions">
-            {syncNote ? (
-              <span className="topbar-note" title={syncNote}>
-                {syncNote}
-              </span>
+      <BackgroundJobsBar uid={uid} />
+
+      <Menu
+        label={`Notifications${unreadAlertsCount > 0 ? ` (${unreadAlertsCount})` : ""}`}
+        panelClassName="menu-panel-notifications"
+        trigger={
+          <>
+            <Bell size={16} aria-hidden="true" />
+            {unreadAlertsCount > 0 ? (
+              <span className="menu-count">{unreadAlertsCount > 99 ? "99+" : unreadAlertsCount}</span>
             ) : null}
-
-            <div className="topbar-group" aria-label="Workspace actions">
-            {!workspaceReady ? null : workspaceToken ? (
-              <span
-                className="badge"
-                data-tone="ok"
-                title={
-                  workspacePersistent
-                    ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} - stays connected across reloads`
-                    : `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} for this session`
-                }
-              >
-                <CheckCircle2 size={12} aria-hidden="true" />
-                <span className="nowrap topbar-collapse">
-                  {workspaceEmail ? workspaceEmail.split("@")[0] : "Google"} connected
-                </span>
+          </>
+        }
+      >
+        {(close) => (
+          <>
+            <div className="notif-head">
+              <span className="menu-heading" style={{ padding: 0 }}>
+                Notifications{unreadAlertsCount > 0 ? ` (${unreadAlertsCount})` : ""}
               </span>
-            ) : (
-              <button
-                className="btn btn-sm btn-primary"
-                onClick={() => void reconnectWorkspace()}
-                type="button"
-                title="Grant Google Sheets and Gmail access"
-              >
-                <Plug size={13} aria-hidden="true" />
-                <span className="topbar-collapse">Connect Google</span>
-              </button>
-            )}
-              <button
-                className="btn btn-sm"
-                onClick={() => void runSync()}
-                disabled={syncing}
-                type="button"
-                aria-label={syncing ? "Syncing replies" : "Sync replies"}
-                title="Sync replies from Gmail"
-              >
-                <RefreshCw size={13} aria-hidden="true" />
-                <span className="topbar-collapse">{syncing ? "Syncing…" : "Sync"}</span>
-              </button>
+              {unreadAlertsCount > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ fontSize: 11, padding: "2px 6px" }}
+                  onClick={() => void markAllAlertsRead()}
+                >
+                  Mark all read
+                </button>
+              ) : null}
             </div>
-
-            <span className="topbar-sep" aria-hidden="true" />
-
-            <div className="topbar-group" aria-label="Preferences">
-              <BackgroundJobsBar uid={uid} />
-
-              <Menu
-                label={`Notifications${unreadAlertsCount > 0 ? ` (${unreadAlertsCount})` : ""}`}
-                panelClassName="menu-panel-notifications"
-                trigger={
-                  <>
-                    <Bell size={16} aria-hidden="true" />
-                    {unreadAlertsCount > 0 ? (
-                      <span className="menu-count">{unreadAlertsCount > 99 ? "99+" : unreadAlertsCount}</span>
-                    ) : null}
-                  </>
-                }
-              >
-                {(close) => (
-                  <>
-                    <div className="notif-head">
-                      <span className="menu-heading" style={{ padding: 0 }}>
-                        Notifications{unreadAlertsCount > 0 ? ` (${unreadAlertsCount})` : ""}
-                      </span>
-                      {unreadAlertsCount > 0 ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          style={{ fontSize: 11, padding: "2px 6px" }}
-                          onClick={() => void markAllAlertsRead()}
-                        >
-                          Mark all read
-                        </button>
-                      ) : null}
-                    </div>
-                    <MenuSeparator />
-                    {(alertsFeed?.alerts.length ?? 0) === 0 ? (
-                      <div className="tiny muted" style={{ padding: "10px 10px" }}>
-                        No opens or replies in the last 7 days yet.
-                      </div>
+            <MenuSeparator />
+            {(alertsFeed?.alerts.length ?? 0) === 0 ? (
+              <div className="tiny muted" style={{ padding: "10px 10px" }}>
+                No opens or replies in the last 7 days yet.
+              </div>
+            ) : (
+              alertsFeed!.alerts.slice(0, 12).map((alert) => (
+                <button
+                  key={alert.id}
+                  type="button"
+                  className="notif-row"
+                  data-unread={!alert.read ? "true" : "false"}
+                  role="menuitem"
+                  onClick={() => {
+                    void markAlertRead(alert);
+                    close();
+                    router.push(alert.href);
+                  }}
+                >
+                  <span style={{ marginTop: 2, color: alert.type === "email_replied" ? "var(--ok)" : "var(--accent)" }}>
+                    {alert.type === "email_opened" ? (
+                      <Eye size={14} aria-hidden="true" />
                     ) : (
-                      alertsFeed!.alerts.slice(0, 12).map((alert) => (
-                        <button
-                          key={alert.id}
-                          type="button"
-                          className="notif-row"
-                          data-unread={!alert.read ? "true" : "false"}
-                          role="menuitem"
-                          onClick={() => {
-                            void markAlertRead(alert);
-                            close();
-                            router.push(alert.href);
-                          }}
-                        >
-                          <span style={{ marginTop: 2, color: alert.type === "email_replied" ? "var(--ok)" : "var(--accent)" }}>
-                            {alert.type === "email_opened" ? (
-                              <Eye size={14} aria-hidden="true" />
-                            ) : (
-                              <MessageSquare size={14} aria-hidden="true" />
-                            )}
-                          </span>
-                          <span style={{ minWidth: 0 }}>
-                            <span className="notif-row-title" style={{ display: "block" }}>
-                              <Badge tone={alert.type === "email_replied" ? "ok" : "info"}>
-                                {alert.type === "email_opened" ? "Opened" : "Replied"}
-                              </Badge>{" "}
-                              {alert.type === "email_opened" ? (
-                                <>
-                                  <strong>{alert.prospectName}</strong> opened &lsquo;{alert.subject}&rsquo;
-                                </>
-                              ) : (
-                                <>
-                                  <strong>{alert.prospectName}</strong> replied:{" "}
-                                  &lsquo;{(alert.snippet || alert.subject).slice(0, 65)}&rsquo;
-                                </>
-                              )}
-                            </span>
-                            <span className="notif-row-meta" style={{ display: "block" }}>
-                              {relativeTimeLabel(alert.timestamp)}
-                              {alert.type === "email_opened" && alert.openCount > 1 ? ` (${alert.openCount}×)` : ""}
-                            </span>
-                          </span>
-                        </button>
-                      ))
+                      <MessageSquare size={14} aria-hidden="true" />
                     )}
-                    <MenuSeparator />
-                    <div className="menu-heading">Quick counts</div>
-                    <MenuItem href="/review" onClick={close} hint={counts.review ? String(counts.review) : "—"}>
-                      <CheckSquare size={14} aria-hidden="true" /> Emails to review
-                    </MenuItem>
-                    <MenuItem href="/followups" onClick={close} hint={counts.followups ? String(counts.followups) : "—"}>
-                      <Clock size={14} aria-hidden="true" /> Follow-ups
-                    </MenuItem>
-                  </>
-                )}
-              </Menu>
+                  </span>
+                  <span style={{ minWidth: 0 }}>
+                    <span className="notif-row-title" style={{ display: "block" }}>
+                      <Badge tone={alert.type === "email_replied" ? "ok" : "info"}>
+                        {alert.type === "email_opened" ? "Opened" : "Replied"}
+                      </Badge>{" "}
+                      {alert.type === "email_opened" ? (
+                        <>
+                          <strong>{alert.prospectName}</strong> opened &lsquo;{alert.subject}&rsquo;
+                        </>
+                      ) : (
+                        <>
+                          <strong>{alert.prospectName}</strong> replied:{" "}
+                          &lsquo;{(alert.snippet || alert.subject).slice(0, 65)}&rsquo;
+                        </>
+                      )}
+                    </span>
+                    <span className="notif-row-meta" style={{ display: "block" }}>
+                      {relativeTimeLabel(alert.timestamp)}
+                      {alert.type === "email_opened" && alert.openCount > 1 ? ` (${alert.openCount}×)` : ""}
+                    </span>
+                  </span>
+                </button>
+              ))
+            )}
+            <MenuSeparator />
+            <div className="menu-heading">Quick counts</div>
+            <MenuItem href="/review" onClick={close} hint={counts.review ? String(counts.review) : "—"}>
+              <CheckSquare size={14} aria-hidden="true" /> Emails to review
+            </MenuItem>
+            <MenuItem href="/follow-ups" onClick={close} hint={counts.followups ? String(counts.followups) : "—"}>
+              <Clock size={14} aria-hidden="true" /> Follow-ups
+            </MenuItem>
+          </>
+        )}
+      </Menu>
 
-              <Menu label="More actions" trigger={<MoreHorizontal size={17} aria-hidden="true" />}>
-                {(close) => (
-                  <>
-                    <MenuItem href="/integrations" onClick={close}>
-                      <Plug size={14} aria-hidden="true" /> Integrations
-                    </MenuItem>
-                    <MenuItem href="/settings" onClick={close}>
-                      <Settings size={14} aria-hidden="true" /> Settings
-                    </MenuItem>
-                    <MenuSeparator />
-                    <MenuItem
-                      onClick={() => {
-                        close();
-                        void runSync();
-                      }}
-                    >
-                      <RefreshCw size={14} aria-hidden="true" /> Sync replies
-                    </MenuItem>
-                    <MenuItem
-                      onClick={() => {
-                        close();
-                        void reconnectWorkspace().then((ok) => {
-                          if (ok) toast.success("Google reconnected", "Gmail and Sheets are ready again.");
-                        });
-                      }}
-                    >
-                      <Plug size={14} aria-hidden="true" />
-                      {workspaceToken ? "Reconnect Google" : "Connect Google"}
-                    </MenuItem>
-                    {workspaceToken ? (
-                      <MenuItem
-                        tone="danger"
-                        onClick={() => {
-                          close();
-                          void disconnectWorkspace().then(() => {
-                            toast.info("Google disconnected", "Gmail and Sheets access was removed.");
-                          });
-                        }}
-                      >
-                        <LogOut size={14} aria-hidden="true" /> Disconnect Google
-                      </MenuItem>
-                    ) : null}
-                  </>
-                )}
-              </Menu>
+      <Menu label="More actions" trigger={<MoreHorizontal size={17} aria-hidden="true" />}>
+        {(close) => (
+          <>
+            <MenuItem href="/integrations" onClick={close}>
+              <Plug size={14} aria-hidden="true" /> Integrations
+            </MenuItem>
+            <MenuItem href="/settings" onClick={close}>
+              <Settings size={14} aria-hidden="true" /> Settings
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem
+              onClick={() => {
+                close();
+                void runSync();
+              }}
+            >
+              <RefreshCw size={14} aria-hidden="true" /> Sync replies
+            </MenuItem>
+            <MenuItem
+              onClick={() => {
+                close();
+                void reconnectWorkspace().then((ok) => {
+                  if (ok) toast.success("Google reconnected", "Gmail and Sheets are ready again.");
+                });
+              }}
+            >
+              <Plug size={14} aria-hidden="true" />
+              {workspaceToken ? "Reconnect Google" : "Connect Google"}
+            </MenuItem>
+            {workspaceToken ? (
+              <MenuItem
+                tone="danger"
+                onClick={() => {
+                  close();
+                  void disconnectWorkspace().then(() => {
+                    toast.info("Google disconnected", "Gmail and Sheets access was removed.");
+                  });
+                }}
+              >
+                <LogOut size={14} aria-hidden="true" /> Disconnect Google
+              </MenuItem>
+            ) : null}
+          </>
+        )}
+      </Menu>
 
-              <ThemeToggle compact />
+      <ThemeToggle compact />
 
-              <Menu
-                label="Account"
-                trigger={
+      <Menu
+        label="Account"
+        trigger={
+          <UserAvatar photoURL={user.photoURL} name={displayName} email={user.email} size={28} />
+        }
+        panelClassName="menu-panel-account"
+      >
+        {(close) => (
+          <>
+            <div className="menu-account">
+              <div className="row" style={{ gap: 10, alignItems: "center" }}>
+                <UserAvatar photoURL={user.photoURL} name={displayName} email={user.email} size={34} />
+                <div style={{ minWidth: 0 }}>
+                  <strong style={{ display: "block" }}>{displayName}</strong>
+                  <span style={{ display: "block" }}>{user.email}</span>
+                </div>
+              </div>
+            </div>
+            <MenuSeparator />
+            <MenuItem href="/settings" onClick={close}>
+              <Settings size={14} aria-hidden="true" /> Settings
+            </MenuItem>
+            <MenuItem
+              tone="danger"
+              onClick={() => {
+                close();
+                void signOut();
+              }}
+            >
+              <LogOut size={14} aria-hidden="true" /> Sign out
+            </MenuItem>
+          </>
+        )}
+      </Menu>
+    </>
+  );
+
+  return (
+    <>
+      <ShellFrame
+        user={{ displayName: user.displayName, email: user.email, photoURL: user.photoURL }}
+        counts={counts}
+        workspaceConnected={Boolean(workspaceToken)}
+        workspaceEmail={workspaceEmail}
+        collapsed={collapsed}
+        onToggleCollapsed={toggleNav}
+        mobileOpen={open}
+        onCloseMobile={closeMobileNav}
+        onOpenPalette={openPalette}
+        topbarActions={topbarActions}
+        mobileHeader={
+          <MobileHeader
+            title={mobileTitle}
+            brand={pathname === "/"}
+            backHref={pathname === "/" ? undefined : "/"}
+            end={
+              <>
+                <button
+                  type="button"
+                  className="m-icon-btn m-icon-btn-round"
+                  onClick={() => setOpen(true)}
+                  aria-label="Open navigation"
+                  aria-expanded={open}
+                >
+                  <MenuIcon size={17} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="m-icon-btn m-icon-btn-round"
+                  onClick={() => void runSync()}
+                  disabled={syncing}
+                  aria-label={syncing ? "Syncing replies" : "Sync replies"}
+                >
+                  <RefreshCw size={17} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="m-icon-btn m-icon-btn-round"
+                  onClick={() => setMenuOpen(true)}
+                  aria-label="Open menu"
+                  aria-expanded={menuOpen}
+                >
                   <UserAvatar
                     photoURL={user.photoURL}
                     name={displayName}
                     email={user.email}
-                    size={28}
+                    size={36}
                   />
-                }
-                panelClassName="menu-panel-account"
-              >
-                {(close) => (
-                  <>
-                    <div className="menu-account">
-                      <div className="row" style={{ gap: 10, alignItems: "center" }}>
-                        <UserAvatar
-                          photoURL={user.photoURL}
-                          name={displayName}
-                          email={user.email}
-                          size={34}
-                        />
-                        <div style={{ minWidth: 0 }}>
-                          <strong style={{ display: "block" }}>{displayName}</strong>
-                          <span style={{ display: "block" }}>{user.email}</span>
-                        </div>
-                      </div>
-                    </div>
-                    <MenuSeparator />
-                    <MenuItem href="/settings" onClick={close}>
-                      <Settings size={14} aria-hidden="true" /> Settings
-                    </MenuItem>
-                    <MenuItem
-                      tone="danger"
-                      onClick={() => {
-                        close();
-                        void signOut();
-                      }}
-                    >
-                      <LogOut size={14} aria-hidden="true" /> Sign out
-                    </MenuItem>
-                  </>
-                )}
-              </Menu>
+                </button>
+              </>
+            }
+          />
+        }
+      >
+        <div className="page-slot" data-refresh={refreshKey} data-agent-page>
+          {workspaceIssue && (
+            <div style={{ padding: "14px 24px 0" }}>
+              <WorkspaceIssueNotice />
             </div>
-          </div>
-        </header>
+          )}
 
-        {workspaceIssue && (
-          <div style={{ padding: "12px 28px 0" }}>
-            <WorkspaceIssueNotice />
-          </div>
-        )}
-
-        {announcements.length > 0 && (
-          <div style={{ padding: "12px 28px 0" }} className="stack">
-            {announcements.map((ann) => (
-              <div key={ann.id} className="banner" data-tone={ann.tone}>
-                <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-                  <div>
-                    <strong style={{ display: "block", fontSize: 13 }}>{ann.title}</strong>
-                    <span className="tiny">{ann.message}</span>
+          {announcements.length > 0 && (
+            <div style={{ padding: "14px 24px 0" }} className="stack">
+              {announcements.map((ann) => (
+                <div key={ann.id} className="banner" data-tone={ann.tone}>
+                  <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                    <div>
+                      <strong style={{ display: "block", fontSize: 13 }}>{ann.title}</strong>
+                      <span className="tiny">{ann.message}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => setDismissedAnnouncementIds((prev) => [...prev, ann.id])}
+                      aria-label="Dismiss announcement"
+                    >
+                      <X size={13} />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => setDismissedAnnouncementIds((prev) => [...prev, ann.id])}
-                    aria-label="Dismiss announcement"
-                  >
-                    <X size={13} />
-                  </button>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
+              ))}
+            </div>
+          )}
 
-        <PageMotion>{children}</PageMotion>
-      </div>
+          <PageMotion>{children}</PageMotion>
+        </div>
+      </ShellFrame>
+
+      {paletteOpen ? (
+        <CommandPalette
+          open
+          onClose={() => setPaletteOpen(false)}
+          uid={uid}
+          onSync={() => void runSync()}
+          onConnectGoogle={() => void reconnectWorkspace()}
+          workspaceConnected={Boolean(workspaceToken)}
+        />
+      ) : null}
 
       <button
         type="button"
@@ -1105,6 +945,6 @@ function ShellInner({ children }: { children: ReactNode }) {
           ))}
         </div>
       )}
-    </div>
+    </>
   );
 }

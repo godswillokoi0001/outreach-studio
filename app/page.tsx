@@ -2,12 +2,12 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, ArrowUpRight, CalendarClock, Check, Clock, RotateCcw, Trash2 } from "lucide-react";
+import { RotateCcw } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, EmptyState, ErrorBanner, Stat } from "@/components/ui";
+import { EmptyState, ErrorBanner } from "@/components/ui";
 import { BrandLoader } from "@/components/BrandLoader";
-import { CountUp } from "@/components/motion/CountUp";
 import { ClearActivityModal } from "@/components/ClearActivityModal";
+import { DashboardView, type DashboardBundle } from "@/components/workspace/DashboardView";
 import { errorMessage } from "@/lib/client";
 import {
   computeOnboardingCompleteness,
@@ -17,23 +17,13 @@ import {
 } from "@/lib/onboarding";
 import { getOnboardingState, getStructuredKnowledgeBase, loadDashboardBundle } from "@/lib/store";
 import { processDueScheduledSends } from "@/lib/pipeline-client";
-import { label, statusTone } from "@/lib/format";
-import { formatInTimeZone } from "@/lib/send-timing";
-
-type DashboardData = Awaited<ReturnType<typeof loadDashboardBundle>>;
 
 export default function DashboardPage() {
   const { user, workspaceToken, reconnectWorkspace } = useAuth();
-  const [data, setData] = useState<DashboardData | null>(null);
+  const [data, setData] = useState<DashboardBundle | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [clearActivityOpen, setClearActivityOpen] = useState(false);
-  // Wall clock for "due now" labels; read after paint so render stays pure.
-  const [nowMs, setNowMs] = useState<number | null>(null);
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => setNowMs(Date.now()));
-    return () => cancelAnimationFrame(frame);
-  }, []);
   const [onboardingState, setOnboardingState] = useState<OnboardingState | null>(null);
   const [structuredKb, setStructuredKb] = useState<StructuredKnowledgeBase | null>(null);
 
@@ -47,6 +37,7 @@ export default function DashboardPage() {
       setData(bundle);
       setOnboardingState(onb);
       setStructuredKb(kb);
+      setError(null);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -77,670 +68,104 @@ export default function DashboardPage() {
     };
   }, [user]);
 
+  // A due scheduled email flushes once per visible session, never in a loop.
   const lastDueFlushAt = useRef(0);
   useEffect(() => {
     if (loading || !data || data.dueScheduledCount < 1 || document.visibilityState !== "visible") return;
     const now = Date.now();
     if (now - lastDueFlushAt.current < 90_000) return;
     lastDueFlushAt.current = now;
-    void processDueScheduledSends(user.uid, { limit: 8 }).then(() => void loadData()).catch((err) => setError(errorMessage(err)));
+    void processDueScheduledSends(user.uid, { limit: 8 })
+      .then(() => void loadData())
+      .catch((err) => setError(errorMessage(err)));
   }, [data, loading, loadData, user.uid]);
 
-  const hour = new Date().getHours();
-  const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
-  const firstName = (user.displayName || user.email || "there").split(/[\s@]/)[0];
+  const profileScore = useMemo(
+    () =>
+      computeOnboardingCompleteness(onboardingState?.answers ?? DEFAULT_ONBOARDING_ANSWERS, structuredKb).score,
+    [onboardingState, structuredKb],
+  );
 
-  const derived = useMemo(() => {
-    if (!data) return null;
-    const pending = data.emails.pending;
-    const queued = data.leads.byStatus.queued_research ?? 0;
-    const replyRate = data.emails.sent
-      ? Math.round((data.replies.total / data.emails.sent) * 1000) / 10
-      : 0;
-    const today = new Date().toISOString().slice(0, 10);
-    const openedMessages = new Set(data.opens.map((event) => event.message_id)).size;
-    const opensToday = data.opens.filter((event) => event.opened_at.slice(0, 10) === today).length;
-    const openRate = data.emails.sent
-      ? Math.round((openedMessages / data.emails.sent) * 1000) / 10
-      : 0;
-    const sendsMap = new Map(data.sends.map((entry) => [entry.day, entry.c]));
-    const days = Array.from({ length: 14 }).map((_, index) => {
-      const date = new Date();
-      date.setDate(date.getDate() - (13 - index));
-      const key = date.toISOString().slice(0, 10);
-      return { key, short: key.slice(8), count: sendsMap.get(key) ?? 0 };
-    });
-    const maxSend = Math.max(1, ...days.map((day) => day.count));
+  const connectGoogle = useCallback(() => {
+    void reconnectWorkspace();
+  }, [reconnectWorkspace]);
 
-    const funnel = [
-      { label: "Prospects", value: data.leads.total, final: false },
-      { label: "Researched", value: data.leads.researched, final: false },
-      { label: "Qualified", value: data.leads.qualified, final: false },
-      { label: "Drafted", value: data.emails.generated, final: false },
-      { label: "Sent", value: data.emails.sent, final: false },
-      { label: "Replied", value: data.replies.total, final: true },
-    ];
-    const funnelMax = Math.max(1, ...funnel.map((stage) => stage.value));
+  const sendDueNow = useCallback(() => {
+    lastDueFlushAt.current = Date.now();
+    void processDueScheduledSends(user.uid, { limit: 8 })
+      .then((result) => {
+        if (!result.ok && (result.blockedReason || result.skippedReason)) {
+          setError(result.blockedReason || result.skippedReason || null);
+        }
+        return loadData();
+      })
+      .catch((err) => setError(errorMessage(err)));
+  }, [loadData, user.uid]);
 
-    const focus = pending
-      ? { href: "/review", label: `Review ${pending} email${pending === 1 ? "" : "s"}` }
-      : !workspaceToken
-        ? null
-        : data.knowledgeEmpty
-          ? { href: "/knowledge", label: "Add your business knowledge" }
-          : data.leads.total === 0
-            ? { href: "/sheets", label: "Import your first prospects" }
-            : data.followupsDue > 0
-              ? { href: "/followups", label: `Prepare ${data.followupsDue} follow-up${data.followupsDue === 1 ? "" : "s"}` }
-              : queued > 0
-                ? { href: "/research", label: `Research ${queued} prospect${queued === 1 ? "" : "s"}` }
-                : { href: "/campaigns", label: "Plan your next campaign" };
-
-    const summary = data.leads.total === 0 && data.campaigns.length === 0
-      ? "Your workspace is ready. Add your business knowledge, then bring in your first prospects — we'll take it from there."
-      : pending > 0
-        ? `${pending} draft${pending === 1 ? " is" : "s are"} waiting for a quick look, and ${data.followupsDue} follow-up${data.followupsDue === 1 ? " is" : "s are"} due.`
-        : data.replies.positive > 0
-          ? `${data.replies.positive} interested prospect${data.replies.positive === 1 ? "" : "s"} replied — that's the part of this job worth doing.`
-          : `${data.leads.qualified} qualified prospect${data.leads.qualified === 1 ? "" : "s"} in play and ${data.emails.sent} email${data.emails.sent === 1 ? "" : "s"} sent. Everything else is moving on its own.`;
-
-    const setup = [
-      {
-        href: "/knowledge",
-        title: "Business knowledge",
-        hint: data.knowledgeEmpty ? "Tell Knowrevo who you are" : "In place",
-        done: !data.knowledgeEmpty,
-      },
-      {
-        href: "/sheets",
-        title: "Prospects",
-        hint: data.leads.total ? `${data.leads.total} imported` : "Import a sheet",
-        done: data.leads.total > 0,
-      },
-      {
-        href: "/campaigns",
-        title: "Campaign",
-        hint: data.campaigns.length ? `${data.campaigns.length} created` : "Plan your outreach",
-        done: data.campaigns.length > 0,
-      },
-      {
-        href: "/integrations",
-        title: "Google connection",
-        hint: workspaceToken ? "Gmail + Sheets linked" : "Grant access to send",
-        done: Boolean(workspaceToken),
-      },
-    ];
-
-    const needs = [
-      {
-        href: "/review",
-        title: "Emails to review",
-        hint: pending ? "Drafts are waiting for your approval." : "New drafts will appear here.",
-        count: pending,
-        tone: pending ? "warn" : "muted",
-      },
-      {
-        href: "/conversations",
-        title: "Replies",
-        hint: data.replies.positive
-          ? `${data.replies.positive} interested — answer while it is warm.`
-          : "Synced from Gmail and classified.",
-        count: data.replies.total,
-        tone: data.replies.positive ? "active" : "muted",
-      },
-      {
-        href: "/followups",
-        title: "Follow-ups due",
-        hint: "Sequences stop automatically when someone replies.",
-        count: data.followupsDue,
-        tone: data.followupsDue ? "warn" : "muted",
-      },
-      {
-        href: "/research",
-        title: "Waiting for research",
-        hint: "Each prospect is checked against their real website.",
-        count: queued,
-        tone: queued ? "active" : "muted",
-      },
-    ];
-
-    return {
-      pending,
-      queued,
-      replyRate,
-      openRate,
-      opensToday,
-      openedMessages,
-      days,
-      sentToday: days[days.length - 1]?.count ?? 0,
-      maxSend,
-      funnel,
-      funnelMax,
-      focus,
-      summary,
-      setup,
-      needs,
-      freshAccount: data.leads.total === 0 && data.campaigns.length === 0,
-      incompleteSetup: setup.some((step) => !step.done),
-    };
-  }, [data, workspaceToken]);
-
-  const profileCompleteness = useMemo(() => {
-    return computeOnboardingCompleteness(
-      onboardingState?.answers ?? DEFAULT_ONBOARDING_ANSWERS,
-      structuredKb,
+  if (loading && !data) {
+    return (
+      <main className="page">
+        <BrandLoader fullScreen />
+      </main>
     );
-  }, [onboardingState, structuredKb]);
+  }
 
-  const todayLabel = new Date().toLocaleDateString(undefined, {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-  });
+  if (error && !data) {
+    return (
+      <main className="page">
+        <ErrorBanner onRetry={() => void loadData()}>{error}</ErrorBanner>
+        <EmptyState
+          title="This screen could not load"
+          actions={
+            <>
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => void loadData()}>
+                <RotateCcw size={13} aria-hidden="true" />
+                Try again
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => window.location.reload()}>
+                Reload the page
+              </button>
+            </>
+          }
+        >
+          The workspace data did not arrive. Nothing was changed, so retrying is safe.
+        </EmptyState>
+      </main>
+    );
+  }
+
+  if (!data) return null;
 
   return (
-    <main className="page">
-      {error && <ErrorBanner onRetry={() => void loadData()}>{error}</ErrorBanner>}
-
-      {loading && !data && <BrandLoader fullScreen />}
-
-      {data && derived && (
-        <div className="wk">
-          <header className="wk-head rise">
-            <div>
-              <div className="page-eyebrow">Workspace</div>
-              <h1 className="wk-title">
-                {greeting}, {firstName}.
-              </h1>
-              <p className="wk-summary">{derived.summary}</p>
-
-              <div className="wk-actions">
-                {!workspaceToken ? (
-                  <button className="btn btn-primary" onClick={() => void reconnectWorkspace()} type="button">
-                    Connect Google
-                    <ArrowRight size={14} />
-                  </button>
-                ) : derived.focus ? (
-                  <Link className="btn btn-primary" href={derived.focus.href}>
-                    {derived.focus.label}
-                    <ArrowRight size={14} />
-                  </Link>
-                ) : null}
-                <Link className="btn" href="/campaigns">
-                  New campaign
-                </Link>
-              </div>
-
-              {data.nextScheduledAt ? (
-                <div
-                  className="tiny"
-                  style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 12, maxWidth: 640, color: "var(--ink-2)" }}
-                >
-                  <CalendarClock size={13} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-                  <span>
-                    Next scheduled send: <strong>{formatInTimeZone(data.nextScheduledAt, data.userTimeZone)}</strong>{" "}
-                    {nowMs !== null && new Date(data.nextScheduledAt).getTime() <= nowMs
-                      ? "· due now — the scheduler sends it on the next tick."
-                      : "your time, landing in each prospect's local morning."}
-                    {data.dueScheduledCount > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        style={{ marginLeft: 10 }}
-                        onClick={() => {
-                          lastDueFlushAt.current = Date.now();
-                          void processDueScheduledSends(user.uid, { limit: 8 }).then((result) => {
-                            if (!result.ok && (result.blockedReason || result.skippedReason)) setError(result.blockedReason || result.skippedReason);
-                            void loadData();
-                          }).catch((err) => setError(errorMessage(err)));
-                        }}
-                      >
-                        Send Due Now ({data.dueScheduledCount})
-                      </button>
-                    )}
-                  </span>
-                </div>
-              ) : data.sendWindow.leadCount > 0 ? (
-                <div
-                  className="tiny"
-                  style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 12, maxWidth: 640, color: "var(--ink-2)" }}
-                >
-                  <Clock size={13} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-                  <span>
-                    <strong>{data.sendWindow.headline}</strong>
-                    {data.sendWindow.detail ? ` ${data.sendWindow.detail}` : ""}
-                  </span>
-                </div>
-              ) : null}
-
-              {data.bestTime ? (
-                <div className="tiny muted" style={{ marginTop: 6, maxWidth: 640 }}>
-                  {data.bestTime.sentence}
-                </div>
-              ) : null}
-            </div>
-
-            <div className="wk-date">
-              <strong>{todayLabel}</strong>
-              {data.emails.sent} sent · {data.replies.total} replies all time · Profile {profileCompleteness.score}%
-            </div>
-          </header>
-
-          {(data.followupsDue > 0 ||
-            !profileCompleteness.isEssentialsComplete ||
-            profileCompleteness.score < 100) && (
-            <div className="section-head">
-              <span className="section-eyebrow">Needs your attention</span>
-              <span className="section-note">Replies, reviews and follow-ups move the number first</span>
-            </div>
-          )}
-
-          {data.followupsDue > 0 && (
-            <Banner tone="warn">
-              <div
-                className="row"
-                style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}
-              >
-                <div style={{ flex: 1, minWidth: 200 }}>
-                  <strong style={{ fontSize: 13.5 }}>
-                    {data.followupsDue} follow-up{data.followupsDue === 1 ? "" : "s"} due today
-                  </strong>
-                  <div className="tiny">
-                    No reply yet, so these are ready for the next touch. A reply stops the sequence on its own.
-                  </div>
-                </div>
-                <Link href="/followups" className="btn btn-primary btn-sm" style={{ minHeight: 44 }}>
-                  Open follow-ups
-                  <ArrowRight size={13} />
-                </Link>
-              </div>
-            </Banner>
-          )}
-
-          {(!profileCompleteness.isEssentialsComplete || profileCompleteness.score < 100) && (
-            <Banner tone={profileCompleteness.isEssentialsComplete ? "info" : "warn"}>
-              <div
-                className="row"
-                style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}
-              >
-                <div style={{ flex: 1, minWidth: 220 }}>
-                  <div className="row" style={{ gap: 8, alignItems: "center", marginBottom: 4 }}>
-                    <strong style={{ fontSize: 13.5 }}>
-                      Profile completeness: {profileCompleteness.score}%
-                    </strong>
-                    {!profileCompleteness.isEssentialsComplete && (
-                      <Badge tone="warn">Essentials missing</Badge>
-                    )}
-                  </div>
-                  <div className="tiny">
-                    {profileCompleteness.missingEssentials.length > 0
-                      ? `Complete essentials (${profileCompleteness.missingEssentials.join(", ")}) for sharper Growth Advisor & outreach results.`
-                      : `Looking good! Add optional details (${profileCompleteness.missingNiceToHave.slice(0, 3).join(", ")}) to reach 100%.`}
-                  </div>
-                </div>
-                <div className="row" style={{ gap: 8 }}>
-                  <Link href="/onboarding" className="btn btn-primary btn-sm">
-                    Complete your profile
-                    <ArrowRight size={13} />
-                  </Link>
-                  <Link href="/knowledge" className="btn btn-sm">
-                    Knowledge base
-                  </Link>
-                </div>
-              </div>
-            </Banner>
-          )}
-
-          <div className="section-head">
-            <span className="section-eyebrow">Performance</span>
-            <span className="section-note">All time, unless the card says otherwise</span>
-          </div>
-
-          <section className="dash-kpis rise" aria-label="Workspace overview">
-            <article className="dash-kpi">
-              <div className="dash-kpi-label">
-                <span>Emails sent</span>
-                <span className="dash-kpi-period">All time</span>
-              </div>
-              <div className="dash-kpi-value">
-                <CountUp value={data.emails.sent} />
-              </div>
-              <div className="dash-kpi-note">
-                {derived.sentToday} today · cap {data.settings.daily_limit ?? 200}/day
-              </div>
-            </article>
-            <article className="dash-kpi">
-              <div className="dash-kpi-label">
-                <span>Open rate</span>
-                <span className="dash-kpi-period">All time</span>
-              </div>
-              <div className="dash-kpi-value">
-                <CountUp
-                  value={derived.openRate}
-                  suffix="%"
-                  decimals={derived.openRate % 1 === 0 ? 0 : 1}
-                />
-              </div>
-              <div className="dash-kpi-note">
-                {derived.openedMessages} of {data.emails.sent} emails opened
-              </div>
-            </article>
-            <article className="dash-kpi">
-              <div className="dash-kpi-label">
-                <span>Replies</span>
-                <span className="dash-kpi-period">All time</span>
-              </div>
-              <div className="dash-kpi-value">
-                <CountUp value={data.replies.total} />
-              </div>
-              <div className="dash-kpi-note">
-                {data.replies.positive} positive · {derived.replyRate}% reply rate
-              </div>
-            </article>
-            <article className="dash-kpi">
-              <div className="dash-kpi-label">
-                <span>Active follow-ups</span>
-                <span className="dash-kpi-period">Live</span>
-              </div>
-              <div className="dash-kpi-value">
-                <CountUp value={data.followupsDue} />
-              </div>
-              <div className="dash-kpi-note">Sequences running automatically</div>
-            </article>
-          </section>
-
-          <div className="section-head">
-            <span className="section-eyebrow">Today&rsquo;s work</span>
-            <span className="section-note">Queue, sends and pipeline</span>
-          </div>
-
-          <div className="dash-split rise rise-1">
-            <Card
-              title="Today's outreach queue"
-              sub="Where your attention moves the number"
-              actions={
-                <Link className="btn btn-sm btn-ghost" href="/review">
-                  Open review
-                </Link>
-              }
-            >
-              <div className="wk-rows">
-                {derived.needs.map((need) => (
-                  <Link key={need.href} className="wk-row" href={need.href}>
-                    <div style={{ minWidth: 0 }}>
-                      <div className="wk-row-title">
-                        <span className="wk-dot" data-tone={need.tone} />
-                        {need.title}
-                      </div>
-                      <div className="wk-row-hint">{need.hint}</div>
-                    </div>
-                    <div className="wk-row-end">
-                      <span className="wk-count" data-zero={need.count ? undefined : "true"}>
-                        {need.count || "—"}
-                      </span>
-                      <ArrowRight size={14} className="wk-arrow" aria-hidden="true" />
-                    </div>
-                  </Link>
-                ))}
-              </div>
-            </Card>
-
-            <Card
-              title="Live activity"
-              sub="Opened, replied, researched and sent"
-              actions={
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => setClearActivityOpen(true)}
-                  title="Clear activity log entries"
-                >
-                  <Trash2 size={12} aria-hidden="true" />
-                  Clear
-                </button>
-              }
-            >
-              {data.activity.length === 0 ? (
-                <EmptyState
-                  title="No activity yet"
-                  actions={
-                    <Link className="btn btn-sm" href="/sheets">
-                      Import prospects
-                    </Link>
-                  }
-                >
-                  Imports, research, approvals and sends are logged here as you work, so this fills itself in.
-                </EmptyState>
-              ) : (
-                <ul className="wk-feed">
-                  {data.activity.slice(0, 8).map((item, index) => (
-                    <li key={`${item.created_at}-${index}`}>
-                      <span className="wk-feed-time">
-                        {new Date(item.created_at).toLocaleString(undefined, {
-                          day: "2-digit",
-                          month: "short",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </span>
-                      <span className="wk-feed-text">{item.action.replace(/_/g, " ")}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </Card>
-          </div>
-
-          {derived.incompleteSetup && (
-            <Card
-              title={derived.freshAccount ? "Get set up in four steps" : "Finish your setup"}
-              sub="Each step is optional to look at, but the pipeline only runs when all four are done."
-            >
-              <div className="wk-setup">
-                {derived.setup.map((step, index) => (
-                  <Link key={step.href} href={step.href} className="wk-setup-step" data-done={step.done}>
-                    <span className="wk-setup-n">{step.done ? <Check size={11} /> : index + 1}</span>
-                    <span>
-                      <span className="wk-setup-title">{step.title}</span>
-                      <span className="wk-setup-hint">{step.hint}</span>
-                    </span>
-                  </Link>
-                ))}
-              </div>
-            </Card>
-          )}
-
-          <Card
-            title="Campaigns"
-            sub="Live status of your outreach"
-            actions={
-              <Link className="btn btn-sm btn-ghost" href="/campaigns">
-                Manage
-              </Link>
-            }
-          >
-            {data.campaigns.length === 0 ? (
-              <EmptyState
-                title="No campaigns yet"
-                actions={
-                  <Link className="btn btn-sm" href="/campaigns">
-                    Open campaigns
-                  </Link>
-                }
-              >
-                A campaign is one group of prospects with one goal. Nothing is running yet, so plan the first one to
-                see it here.
-              </EmptyState>
-            ) : (
-              <>
-              <div className="mobile-only stack" style={{ gap: 10 }}>
-                {data.campaigns.map((campaign) => (
-                  <Link
-                    key={campaign.id}
-                    href="/campaigns"
-                    className="m-row"
-                    style={{ borderRadius: 10, border: "1px solid var(--line)" }}
-                  >
-                    <span className="m-row-main">
-                      <span className="m-row-line">
-                        <span className="m-row-title">{campaign.name}</span>
-                        <span className="m-row-side">
-                          <Badge tone={statusTone(campaign.status)}>{label(campaign.status)}</Badge>
-                        </span>
-                      </span>
-                      <span className="tiny muted">
-                        {campaign.leads} leads · {campaign.sent} sent · {campaign.pending} waiting ·{" "}
-                        {campaign.replies} replies
-                      </span>
-                    </span>
-                  </Link>
-                ))}
-              </div>
-              <div className="table-wrap desktop-only">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Campaign</th>
-                      <th>Status</th>
-                      <th className="num">Leads</th>
-                      <th className="num">Sent</th>
-                      <th className="num">Waiting</th>
-                      <th className="num">Replies</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.campaigns.map((campaign) => (
-                      <tr key={campaign.id}>
-                        <td className="strong">{campaign.name}</td>
-                        <td>
-                          <Badge tone={statusTone(campaign.status)}>{label(campaign.status)}</Badge>
-                        </td>
-                        <td className="num">{campaign.leads}</td>
-                        <td className="num">{campaign.sent}</td>
-                        <td className="num">{campaign.pending}</td>
-                        <td className="num">{campaign.replies}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              </>
-            )}
-          </Card>
-
-          <div className="wk-split">
-            <Card
-              title="Sending activity"
-              sub="Confirmed Gmail sends, last 14 days"
-              actions={
-                <Link className="btn btn-sm btn-ghost" href="/analytics">
-                  Analytics
-                  <ArrowUpRight size={12} />
-                </Link>
-              }
-            >
-              {data.sends.length === 0 ? (
-                <EmptyState
-                  title="Nothing sent yet"
-                  actions={
-                    <Link className="btn btn-sm" href="/review">
-                      Review emails
-                    </Link>
-                  }
-                >
-                  Gmail confirms each send. Approve an email first and it appears in this chart.
-                </EmptyState>
-              ) : (
-                <>
-                  <div className="wk-chart" aria-hidden="true">
-                    {derived.days.map((day) => (
-                      <div key={day.key} className="wk-chart-col" title={`${day.key}: ${day.count} sent`}>
-                        <div
-                          className="wk-chart-bar"
-                          style={{ height: `${Math.max(4, (day.count / derived.maxSend) * 72)}px` }}
-                        />
-                        <span className="wk-chart-day">{day.short}</span>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="grid grid-3" style={{ marginTop: 16 }}>
-                    <Stat
-                      label="Sent"
-                      value={data.emails.sent}
-                      note={data.emails.failed ? `${data.emails.failed} failed` : "No failures"}
-                    />
-                    <Stat label="Replies" value={data.replies.total} note={`${data.replies.positive} positive`} />
-                    <Stat label="Reply rate" value={`${derived.replyRate}%`} note="All time" accent />
-                  </div>
-                </>
-              )}
-            </Card>
-
-            <Card
-              title="Pipeline"
-              sub="Where everyone stands right now"
-              actions={
-                <Link className="btn btn-sm btn-ghost" href="/leads">
-                  All leads
-                </Link>
-              }
-            >
-              <div className="wk-bars">
-                {derived.funnel.map((stage) => (
-                  <div key={stage.label} className="wk-bar-row">
-                    <span className="wk-bar-label">{stage.label}</span>
-                    <span className="wk-bar-track">
-                      <span
-                        className="wk-bar-fill"
-                        data-final={stage.final ? "true" : undefined}
-                        style={{ width: `${Math.max(2, (stage.value / derived.funnelMax) * 100)}%` }}
-                      />
-                    </span>
-                    <span className="wk-bar-value">{stage.value}</span>
-                  </div>
-                ))}
-              </div>
-              <p className="wk-foot-note">
-                {data.leads.total
-                  ? `${Math.round((data.leads.researched / Math.max(1, data.leads.total)) * 100)}% of prospects have research evidence stored.`
-                  : "Import prospects and the pipeline fills itself in."}
-              </p>
-            </Card>
-          </div>
-
-          <ClearActivityModal
-            open={clearActivityOpen}
-            onClose={() => setClearActivityOpen(false)}
-            uid={user.uid}
-            onCleared={loadData}
-          />
+    <>
+      {error && (
+        <div style={{ padding: "16px 28px 0" }}>
+          <ErrorBanner onRetry={() => void loadData()}>{error}</ErrorBanner>
         </div>
       )}
-
-      {!loading && !data && (
-        <div className="stack" style={{ marginTop: 18 }}>
-          <EmptyState
-            title="This screen could not load"
-            actions={
-              <>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => void loadData()}
-                >
-                  <RotateCcw size={13} aria-hidden="true" />
-                  Try again
-                </button>
-                <button type="button" className="btn btn-sm" onClick={() => window.location.reload()}>
-                  Reload the page
-                </button>
-              </>
-            }
-          >
-            The workspace data did not arrive. Nothing was changed, so retrying is safe.
-          </EmptyState>
+      <DashboardView
+        data={data}
+        displayName={user.displayName || user.email || "there"}
+        workspaceConnected={Boolean(workspaceToken)}
+        profileScore={profileScore}
+        onConnectGoogle={connectGoogle}
+        onSendDue={sendDueNow}
+        onClearActivity={() => setClearActivityOpen(true)}
+      />
+      <ClearActivityModal
+        open={clearActivityOpen}
+        onClose={() => setClearActivityOpen(false)}
+        uid={user.uid}
+        onCleared={loadData}
+      />
+      {!workspaceToken && data.leads.total === 0 ? (
+        <div className="page" style={{ paddingTop: 0 }}>
+          <p className="tiny">
+            New here? <Link href="/onboarding">Finish your profile</Link> so research and writing start from the
+            right context.
+          </p>
         </div>
-      )}
-    </main>
+      ) : null}
+    </>
   );
 }

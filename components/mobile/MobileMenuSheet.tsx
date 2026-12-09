@@ -2,66 +2,22 @@
 
 import Link from "next/link";
 import { useEffect, useRef } from "react";
-import {
-  BarChart3,
-  BookOpen,
-  CheckSquare,
-  ChevronRight,
-  Clock,
-  FileSpreadsheet,
-  Flag,
-  LayoutGrid,
-  LogOut,
-  MessageSquare,
-  Plug,
-  RefreshCw,
-  Search,
-  Send,
-  Settings,
-  ShieldCheck,
-  TrendingUp,
-  User,
-  Users,
-  X,
-} from "lucide-react";
+import { ChevronRight, LogOut, Plug, RefreshCw, User, X } from "lucide-react";
 import { UserAvatar } from "@/components/UserAvatar";
 import { ThemeSegmented } from "@/components/ThemeToggle";
+import { NAV_GROUPS } from "@/lib/navigation";
 
-/* Same two tiers as the desktop sidebar, same order, so a destination never
-   moves between the phone menu and the desktop rail. */
-const GROUPS: {
-  label: string;
-  tier?: "core" | "supporting";
-  items: { href: string; label: string; icon: React.ComponentType<{ size?: number }>; meta?: string }[];
-}[] = [
-  {
-    label: "Core outreach",
-    tier: "core",
-    items: [
-      { href: "/", label: "Dashboard", icon: LayoutGrid },
-      { href: "/leads", label: "Leads", icon: Users },
-      { href: "/review", label: "Email review", icon: CheckSquare },
-      { href: "/sent", label: "Sent emails", icon: Send },
-      { href: "/conversations", label: "Conversations", icon: MessageSquare },
-      { href: "/follow-ups", label: "Follow-ups", icon: Clock },
-    ],
-  },
-  {
-    label: "Strategy & setup",
-    tier: "supporting",
-    items: [
-      { href: "/research", label: "Prospect research", icon: Search },
-      { href: "/campaigns", label: "Campaigns", icon: Flag },
-      { href: "/growth-advisor", label: "Growth Advisor", icon: TrendingUp },
-      { href: "/analytics", label: "Analytics", icon: BarChart3 },
-      { href: "/knowledge", label: "Knowledge base", icon: BookOpen },
-      { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
-      { href: "/integrations", label: "Integrations", icon: Plug },
-      { href: "/settings", label: "Settings", icon: Settings },
-      { href: "/admin", label: "Admin Console", icon: ShieldCheck },
-    ],
-  },
-];
+/* The same groups, order and badges as the desktop rail, so a destination
+   never moves between the phone menu and the rail. */
+const GROUPS = NAV_GROUPS.map((group) => ({
+  label: group.label ?? "Start",
+  items: group.items.map((item) => ({
+    href: item.href,
+    label: item.label,
+    icon: item.icon as React.ComponentType<{ size?: number }>,
+    badge: item.badge,
+  })),
+}));
 
 /** Facebook-style full-screen "Menu" sheet with every remaining destination. */
 export function MobileMenuSheet({
@@ -223,17 +179,19 @@ export function MobileMenuSheet({
           </div>
 
           {GROUPS.map((group) => (
-            <div className="m-menu-group" key={group.label}>
+                        <div className="m-menu-group" key={group.label}>
               <div className="m-menu-group-label">{group.label}</div>
               <div className="m-menu-list">
                 {group.items.map((item) => {
                   const Icon = item.icon;
+                  const count = item.badge ? counts[item.badge] : 0;
                   return (
                     <Link key={item.href} href={item.href} className="m-menu-item" onClick={onClose}>
                       <span className="m-menu-icon">
                         <Icon size={17} />
                       </span>
                       <span className="m-menu-text">{item.label}</span>
+                      {count > 0 ? <span className="m-menu-meta">{count > 99 ? "99+" : count}</span> : null}
                       <ChevronRight size={16} aria-hidden="true" style={{ opacity: 0.45 }} />
                     </Link>
                   );

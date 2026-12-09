@@ -4,11 +4,11 @@ import type { ReactNode } from "react";
 import { MoreActionsMenu, type ActionMenuItem } from "./PageActionBar";
 
 /**
- * The one header every workspace screen uses.
+ * The header every workspace screen uses.
  *
- * Three controls at most: one primary action, one secondary action, and a
- * quiet overflow menu. Anything else belongs inside the menu, so no page can
- * grow a second or third competing button row.
+ * Left: where you are and what this screen is for. Right: the page's own
+ * context (counts, the next send) above at most three actions — one primary,
+ * one secondary, and a quiet overflow. Nothing else competes with the title.
  */
 export function WorkspaceHeader({
   eyebrow,
@@ -26,44 +26,48 @@ export function WorkspaceHeader({
   primary?: ReactNode;
   secondary?: ReactNode;
   more?: ActionMenuItem[];
-  /** Quiet right-hand context: the next send, today's cap, the account. */
+  /** Quiet right-hand context: counts, the next send, the account. */
   meta?: ReactNode;
-  /** Optional extra band rendered under the title (a search row, a note). */
+  /** Optional extra band under the title (a search row, a note). */
   children?: ReactNode;
 }) {
   const hasActions = Boolean(primary || secondary || (more && more.length > 0));
-  // One quiet action behind an overflow menu would leave a lone "⋯" on a row of
-  // its own on a phone, so surface it as a labelled action instead.
+  // One quiet action behind an overflow menu would leave a lone "⋯" on a phone,
+  // so surface it as a labelled action instead.
   const soloAction = !primary && !secondary && more?.length === 1 ? more[0] : null;
   return (
-    <header className="wk-head relative-layer">
-      <div className="wk-head-main">
-        {eyebrow && <div className="page-eyebrow">{eyebrow}</div>}
-        <h1 className="wk-title">{title}</h1>
-        {summary && <p className="wk-summary">{summary}</p>}
+    <header className="pg-head relative-layer">
+      <div className="pg-head-main">
+        {eyebrow ? <div className="pg-eyebrow">{eyebrow}</div> : null}
+        <h1 className="pg-title">{title}</h1>
+        {summary ? <p className="pg-summary">{summary}</p> : null}
         {children}
-        {hasActions && (
-          <div className="wk-actions action-layer">
-            {primary}
-            {secondary}
-            {soloAction ? (
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost wk-action-solo"
-                data-tone={soloAction.tone}
-                disabled={soloAction.disabled}
-                title={soloAction.title}
-                onClick={soloAction.onSelect}
-              >
-                <span className="truncate">{soloAction.label}</span>
-              </button>
-            ) : (
-              more && more.length > 0 && <MoreActionsMenu items={more} />
-            )}
-          </div>
-        )}
       </div>
-      {meta && <div className="wk-date">{meta}</div>}
+      {(meta || hasActions) && (
+        <div className="pg-head-side">
+          {meta ? <div className="pg-meta">{meta}</div> : null}
+          {hasActions ? (
+            <div className="pg-actions action-layer">
+              {primary}
+              {secondary}
+              {soloAction ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  data-tone={soloAction.tone}
+                  disabled={soloAction.disabled}
+                  title={soloAction.title}
+                  onClick={soloAction.onSelect}
+                >
+                  <span className="truncate">{soloAction.label}</span>
+                </button>
+              ) : (
+                more && more.length > 0 && <MoreActionsMenu items={more} />
+              )}
+            </div>
+          ) : null}
+        </div>
+      )}
     </header>
   );
 }
