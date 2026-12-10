@@ -26,6 +26,8 @@ export interface ResearchBatchStepResponse {
   failed: { id: string; error: string }[];
   verified: number;
   skipped: number;
+  /** Leads the server ran out of time for; the client sends them again. */
+  deferred?: string[];
   results: { leadId: string; business: string | null; researchStatus: string }[];
 }
 
@@ -46,20 +48,39 @@ function sleep(ms: number): Promise<void> {
  * after each lead finishes. Pausing waits cleanly; stopping ends the run with
  * all saved work preserved. Transient errors rotate to the back (up to 8 attempts)
  * without aborting the remaining leads.
+ *
+ * The attempt's AbortSignal is passed to `authedPost`, so Stop and an attempt
+ * deadline cancel the real HTTP request instead of leaving it running.
  */
 export async function runResearchBatch(input: {
   chunks: string[][];
   control: ResearchBatchControl;
+  /** Leads already persisted before this run; never researched twice. */
+  resumeDoneIds?: string[];
   onProgress?: (progress: ResearchBatchProgress) => void;
+  /** Called after each lead's result is persisted server-side. */
+  onLeadSaved?: (leadId: string, status: string) => void;
   /** Test injection. */
-  post?: (path: string, body: unknown) => Promise<ResearchBatchStepResponse>;
+  post?: (
+    path: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ) => Promise<ResearchBatchStepResponse>;
   wait?: (ms: number) => Promise<void>;
 }): Promise<ResearchBatchOutcome> {
   const post =
     input.post ??
-    ((path: string, body: unknown) => authedPost<ResearchBatchStepResponse>(path, body, { retryTransient: false }));
+    ((path: string, body: unknown, signal?: AbortSignal) =>
+      authedPost<ResearchBatchStepResponse>(path, body, {
+        retryTransient: false,
+        signal,
+      }));
   const wait = input.wait ?? sleep;
-  const leadIds = input.chunks.flat().filter(Boolean);
+  const alreadyDone = new Set((input.resumeDoneIds ?? []).filter(Boolean));
+  const leadIds = input.chunks
+    .flat()
+    .filter(Boolean)
+    .filter((id) => !alreadyDone.has(id));
   const total = leadIds.length;
 
   let done = 0;
@@ -67,9 +88,11 @@ export async function runResearchBatch(input: {
   let skipped = 0;
   const processed: string[] = [];
   const failed: { id: string; error: string }[] = [];
+  /** Leads already saved by this run, so a retry never repeats the work. */
+  const saved = new Set<string>();
 
-  if (input.control.stopped) {
-    return { verified: 0, skipped: 0, processed: [], failed: [], stopped: true };
+  if (input.control.stopped || total === 0) {
+    return { verified: 0, skipped: 0, processed: [], failed: [], stopped: Boolean(input.control.stopped) };
   }
 
   const stopRef = {
@@ -88,17 +111,37 @@ export async function runResearchBatch(input: {
     attemptTimeoutMs: 55_000,
     staggerMs: RESEARCH_BATCH_STAGGER_MS,
     sleep: wait,
-    processItem: async ({ item: leadId }) => {
+    processItem: async ({ item: leadId, signal }) => {
       while (input.control.paused && !input.control.stopped) {
         await wait(250);
       }
       if (input.control.stopped) return { state: "already_finalized" };
+      // Never spend a second request on a lead this run already saved.
+      if (saved.has(leadId)) return { state: "already_finalized" };
 
-      const result = await post("/api/research/batch-step", { leadIds: [leadId] });
+      const result = await post("/api/research/batch-step", { leadIds: [leadId] }, signal);
       processed.push(...(result.processed ?? []));
       failed.push(...(result.failed ?? []));
       verified += result.verified ?? 0;
       skipped += result.skipped ?? 0;
+      for (const savedResult of result.results ?? []) {
+        saved.add(savedResult.leadId);
+        input.onLeadSaved?.(savedResult.leadId, savedResult.researchStatus);
+      }
+      for (const id of result.processed ?? []) saved.add(id);
+
+      // The server ran out of time for this lead: keep it in the retry queue
+      // instead of counting it as researched.
+      if ((result.deferred ?? []).includes(leadId)) {
+        return { retry: true, reason: "The server ran out of time for this lead." };
+      }
+      if ((result.failed ?? []).some((entry) => entry.id === leadId)) {
+        return { retry: true, reason: (result.failed ?? []).find((entry) => entry.id === leadId)?.error };
+      }
+      // `processed` is only written when the research pipeline completed.
+      if (!saved.has(leadId)) {
+        return { retry: true, reason: "Research did not finish for this lead." };
+      }
       done += 1;
       input.onProgress?.({ done, verified, skipped, total });
       return { state: "completed" };

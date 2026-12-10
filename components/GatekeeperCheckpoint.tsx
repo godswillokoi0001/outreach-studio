@@ -95,10 +95,11 @@ export function GatekeeperCheckpoint({
           label: "Gatekeeper inspection",
           isRetryable: (err) => !cancelled.current && isRetryableProcessError(err),
           onRetry: (event) => setRetry({ ...event, chunkLabel: `${chunk.length} email${chunk.length === 1 ? "" : "s"}` }),
-          execute: () =>
+          execute: ({ signal }) =>
             authedPost<{ passed: GatekeeperInspection[]; held: GatekeeperInspection[] }>(
               "/api/gatekeeper/inspect-batch",
               { messageIds: chunk, intent },
+              { retryTransient: false, signal },
             ),
         });
         setRetry(null);

@@ -81,11 +81,12 @@ class SearchQuotaOrRateError extends Error {
 // Search Provider 1: Exa Search API (Monthly-Refilling)
 // ---------------------------------------------------------------------------
 
-async function searchExa(query: string, apiKey: string, maxResults = 10): Promise<WebSearchResult[]> {
+async function searchExa(query: string, apiKey: string, maxResults = 10, signal?: AbortSignal): Promise<WebSearchResult[]> {
   const { res, text } = await fetchWithTimeout(
     "https://api.exa.ai/search",
     {
       method: "POST",
+      signal,
       headers: {
         "x-api-key": apiKey.trim(),
         "Content-Type": "application/json",
@@ -129,11 +130,12 @@ async function searchExa(query: string, apiKey: string, maxResults = 10): Promis
 // Search Provider 2: Tavily Search API (Monthly-Refilling)
 // ---------------------------------------------------------------------------
 
-async function searchTavily(query: string, apiKey: string, maxResults = 10): Promise<WebSearchResult[]> {
+async function searchTavily(query: string, apiKey: string, maxResults = 10, signal?: AbortSignal): Promise<WebSearchResult[]> {
   const { res, text } = await fetchWithTimeout(
     "https://api.tavily.com/search",
     {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         api_key: apiKey.trim(),
@@ -172,11 +174,12 @@ async function searchTavily(query: string, apiKey: string, maxResults = 10): Pro
 // Search Provider 3: Firecrawl Search API (Monthly-Refilling)
 // ---------------------------------------------------------------------------
 
-async function searchFirecrawl(query: string, apiKey: string, maxResults = 10): Promise<WebSearchResult[]> {
+async function searchFirecrawl(query: string, apiKey: string, maxResults = 10, signal?: AbortSignal): Promise<WebSearchResult[]> {
   const { res, text } = await fetchWithTimeout(
     "https://api.firecrawl.dev/v1/search",
     {
       method: "POST",
+      signal,
       headers: {
         Authorization: `Bearer ${apiKey.trim()}`,
         "Content-Type": "application/json",
@@ -215,12 +218,13 @@ async function searchFirecrawl(query: string, apiKey: string, maxResults = 10): 
 // Search Provider 4: Brave Search & Serper (Reserve)
 // ---------------------------------------------------------------------------
 
-async function searchBrave(query: string, apiKey: string, maxResults = 10): Promise<WebSearchResult[]> {
+async function searchBrave(query: string, apiKey: string, maxResults = 10, signal?: AbortSignal): Promise<WebSearchResult[]> {
   const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${Math.min(12, Math.max(3, maxResults))}`;
   const { res, text } = await fetchWithTimeout(
     url,
     {
       method: "GET",
+      signal,
       headers: { Accept: "application/json", "X-Subscription-Token": apiKey.trim() },
     },
     7_000,
@@ -248,11 +252,12 @@ async function searchBrave(query: string, apiKey: string, maxResults = 10): Prom
     .filter((r) => r.url.startsWith("http"));
 }
 
-async function searchSerper(query: string, apiKey: string, maxResults = 10): Promise<WebSearchResult[]> {
+async function searchSerper(query: string, apiKey: string, maxResults = 10, signal?: AbortSignal): Promise<WebSearchResult[]> {
   const { res, text } = await fetchWithTimeout(
     "https://google.serper.dev/search",
     {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json", "X-API-KEY": apiKey.trim() },
       body: JSON.stringify({ q: query, num: Math.min(12, Math.max(3, maxResults)) }),
     },
@@ -339,11 +344,12 @@ export function parseDuckDuckGoHtml(html: string): WebSearchResult[] {
   return results;
 }
 
-async function searchDuckDuckGo(query: string, maxResults = 10): Promise<WebSearchResult[]> {
+async function searchDuckDuckGo(query: string, maxResults = 10, signal?: AbortSignal): Promise<WebSearchResult[]> {
   const { res, text } = await fetchWithTimeout(
     `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
     {
       method: "GET",
+      signal,
       headers: {
         "User-Agent": BROWSER_UA,
         Accept: "text/html,application/xhtml+xml",
@@ -360,7 +366,7 @@ async function searchDuckDuckGo(query: string, maxResults = 10): Promise<WebSear
 
   const lite = await fetchWithTimeout(
     `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`,
-    { method: "GET", headers: { "User-Agent": BROWSER_UA, Accept: "text/html" } },
+    { method: "GET", headers: { "User-Agent": BROWSER_UA, Accept: "text/html" }, signal },
     6_000,
     180_000,
   );
@@ -405,6 +411,7 @@ export async function searchOpenStreetMapBusinesses(
   niche: string,
   location: string,
   maxResults = 10,
+  signal?: AbortSignal,
 ): Promise<WebSearchResult[]> {
   const cleanLoc = location.trim();
   if (!cleanLoc) return [];
@@ -417,6 +424,7 @@ export async function searchOpenStreetMapBusinesses(
         "User-Agent": "KnowrevoOutreach/1.0 (+https://knowrevo.app)",
         Accept: "application/json",
       },
+      signal,
     },
     5_000,
     40_000,
@@ -452,6 +460,7 @@ export async function searchOpenStreetMapBusinesses(
         "User-Agent": "KnowrevoOutreach/1.0 (+https://knowrevo.app)",
       },
       body: `data=${encodeURIComponent(queryBody)}`,
+      signal,
     },
     7_000,
     240_000,
@@ -698,8 +707,102 @@ export async function verifySearchKey(input: {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Cost-First WebSearchService Cascade
+// Search provider health & bounded cascade
 // ---------------------------------------------------------------------------
+
+/** Provider order used only as a tie-break; real health wins. */
+export const SEARCH_PROVIDER_PRIORITY: SearchProviderId[] = [
+  "exa",
+  "tavily",
+  "firecrawl",
+  "brave",
+  "serper",
+];
+
+/** Never wait for all six providers sequentially. */
+export const SEARCH_GLOBAL_DEADLINE_MS = 9_000;
+export const SEARCH_MAX_CONCURRENCY = 2;
+const SEARCH_FAILURE_COOLDOWN_MS = 45_000;
+
+export interface SearchProviderHealth {
+  successes: number;
+  failures: number;
+  lastLatencyMs: number | null;
+  cooldownUntil: number;
+  lastError: string | null;
+}
+
+const searchHealth = new Map<SearchProviderId, SearchProviderHealth>();
+
+function healthFor(provider: SearchProviderId): SearchProviderHealth {
+  const existing = searchHealth.get(provider);
+  if (existing) return existing;
+  const created: SearchProviderHealth = {
+    successes: 0,
+    failures: 0,
+    lastLatencyMs: null,
+    cooldownUntil: 0,
+    lastError: null,
+  };
+  searchHealth.set(provider, created);
+  return created;
+}
+
+export function recordSearchProviderOutcome(
+  provider: SearchProviderId,
+  result: { ok: boolean; latencyMs?: number; error?: string; now?: number },
+): void {
+  const health = healthFor(provider);
+  const now = result.now ?? Date.now();
+  if (result.ok) {
+    health.successes += 1;
+    health.cooldownUntil = 0;
+    health.lastError = null;
+    if (typeof result.latencyMs === "number" && result.latencyMs > 0) {
+      health.lastLatencyMs =
+        health.lastLatencyMs === null
+          ? Math.round(result.latencyMs)
+          : Math.round(health.lastLatencyMs * 0.6 + result.latencyMs * 0.4);
+    }
+    return;
+  }
+  health.failures += 1;
+  health.lastError = result.error ?? "search failed";
+  health.cooldownUntil = now + SEARCH_FAILURE_COOLDOWN_MS;
+}
+
+export function isSearchProviderCoolingDown(provider: SearchProviderId, now = Date.now()): boolean {
+  const health = searchHealth.get(provider);
+  return Boolean(health && health.cooldownUntil > now);
+}
+
+/**
+ * Reliability score: a provider that recently answered wins over one with
+ * failures, and a slow provider loses to a fast one at equal reliability.
+ */
+export function searchProviderScore(provider: SearchProviderId, now = Date.now()): number {
+  const health = searchHealth.get(provider);
+  const priority = SEARCH_PROVIDER_PRIORITY.indexOf(provider);
+  // The configured order is only a small tie-break: measured reliability and
+  // latency decide the race, so a fast healthy provider beats a slow favourite.
+  const base = priority >= 0 ? (SEARCH_PROVIDER_PRIORITY.length - priority) * 2 : 0;
+  if (!health) return base;
+  if (health.cooldownUntil > now) return base - 100;
+  const total = health.successes + health.failures;
+  const reliability = total === 0 ? 0.6 : health.successes / total;
+  const latencyPenalty = health.lastLatencyMs
+    ? Math.min(30, (health.lastLatencyMs / 1_000) * 6)
+    : 0;
+  return base + reliability * 20 - latencyPenalty;
+}
+
+export function rankSearchProviders(providers: SearchProviderId[], now = Date.now()): SearchProviderId[] {
+  return [...providers].sort((a, b) => searchProviderScore(b, now) - searchProviderScore(a, now));
+}
+
+export function resetSearchProviderHealthForTests(): void {
+  searchHealth.clear();
+}
 
 function extractLocationHint(query: string): { niche: string; location: string } | null {
   const m = query.match(/^(.+?)\s+(?:in|near|around|across)\s+([a-zA-Z0-9 ,.-]{2,60})$/i);
@@ -715,6 +818,8 @@ export const WebSearchService = {
       locationHint?: string;
       nicheHint?: string;
       bypassCache?: boolean;
+      /** Total wall clock for the whole cascade. Defaults to 9s. */
+      deadlineMs?: number;
     },
   ): Promise<WebSearchResponse> {
     const cleanQuery = query.trim();
@@ -768,24 +873,38 @@ export const WebSearchService = {
         ? { niche: options.nicheHint, location: options.locationHint }
         : extractLocationHint(cleanQuery);
 
-    // 1. Smart Zero-Cost-First: For local/geo queries, run OpenStreetMap (0 credits) immediately!
+    const deadlineMs = Math.max(2_000, options?.deadlineMs ?? SEARCH_GLOBAL_DEADLINE_MS);
+    const controller = new AbortController();
+    const deadlineTimer = setTimeout(() => controller.abort(), deadlineMs);
+    const targetGood = Math.min(6, maxResults);
+    const goodCount = () => results.filter((row) => !isDirectoryUrl(row.url)).length;
+    const satisfied = () => goodCount() >= targetGood;
+    let earlyStop = false;
+
+    // 1. Local discovery runs in parallel because it costs no credits.
     const osmPromise =
       parsedLoc && parsedLoc.location
         ? (providersTried.push("osm"),
-          searchOpenStreetMapBusinesses(parsedLoc.niche, parsedLoc.location, maxResults)
+          searchOpenStreetMapBusinesses(
+            parsedLoc.niche,
+            parsedLoc.location,
+            maxResults,
+            controller.signal,
+          )
             .then(async (rows) => {
-              await recordSearchProviderUsage("osm", 1);
+              if (rows.length > 0) await recordSearchProviderUsage("osm", 1);
               addResults(rows, "osm");
             })
             .catch((err) => {
-              errors.push(`osm: ${err instanceof Error ? err.message : String(err)}`);
+              if (!controller.signal.aborted) {
+                errors.push(`osm: ${err instanceof Error ? err.message : String(err)}`);
+              }
             }))
         : Promise.resolve();
 
-    // 2. Web search cascade: Monthly-refilling keys (Exa -> Tavily -> Firecrawl -> Brave) -> One-time reserve (Serper)
     const apiChain: {
       id: SearchProviderId;
-      fn: (q: string, k: string, max: number) => Promise<WebSearchResult[]>;
+      fn: (q: string, k: string, max: number, signal?: AbortSignal) => Promise<WebSearchResult[]>;
     }[] = [
       { id: "exa", fn: searchExa },
       { id: "tavily", fn: searchTavily },
@@ -794,40 +913,86 @@ export const WebSearchService = {
       { id: "serper", fn: searchSerper },
     ];
 
-    for (const entry of apiChain) {
-      const apiKey = keyMap.get(entry.id);
-      if (!apiKey) continue;
+    // Only providers with a real key, an enabled/healthy state, spare quota and
+    // no active failure cooldown enter the race.
+    const configured = apiChain.filter((entry) => Boolean(keyMap.get(entry.id)));
+    const selectable: typeof configured = [];
+    for (const entry of configured) {
+      if (isSearchProviderCoolingDown(entry.id)) continue;
       if (!(await isSearchProviderAvailable(entry.id))) continue;
+      selectable.push(entry);
+    }
+    const rankedIds = rankSearchProviders(selectable.map((entry) => entry.id));
+    const rankedChain = rankedIds
+      .map((id) => selectable.find((entry) => entry.id === id))
+      .filter((entry): entry is (typeof selectable)[number] => Boolean(entry));
 
+    const runKeyed = async (entry: (typeof selectable)[number]) => {
+      const apiKey = keyMap.get(entry.id);
+      if (!apiKey || satisfied() || controller.signal.aborted) return;
       providersTried.push(entry.id);
+      const started = Date.now();
       try {
-        const rows = await entry.fn(cleanQuery, apiKey, maxResults);
+        const rows = await entry.fn(cleanQuery, apiKey, maxResults, controller.signal);
+        recordSearchProviderOutcome(entry.id, { ok: true, latencyMs: Date.now() - started });
         await recordSearchProviderUsage(entry.id, 1);
         addResults(rows, entry.id);
-        if (results.filter((r) => !isDirectoryUrl(r.url)).length >= Math.min(6, maxResults)) {
-          break;
+        // Enough reliable results: cancel the requests we no longer need.
+        if (satisfied()) {
+          earlyStop = true;
+          controller.abort();
         }
       } catch (err) {
         if (err instanceof SearchQuotaOrRateError) {
-          await markSearchProviderExhausted(entry.id);
+          recordSearchProviderOutcome(entry.id, {
+            ok: false,
+            error: err.message,
+          });
+          await markSearchProviderExhausted(entry.id).catch(() => undefined);
+          errors.push(`${entry.id}: ${err.message}`);
+          return;
         }
-        errors.push(`${entry.id}: ${err instanceof Error ? err.message : String(err)}`);
+        const cancelled = controller.signal.aborted;
+        if (cancelled && earlyStop) return;
+        recordSearchProviderOutcome(entry.id, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        if (!cancelled) {
+          errors.push(`${entry.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
-    }
+    };
 
+    let cursor = 0;
+    const worker = async () => {
+      while (!satisfied() && !controller.signal.aborted) {
+        const index = cursor;
+        cursor += 1;
+        const entry = rankedChain[index];
+        if (!entry) return;
+        await runKeyed(entry);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(SEARCH_MAX_CONCURRENCY, rankedChain.length) }, () => worker()),
+    );
     await osmPromise;
 
-    // 3. Keyless DuckDuckGo HTML fallback whenever we still need results
-    if (results.length < Math.min(4, maxResults)) {
+    // 3. Keyless DuckDuckGo is the honest last resort, and only while time is left.
+    if (!satisfied() && !controller.signal.aborted) {
       providersTried.push("duckduckgo");
       try {
-        const ddgRows = await searchDuckDuckGo(cleanQuery, maxResults);
+        const ddgRows = await searchDuckDuckGo(cleanQuery, maxResults, controller.signal);
         await recordSearchProviderUsage("duckduckgo", 1);
         addResults(ddgRows, "duckduckgo");
       } catch (err) {
-        errors.push(`duckduckgo: ${err instanceof Error ? err.message : String(err)}`);
+        if (!controller.signal.aborted) {
+          errors.push(`duckduckgo: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     }
+    clearTimeout(deadlineTimer);
 
     const response: WebSearchResponse = {
       query: cleanQuery,

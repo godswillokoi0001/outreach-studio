@@ -1223,7 +1223,7 @@ export function DashboardChat({
           setStatusLabel(status);
           narrate(`Switching provider — ${status.replace(/^Attempt /, `attempt ${attempt + 1}`)} (${maxAttempts} tries max)`);
         },
-        execute: () =>
+        execute: ({ signal }) =>
           authedPost<AgentTurnResponse>(
             "/api/ai/chat",
             {
@@ -1240,7 +1240,7 @@ export function DashboardChat({
                 memory: buildMemoryDigest(conversationsRef.current, recent, activeIdRef.current),
               },
             },
-            { retryTransient: false },
+            { retryTransient: false, signal },
           ),
       });
 

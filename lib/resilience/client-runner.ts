@@ -111,8 +111,10 @@ function providerOf(error: unknown): string | null {
  * Run one operation until it succeeds or the 8-attempt budget is spent.
  *
  * Every attempt has its own 30s deadline, so a dead socket can never leave the
- * UI spinning. Stop aborts mid-flight and mid-wait. A human blocker, 401/403 or
- * an explicit Stop is never retried.
+ * UI spinning. Stop aborts mid-flight and mid-wait. The attempt's AbortSignal
+ * is forwarded to the caller, so the real network request is cancelled, and the
+ * deadline also rejects on its own for work that ignores the signal. A human
+ * blocker, 401/403 or an explicit Stop is never retried.
  */
 export async function runWithAutoRetry<T>(input: RunWithAutoRetryInput<T>): Promise<T> {
   const maxAttempts = Math.max(1, Math.floor(input.maxAttempts ?? MAX_PROCESS_ATTEMPTS));
@@ -129,19 +131,34 @@ export async function runWithAutoRetry<T>(input: RunWithAutoRetryInput<T>): Prom
     let timedOut = false;
     const onStop = () => controller.abort(new ProcessStoppedError());
     input.signal?.addEventListener("abort", onStop, { once: true });
+    // The deadline does not trust the operation to honour the signal. It owns a
+    // rejection of its own, so this attempt ends on time even if a third-party
+    // fetch keeps running. Anything the operation returns later is discarded.
+    let rejectDeadline: ((error: unknown) => void) | null = null;
+    const deadline = new Promise<never>((_, reject) => {
+      rejectDeadline = reject;
+    });
     const timer = setTimeout(() => {
       timedOut = true;
-      controller.abort(new ProcessTimeoutError(attemptTimeoutMs));
+      const timeout = new ProcessTimeoutError(attemptTimeoutMs);
+      controller.abort(timeout);
+      rejectDeadline?.(timeout);
     }, attemptTimeoutMs);
 
     try {
-      return await input.execute({
-        attempt,
-        maxAttempts,
-        avoidProviders: [...avoidProviders],
-        previousReason,
-        signal: controller.signal,
-      });
+      const result = await Promise.race([
+        input.execute({
+          attempt,
+          maxAttempts,
+          avoidProviders: [...avoidProviders],
+          previousReason,
+          signal: controller.signal,
+        }),
+        deadline,
+      ]);
+      // A result stamped after the deadline must never be treated as success.
+      if (timedOut) throw new ProcessTimeoutError(attemptTimeoutMs);
+      return result;
     } catch (rawError) {
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", onStop);
@@ -154,7 +171,9 @@ export async function runWithAutoRetry<T>(input: RunWithAutoRetryInput<T>): Prom
       const retryable = input.isRetryable ? input.isRetryable(error) : failure.retryable;
       // Stop, a human blocker, an auth failure, or the final attempt: leave now.
       if (!retryable || attempt >= maxAttempts) {
-        if (failure.kind === "retryable" && attempt >= maxAttempts) {
+        // A timeout keeps its own type: callers must be able to tell a deadline
+        // apart from an exhausted retry budget.
+        if (failure.kind === "retryable" && attempt >= maxAttempts && !(error instanceof ProcessTimeoutError)) {
           throw new ProcessExhaustedError(failure.reason, {
             status: failure.status,
             attempts: attempt,
@@ -355,20 +374,32 @@ export async function runBatchUntilDone<TItem>(
 
     const controller = new AbortController();
     let timedOut = false;
+    let rejectDeadline: ((error: unknown) => void) | null = null;
+    const deadline = new Promise<never>((_, reject) => {
+      rejectDeadline = reject;
+    });
     const timer = setTimeout(() => {
       timedOut = true;
-      controller.abort(new ProcessTimeoutError(attemptTimeoutMs));
+      const timeout = new ProcessTimeoutError(attemptTimeoutMs);
+      controller.abort(timeout);
+      rejectDeadline?.(timeout);
     }, attemptTimeoutMs);
 
     try {
-      const ack = await input.processItem({
-        item: entry.item,
-        attempt,
-        maxAttempts,
-        avoidProviders: [...entry.avoidProviders],
-        previousReason: entry.previousReason,
-        signal: controller.signal,
-      });
+      const ack = await Promise.race([
+        input.processItem({
+          item: entry.item,
+          attempt,
+          maxAttempts,
+          avoidProviders: [...entry.avoidProviders],
+          previousReason: entry.previousReason,
+          signal: controller.signal,
+        }),
+        deadline,
+      ]);
+      // A lead that answers after its deadline is a timeout, not a completion:
+      // its work must be retried rather than counted as done.
+      if (timedOut) throw new ProcessTimeoutError(attemptTimeoutMs);
       if (ack?.retry) {
         const reason = ack.reason || "Needs another automatic pass.";
         entry.previousReason = reason;

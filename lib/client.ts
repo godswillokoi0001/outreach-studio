@@ -137,7 +137,31 @@ export async function authedPost<T>(
   const serialized = body === undefined ? undefined : JSON.stringify(body);
   void rotateAiProvider;
 
+  const throwIfAborted = () => {
+    if (options?.signal?.aborted) {
+      const reason = (options.signal as AbortSignal & { reason?: unknown }).reason;
+      throw reason instanceof Error ? reason : new DOMException("Aborted", "AbortError");
+    }
+  };
+  // A wait between attempts must also end the moment the attempt is cancelled.
+  const sleepUnlessAborted = async (ms: number) => {
+    if (!options?.signal) {
+      await sleep(ms);
+      return;
+    }
+    const step = 50;
+    let remaining = ms;
+    while (remaining > 0) {
+      throwIfAborted();
+      const slice = Math.min(step, remaining);
+      await sleep(slice);
+      remaining -= slice;
+    }
+    throwIfAborted();
+  };
+
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    throwIfAborted();
     const res = await fetch(path, {
       method: "POST",
       headers,
@@ -185,7 +209,7 @@ export async function authedPost<T>(
 
       if (isTransientStatus && attempt < maxAttempts - 1) {
         const retryAfter = Number(res.headers.get("retry-after"));
-        await sleep(
+        await sleepUnlessAborted(
           Number.isFinite(retryAfter) && retryAfter > 0
             ? Math.min(4_000, retryAfter * 1000)
             : backoffMs(attempt),
@@ -217,7 +241,7 @@ export async function authedPost<T>(
 
     if (data === null || typeof data !== "object") {
       if (attempt < maxAttempts - 1) {
-        await sleep(backoffMs(attempt));
+        await sleepUnlessAborted(backoffMs(attempt));
         continue;
       }
       const looksHtml =

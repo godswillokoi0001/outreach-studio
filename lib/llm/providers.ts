@@ -98,6 +98,8 @@ export interface AdapterCallInput {
   feature?: string;
   /** Explicit Gemini 3 thinking depth when the caller knows better. */
   thinkingLevel?: "low" | "medium";
+  /** Outer cancellation (user Stop or an attempt deadline). */
+  signal?: AbortSignal;
 }
 
 export interface AdapterCallOutput {
@@ -205,8 +207,16 @@ async function fetchWithDeadline(
   url: string,
   init: RequestInit,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ res: Response; raw: string; parsed: Record<string, unknown> | null }> {
   const controller = new AbortController();
+  // The caller's cancellation must reach the socket: a gateway attempt that
+  // already timed out must not keep an upstream request alive.
+  const onAbort = () => controller.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...init, signal: controller.signal, cache: "no-store" });
@@ -232,6 +242,7 @@ async function fetchWithDeadline(
     );
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -875,6 +886,7 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
       body: JSON.stringify(body),
     },
     timeoutMs ?? (input.useGrounding ? GROUNDED_ATTEMPT_TIMEOUT_MS : DEFAULT_ATTEMPT_TIMEOUT_MS),
+    input.signal,
   );
 
   // A model that does not support thinkingConfig (or wants the lowercase
@@ -911,6 +923,7 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
           body: JSON.stringify(body),
         },
         timeoutMs ?? (input.useGrounding ? GROUNDED_ATTEMPT_TIMEOUT_MS : DEFAULT_ATTEMPT_TIMEOUT_MS),
+        input.signal,
       );
       res = finalTry.res;
       raw = finalTry.raw;
@@ -1087,6 +1100,7 @@ async function callOpenAICompatAdapter(
     url,
     { method: "POST", headers, body: JSON.stringify(body) },
     input.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS,
+    input.signal,
   );
 
   // Some OpenAI-compatible endpoints reject reasoning_effort outright.
@@ -1267,6 +1281,7 @@ async function callAnthropicAdapter(input: AdapterCallInput): Promise<AdapterCal
       body: JSON.stringify(body),
     },
     input.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS,
+    input.signal,
   );
 
   if (!res.ok) {

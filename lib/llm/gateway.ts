@@ -156,6 +156,9 @@ export function summarizeProviderStates(
       if (row.state === "paused" || row.state === "auth error") {
         return `${label}: ${row.state}`;
       }
+      if (row.state === "no usable model") {
+        return `${label}: ready keys, but no usable model is enabled`;
+      }
       const hop = hops.find((h) => h.provider === row.provider);
       if (hop) {
         if (hop.status === 429) return `${label}: 429`;
@@ -265,6 +268,16 @@ export interface GatewayRequest {
    * provider rotation instead of the same dead endpoint again.
    */
   avoidProviders?: string[];
+  /**
+   * Tools are essential for this operation (an agent turn that must call a
+   * tool). The pool is then restricted to tool-capable providers: a plain-text
+   * answer is a failure, not a downgrade.
+   */
+  requiresTools?: boolean;
+  /** Absolute epoch ms this request must stop by (the outer runner deadline). */
+  deadlineAt?: number;
+  /** User Stop, or the outer attempt deadline. Cancels the live upstream call. */
+  signal?: AbortSignal;
 }
 
 export interface GatewayTextResult {
@@ -340,17 +353,19 @@ async function runPooledAutoFailover<T>(input: {
 
   // Pass 1 — strict: ideal seat + native capabilities + curated allowlist.
   let ranked = rankWith({ requiresTools: wantsTools });
-  // Strict tool seats must not dead-end: relax the tool requirement to the
-  // highest-capacity healthy general model instead of returning
-  // "No tool-capable AI model …" while healthy Google keys sit idle.
+  // A tool-dependent operation may only be served by a tool-capable model.
+  // Relaxing this is what let Cloudflare answer a tool turn in plain text and
+  // the app report it as a completed agent task.
+  const toolsEssential = wantsTools && Boolean(input.req.requiresTools);
   let toolsRelaxed = false;
-  if (ranked.length === 0 && wantsTools) {
+  if (ranked.length === 0 && wantsTools && !toolsEssential) {
+    // Non-essential tools: relax to the best healthy general model.
     ranked = rankWith({ requiresTools: false });
     toolsRelaxed = ranked.length > 0;
   }
   // Pass 2 — seat/allowlist widening: a ready key's saved chat model is admitted
   // even when it is not in the curated allowlist.
-  if (ranked.length === 0) {
+  if (ranked.length === 0 && !toolsEssential) {
     ranked = rankWith({ requiresTools: false, widen: true });
     // Widened candidates were ranked without the tool flag: never send tools.
     if (ranked.length > 0) toolsRelaxed = true;
@@ -358,7 +373,7 @@ async function runPooledAutoFailover<T>(input: {
   // Pass 3 — capability downgrade: free-tier ITPM caps and tool payloads no
   // longer disqualify a ready provider; JSON is enforced by prompt + repair.
   let inputCapRelaxed = false;
-  if (ranked.length === 0) {
+  if (ranked.length === 0 && !toolsEssential) {
     ranked = rankWith({ requiresTools: false, widen: true, ignoreInputCap: true });
     inputCapRelaxed = ranked.length > 0;
     if (ranked.length > 0) toolsRelaxed = true;
@@ -383,7 +398,9 @@ async function runPooledAutoFailover<T>(input: {
         (row) => row.state === "paused" || row.state === "auth error" || row.state === "cooling down",
       );
     const errMsg =
-      adminKeys.length === 0
+      toolsEssential && adminKeys.length > 0
+        ? `This step needs tool calling, and no tool-capable AI model is available right now (${providerStates}). Enable a tool-capable model (Google, Groq, NVIDIA, OpenRouter) or try again shortly.`
+        : adminKeys.length === 0
         ? "No platform AI provider keys are configured yet. Ask an administrator to add free-tier or paid keys in Admin → AI Engine, or add your own key in Settings."
         : shortWait
           ? `All enabled AI providers are cooling down (${providerStates}) — click Retry in a moment.`
@@ -448,8 +465,15 @@ async function runPooledAutoFailover<T>(input: {
   // then give up" ceiling. Only the request's real time/attempt budget stops
   // the loop, so a healthy provider is never reported "ready" while unused.
   for (let i = 0; i < ranked.length && attempts < maxAttempts; i++) {
+    if (input.req.signal?.aborted) break;
     const elapsed = Date.now() - input.startedAt;
     const budgetLeft = budget.wallMs - elapsed;
+    const deadlineLeft = input.req.deadlineAt
+      ? input.req.deadlineAt - Date.now()
+      : Number.POSITIVE_INFINITY;
+    // The outer runner's deadline is a hard stop: never start a hop that would
+    // outlive it, and never keep burning providers minutes at a time.
+    if (deadlineLeft < 2_000) break;
     if (attempts >= 1 && budgetLeft < 3_000) {
       break;
     }
@@ -480,7 +504,13 @@ async function runPooledAutoFailover<T>(input: {
 
     recordKeyUsageHit(candidate.key.id);
 
-    const remainingMs = Math.max(3_000, budget.wallMs - (Date.now() - input.startedAt));
+    const remainingMs = Math.max(
+      1_500,
+      Math.min(
+        budget.wallMs - (Date.now() - input.startedAt),
+        input.req.deadlineAt ? input.req.deadlineAt - Date.now() : Number.POSITIVE_INFINITY,
+      ),
+    );
     const heavyScoringJson =
       input.req.responseFormat === "json" &&
       (input.req.feature === "growth_execute_score" ||
@@ -534,6 +564,7 @@ async function runPooledAutoFailover<T>(input: {
         timeoutMs: attemptTimeout,
         disableThinking,
         feature: input.req.feature,
+        signal: input.req.signal,
       });
 
       const parsed = input.parseResult(raw);
@@ -976,6 +1007,9 @@ export const LLMGateway = {
   },
 
   async agentTurn(req: GatewayRequest): Promise<GatewayAgentTurnResult> {
+    // Tool-capable routing is opt-in via `requiresTools`: an agent turn that is
+    // allowed to answer in plain text may run on any healthy model, while a
+    // turn whose tool call is essential never degrades to text.
     const res = await executeGatewayCore(req, (raw) => raw);
     const modelContent: AgentContent = res.raw.modelContent ?? {
       role: "model",

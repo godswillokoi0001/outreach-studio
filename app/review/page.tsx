@@ -3,22 +3,7 @@
 import Link from "next/link";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  CalendarClock,
-  Check,
-  ChevronLeft,
-  Info,
-  Lightbulb,
-  Loader2,
-  Pencil,
-  RotateCcw,
-  Save,
-  Search,
-  Send,
-  Trash2,
-  Undo2,
-  X,
-} from "lucide-react";
+import { CalendarClock, ChevronLeft, Loader2, Search, Trash2, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import {
   SendConfirmModal,
@@ -27,13 +12,13 @@ import {
   useUserTimeZone,
   type SendSplit,
 } from "@/components/SendTimingPanel";
-import { Badge, Banner, Card, EmptyState, ErrorBanner, LoadingState, Modal, Pager } from "@/components/ui";
-import { ActionSplitButton } from "@/components/ui/PageActionBar";
-import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
-import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
-import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
+import { Banner, EmptyState, ErrorBanner, LoadingState, Modal, Pager } from "@/components/ui";
+import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
 import { InlineProgressBar } from "@/components/ui/InlineProgressBar";
-import { EmailBodyEditor } from "@/components/EmailBodyEditor";
+import { ReviewStatStrip } from "@/components/review/ReviewStatStrip";
+import { ReviewQueueList } from "@/components/review/ReviewQueueList";
+import { EmailDetailPanel } from "@/components/review/EmailDetailPanel";
+import type { ReviewEmailDetail, ReviewQueueItem, ReviewTone } from "@/components/review/types";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
 import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
 import { gatekeeperCardLabel } from "@/lib/gatekeeper/label";
@@ -350,13 +335,22 @@ export default function ReviewPage() {
       const message = messageId ? messages.find((m) => m.id === messageId) : undefined;
       const campaign =
         campaigns.find((c) => c.id === (message?.campaign_id ?? lead.campaign_id))?.config ?? null;
-      const result = await authedPost<ReResearchResponse>(`/api/leads/${lead.id}/re-research`, {
-        lead,
-        messageId,
-        campaign,
-        settings,
-        knowledge,
-      });
+      // Deep research owns its own deadline: a stalled request must never leave
+      // the modal waiting with no way out.
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 90_000);
+      let result: ReResearchResponse;
+      try {
+        result = await authedPost<ReResearchResponse>(`/api/leads/${lead.id}/re-research`, {
+          lead,
+          messageId,
+          campaign,
+          settings,
+          knowledge,
+        }, { signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
       if (messageId && result.subject && result.body) {
         setSubject(result.subject);
         setBody(result.body);
@@ -1759,634 +1753,651 @@ export default function ReviewPage() {
 
   const allOnPageSelected = paged.length > 0 && paged.every((m) => selectedIds.includes(m.id));
 
+  const queueItems: ReviewQueueItem[] = paged.map((message) => {
+    const failed = message.status === "failed" || message.status === "bounced";
+    const diagnosis = failed ? readFailureDiagnosisFromMessage(message, message.lead_email) : null;
+    const unfixable = Boolean(
+      diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)),
+    );
+    const held = message.gatekeeper_status === "held" && message.status !== "sent" && message.status !== "scheduled";
+    const timeLabel =
+      message.status === "scheduled" && message.scheduled_for
+        ? scheduleLabel(message.scheduled_for, userTimeZone, message.lead_timezone, message.place)
+        : fmtDate(message.created_at);
+    return {
+      id: message.id,
+      title: message.displayName,
+      email: hasSendableEmail(message.lead_email) ? message.lead_email : null,
+      subject: message.subject ?? "",
+      campaign: message.campaign_id ? campaignMap.get(message.campaign_id)?.name ?? null : null,
+      statusLabel: unfixable ? "Can't be fixed" : label(message.status),
+      statusTone: (unfixable ? "bad" : statusTone(message.status)) as ReviewTone,
+      timeLabel,
+      warning: diagnosis ? diagnosis.failureReason : held ? "Held by Gatekeeper — open to review why." : null,
+      score: message.score ?? null,
+      unread: message.status === "pending_approval",
+      blocking: unfixable,
+    };
+  });
+
+  const reviewLead = review ? leadMap.get(review.lead_id) ?? null : null;
+  const reviewDiagnosis =
+    review && (review.status === "failed" || review.status === "bounced")
+      ? readFailureDiagnosisFromMessage(review, review.lead_email)
+      : null;
+
+  const detail: ReviewEmailDetail | null =
+    review && drawerMode === "review"
+      ? (() => {
+          const leadResearch = reviewLead?.research ?? null;
+          const hooks = leadResearch?.appreciation_hooks ?? [];
+          const issues = leadResearch?.verified_site_issues ?? [];
+          return {
+            id: review.id,
+            title: review.displayName,
+            email: hasSendableEmail(review.lead_email) ? review.lead_email : null,
+            contactName: review.contact_name,
+            business: review.business,
+            campaign: review.campaign_id ? campaignMap.get(review.campaign_id)?.name ?? null : null,
+            kindLabel:
+              review.kind === "followup"
+                ? `Follow-up ${review.step}`
+                : review.kind === "reply"
+                  ? "Your reply"
+                  : "Initial email",
+            status: review.status,
+            statusLabel: label(review.status),
+            statusTone: statusTone(review.status) as ReviewTone,
+            score: review.score,
+            angle: review.angle ?? null,
+            service: review.service ?? null,
+            rationale: review.rationale ?? null,
+            originalSubject: review.subject ?? "",
+            originalBody: stripTrackingPixels(review.body ?? ""),
+            timeLabel: fmtDate(review.created_at),
+            scheduledLabel:
+              review.status === "scheduled" && review.scheduled_for
+                ? `${scheduleLabel(
+                    review.scheduled_for,
+                    userTimeZone,
+                    review.lead_timezone,
+                    review.place,
+                  )}${review.schedule_reason ? ` — ${review.schedule_reason}` : ""}`
+                : null,
+            held: review.gatekeeper_status === "held",
+            gatekeeperReasons: review.gatekeeper_report?.reasons ?? [],
+            failure: reviewDiagnosis
+              ? {
+                  reason: reviewDiagnosis.cantBeFixedReason || reviewDiagnosis.failureReason,
+                  action: reviewDiagnosis.recommendedAction,
+                  unfixable: Boolean(
+                    reviewDiagnosis.cantBeFixed || isFailureUnfixable(review, review.lead_email),
+                  ),
+                  category: reviewDiagnosis.failureCategory ?? null,
+                }
+              : null,
+            evidence: leadResearch
+              ? {
+                  status: leadResearch.research_status ?? null,
+                  checkedAt: leadResearch.checked_at ? fmtDate(leadResearch.checked_at) : null,
+                  hooks,
+                  issues: issues.map((issue) => ({
+                    category: issue.category,
+                    issue: issue.issue,
+                    proof: issue.proof,
+                  })),
+                  needsManualResearch: leadResearch.needs_manual_research,
+                  manualReason: leadResearch.manual_research_reason ?? null,
+                }
+              : null,
+          };
+        })()
+      : null;
+
+  const statItems = TABS.map(([value, text]) => ({
+    value,
+    label: value === "pending_approval" ? "Awaiting" : value === "cancelled,failed,bounced" ? "Failed" : text,
+    count: tabCount(value),
+    tone:
+      value === "cancelled,failed,bounced"
+        ? ("bad" as const)
+        : value === "held"
+          ? ("warn" as const)
+          : ("default" as const),
+  }));
+
+  const sendReviewEmail = () => {
+    if (!review) return;
+    if (review.status === "cancelled") void sendCancelledNow(review.id);
+    else if (review.status === "scheduled") void sendScheduledNow(review.id);
+    else void sendNow(review);
+  };
+
+  const openReviewResearch = () => {
+    if (!review) return;
+    if (reviewLead) {
+      setResearchLead(reviewLead);
+      setResearchMessageId(review.id);
+    } else {
+      setError("No research record is attached to this prospect.");
+    }
+  };
+
   return (
-    <main className="page">
-      <WorkspaceHeader
-        eyebrow="Initial Emails ONLY"
-        title="Review queue"
-        summary="Initial first-touch outreach only. Follow-ups run separately in /follow-ups."
-        primary={
-            tab === "cancelled,failed,bounced" && fixableFailedIds.length > 0 ? (
+    <main className="page review-page">
+      <header className="review-hq-head">
+        <div>
+          <div className="review-hq-eyebrow">Email Review · Initial first-touch only</div>
+          <h1>Review</h1>
+          <p className="review-hq-summary">
+            {counts.pending} awaiting approval · {counts.approved} approved · {heldRows.length} held ·{" "}
+            {counts.scheduled} scheduled · {counts.rejected} failed
+          </p>
+        </div>
+        <div className="review-hq-actions">
+          <button type="button" className="btn btn-sm" onClick={openStudio} title="Open the Rewrite Studio queue">
+            Rewrite Studio{studioCount > 0 ? ` (${studioCount})` : ""}
+          </button>
+          {tab === "cancelled,failed,bounced" && fixableFailedIds.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busy !== null}
+              onClick={() => void fixAndRerun(fixableFailedIds)}
+            >
+              {busy === "fix_all_failed" ? "Fixing…" : `Fix fixable (${fixableFailedIds.length})`}
+            </button>
+          ) : (
+            <ActionSplitButton
+              label={`Schedule approved (${counts.approved})`}
+              icon={<CalendarClock size={13} aria-hidden="true" />}
+              disabled={counts.approved === 0 || busy !== null}
+              busy={scheduleBusy}
+              onClick={() => openScheduleBatch("next10")}
+              title="Queue approved emails into each prospect's next prime window"
+              options={[
+                {
+                  label: "Send now instead…",
+                  onSelect: () => setSendOpen(true),
+                  disabled: counts.approved === 0,
+                },
+                {
+                  label: "Schedule next 10",
+                  onSelect: () => openScheduleBatch("next10"),
+                  disabled: counts.approved === 0,
+                },
+                {
+                  label: "Schedule next 25",
+                  onSelect: () => openScheduleBatch("next25"),
+                  disabled: counts.approved === 0,
+                },
+                {
+                  label: `Schedule selected (${selectedApprovedIds.length})`,
+                  onSelect: () => openScheduleBatch("selected"),
+                  disabled: selectedApprovedIds.length === 0,
+                },
+                {
+                  label: `Schedule all approved (${counts.approved})`,
+                  onSelect: () => openScheduleBatch("all"),
+                  disabled: counts.approved === 0,
+                },
+              ]}
+            />
+          )}
+          <PageActionBar
+            more={[
+              {
+                label: "Auto-fix, rewrite & approve all waiting",
+                onSelect: () => void startAutopilot("full_to_approved"),
+                disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
+              },
+              {
+                label: "Auto-fix, rewrite & schedule all waiting",
+                onSelect: () => void startAutopilot("full_to_scheduled"),
+                disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
+              },
+              {
+                label: "Rewrite only (keep in review)",
+                onSelect: () => void startAutopilot("research_and_rewrite"),
+                disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
+              },
+              {
+                label: `Send ready now (${counts.approved})`,
+                onSelect: () => setSendOpen(true),
+                disabled: counts.approved === 0 || busy !== null,
+              },
+              {
+                label: `Research next ${RESEARCH_BATCH_NEXT}`,
+                onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
+                disabled: researchBatch !== null,
+              },
+              {
+                label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
+                onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT_LARGE),
+                disabled: researchBatch !== null,
+              },
+              ...(selectedLeadIds.length > 0
+                ? [
+                    {
+                      label: `Research selected (${selectedLeadIds.length})`,
+                      onSelect: () => void startBatchResearch("selected"),
+                      disabled: researchBatch !== null,
+                    },
+                  ]
+                : []),
+              {
+                label: `Research all in campaign (${researchPool.length})`,
+                onSelect: () => void startBatchResearch("campaign"),
+                disabled: researchBatch !== null,
+              },
+              {
+                label: `Rewrite selected (${Math.min(selectedIds.length, MAX_REWRITE_BATCH)})`,
+                onSelect: () => launchRewrite(selectedIds),
+                disabled: selectedIds.length === 0 || busy !== null,
+              },
+              ...(campaign
+                ? [
+                    {
+                      label: `Rewrite all in campaign (${campaignAllRewriteIds.length})`,
+                      onSelect: () => launchRewrite(campaignAllRewriteIds, { campaignBatch: true }),
+                      disabled: campaignAllRewriteIds.length === 0 || busy !== null,
+                    },
+                  ]
+                : []),
+              ...(selectedScheduledIds.length > 0
+                ? [
+                    {
+                      label: `Cancel selected schedules (${selectedScheduledIds.length})`,
+                      onSelect: () => void cancelSchedulesBulk(selectedScheduledIds, { mode: "cancel" }),
+                      disabled: busy !== null,
+                    },
+                  ]
+                : []),
+              {
+                label: "Auto-fix & re-queue failed emails",
+                onSelect: () => void autoFixFailed(),
+                disabled: busy !== null,
+              },
+              ...(counts.rejected > 0
+                ? [
+                    {
+                      label: `Delete rejected (${counts.rejected})`,
+                      onSelect: () => void removeRejected(),
+                      disabled: busy !== null,
+                      tone: "danger" as const,
+                    },
+                  ]
+                : []),
+              {
+                label: "Reset filters",
+                onSelect: () => {
+                  resetTab();
+                  resetCampaign();
+                  resetPage();
+                  closeDrawer();
+                },
+              },
+            ]}
+          />
+        </div>
+      </header>
+
+      {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
+      {notice && <Banner tone="ok">{notice}</Banner>}
+
+      {autopilotMission &&
+        autopilotDismissedId !== autopilotMission.id &&
+        !dismissedMissionIds.includes(autopilotMission.id) &&
+        !isStaleFinishedMission(autopilotMission) && (
+          <AutopilotMissionStrip
+            mission={autopilotMission}
+            busy={autopilotBusy}
+            error={autopilotError}
+            onControl={(action) => void controlAutopilot(action)}
+            onDismiss={() => dismissMission(autopilotMission.id)}
+          />
+        )}
+
+      {researchBatch && (
+        <InlineProgressBar
+          title={researchProgressLabel({
+            verified: researchBatch.verified,
+            skipped: researchBatch.skipped,
+            total: researchBatch.total,
+          })}
+          detail="One prospect at a time, so every finding is verified before it is saved."
+          done={researchBatch.done}
+          total={researchBatch.total}
+          paused={researchBatch.paused}
+          counts={[
+            { label: "Verified", value: researchBatch.verified, tone: "ok" },
+            { label: "Skipped", value: researchBatch.skipped, tone: "muted" },
+          ]}
+          onPause={() => {
+            researchControl.current.paused = !researchControl.current.paused;
+            setResearchBatch((prev) =>
+              prev ? { ...prev, paused: researchControl.current.paused } : prev,
+            );
+          }}
+          onStop={() => {
+            researchControl.current.stopped = true;
+            researchControl.current.paused = false;
+            setResearchBatch(null);
+          }}
+        />
+      )}
+
+      <ReviewStatStrip
+        items={statItems}
+        active={tab}
+        onSelect={(next) => {
+          setTab(next);
+          setPage(1);
+        }}
+      />
+
+      <SendWindowStrip
+        messages={initialMessages}
+        leads={leads}
+        campaigns={campaigns}
+        campaignId={campaign || undefined}
+        scheduled={initialMessages.filter((message) => message.status === "scheduled")}
+      />
+
+      <div className="review-toolbar">
+        <select
+          className="select"
+          style={{ maxWidth: 260 }}
+          aria-label="Filter by campaign"
+          value={campaign}
+          onChange={(event) => {
+            setCampaign(event.target.value);
+            setPage(1);
+          }}
+        >
+          <option value="">All campaigns</option>
+          {campaigns.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+        <div className="search-field">
+          <Search size={14} aria-hidden="true" />
+          <input
+            className="input"
+            type="search"
+            aria-label="Search this queue"
+            placeholder="Search prospect, email or subject…"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setPage(1);
+            }}
+          />
+        </div>
+        <span className="review-toolbar-note">
+          {searched.length} in this view
+          {counts.approved > 0 ? ` · ${counts.approved} approved ready to schedule` : ""}
+        </span>
+      </div>
+
+      {selectedIds.length > 0 && (
+        <div className="review-bulkbar" role="group" aria-label="Bulk actions">
+          <span className="review-bulkbar-count">{selectedIds.length} selected</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy !== null || rewriteBusy}
+            onClick={() => launchRewrite(selectedIds)}
+          >
+            Rewrite
+          </button>
+          {selectedApprovedIds.length > 0 && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy !== null}
+                onClick={() => openScheduleBatch("selected")}
+              >
+                Schedule ({selectedApprovedIds.length})
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy !== null}
+                onClick={() =>
+                  gate(selectedApprovedIds, "send", (passing) =>
+                    performPrimarySend(
+                      { sendIds: passing, scheduleIds: [], scheduleAll: false },
+                      passing,
+                    ),
+                  )
+                }
+              >
+                Send now
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy !== null}
+                onClick={() => void revertToReview({ scope: "selected", ids: selectedApprovedIds })}
+              >
+                Revert approval
+              </button>
+            </>
+          )}
+          {selectedScheduledIds.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy !== null}
+              onClick={() => void cancelSchedulesBulk(selectedScheduledIds, { mode: "cancel" })}
+            >
+              Cancel schedules ({selectedScheduledIds.length})
+            </button>
+          )}
+          {selectedDeletableIds.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              disabled={busy !== null}
+              onClick={() =>
+                void deleteUnfixableFailed(selectedDeletableIds, {
+                  deleteUncontactableLead: tab === "cancelled,failed,bounced",
+                })
+              }
+            >
+              <Trash2 size={12} aria-hidden="true" />
+              Delete ({selectedDeletableIds.length})
+            </button>
+          )}
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSelectedIds([])}>
+            Clear
+          </button>
+        </div>
+      )}
+
+      {tab === "approved" || tab === "held" ? (
+        scheduleLiveState ? (
+          <FixAndRerunReport
+            variant="schedule"
+            state={scheduleLiveState}
+            busy={busy !== null}
+            onStop={() => {
+              scheduleStopRef.current = true;
+            }}
+            onDismiss={() => setScheduleLiveState(null)}
+            onDeleteMessage={(id) =>
+              void deleteUnfixableFailed([id], {
+                skipConfirm: true,
+                deleteUncontactableLead: true,
+              })
+            }
+          />
+        ) : null
+      ) : null}
+
+      {tab === "held" && heldRows.length > 0 && (
+        <div className="review-bulkbar">
+          <div className="stack" style={{ gap: 2 }}>
+            <span className="strong" style={{ fontSize: 13 }}>
+              {heldRows.length} email{heldRows.length === 1 ? "" : "s"} held by Gatekeeper
+            </span>
+            <span className="tiny muted">
+              Auto-fix rewrites failing copy, repairs subjects, checks real emails and schedules 1-by-1.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={busy !== null}
+            onClick={() => void scheduleAll(heldRows.map((m) => m.id))}
+          >
+            {busy === "schedule" ? (
+              <>
+                <Loader2 size={12} className="spin" aria-hidden="true" />
+                Auto-Fixing…
+              </>
+            ) : (
+              `Auto-Fix & Schedule All (${heldRows.length})`
+            )}
+          </button>
+        </div>
+      )}
+
+      {tab === "scheduled" && counts.scheduled > 0 && (
+        <div className="review-bulkbar">
+          <span className="tiny muted">
+            {dueScheduled.length > 0 ? (
+              <strong style={{ color: "var(--bad)" }}>
+                {dueScheduled.length} email{dueScheduled.length === 1 ? "" : "s"} due now ·{" "}
+              </strong>
+            ) : null}
+            {counts.scheduled} queued (1-min intervals · {dailyCap}/day cap)
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy !== null}
+            onClick={() => void repackScheduled()}
+            title="Tighten all unsent scheduled emails into 1-minute intervals"
+          >
+            <CalendarClock size={12} aria-hidden="true" />
+            {busy === "repack" ? "Re-packing…" : "Re-pack to 1-min gaps"}
+          </button>
+          {dueScheduled.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busy !== null}
+              onClick={() => {
+                lastDueFlushAt.current = Date.now();
+                void processDueScheduledSends(user.uid, { limit: 5 })
+                  .then((result) => {
+                    if (!result.ok && (result.blockedReason || result.skippedReason)) {
+                      setError(result.blockedReason || result.skippedReason);
+                    }
+                    void reload();
+                  })
+                  .catch((err) => setError(errorMessage(err)));
+              }}
+            >
+              Send due now ({dueScheduled.length})
+            </button>
+          )}
+        </div>
+      )}
+
+      {tab === "cancelled,failed,bounced" && cancelledIds.length > 0 && (
+        <div className="review-bulkbar">
+          <span className="tiny muted">
+            {cancelledIds.length} canceled email{cancelledIds.length === 1 ? "" : "s"} can return to
+            Approved with their copy intact.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy !== null}
+            onClick={() => void cancelSchedulesBulk(cancelledIds, { mode: "recover" })}
+          >
+            {busy === "cancel_schedules_bulk"
+              ? "Moving…"
+              : `Move all canceled to Approved (${cancelledIds.length})`}
+          </button>
+        </div>
+      )}
+
+      {tab === "cancelled,failed,bounced" && (failedIds.length > 0 || fixProgress || fixLiveState) && (
+        <>
+          <div className="review-bulkbar">
+            <span className="tiny muted">
+              {fixProgress ??
+                (fixableFailedIds.length > 0
+                  ? `${fixableFailedIds.length} fixable failed email${
+                      fixableFailedIds.length === 1 ? "" : "s"
+                    }${unfixableIds.length > 0 ? ` · ${unfixableIds.length} unfixable` : ""}`
+                  : `${unfixableIds.length} unfixable failed email${unfixableIds.length === 1 ? "" : "s"}`)}
+            </span>
+            {fixableFailedIds.length > 0 && (
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
                 disabled={busy !== null}
                 onClick={() => void fixAndRerun(fixableFailedIds)}
               >
-                {busy === "fix_all_failed" ? "Fixing…" : `Fix fixable (${fixableFailedIds.length})`}
+                {busy === "fix_all_failed" ? "Fixing…" : `Fix & re-run fixable (${fixableFailedIds.length})`}
               </button>
-            ) : (
-              <ActionSplitButton
-                label={`Schedule approved (${counts.approved})`}
-                icon={<CalendarClock size={13} aria-hidden="true" />}
-                disabled={counts.approved === 0 || busy !== null}
-                busy={scheduleBusy}
-                onClick={() => openScheduleBatch("next10")}
-                title="Queue approved emails into each prospect's next prime window"
-                options={[
-                  {
-                    label: "Send now instead…",
-                    onSelect: () => setSendOpen(true),
-                    disabled: counts.approved === 0,
-                  },
-                  {
-                    label: "Schedule next 10",
-                    onSelect: () => openScheduleBatch("next10"),
-                    disabled: counts.approved === 0,
-                  },
-                  {
-                    label: "Schedule next 25",
-                    onSelect: () => openScheduleBatch("next25"),
-                    disabled: counts.approved === 0,
-                  },
-                  {
-                    label: `Schedule selected (${selectedApprovedIds.length})`,
-                    onSelect: () => openScheduleBatch("selected"),
-                    disabled: selectedApprovedIds.length === 0,
-                  },
-                  {
-                    label: `Schedule all approved (${counts.approved})`,
-                    onSelect: () => openScheduleBatch("all"),
-                    disabled: counts.approved === 0,
-                  },
-                ]}
-              />
-            )
-          }
-          secondary={
-            <div className="row" style={{ gap: 6 }}>
-              <button type="button" className="btn btn-sm" onClick={openStudio} title="Open the Rewrite Studio queue">
-                Rewrite Studio{studioCount > 0 ? ` (${studioCount})` : ""}
-              </button>
-              {campaign && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={campaignAllRewriteIds.length === 0 || busy !== null}
-                  onClick={() => launchRewrite(campaignAllRewriteIds, { campaignBatch: true })}
-                  title="Rewrite every eligible email in the selected campaign"
-                >
-                  Rewrite all in campaign ({campaignAllRewriteIds.length})
-                </button>
-              )}
-            </div>
-          }
-          more={[
-            {
-              label: "Auto-fix, rewrite & approve all waiting",
-              onSelect: () => void startAutopilot("full_to_approved"),
-              disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
-            },
-            {
-              label: "Auto-fix, rewrite & schedule all waiting",
-              onSelect: () => void startAutopilot("full_to_scheduled"),
-              disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
-            },
-            {
-              label: "Rewrite only (keep in review)",
-              onSelect: () => void startAutopilot("research_and_rewrite"),
-              disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
-            },
-            {
-              label: `Send ready now (${counts.approved})`,
-              onSelect: () => setSendOpen(true),
-              disabled: counts.approved === 0 || busy !== null,
-            },
-            {
-              label: `Research next ${RESEARCH_BATCH_NEXT}`,
-              onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
-              disabled: researchBatch !== null,
-            },
-            {
-              label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
-              onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT_LARGE),
-              disabled: researchBatch !== null,
-            },
-            ...(selectedLeadIds.length > 0
-              ? [
-                  {
-                    label: `Research selected (${selectedLeadIds.length})`,
-                    onSelect: () => void startBatchResearch("selected"),
-                    disabled: researchBatch !== null,
-                  },
-                ]
-              : []),
-            {
-              label: `Research all in campaign (${researchPool.length})`,
-              onSelect: () => void startBatchResearch("campaign"),
-              disabled: researchBatch !== null,
-            },
-            {
-              label: `Rewrite selected (${Math.min(selectedIds.length, MAX_REWRITE_BATCH)})`,
-              onSelect: () => launchRewrite(selectedIds),
-              disabled: selectedIds.length === 0 || busy !== null,
-            },
-            ...(campaign
-              ? [
-                  {
-                    label: `Rewrite all in campaign (${campaignAllRewriteIds.length})`,
-                    onSelect: () => launchRewrite(campaignAllRewriteIds, { campaignBatch: true }),
-                    disabled: campaignAllRewriteIds.length === 0 || busy !== null,
-                  },
-                ]
-              : []),
-            ...(selectedApprovedIds.length > 0
-              ? [
-                  {
-                    label: `Send selected now (${selectedApprovedIds.length})`,
-                    onSelect: () =>
-                      gate(selectedApprovedIds, "send", (passing) =>
-                        performPrimarySend({ sendIds: passing, scheduleIds: [], scheduleAll: false }, passing),
-                      ),
-                    disabled: busy !== null,
-                  },
-                  {
-                    label: `Schedule selected (${selectedApprovedIds.length})`,
-                    onSelect: () => openScheduleBatch("selected"),
-                    disabled: busy !== null,
-                  },
-                  {
-                    label: `Move selected back to review (${selectedApprovedIds.length})`,
-                    onSelect: () =>
-                      void revertToReview({ scope: "selected", ids: selectedApprovedIds }),
-                    disabled: busy !== null,
-                  },
-                ]
-              : []),
-            ...(selectedScheduledIds.length > 0
-              ? [
-                  {
-                    label: `Cancel selected schedules (${selectedScheduledIds.length})`,
-                    onSelect: () => void cancelSchedulesBulk(selectedScheduledIds, { mode: "cancel" }),
-                    disabled: busy !== null,
-                  },
-                ]
-              : []),
-            ...(heldRows.length > 0
-              ? [
-                  {
-                    label: `Review held emails (${heldRows.length})`,
-                    onSelect: () =>
-                      gate(
-                        heldRows.map((message) => message.id),
-                        "schedule",
-                        () => undefined,
-                        true,
-                      ),
-                  },
-                ]
-              : []),
-            {
-              label: `Move approved back to review (${counts.approved})`,
-              onSelect: () => void revertToReview({ scope: "all" }),
-              disabled: counts.approved === 0 || busy !== null,
-            },
-            {
-              label: `Approve all visible${campaign ? "" : " (pick a campaign first)"}`,
-              onSelect: () => void act("approve_all"),
-              disabled: !campaign || busy !== null,
-            },
-            {
-              label: "Auto-fix & re-queue failed emails",
-              onSelect: () => void autoFixFailed(),
-              disabled: busy !== null,
-            },
-            ...(counts.rejected > 0
-              ? [
-                  {
-                    label: `Delete rejected (${counts.rejected})`,
-                    onSelect: () => void removeRejected(),
-                    disabled: busy !== null,
-                    tone: "danger" as const,
-                  },
-                ]
-              : []),
-            {
-              label: "Reset filters",
-              onSelect: () => {
-                resetTab();
-                resetCampaign();
-                resetPage();
-                closeDrawer();
-              },
-            },
-          ]}
-        meta={
-          filtered.length > 0 ? (
-            <>
-              <strong>{filtered.length} in this view</strong>
-              {counts.approved > 0
-                ? `${counts.approved} approved · ready to schedule`
-                : "Nothing waiting to schedule"}
-            </>
-          ) : null
-        }
-      />
-
-      <div className="stack">
-        {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
-        {notice && <Banner tone="ok">{notice}</Banner>}
-
-        {autopilotMission &&
-          autopilotDismissedId !== autopilotMission.id &&
-          !dismissedMissionIds.includes(autopilotMission.id) &&
-          !isStaleFinishedMission(autopilotMission) && (
-            <AutopilotMissionStrip
-              mission={autopilotMission}
-              busy={autopilotBusy}
-              error={autopilotError}
-              onControl={(action) => void controlAutopilot(action)}
-              onDismiss={() => dismissMission(autopilotMission.id)}
-            />
-          )}
-
-        {researchBatch && (
-          <InlineProgressBar
-            title={researchProgressLabel({
-              verified: researchBatch.verified,
-              skipped: researchBatch.skipped,
-              total: researchBatch.total,
-            })}
-            detail="One prospect at a time, so every finding is verified before it is saved."
-            done={researchBatch.done}
-            total={researchBatch.total}
-            paused={researchBatch.paused}
-            counts={[
-              { label: "Verified", value: researchBatch.verified, tone: "ok" },
-              { label: "Skipped", value: researchBatch.skipped, tone: "muted" },
-            ]}
-            onPause={() => {
-              researchControl.current.paused = !researchControl.current.paused;
-              setResearchBatch((prev) =>
-                prev ? { ...prev, paused: researchControl.current.paused } : prev,
-              );
-            }}
-            onStop={() => {
-              researchControl.current.stopped = true;
-              researchControl.current.paused = false;
-              setResearchBatch(null);
-            }}
-          />
-        )}
-
-        {(loading || busy !== null) && (
-          <div className="progress-track" role="progressbar" aria-label="Working" aria-valuetext={loading ? "Loading emails" : "Working"}>
-            <span />
-          </div>
-        )}
-
-        <UnderlineTabs
-          ariaLabel="Email review filters"
-          value={tab}
-          onChange={(next) => {
-            setTab(next);
-            setPage(1);
-          }}
-          options={TABS.map(([value, label]) => ({
-            value,
-            label,
-            count: value === "all" ? undefined : tabCount(value),
-          }))}
-        />
-
-        <Card tight>
-          <div style={{ padding: "12px 16px 0" }}>
-            <SendWindowStrip
-              messages={initialMessages}
-              leads={leads}
-              campaigns={campaigns}
-              campaignId={campaign || undefined}
-              scheduled={initialMessages.filter((message) => message.status === "scheduled")}
-            />
-            <div className="filter-strip">
-            {tab === "scheduled" && counts.scheduled > 0 && (
-              <div
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  flexWrap: "wrap",
-                  padding: "8px 0 12px",
-                }}
-              >
-                <span className="tiny muted">
-                  {dueScheduled.length > 0 ? (
-                    <strong style={{ color: "var(--bad, #b91c1c)" }}>
-                      {dueScheduled.length} email{dueScheduled.length === 1 ? "" : "s"} due now ·{" "}
-                    </strong>
-                  ) : null}
-                  {counts.scheduled} queued in Scheduled (1-min intervals · {dailyCap}/day cap)
-                </span>
-                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={busy !== null}
-                    onClick={() => void repackScheduled()}
-                    title="Tighten all unsent scheduled emails into 1-minute intervals starting now + 1 minute"
-                  >
-                    <CalendarClock size={12} aria-hidden="true" />
-                    {busy === "repack" ? "Re-packing…" : "Re-pack to 1-Min Gaps"}
-                  </button>
-                  {dueScheduled.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={busy !== null}
-                      onClick={() => {
-                        lastDueFlushAt.current = Date.now();
-                        void processDueScheduledSends(user.uid, { limit: 5 }).then((result) => {
-                          if (!result.ok && (result.blockedReason || result.skippedReason)) setError(result.blockedReason || result.skippedReason);
-                          void reload();
-                        }).catch((err) => setError(errorMessage(err)));
-                      }}
-                    >
-                      Send Due Now ({dueScheduled.length})
-                    </button>
-                  )}
-                </div>
-              </div>
             )}
-            <div className="row" style={{ paddingBottom: 14 }}>
-              <select
-                className="select"
-                style={{ maxWidth: 320 }}
-                value={campaign}
-                onChange={(e) => {
-                  setCampaign(e.target.value);
-                  setPage(1);
-                }}
-              >
-                <option value="">All campaigns</option>
-                {campaigns.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              <div className="search-field">
-                <Search size={14} aria-hidden="true" />
-                <input
-                  className="input"
-                  type="search"
-                  aria-label="Search this queue"
-                  placeholder="Search prospect, email or subject…"
-                  value={query}
-                  onChange={(event) => {
-                    setQuery(event.target.value);
-                    setPage(1);
-                  }}
-                />
-              </div>
-              <span className="filter-note">{searched.length} in this view</span>
-            </div>
-            {(tab === "approved" || tab === "held") && scheduleLiveState && (
-              <FixAndRerunReport
-                variant="schedule"
-                state={scheduleLiveState}
-                busy={busy !== null}
-                onStop={() => {
-                  scheduleStopRef.current = true;
-                }}
-                onDismiss={() => setScheduleLiveState(null)}
-                onDeleteMessage={(id) =>
-                  void deleteUnfixableFailed([id], {
-                    skipConfirm: true,
+            {unfixableIds.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={busy !== null}
+                onClick={() =>
+                  void deleteUnfixableFailed(unfixableIds, {
+                    isBatchUnfixable: true,
                     deleteUncontactableLead: true,
                   })
                 }
-              />
-            )}
-            {tab === "held" && heldRows.length > 0 && (
-              <div
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  flexWrap: "wrap",
-                  padding: "10px 12px",
-                  marginBottom: 12,
-                  borderRadius: 10,
-                  border: "1px solid var(--line)",
-                  background: "var(--surface-2)",
-                }}
               >
-                <div className="stack" style={{ gap: 2 }}>
-                  <span className="strong" style={{ fontSize: 13 }}>
-                    {heldRows.length} email{heldRows.length === 1 ? "" : "s"} held by Gatekeeper
-                  </span>
-                  <span className="tiny muted">
-                    Auto-fix rewrites failing copy, repairs subjects, checks real emails, and schedules them 1-by-1.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy !== null}
-                  onClick={() => void scheduleAll(heldRows.map((m) => m.id))}
-                >
-                  {busy === "schedule" ? (
-                    <>
-                      <Loader2 size={12} className="spin" aria-hidden="true" />
-                      Auto-Fixing…
-                    </>
-                  ) : (
-                    `Auto-Fix & Schedule All (${heldRows.length})`
-                  )}
-                </button>
-              </div>
+                <Trash2 size={12} aria-hidden="true" />
+                Delete all unfixable ({unfixableIds.length})
+              </button>
             )}
-            {selectedDeletableIds.length > 0 && (
-              <div
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  flexWrap: "wrap",
-                  padding: "10px 12px",
-                  marginBottom: 12,
-                  borderRadius: 10,
-                  border: "1px solid rgba(185, 28, 28, 0.28)",
-                  background: "rgba(185, 28, 28, 0.05)",
-                }}
-              >
-                <span className="tiny strong">
-                  {selectedDeletableIds.length} deletable email{selectedDeletableIds.length === 1 ? "" : "s"} selected
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger"
-                  disabled={busy !== null}
-                  onClick={() =>
-                    void deleteUnfixableFailed(selectedDeletableIds, {
-                      deleteUncontactableLead: tab === "cancelled,failed,bounced",
-                    })
-                  }
-                >
-                  <Trash2 size={12} aria-hidden="true" />
-                  {busy === "delete_unfixable"
-                    ? "Deleting…"
-                    : `Delete Selected (${selectedDeletableIds.length})`}
-                </button>
-              </div>
-            )}
-            {tab === "scheduled" && selectedScheduledIds.length > 0 && (
-              <div
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  flexWrap: "wrap",
-                  padding: "10px 12px",
-                  marginBottom: 12,
-                  borderRadius: 10,
-                  border: "1px solid var(--line)",
-                  background: "var(--surface-2)",
-                }}
-              >
-                <span className="tiny strong">
-                  {selectedScheduledIds.length} scheduled email{selectedScheduledIds.length === 1 ? "" : "s"} selected
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={busy !== null}
-                  onClick={() => void cancelSchedulesBulk(selectedScheduledIds, { mode: "cancel" })}
-                >
-                  <Undo2 size={12} aria-hidden="true" />
-                  {busy === "cancel_schedules_bulk" ? "Canceling…" : `Cancel Schedule (${selectedScheduledIds.length})`}
-                </button>
-              </div>
-            )}
-            {tab === "cancelled,failed,bounced" && cancelledIds.length > 0 && (
-              <div
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  flexWrap: "wrap",
-                  padding: "10px 12px",
-                  marginBottom: 12,
-                  borderRadius: 10,
-                  border: "1px solid var(--line)",
-                  background: "var(--surface-2)",
-                }}
-              >
-                <div className="stack" style={{ gap: 2 }}>
-                  <span className="strong" style={{ fontSize: 13 }}>
-                    {cancelledIds.length} canceled email{cancelledIds.length === 1 ? "" : "s"} can return to Approved
-                  </span>
-                  <span className="tiny muted">
-                    Moves them cleanly back to Approved with their verified copy intact so you can Send Now or Re-schedule.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy !== null}
-                  onClick={() => void cancelSchedulesBulk(cancelledIds, { mode: "recover" })}
-                >
-                  {busy === "cancel_schedules_bulk"
-                    ? "Moving…"
-                    : `Move All Canceled to Approved (${cancelledIds.length})`}
-                </button>
-              </div>
-            )}
-            {tab === "cancelled,failed,bounced" && (failedIds.length > 0 || fixProgress || fixLiveState) && (
-              <>
-                <div
-                  className="row"
-                  style={{
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 10,
-                    flexWrap: "wrap",
-                    padding: "10px 12px",
-                    marginBottom: 12,
-                    borderRadius: 10,
-                    border: "1px solid var(--line)",
-                    background: "var(--surface-2)",
-                  }}
-                >
-                  <div className="stack" style={{ gap: 2 }}>
-                    <span className="strong" style={{ fontSize: 13 }}>
-                      {fixProgress ??
-                        (fixableFailedIds.length > 0
-                          ? `${fixableFailedIds.length} fixable failed email${fixableFailedIds.length === 1 ? "" : "s"}${
-                              unfixableIds.length > 0 ? ` · ${unfixableIds.length} unfixable` : ""
-                            }`
-                          : `${unfixableIds.length} unfixable failed email${unfixableIds.length === 1 ? "" : "s"} ready to remove`)}
-                    </span>
-                    <span className="tiny muted">
-                      Fixable emails repair copy bridges, subjects, and real prospect addresses 1-by-1; unfixable emails can be permanently deleted in one click.
-                    </span>
-                  </div>
-                  <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                    {unfixableIds.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          void deleteUnfixableFailed(unfixableIds, {
-                            isBatchUnfixable: true,
-                            deleteUncontactableLead: true,
-                          })
-                        }
-                      >
-                        <Trash2 size={12} aria-hidden="true" />
-                        {busy === "delete_unfixable"
-                          ? "Deleting…"
-                          : `Delete All Unfixable (${unfixableIds.length})`}
-                      </button>
-                    )}
-                    {fixableFailedIds.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={busy !== null}
-                        onClick={() => void fixAndRerun(fixableFailedIds)}
-                      >
-                        {busy === "fix_all_failed" ? (
-                          <>
-                            <Loader2 size={12} className="spin" aria-hidden="true" />
-                            Fixing…
-                          </>
-                        ) : (
-                          `Fix & Re-run Fixable (${fixableFailedIds.length})`
-                        )}
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <FixAndRerunReport
-                  state={fixLiveState}
-                  busy={busy !== null}
-                  onStop={() => {
-                    fixStopRef.current = true;
-                  }}
-                  onDismiss={() => setFixLiveState(null)}
-                  onDeleteMessage={(id) =>
-                    void deleteUnfixableFailed([id], {
-                      skipConfirm: true,
-                      deleteUncontactableLead: true,
-                    })
-                  }
-                />
-              </>
-            )}
+            <button type="button" className="btn btn-sm" disabled={busy !== null} onClick={() => void autoFixFailed()}>
+              Auto-fix &amp; re-queue
+            </button>
           </div>
+          <FixAndRerunReport
+            state={fixLiveState}
+            busy={busy !== null}
+            onStop={() => {
+              fixStopRef.current = true;
+            }}
+            onDismiss={() => setFixLiveState(null)}
+            onDeleteMessage={(id) =>
+              void deleteUnfixableFailed([id], {
+                skipConfirm: true,
+                deleteUncontactableLead: true,
+              })
+            }
+          />
+        </>
+      )}
 
-          </div>
+      {(loading || busy !== null) && (
+        <div className="progress-track" role="progressbar" aria-label="Working" aria-valuetext="Working">
+          <span />
+        </div>
+      )}
 
+      <div className="review-workbench" data-detail-open={detail ? "true" : "false"}>
+        <div className="review-queue-pane">
           {loading && messages.length === 0 ? (
-            <LoadingState label="Loading the review queue…" lines={3} />
-          ) : paged.length === 0 ? (
+            <LoadingState label="Loading the review queue…" lines={4} />
+          ) : queueItems.length === 0 ? (
             <EmptyState
               title={tab === "missing_email" ? "No missing addresses" : "Nothing in this view"}
               actions={
@@ -2398,552 +2409,117 @@ export default function ReviewPage() {
               }
             >
               {tab === "missing_email"
-                ? "Every email in this campaign has a deliverable address, so nothing needs chasing."
-                : "Email is written from qualified prospects. Nothing was changed, so research a lead and the draft appears here."}
+                ? "Every email in this campaign has a deliverable address."
+                : "Email is written from qualified prospects. Research a lead and the draft appears here."}
             </EmptyState>
           ) : (
             <>
-            <div className="m-feed mobile-only">
-              {paged.map((message) => {
-                const isFailed = message.status === "failed" || message.status === "bounced";
-                const diagnosis = isFailed
-                  ? readFailureDiagnosisFromMessage(message, message.lead_email)
-                  : null;
-                const isUnfixable = Boolean(
-                  diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)),
-                );
-                return (
-                  <div key={message.id} className="stack" style={{ gap: 6 }}>
-                    <MobileFeedRow
-                      title={message.displayName}
-                      subtitle={
-                        diagnosis
-                          ? diagnosis.cantBeFixedReason || diagnosis.failureReason
-                          : message.subject ?? "No subject yet"
-                      }
-                      meta={
-                        diagnosis
-                          ? diagnosis.recommendedAction
-                          : `${hasSendableEmail(message.lead_email) ? message.lead_email : "no email"} · ${fmtDate(message.created_at)}`
-                      }
-                      side={message.score ?? "—"}
-                      status={isUnfixable ? "Can't Be Fixed" : label(message.status)}
-                      statusTone={(isUnfixable ? "bad" : statusTone(message.status)) as "ok" | "warn" | "bad" | "info"}
-                      onClick={() => openReview(message)}
-                    />
-                    {message.status === "cancelled" && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          disabled={busy !== null}
-                          onClick={() => void cancelSchedulesBulk([message.id], { mode: "recover" })}
-                        >
-                          Move to Approved
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                          onClick={() => void sendCancelledNow(message.id)}
-                        >
-                          Send Now
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                          onClick={() => void rescheduleCancelled(message.id)}
-                        >
-                          Re-schedule
-                        </button>
-                      </div>
-                    )}
-                    {message.status === "approved" && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                          onClick={() => void sendScheduledNow(message.id)}
-                        >
-                          Send Now
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                          onClick={() => void scheduleOne(message.id)}
-                        >
-                          Re-schedule
-                        </button>
-                      </div>
-                    )}
-                    {diagnosis && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
-                        {isUnfixable ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              disabled={busy !== null}
-                              onClick={() =>
-                                void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
-                                  deleteUncontactableLead: true,
-                                })
-                              }
-                            >
-                              <Trash2 size={12} aria-hidden="true" />
-                              Delete
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              title="Retry fix & re-run anyway"
-                              aria-label={`Retry fix for ${message.displayName}`}
-                              disabled={busy !== null}
-                              onClick={() => void fixAndRerun([message.id])}
-                            >
-                              <RotateCcw size={12} aria-hidden="true" />
-                            </button>
-                          </>
-                        ) : diagnosis.failureCategory === "gmail_auth" ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              disabled={busy !== null}
-                              onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
-                            >
-                              Reconnect Google
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              title="Permanently delete this failed email"
-                              aria-label={`Delete ${message.displayName}`}
-                              disabled={busy !== null}
-                              onClick={() =>
-                                void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
-                                })
-                              }
-                            >
-                              <Trash2 size={12} aria-hidden="true" />
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              disabled={busy !== null}
-                              onClick={() => void fixAndRerun([message.id])}
-                            >
-                              {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              title="Permanently delete this failed email"
-                              aria-label={`Delete ${message.displayName}`}
-                              disabled={busy !== null}
-                              onClick={() =>
-                                void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
-                                })
-                              }
-                            >
-                              <Trash2 size={12} aria-hidden="true" />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    )}
-                    {!diagnosis && message.gatekeeper_status === "held" && message.status !== "scheduled" && message.status !== "sent" && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          disabled={busy !== null}
-                          onClick={() => void scheduleAll([message.id])}
-                        >
-                          Auto-Fix &amp; Schedule
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          disabled={busy !== null}
-                          onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
-                        >
-                          <Trash2 size={12} aria-hidden="true" />
-                          Delete
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div className="table-wrap desktop-only">
-              <table>
-                <thead>
-                  <tr>
-                    <th style={{ width: 32 }}>
-                      <input
-                        type="checkbox"
-                        aria-label="Select page emails"
-                        checked={allOnPageSelected}
-                        onChange={(e) =>
-                          setSelectedIds((prev) =>
-                            e.target.checked
-                              ? Array.from(new Set([...prev, ...paged.map((m) => m.id)]))
-                              : prev.filter((id) => !paged.some((m) => m.id === id)),
-                          )
-                        }
-                      />
-                    </th>
-                    <th style={{ width: "24%" }}>Prospect</th>
-                    <th style={{ width: "32%" }}>Subject</th>
-                    <th style={{ width: "10%" }}>Type</th>
-                    <th className="num" style={{ width: "8%" }}>Score</th>
-                    <th style={{ width: "14%" }}>Status</th>
-                    <th style={{ width: "12%" }}>Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {paged.map((message) => {
-                    const isFailed = message.status === "failed" || message.status === "bounced";
-                    const diagnosis = isFailed
-                      ? readFailureDiagnosisFromMessage(message, message.lead_email)
-                      : null;
-                    const rowUnfixable = Boolean(
-                      diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)),
-                    );
-                    return (
-                    <tr key={message.id} className="clickable" onClick={() => openReview(message)}>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Select email for ${message.displayName}`}
-                          checked={selectedIds.includes(message.id)}
-                          onChange={(e) =>
-                            setSelectedIds((prev) =>
-                              e.target.checked
-                                ? [...prev, message.id]
-                                : prev.filter((id) => id !== message.id),
-                            )
-                          }
-                        />
-                      </td>
-                      <td>
-                        <div className="strong">{message.displayName}</div>
-                        <div className="tiny">
-                          {hasSendableEmail(message.lead_email) ? message.lead_email : "no email"}
-                        </div>
-                      </td>
-                      <td style={{ minWidth: 0 }}>
-                        <div className="truncate">{message.subject ?? "—"}</div>
-                        {message.status === "scheduled" && message.scheduled_for && (
-                          <div className="tiny muted truncate">
-                            {scheduleLabel(
-                              message.scheduled_for,
-                              userTimeZone,
-                              message.lead_timezone,
-                              message.place,
-                            )}
-                          </div>
-                        )}
-                        {message.opened_at && message.status === "sent" && (
-                          <div className="tiny muted truncate">
-                            Opened ·{" "}
-                            {new Date(message.opened_at).toLocaleTimeString([], {
-                              hour: "numeric",
-                              minute: "2-digit",
-                            })}
-                          </div>
-                        )}
-                        {diagnosis && (
-                          <div className="stack" style={{ gap: 2, marginTop: 4 }}>
-                            <div className="tiny" style={{ color: "var(--bad, #b91c1c)", fontWeight: 600 }}>
-                              {diagnosis.failureReason}
-                            </div>
-                            <div className="tiny muted">
-                              {diagnosis.recommendedAction}
-                            </div>
-                          </div>
-                        )}
-                      </td>
-                      <td className="tiny">
-                        {message.kind === "followup"
-                          ? `Follow-up ${message.step}`
-                          : message.kind === "reply"
-                            ? "Your reply"
-                            : "Initial"}
-                      </td>
-                      <td className="num">{message.score ?? "—"}</td>
-                      <td style={{ minWidth: 0 }}>
-                        {diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)) ? (
-                          <Badge tone="bad">Can&apos;t Be Fixed</Badge>
-                        ) : message.gatekeeper_status === "held" &&
-                          message.status !== "scheduled" &&
-                          message.status !== "sent" ? (
-                          <Badge tone="warn">Held</Badge>
-                        ) : (
-                          <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
-                        )}
-                      </td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        {diagnosis ? (
-                          rowUnfixable ? (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-danger"
-                                style={{ marginRight: 4 }}
-                                disabled={busy !== null}
-                                onClick={() =>
-                                  void deleteUnfixableFailed([message.id], {
-                                    skipConfirm: true,
-                                    deleteUncontactableLead: true,
-                                  })
-                                }
-                              >
-                                <Trash2 size={12} aria-hidden="true" />
-                                {busy === `delete:${message.id}` ? "Deleting…" : "Delete"}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost"
-                                style={{ marginRight: 4 }}
-                                title="Retry fix & re-run anyway"
-                                aria-label={`Retry fix for ${message.displayName}`}
-                                disabled={busy !== null}
-                                onClick={() => void fixAndRerun([message.id])}
-                              >
-                                <RotateCcw size={12} aria-hidden="true" />
-                              </button>
-                            </>
-                          ) : diagnosis.failureCategory === "gmail_auth" ? (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                style={{ marginRight: 4 }}
-                                disabled={busy !== null}
-                                onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
-                              >
-                                Reconnect Google
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-danger"
-                                style={{ marginRight: 4 }}
-                                title="Permanently delete this failed email"
-                                aria-label={`Delete ${message.displayName}`}
-                                disabled={busy !== null}
-                                onClick={() =>
-                                  void deleteUnfixableFailed([message.id], {
-                                    skipConfirm: true,
-                                  })
-                                }
-                              >
-                                <Trash2 size={12} aria-hidden="true" />
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                style={{ marginRight: 4 }}
-                                disabled={busy !== null}
-                                onClick={() => void fixAndRerun([message.id])}
-                              >
-                                {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-danger"
-                                style={{ marginRight: 4 }}
-                                title="Permanently delete this failed email"
-                                aria-label={`Delete ${message.displayName}`}
-                                disabled={busy !== null}
-                                onClick={() =>
-                                  void deleteUnfixableFailed([message.id], {
-                                    skipConfirm: true,
-                                  })
-                                }
-                              >
-                                <Trash2 size={12} aria-hidden="true" />
-                              </button>
-                            </>
-                          )
-                        ) : null}
-                        {!diagnosis && message.gatekeeper_status === "held" && message.status !== "scheduled" && message.status !== "sent" && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              style={{ marginRight: 4 }}
-                              title="Auto-fix copy issues and schedule for next prime window"
-                              disabled={busy !== null}
-                              onClick={() => void scheduleAll([message.id])}
-                            >
-                              Auto-Fix &amp; Schedule
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              style={{ marginRight: 4 }}
-                              title="Permanently delete this held email"
-                              aria-label={`Delete ${message.displayName}`}
-                              disabled={busy !== null}
-                              onClick={() =>
-                                void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
-                                })
-                              }
-                            >
-                              <Trash2 size={12} aria-hidden="true" />
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          title="View research & contact"
-                          aria-label={`View research and contact for ${message.displayName}`}
-                          onClick={() => {
-                            const lead = leads.find((item) => item.id === message.lead_id);
-                            if (lead) {
-                              setResearchLead(lead);
-                              setResearchMessageId(message.id);
-                            }
-                          }}
-                        >
-                          <Info size={12} aria-hidden="true" />
-                        </button>
-                        {message.status !== "sent" && message.status !== "sending" && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            title="Rewrite this email"
-                            aria-label={`Rewrite the email for ${message.displayName}`}
-                            onClick={() => launchRewrite([message.id])}
-                          >
-                            <Pencil size={12} aria-hidden="true" />
-                          </button>
-                        )}
-                        {message.status === "scheduled" && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              title="Send this queued email now"
-                              aria-label={`Send ${message.displayName} now, outside its window`}
-                              disabled={busy !== null}
-                              onClick={() => void sendScheduledNow(message.id)}
-                            >
-                              <Send size={12} aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              title="Cancel the scheduled send"
-                              aria-label={`Cancel the scheduled send for ${message.displayName}`}
-                              disabled={busy !== null}
-                              onClick={() => void cancelSchedule(message.id)}
-                            >
-                              <Undo2 size={12} aria-hidden="true" />
-                            </button>
-                          </>
-                        )}
-                        {message.status === "approved" && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              style={{ marginRight: 4 }}
-                              title="Send this approved email right now"
-                              aria-label={`Send ${message.displayName} now`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                              onClick={() => void sendScheduledNow(message.id)}
-                            >
-                              <Send size={12} aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              title="Schedule for the prospect's prime window"
-                              aria-label={`Schedule ${message.displayName} for their prime window`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                              onClick={() => void scheduleOne(message.id)}
-                            >
-                              <CalendarClock size={12} aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              title="Move back to Awaiting approval"
-                              aria-label={`Move ${message.displayName} back to review`}
-                              disabled={busy !== null}
-                              onClick={() => void revertToReview({ scope: "single", ids: [message.id] })}
-                            >
-                              <Undo2 size={12} aria-hidden="true" />
-                            </button>
-                          </>
-                        )}
-                        {message.status === "cancelled" && (
-                          <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              style={{ marginRight: 4 }}
-                              disabled={busy !== null}
-                              onClick={() => void cancelSchedulesBulk([message.id], { mode: "recover" })}
-                            >
-                              {busy === `cancel-schedule:${message.id}` ? "Moving…" : "Move to Approved"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              title="Send Now"
-                              aria-label={`Send ${message.displayName} now`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                              onClick={() => void sendCancelledNow(message.id)}
-                            >
-                              <Send size={12} aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              title="Re-schedule"
-                              aria-label={`Re-schedule ${message.displayName}`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
-                              onClick={() => void rescheduleCancelled(message.id)}
-                            >
-                              <CalendarClock size={12} aria-hidden="true" />
-                            </button>
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+              <ReviewQueueList
+                items={queueItems}
+                activeId={review?.id ?? null}
+                selectedIds={selectedIds}
+                busy={busy !== null}
+                allSelected={allOnPageSelected}
+                onOpen={(item) => {
+                  const row = paged.find((message) => message.id === item.id);
+                  if (row) openReview(row);
+                }}
+                onToggleSelect={(id, checked) =>
+                  setSelectedIds((prev) =>
+                    checked ? Array.from(new Set([...prev, id])) : prev.filter((value) => value !== id),
+                  )
+                }
+                onSelectAll={(checked) =>
+                  setSelectedIds((prev) =>
+                    checked
+                      ? Array.from(new Set([...prev, ...paged.map((message) => message.id)]))
+                      : prev.filter((id) => !paged.some((message) => message.id === id)),
+                  )
+                }
+              />
+              <div style={{ padding: "8px 12px" }}>
+                <Pager page={page} pageSize={PAGE_SIZE} total={searched.length} onPage={setPage} />
+              </div>
             </>
           )}
-          <div style={{ padding: "0 16px 14px" }}>
-            <Pager page={page} pageSize={PAGE_SIZE} total={searched.length} onPage={setPage} />
-          </div>
-        </Card>
+        </div>
+
+        <div className="review-detail-pane">
+          {detail ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost review-mobile-back"
+                onClick={closeDrawer}
+                style={{ marginBottom: 8 }}
+              >
+                <ChevronLeft size={13} aria-hidden="true" />
+                Back to queue
+              </button>
+              <EmailDetailPanel
+                detail={detail}
+                subject={subject}
+                body={body}
+                busy={busy}
+                pane={drawerPane}
+                onPaneChange={setDrawerPane}
+                onSubjectChange={setSubject}
+                onBodyChange={setBody}
+                subjectIdeas={subjectIdeas}
+                subjectBusy={subjectBusy}
+                onSuggestSubject={() => review && void suggestSubject(review)}
+                primaryAction={drawerCta.primaryAction}
+                footerHtml={formatEmailHtml(emailFooter)}
+                onApprove={() => review && void approveMessage(review)}
+                onSave={() => review && void saveDraftOnly(review)}
+                onReject={() => review && void act("reject", review.id)}
+                onSchedule={() => {
+                  if (!review) return;
+                  if (review.status === "cancelled") void rescheduleCancelled(review.id);
+                  else void scheduleOne(review.id);
+                }}
+                onCancelSchedule={() => review && void cancelSchedule(review.id)}
+                onSend={sendReviewEmail}
+                onRevert={() => {
+                  if (!review) return;
+                  if (review.status === "cancelled") void cancelSchedulesBulk([review.id], { mode: "recover" });
+                  else void revertToReview({ scope: "single", ids: [review.id] });
+                }}
+                onRewrite={() => review && void act("regenerate", review.id)}
+                onDelete={() => review && void removeMessage(review)}
+                onResearch={openReviewResearch}
+                onFixFailed={() => review && void fixAndRerun([review.id])}
+                onReconnectGoogle={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                onClose={closeDrawer}
+                aiPanel={
+                  review ? (
+                    <ReviewChatPanel
+                      key={review.id}
+                      emailId={review.id}
+                      subject={subject}
+                      body={body}
+                      onApplyDraft={(nextSubject, nextBody) => {
+                        setSubject(nextSubject);
+                        setBody(nextBody);
+                        writeEmailDraft(review.id, { subject: nextSubject, body: nextBody });
+                        setDrawerPane("draft");
+                        setNotice("AI edit applied to the draft. Review it, then save or approve.");
+                      }}
+                    />
+                  ) : null
+                }
+              />
+            </>
+          ) : (
+            <EmptyState title="Choose an email to review">
+              Pick a row in the queue. The full email, its research evidence and Gatekeeper notes open
+              here.
+            </EmptyState>
+          )}
+        </div>
       </div>
 
-      {drawerMode && (
+      {drawerMode === "rewrite" && (
         <div
           onClick={closeDrawer}
           style={{
@@ -2956,17 +2532,11 @@ export default function ReviewPage() {
           }}
         >
           <aside
-            onClick={(e) => e.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
             role="dialog"
-            aria-label="Email review panel"
-            className="review-drawer"
+            aria-label="Email rewrite studio"
             style={{
-              width:
-                drawerMode === "rewrite"
-                  ? "min(1080px, 94vw)"
-                  : drawerPane === "assist"
-                    ? "min(1120px, 100vw)"
-                    : "min(760px, 100vw)",
+              width: "min(1080px, 96vw)",
               height: "100%",
               overflowY: "auto",
               background: "var(--surface)",
@@ -2975,490 +2545,41 @@ export default function ReviewPage() {
               padding: "16px 18px 40px",
             }}
           >
-            <div
-              className="row"
-              style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}
-            >
+            <div className="row" style={{ justifyContent: "space-between", marginBottom: 12 }}>
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={closeDrawer}
-                disabled={drawerMode === "rewrite" && rewriteBusy}
-                title={rewriteBusy ? "Automatic rewriting is still running" : "Back to the email list"}
+                disabled={rewriteBusy}
+                title={rewriteBusy ? "Automatic rewriting is still running" : "Back to the review queue"}
               >
                 <ChevronLeft size={13} aria-hidden="true" />
-                {rewriteBusy ? "Rewriting…" : "Back to Email List"}
+                {rewriteBusy ? "Rewriting…" : "Back to review"}
               </button>
               <button
                 type="button"
-                className="btn btn-sm btn-ghost"
+                className="btn btn-sm btn-ghost icon-only"
                 onClick={closeDrawer}
-                disabled={drawerMode === "rewrite" && rewriteBusy}
-                aria-label="Close review panel"
-                title={rewriteBusy ? "Automatic rewriting is still running" : "Close review panel"}
+                disabled={rewriteBusy}
+                aria-label="Close rewrite studio"
               >
                 <X size={14} aria-hidden="true" />
               </button>
             </div>
-
-            {drawerMode === "review" && review && (
-              <div
-                className="segmented"
-                role="tablist"
-                aria-label="Email review view"
-                style={{ marginBottom: 12 }}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerPane === "draft"}
-                  className={drawerPane === "draft" ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                  onClick={() => setDrawerPane("draft")}
-                >
-                  Draft
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerPane === "assist"}
-                  className={drawerPane === "assist" ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                  onClick={() => setDrawerPane("assist")}
-                >
-                  Ask AI (Verify &amp; Refine)
-                </button>
-              </div>
-            )}
-
-            {drawerMode === "rewrite" ? (
-              <>
-                <EmailRewriteWorkspace
-                  selectedIds={selectedIds}
-                  preflightTrigger={rewriteTrigger}
-                  nextBatchIds={nextBatchIds}
-                  onAcceptedChanges={reload}
-                  onApprovedMessages={syncApprovedRewrites}
-                  onQueueCountChange={setStudioCount}
-                  onBusyChange={setRewriteBusy}
-                  onOpenHeldByGatekeeper={() => {
-                    setDrawerMode(null);
-                    setTab("held");
-                    setPage(1);
-                  }}
-                />
-              </>
-            ) : review ? (
-              <div className="stack" style={{ gap: 12 }}>
-                {drawerPane === "draft" && (
-                  <>
-                <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="strong" style={{ fontSize: 16 }}>
-                    {review.displayName}
-                  </span>
-                  <Badge tone={statusTone(review.status)}>{label(review.status)}</Badge>
-                  {review.gatekeeper_status === "held" && <Badge tone="warn">Held by Gatekeeper</Badge>}
-                  {review.service && <Badge tone="info">{review.service}</Badge>}
-                  {review.angle && <Badge tone="gold">{review.angle}</Badge>}
-                </div>
-
-                <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
-                  <div className="tiny">
-                    <strong>To:</strong>{" "}
-                    {hasSendableEmail(review.lead_email) ? review.lead_email : "no email address"}
-                    {review.contact_name ? ` · ${review.contact_name}` : ""}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      const lead = leads.find((item) => item.id === review.lead_id);
-                      if (lead) {
-                        setResearchLead(lead);
-                        setResearchMessageId(review.id);
-                      } else {
-                        setError("No research record is attached to this prospect.");
-                      }
-                    }}
-                  >
-                    <Info size={12} aria-hidden="true" />
-                    Research
-                  </button>
-                </div>
-
-                {!hasSendableEmail(review.lead_email) && (
-                  <Banner tone="warn">
-                    This prospect has no email address, so this draft cannot be sent. Find a contact
-                    in Leads before approving it.
-                  </Banner>
-                )}
-
-                <div className="field">
-                  <span className="label">Subject</span>
-                  <div className="row reply-subject-row">
-                    <input
-                      className="input"
-                      value={subject}
-                      onChange={(e) => setSubject(e.target.value)}
-                    />
-                    <button
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => void suggestSubject(review)}
-                      disabled={subjectBusy || busy !== null}
-                      type="button"
-                      title="Ask AI for subject lines based on this email"
-                    >
-                      <Lightbulb size={12} aria-hidden="true" />
-                      {subjectBusy ? "Thinking…" : "Suggest"}
-                    </button>
-                  </div>
-                  {subjectIdeas.length > 0 && (
-                    <div className="row refine-tones" style={{ marginTop: 6 }}>
-                      {subjectIdeas.map((idea) => (
-                        <button
-                          key={idea}
-                          className="btn btn-sm btn-ghost"
-                          type="button"
-                          title="Use this subject"
-                          onClick={() => setSubject(idea)}
-                        >
-                          {idea}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <EmailBodyEditor value={body} onChange={setBody} minHeight={260} />
-
-                {emailFooter.trim() && (
-                  <div className="footer-preview">
-                    <div className="tiny strong" style={{ marginBottom: 6 }}>
-                      Email footer — added automatically when this is sent
-                    </div>
-                    <div dangerouslySetInnerHTML={{ __html: formatEmailHtml(emailFooter) }} />
-                  </div>
-                )}
-
-                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    className="btn btn-sm btn-primary"
-                    onClick={() => void approveMessage(review)}
-                    disabled={busy !== null || !hasSendableEmail(review.lead_email)}
-                    type="button"
-                  >
-                    {busy === `approve:${review.id}` ? (
-                      <>
-                        <Loader2 size={12} className="spin" aria-hidden="true" />
-                        Approving…
-                      </>
-                    ) : (
-                      <>
-                        <Check size={12} aria-hidden="true" />
-                        Approve &amp; Save
-                      </>
-                    )}
-                  </button>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => void saveDraftOnly(review)}
-                    disabled={busy !== null}
-                    type="button"
-                  >
-                    <Save size={12} aria-hidden="true" />
-                    {busy === `save:${review.id}` ? "Saving…" : "Save Changes"}
-                  </button>
-                  {review.status === "approved" && (
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => void revertToReview({ scope: "single", ids: [review.id] })}
-                      disabled={busy !== null}
-                      type="button"
-                      title="Move this email back to Awaiting approval"
-                    >
-                      <Undo2 size={12} aria-hidden="true" />
-                      Move back
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => void act("regenerate", review.id)}
-                    disabled={busy !== null}
-                    type="button"
-                  >
-                    {busy === "regenerate" ? "Rewriting…" : "Rewrite"}
-                  </button>
-                  {review.status === "scheduled" && review.scheduled_for && (
-                    <div className="tiny muted" style={{ flexBasis: "100%" }}>
-                      Queued for {" "}
-                      {scheduleLabel(
-                        review.scheduled_for,
-                        userTimeZone,
-                        review.lead_timezone,
-                        review.place,
-                      )}
-                      {review.schedule_reason ? ` — ${review.schedule_reason}` : ""}
-                    </div>
-                  )}
-                  {review.status === "scheduled" && (
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => void cancelSchedule(review.id)}
-                      disabled={busy !== null}
-                      type="button"
-                    >
-                      <Undo2 size={12} aria-hidden="true" />
-                      {busy === `cancel-schedule:${review.id}` ? "Canceling…" : "Cancel schedule"}
-                    </button>
-                  )}
-                  {review.status === "cancelled" && (
-                    <button
-                      className="btn btn-sm btn-primary"
-                      onClick={() => void cancelSchedulesBulk([review.id], { mode: "recover" })}
-                      disabled={busy !== null}
-                      type="button"
-                    >
-                      {busy === `cancel-schedule:${review.id}` ? "Moving…" : "Move to Approved"}
-                    </button>
-                  )}
-                  <button
-                    className={
-                      drawerCta.primaryAction === "schedule" ? "btn btn-sm btn-primary" : "btn btn-sm"
-                    }
-                    onClick={() =>
-                      review.status === "cancelled"
-                        ? void rescheduleCancelled(review.id)
-                        : void scheduleOne(review.id)
-                    }
-                    disabled={
-                      busy !== null ||
-                      !hasSendableEmail(review.lead_email) ||
-                      (review.status !== "approved" && review.status !== "scheduled" && review.status !== "cancelled")
-                    }
-                    type="button"
-                  >
-                    <CalendarClock size={12} aria-hidden="true" />
-                    {review.status === "cancelled" ? "Re-schedule" : "Schedule"}
-                  </button>
-                  <button
-                    className={
-                      drawerCta.primaryAction === "send" ? "btn btn-sm btn-primary" : "btn btn-sm"
-                    }
-                    onClick={() =>
-                      review.status === "cancelled"
-                        ? void sendCancelledNow(review.id)
-                        : void sendNow(review)
-                    }
-                    disabled={busy !== null || !hasSendableEmail(review.lead_email)}
-                    type="button"
-                  >
-                    {busy === `send:${review.id}`
-                      ? "Sending…"
-                      : drawerCta.primaryAction === "schedule" && review.status !== "cancelled"
-                        ? "Force send"
-                        : "Send now"}
-                  </button>
-                  <button
-                    className="btn btn-sm btn-danger"
-                    onClick={() => void act("reject", review.id)}
-                    disabled={busy !== null}
-                    type="button"
-                  >
-                    Reject
-                  </button>
-                  <button
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => void removeMessage(review)}
-                    disabled={busy !== null}
-                    type="button"
-                  >
-                    <Trash2 size={12} aria-hidden="true" />
-                    {busy === `delete:${review.id}` ? "Deleting…" : "Delete"}
-                  </button>
-                </div>
-
-                {(review.status === "failed" || review.status === "bounced") && (
-                  <div
-                    className="stack tiny"
-                    style={{
-                      gap: 6,
-                      padding: 10,
-                      borderRadius: 8,
-                      border: "1px solid rgba(185, 28, 28, 0.28)",
-                      background: "rgba(185, 28, 28, 0.05)",
-                    }}
-                  >
-                    {(() => {
-                      const diag = readFailureDiagnosisFromMessage(review, review.lead_email);
-                      const unfixable = diag.cantBeFixed || isFailureUnfixable(review, review.lead_email);
-                      return (
-                        <>
-                          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                            {unfixable && <Badge tone="bad">Can&apos;t Be Fixed</Badge>}
-                            <span className="strong" style={{ color: "var(--bad, #b91c1c)" }}>
-                              {diag.cantBeFixedReason || diag.failureReason}
-                            </span>
-                          </div>
-                          <span className="muted">{diag.recommendedAction}</span>
-                          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                            {unfixable ? (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-danger"
-                                  disabled={busy !== null}
-                                  onClick={() =>
-                                    void deleteUnfixableFailed([review.id], {
-                                      skipConfirm: true,
-                                      deleteUncontactableLead: true,
-                                    })
-                                  }
-                                >
-                                  <Trash2 size={12} aria-hidden="true" />
-                                  Delete
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost"
-                                  disabled={busy !== null}
-                                  onClick={() => void fixAndRerun([review.id])}
-                                >
-                                  <RotateCcw size={12} aria-hidden="true" />
-                                  Retry Fix
-                                </button>
-                              </>
-                            ) : diag.failureCategory === "gmail_auth" ? (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-primary"
-                                  disabled={busy !== null}
-                                  onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
-                                >
-                                  Reconnect Google
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-danger"
-                                  disabled={busy !== null}
-                                  onClick={() =>
-                                    void deleteUnfixableFailed([review.id], { skipConfirm: true })
-                                  }
-                                >
-                                  <Trash2 size={12} aria-hidden="true" />
-                                  Delete
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-primary"
-                                  disabled={busy !== null}
-                                  onClick={() => void fixAndRerun([review.id])}
-                                >
-                                  {busy === `fix:${review.id}` ? "Fixing…" : "Fix & Re-run"}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-danger"
-                                  disabled={busy !== null}
-                                  onClick={() =>
-                                    void deleteUnfixableFailed([review.id], { skipConfirm: true })
-                                  }
-                                >
-                                  <Trash2 size={12} aria-hidden="true" />
-                                  Delete
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </>
-                      );
-                    })()}
-                  </div>
-                )}
-
-                {review.gatekeeper_status === "held" && review.gatekeeper_report && (
-                  <div
-                    className="stack tiny"
-                    style={{
-                      gap: 6,
-                      padding: 10,
-                      borderRadius: 8,
-                      border: "1px solid rgba(180, 83, 9, 0.28)",
-                      background: "rgba(180, 83, 9, 0.05)",
-                    }}
-                  >
-                    <span className="strong">Gatekeeper held this one</span>
-                    <ul style={{ margin: 0, paddingLeft: 16 }}>
-                      {(review.gatekeeper_report.reasons ?? []).slice(0, 4).map((reason) => (
-                        <li key={reason} style={{ marginBottom: 3 }}>
-                          {reason}
-                        </li>
-                      ))}
-                    </ul>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      style={{ alignSelf: "flex-start" }}
-                      onClick={() => gate([review.id], "schedule", () => undefined, true)}
-                    >
-                      Apply Fix &amp; Allow
-                    </button>
-                  </div>
-                )}
-
-                {review.rationale && (
-                  <details>
-                    <summary className="tiny strong" style={{ cursor: "pointer" }}>
-                      Why AI wrote this ▸
-                    </summary>
-                    <p className="tiny" style={{ whiteSpace: "pre-wrap", marginTop: 6 }}>
-                      {review.rationale}
-                    </p>
-                  </details>
-                )}
-
-                <details>
-                  <summary className="tiny strong" style={{ cursor: "pointer" }}>
-                    Compare with original ▸
-                  </summary>
-                  <div className="tiny" style={{ whiteSpace: "pre-wrap", marginTop: 6 }}>
-                    {review.body || "(no original body stored)"}
-                  </div>
-                </details>
-                  </>
-                )}
-
-                {drawerPane === "assist" && (
-                  <div className="review-assist">
-                    <div className="review-assist-preview">
-                      <div className="tiny muted" style={{ marginBottom: 4 }}>
-                        Live saved draft — edits apply only when you choose Apply to Draft.
-                      </div>
-                      <div className="strong" style={{ marginBottom: 6 }}>
-                        {subject || "(no subject)"}
-                      </div>
-                      <div className="tiny" style={{ whiteSpace: "pre-wrap" }}>
-                        {body || "(no body)"}
-                      </div>
-                    </div>
-                    <ReviewChatPanel
-                      key={review.id}
-                      emailId={review.id}
-                      subject={subject}
-                      body={body}
-                      onApplyDraft={(nextSubject, nextBody) => {
-                        setSubject(nextSubject);
-                        setBody(nextBody);
-                        writeEmailDraft(review.id, { subject: nextSubject, body: nextBody });
-                        setDrawerPane("draft");
-                        setNotice("Co-Pilot edit applied to the draft. Review it, then save or approve.");
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
-            ) : null}
+            <EmailRewriteWorkspace
+              selectedIds={selectedIds}
+              preflightTrigger={rewriteTrigger}
+              nextBatchIds={nextBatchIds}
+              onAcceptedChanges={reload}
+              onApprovedMessages={syncApprovedRewrites}
+              onQueueCountChange={setStudioCount}
+              onBusyChange={setRewriteBusy}
+              onOpenHeldByGatekeeper={() => {
+                setDrawerMode(null);
+                setTab("held");
+                setPage(1);
+              }}
+            />
           </aside>
         </div>
       )}
@@ -3479,8 +2600,8 @@ export default function ReviewPage() {
             </p>
           )}
           <p className="tiny muted" style={{ margin: 0 }}>
-            Nothing sends yet: each email gets its own prime window and its own stagger, and any overflow
-            past the daily cap rolls onto the next prime day.
+            Nothing sends yet: each email gets its own prime window and its own stagger, and overflow past
+            the daily cap rolls onto the next prime day.
           </p>
           <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
             <button
@@ -3497,19 +2618,13 @@ export default function ReviewPage() {
               onClick={() => void confirmScheduleBatch()}
               disabled={scheduleBusy}
             >
-              {scheduleBusy
-                ? `Scheduling ${schedulePlan?.ids.length ?? 0} emails…`
-                : "Confirm & Schedule"}
+              {scheduleBusy ? `Scheduling ${schedulePlan?.ids.length ?? 0} emails…` : "Confirm & Schedule"}
             </button>
           </div>
         </div>
       </Modal>
 
-      <GatekeeperCheckpoint
-        run={gatekeeperRun}
-        onClose={() => setGatekeeperRun(null)}
-        onHeld={() => void reload()}
-      />
+      <GatekeeperCheckpoint run={gatekeeperRun} onClose={() => setGatekeeperRun(null)} onHeld={() => void reload()} />
 
       <SendConfirmModal
         open={sendOpen}

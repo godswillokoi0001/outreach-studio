@@ -110,21 +110,25 @@ export function GrowthExecuteModal({
         // provider/timeout failure instead of parking the whole plan.
         const res = await runWithAutoRetry({
           label: `Growth Advisor · ${stage}`,
-          execute: () =>
+          execute: ({ signal }) =>
             authedPost<{
               runId: string;
               summary: string;
               blueprint?: ExecutedCampaignBlueprint;
-            }>("/api/ai/growth-execute", {
-              stage,
-              runId: currentRunId ?? undefined,
-              recommendation: recommendation ?? null,
-              overallStrategy,
-              profile,
-              knowledgeDigest,
-              settings,
-              existingEmails,
-            }),
+            }>(
+              "/api/ai/growth-execute",
+              {
+                stage,
+                runId: currentRunId ?? undefined,
+                recommendation: recommendation ?? null,
+                overallStrategy,
+                profile,
+                knowledgeDigest,
+                settings,
+                existingEmails,
+              },
+              { retryTransient: false, signal },
+            ),
         });
 
         currentRunId = res.runId || currentRunId;

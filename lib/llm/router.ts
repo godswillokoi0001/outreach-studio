@@ -175,20 +175,40 @@ export function getSoonestCooldownRemainingMs(
 }
 
 /**
- * Concise, founder-readable state per provider: paused keys are reported as
- * paused, never as a cooldown countdown (the old "resets in ~116s" lie).
+ * Concise, honest state per provider.
+ *
+ * Availability is a MODEL question, not a key question: one cooling model on a
+ * key with three healthy models does not make the provider unavailable. That
+ * single mistake produced "Google: cooling down" while healthy models on the
+ * same key sat idle.
  */
+export type ProviderAvailabilityState =
+  | "ready"
+  | "paused"
+  | "auth error"
+  | "cooling down"
+  | "no usable model";
+
+export interface ProviderAvailabilityKey {
+  id: string;
+  provider: string;
+  enabled: boolean;
+  healthStatus: KeyHealthStatus;
+  cooldownUntil?: string | null;
+  models?: { id: string; enabled: boolean }[];
+}
+
 export function describeProviderAvailability(
-  keys: Pick<AdminAiKeyRecord, "id" | "provider" | "enabled" | "healthStatus" | "cooldownUntil">[],
+  keys: ProviderAvailabilityKey[],
   now = Date.now(),
-): { provider: string; state: string }[] {
-  const byProvider = new Map<string, typeof keys>();
+): { provider: string; state: ProviderAvailabilityState }[] {
+  const byProvider = new Map<string, ProviderAvailabilityKey[]>();
   for (const key of keys) {
     const list = byProvider.get(key.provider) ?? [];
     list.push(key);
     byProvider.set(key.provider, list);
   }
-  const rows: { provider: string; state: string }[] = [];
+  const rows: { provider: string; state: ProviderAvailabilityState }[] = [];
   for (const [provider, group] of byProvider.entries()) {
     if (group.every((k) => !k.enabled)) {
       rows.push({ provider, state: "paused" });
@@ -199,28 +219,38 @@ export function describeProviderAvailability(
       rows.push({ provider, state: "auth error" });
       continue;
     }
-    const cooldowns = enabled
-      .map((k) => {
-        const until = k.healthStatus === "cooldown" && k.cooldownUntil ? Date.parse(k.cooldownUntil) : NaN;
-        if (Number.isFinite(until) && until > now) return until - now;
-        const prefix = `${k.id}:`;
-        let soonest: number | null = null;
-        for (const [sig, entry] of keyModelCooldowns.entries()) {
-          if (!sig.startsWith(prefix) || entry.untilMs <= now) continue;
-          const left = entry.untilMs - now;
-          if (soonest === null || left < soonest) soonest = left;
-        }
-        return soonest;
-      })
-      .filter((ms): ms is number => ms !== null);
-    if (cooldowns.length >= enabled.length) {
-      // Never surface a seconds countdown: the user reads "Google: 116s" as a
-      // global stall even while other providers are trying. A provider is
-      // either ready or cooling down; the exact reset is in ai_execution_logs.
-      rows.push({ provider, state: "cooling down" });
-      continue;
+
+    let usable = 0;
+    let cooling = 0;
+    let describedModel = false;
+    for (const key of enabled) {
+      if (key.healthStatus === "invalid") continue;
+      const dbUntil =
+        key.healthStatus === "cooldown" && key.cooldownUntil ? Date.parse(key.cooldownUntil) : NaN;
+      const keyCooling = Number.isFinite(dbUntil) && dbUntil > now;
+
+      const models = key.models;
+      if (!models || models.length === 0) {
+        // No model detail supplied: fall back to the key-level signal only.
+        if (keyCooling) cooling += 1;
+        else usable += 1;
+        continue;
+      }
+      describedModel = true;
+      const enabledModels = models.filter((model) => model.enabled);
+      if (enabledModels.length === 0) continue;
+      for (const model of enabledModels) {
+        const pair = keyModelCooldowns.get(`${key.id}:${model.id}`);
+        const pairCooling = Boolean(pair && pair.untilMs > now);
+        if (keyCooling || pairCooling || isCandidateQuarantined(key.id, model.id)) cooling += 1;
+        else usable += 1;
+      }
     }
-    rows.push({ provider, state: "ready" });
+
+    if (usable > 0) rows.push({ provider, state: "ready" });
+    else if (cooling > 0) rows.push({ provider, state: "cooling down" });
+    else if (describedModel) rows.push({ provider, state: "no usable model" });
+    else rows.push({ provider, state: "cooling down" });
   }
   return rows;
 }
@@ -316,6 +346,22 @@ export function recordCandidateFailure(
     return { healthStatus: "healthy", cooldownMs: 0 };
   }
 
+  // A network/socket failure says nothing about this key: retry the pair soon
+  // and keep the key healthy so its other models keep serving.
+  const looksNetwork =
+    err.status === 0 ||
+    (!err.authFailed &&
+      /fetch failed|network ?error|socket hang up|econnreset|etimedout|enotfound|undici|dns/i.test(err.message));
+  if (looksNetwork) {
+    const ms = 45_000;
+    keyModelCooldowns.set(`${key.id}:${modelId}`, {
+      untilMs: now + ms,
+      step: 1,
+      reason: errSummary,
+    });
+    return { healthStatus: key.healthStatus, cooldownMs: ms };
+  }
+
   // Timeout (504) or upstream 5xx (502/503): cool down ONLY this specific (key, model) pair for 2m.
   // Never bench the provider's other healthy models!
   if (!err.rateLimited && !err.creditsExhausted && !err.dailyQuotaExhausted) {
@@ -339,6 +385,9 @@ export function recordCandidateFailure(
       step: 0,
       reason: errSummary,
     });
+    // Even a long Retry-After only pauses this pairing. A burst 429 must never
+    // bench the whole key (that produced the "5h left at RPM 0/15" spiral);
+    // only explicit daily/monthly exhaustion does that below.
     return { healthStatus: "healthy", cooldownMs };
   }
 

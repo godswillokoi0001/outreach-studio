@@ -108,6 +108,14 @@ export async function fetchWithTimeout(
   maxBytes = 250_000,
 ): Promise<{ res: Response; text: string }> {
   const controller = new AbortController();
+  // An outer caller (a search wave on a global deadline) can cancel this fetch
+  // too. Without this, a bounded search still waited for every slow provider.
+  const external = init.signal ?? null;
+  const onExternalAbort = () => controller.abort(external?.reason);
+  if (external) {
+    if (external.aborted) controller.abort(external.reason);
+    else external.addEventListener("abort", onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...init, signal: controller.signal, cache: "no-store" });
@@ -115,6 +123,7 @@ export async function fetchWithTimeout(
     return { res, text: raw.slice(0, maxBytes) };
   } finally {
     clearTimeout(timer);
+    external?.removeEventListener("abort", onExternalAbort);
   }
 }
 
