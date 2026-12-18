@@ -1185,6 +1185,8 @@ async function rewriteAndSelfCheckOneMessage(input: {
   maxRepairLoops?: number;
   heldStatus?: EmailRewriteItem["status"];
   onProgressStep?: (phaseLabel: string) => Promise<void>;
+  /** Absolute time by which this item must return (keeps serverless slices short). */
+  deadlineMs?: number;
 }): Promise<EmailRewriteItem> {
   const { ownerId, message, snap, kb, existingItem } = input;
   const totalAttempts = Math.max(1, input.maxRepairLoops ?? MAX_SELF_CHECK_ATTEMPTS);
@@ -1319,8 +1321,12 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
   };
   let passed = false;
   let attempts = 0;
+  let haveCandidate = false;
 
   for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+    // When a previous attempt already produced a draft, stop regenerating once
+    // there is too little time left to finish another model call cleanly.
+    if (haveCandidate && input.deadlineMs && Date.now() + 7_000 > input.deadlineMs) break;
     attempts = attempt;
     await input.onProgressStep?.(
       attempt === 1
@@ -1345,7 +1351,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       mode: promptMode,
     });
 
-    const { data: generated } = await LLMGateway.completeJSON<{
+    const llmPromise = LLMGateway.completeJSON<{
       analysis?: {
         decisionMaker?: string;
         role?: string;
@@ -1384,6 +1390,21 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
         },
       },
     );
+    llmPromise.catch(() => {});
+    let generated: Awaited<typeof llmPromise>["data"];
+    try {
+      if (input.deadlineMs) {
+        const remaining = input.deadlineMs - Date.now();
+        if (remaining <= 2_000) throw new RewriteSliceDeadlineError();
+        generated = (await withSliceDeadline(llmPromise, remaining)).data;
+      } else {
+        generated = (await llmPromise).data;
+      }
+    } catch (err) {
+      // Keep the draft from the previous attempt if time ran out before the next.
+      if (isRewriteSliceDeadlineError(err) && haveCandidate) break;
+      throw err;
+    }
 
     const rawCandidateSubject = stripUnresolvedPlaceholders(String(generated.subject ?? ""))
       .split("\n")[0]
@@ -1406,6 +1427,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     });
     candidateSubject = repairedDraft.subject;
     candidateBody = repairedDraft.body;
+    haveCandidate = true;
     subjectOptions = Array.from(
       new Set(
         [
@@ -2104,6 +2126,7 @@ export async function runEmailRewriteJobPipeline(input: {
               kb,
               existingItem: workspace.itemsByMessageId[msgId],
               instruction: input.instruction,
+              deadlineMs: startedMs + REWRITE_ITEM_DEADLINE_MS - 1_500,
               onProgressStep: async (detail) => {
                 await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "in_progress", detail);
               },
