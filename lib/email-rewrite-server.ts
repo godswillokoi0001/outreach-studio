@@ -1789,6 +1789,41 @@ function rewriteSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * One rewrite item can take longer than a serverless function allows when
+ * providers are slow. Cap the awaited work per slice and hand the rest to the
+ * continuation endpoint while there is still time to return a response.
+ */
+const REWRITE_SLICE_HANDOFF_MS = 20_000;
+const REWRITE_ITEM_DEADLINE_MS = 38_000;
+
+class RewriteSliceDeadlineError extends Error {
+  constructor() {
+    super("Paused before the serverless time limit — this email will retry automatically.");
+    this.name = "RewriteSliceDeadlineError";
+  }
+}
+
+function isRewriteSliceDeadlineError(err: unknown): boolean {
+  return err instanceof RewriteSliceDeadlineError;
+}
+
+function withSliceDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new RewriteSliceDeadlineError()), Math.max(1, ms));
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 /** One clean line for the item badge; a stack trace is never shown in the Studio. */
 function oneLineFailure(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? "");
@@ -1981,8 +2016,9 @@ export async function runEmailRewriteJobPipeline(input: {
         continue;
       }
 
-      // Serverless 60s safety handoff: if running via HTTP and >42s elapsed with more leads left, chain cleanly
-      if (input.continueOrigin && Date.now() - startedMs > 42_000) {
+      // Serverless safety handoff: leave plenty of time for the next item to
+      // finish or hit its own deadline before the 60s function limit.
+      if (input.continueOrigin && Date.now() - startedMs > REWRITE_SLICE_HANDOFF_MS) {
         const remainingIds = input.targetIds.slice(idx);
         const expMs = Date.now() + 120_000;
         const sig = signRewriteContinuationToken(input.ownerId, input.jobId, expMs);
@@ -2049,21 +2085,28 @@ export async function runEmailRewriteJobPipeline(input: {
       for (let attempt = 1; attempt <= MAX_ITEM_ATTEMPTS; attempt += 1) {
         itemFailure = null;
         try {
-          const verifiedLead = await verifyLeadEmailForRewrite(input.ownerId, lead, msg.to_email ?? lead.email);
-          const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, verifiedLead, { forceRefresh: true });
-          leadMap.set(lead.id, enrichedLead);
-          const rewrittenItem = await rewriteAndSelfCheckOneMessage({
-            ownerId: input.ownerId,
-            message: msg,
-            lead: enrichedLead,
-            snap,
-            kb,
-            existingItem: workspace.itemsByMessageId[msgId],
-            instruction: input.instruction,
-            onProgressStep: async (detail) => {
-              await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "in_progress", detail);
-            },
-          });
+          const remainingMs = REWRITE_ITEM_DEADLINE_MS - (Date.now() - startedMs);
+          if (remainingMs <= 4_000) throw new RewriteSliceDeadlineError();
+          const itemWork = (async () => {
+            const verifiedLead = await verifyLeadEmailForRewrite(input.ownerId, lead, msg.to_email ?? lead.email);
+            const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, verifiedLead, { forceRefresh: true });
+            leadMap.set(lead.id, enrichedLead);
+            return await rewriteAndSelfCheckOneMessage({
+              ownerId: input.ownerId,
+              message: msg,
+              lead: enrichedLead,
+              snap,
+              kb,
+              existingItem: workspace.itemsByMessageId[msgId],
+              instruction: input.instruction,
+              onProgressStep: async (detail) => {
+                await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "in_progress", detail);
+              },
+            });
+          })();
+          // The abandoned attempt may still settle later; never leave it unhandled.
+          itemWork.catch(() => {});
+          const rewrittenItem = await withSliceDeadline(itemWork, remainingMs);
 
           // A rewrite never deletes a lead, never holds an email for the
           // Gatekeeper and never stops the batch. An email with no usable
@@ -2092,6 +2135,7 @@ export async function runEmailRewriteJobPipeline(input: {
           break;
         } catch (err) {
           itemFailure = err;
+          if (isRewriteSliceDeadlineError(err)) break;
           const transient = isQuotaOrRateLimitFailure(err) || isTransientRewriteFailure(err);
           if (attempt < MAX_ITEM_ATTEMPTS && transient) {
             await rewriteSleep(ITEM_RETRY_DELAYS_MS[attempt - 1] ?? 5_000);
@@ -2104,6 +2148,7 @@ export async function runEmailRewriteJobPipeline(input: {
       if (!itemSucceeded) {
         const reason = oneLineFailure(itemFailure);
         const isSys =
+          isRewriteSliceDeadlineError(itemFailure) ||
           isQuotaOrRateLimitFailure(itemFailure) ||
           isTransientRewriteFailure(itemFailure) ||
           itemFailure instanceof LLMGatewayError;
