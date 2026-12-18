@@ -21,6 +21,7 @@ import {
   recoverExpiredCooldowns,
   getSoonestCooldownRemainingMs,
   describeProviderAvailability,
+  keyBlockedReason,
 } from "./router";
 import {
   estimateRequestInputTokens,
@@ -38,6 +39,7 @@ import {
   listUserAiKeys,
   quarantineAdminKeyModel,
 } from "./store";
+import { classifyAiFailure, type AiErrorClass } from "./error-class";
 import {
   GEMINI_CURRENT_MODELS,
   getProviderMeta,
@@ -96,6 +98,9 @@ const RETIRED_MODEL_RE =
  */
 export function sanitizeGatewayErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  if (/402|billing|payment required|insufficient.*(?:credit|balance|funds)|no resource package|top.?up/i.test(raw)) {
+    return "The AI provider rejected this key for billing. An administrator needs to check the provider account.";
+  }
   if (/rate limit|quota|too many requests|429/i.test(raw)) {
     return "The AI service is briefly rate limited. Please try again in a moment.";
   }
@@ -265,6 +270,8 @@ export interface GatewayRequest {
    * provider rotation instead of the same dead endpoint again.
    */
   avoidProviders?: string[];
+  /** Durable job that owns this call (research job, rewrite job, ...). */
+  jobId?: string | null;
 }
 
 export interface GatewayTextResult {
@@ -404,6 +411,10 @@ async function runPooledAutoFailover<T>(input: {
       latencyMs: Date.now() - input.startedAt,
       status: "failed",
       errorSummary: errMsg,
+      errorClass: adminKeys.length === 0 ? "provider_unavailable" : shortWait ? "rate_limited" : "provider_unavailable",
+      retryCount: 0,
+      jobId: input.req.jobId ?? null,
+      fallbackSucceeded: false,
     };
     void appendAiExecutionLog(failReceipt).catch(() => {});
     throw new LLMGatewayError(errMsg, {
@@ -418,6 +429,7 @@ async function runPooledAutoFailover<T>(input: {
   }
 
   let lastErr: unknown = null;
+  let lastProviderErr: GatewayProviderError | null = null;
   // Attempts and skips are counted separately: skipping a benched or cooling
   // candidate must never consume the failover budget.
   let attempts = 0;
@@ -556,6 +568,10 @@ async function runPooledAutoFailover<T>(input: {
         groundingSource: raw.grounded ? "google_search" : null,
         latencyMs: Date.now() - input.startedAt,
         status: "success",
+        errorClass: "none",
+        retryCount: Math.max(0, attempts - 1),
+        jobId: input.req.jobId ?? null,
+        fallbackSucceeded: input.fallbackUsedFromByok || i > 0,
       };
       void appendAiExecutionLog(receipt).catch(() => {});
       return { parsed, raw, receipt };
@@ -568,6 +584,7 @@ async function runPooledAutoFailover<T>(input: {
               status: 502,
               retryable: true,
             });
+      lastProviderErr = gErr;
       if (isGoogleGrounding && (gErr.status === 400 || gErr.status === 403 || /search|grounding|billing|permission/i.test(gErr.message))) {
         markGoogleGroundingBlocked(candidate.key.id);
       }
@@ -607,6 +624,19 @@ async function runPooledAutoFailover<T>(input: {
         errorSummary: `${candidate.key.provider}/${candidate.model.id} ${gErr.status}: ${hopReason}${
           gErr.providerBody ? ` | body: ${gErr.providerBody}` : ""
         }`.slice(0, 300),
+        errorClass: classifyAiFailure({
+          status: gErr.status,
+          message: gErr.message,
+          authFailed: gErr.authFailed,
+          billingExhausted: gErr.creditsExhausted,
+          quotaExhausted: gErr.dailyQuotaExhausted,
+          rateLimited: gErr.rateLimited,
+          modelNotFound: gErr.modelNotFound,
+          modelUnsupported: gErr.modelUnsupported,
+        }),
+        retryCount: Math.max(0, attempts - 1),
+        jobId: input.req.jobId ?? null,
+        fallbackSucceeded: false,
       } as GatewayReceipt).catch(() => {});
       // On upstream timeout (504), immediately skip remaining models on this stalled provider key in this request
       keyFailures.set(
@@ -664,6 +694,21 @@ async function runPooledAutoFailover<T>(input: {
     latencyMs: Date.now() - input.startedAt,
     status: "failed",
     errorSummary: hopSummary ? `${finalErrMsg} [${hopSummary}]` : finalErrMsg,
+    errorClass: lastProviderErr
+      ? classifyAiFailure({
+          status: lastProviderErr.status,
+          message: lastProviderErr.message,
+          authFailed: lastProviderErr.authFailed,
+          billingExhausted: lastProviderErr.creditsExhausted,
+          quotaExhausted: lastProviderErr.dailyQuotaExhausted,
+          rateLimited: lastProviderErr.rateLimited,
+          modelUnsupported: lastProviderErr.modelUnsupported,
+          modelNotFound: lastProviderErr.modelNotFound,
+        })
+      : ("provider_unavailable" as AiErrorClass),
+    retryCount: Math.max(0, attempts - 1),
+    jobId: input.req.jobId ?? null,
+    fallbackSucceeded: false,
   };
   void appendAiExecutionLog(failReceipt).catch(() => {});
 
@@ -776,6 +821,10 @@ async function executeGatewayCore<T>(
         grounded: raw.grounded,
         latencyMs: Date.now() - startedAt,
         status: "success",
+        errorClass: "none",
+        retryCount: 0,
+        jobId: req.jobId ?? null,
+        fallbackSucceeded: false,
       };
       void appendAiExecutionLog(receipt).catch(() => {});
       return { parsed, raw, receipt };
@@ -808,6 +857,22 @@ async function executeGatewayCore<T>(
         latencyMs: Date.now() - startedAt,
         status: "failed",
         errorSummary: errMsg,
+        errorClass:
+          err instanceof GatewayProviderError
+            ? classifyAiFailure({
+                status: err.status,
+                message: err.message,
+                authFailed: err.authFailed,
+                billingExhausted: err.creditsExhausted,
+                quotaExhausted: err.dailyQuotaExhausted,
+                rateLimited: err.rateLimited,
+                modelUnsupported: err.modelUnsupported,
+                modelNotFound: err.modelNotFound,
+              })
+            : "application_error",
+        retryCount: 0,
+        jobId: req.jobId ?? null,
+        fallbackSucceeded: false,
       };
       void appendAiExecutionLog(failReceipt).catch(() => {});
 
@@ -885,8 +950,7 @@ export const LLMGateway = {
       const adminKeys = await listAdminAiKeys();
       canTryNativeGoogle = adminKeys.some(
         (k) =>
-          k.enabled &&
-          k.healthStatus !== "invalid" &&
+          !keyBlockedReason(k) &&
           k.provider === "google" &&
           !isGoogleGroundingBlocked(k.id) &&
           k.models.some((m) => m.enabled && m.capabilities.grounding),
@@ -1059,7 +1123,7 @@ export const LLMGateway = {
     if (userSettings.mode === "system_auto" || (candidates.length === 0 && userSettings.fallbackToSystemAuto)) {
       const adminKeys = await listAdminAiKeys();
       for (const k of adminKeys) {
-        if (!k.enabled || k.healthStatus === "invalid") continue;
+        if (keyBlockedReason(k)) continue;
         if (k.provider === "google" || k.provider === "groq" || k.provider === "openai") {
           try {
             const apiKey = decryptStoredGatewayKey(k.encryptedKey);

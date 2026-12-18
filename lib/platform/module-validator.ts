@@ -327,7 +327,9 @@ export const MODULE_VALIDATORS: ModuleCheckDescriptor[] = [
     run: async () => {
       const policy = await getInternalPlatformPolicy();
       const adminPool = await listAdminAiKeys();
-      const healthyPool = adminPool.filter((k) => k.enabled && k.healthStatus === "healthy");
+      const healthyPool = adminPool.filter(
+        (k) => k.enabled && (k.healthStatus === "healthy" || k.healthStatus === "degraded"),
+      );
       const legacyEnabled = policy.providers.filter(
         (p) => p.enabled && Boolean(decryptPlatformProviderKey(policy, p.id)),
       );

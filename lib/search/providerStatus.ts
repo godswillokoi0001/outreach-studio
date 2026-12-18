@@ -4,6 +4,7 @@ import {
   SEARCH_PROVIDER_CATALOG,
   normalizeSearchProviderId,
   type AdminSearchKeyPublic,
+  type KeyHealthStatus,
   type SearchProviderId,
   type SearchProviderState,
   type SearchProviderStateStatus,
@@ -18,14 +19,15 @@ export function computeSearchProviderStatus(input: {
   keyless?: boolean;
   hasKey: boolean;
   enabled: boolean;
-  healthStatus?: "healthy" | "cooldown" | "invalid" | null;
+  healthStatus?: KeyHealthStatus | null;
   quotaStatus?: "healthy" | "near_limit" | "exhausted" | "keyless" | null;
 }): SearchProviderStateStatus {
   if (input.keyless) return "keyless";
   if (!input.hasKey) return "not_configured";
-  if (input.healthStatus === "invalid") return "invalid";
+  if (input.healthStatus === "invalid" || input.healthStatus === "billing_blocked") return "invalid";
   if (!input.enabled) return "paused";
-  if (input.healthStatus === "cooldown") return "cooldown";
+  if (input.healthStatus === "quota_exhausted") return "exhausted";
+  if (input.healthStatus === "cooldown" || input.healthStatus === "rate_limited") return "cooldown";
   if (input.quotaStatus === "exhausted") return "exhausted";
   if (input.quotaStatus === "near_limit") return "near_limit";
   return "active";

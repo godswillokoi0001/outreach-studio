@@ -38,7 +38,12 @@ import {
   RESEARCH_BATCH_NEXT_LARGE,
   researchProgressLabel,
 } from "@/lib/research-batch";
-import { runResearchBatch } from "@/lib/research-batch-client";
+import {
+  clearStoredResearchJobId,
+  readStoredResearchJobId,
+  runResearchBatch,
+} from "@/lib/research-batch-client";
+import type { ResearchJobProgress } from "@/lib/research-jobs";
 import type { Campaign, Lead } from "@/lib/types";
 import { usePersistedPageState } from "@/lib/usePersistedPageState";
 import type { DiscoveryCandidate, VerificationStatus } from "@/lib/intelligence";
@@ -482,8 +487,66 @@ export default function ResearchPage() {
     total: number;
   } | null>(null);
   const researchControl = useRef({ paused: false, stopped: false });
+  const [resumableJob, setResumableJob] = useState<{
+    jobId: string;
+    status: string;
+    done: number;
+    verified: number;
+    skipped: number;
+    total: number;
+    pending: number;
+  } | null>(null);
 
   const resultsRef = useRef<HTMLDivElement>(null);
+
+  /** Read the persisted job for this campaign so a refresh never loses progress. */
+  const refreshResumableJob = useCallback(async () => {
+    if (!campaignId) {
+      setResumableJob(null);
+      return;
+    }
+    const storedId = readStoredResearchJobId(campaignId);
+    if (!storedId) {
+      setResumableJob(null);
+      return;
+    }
+    try {
+      const res = await authedPost<{ job: ResearchJobProgress }>("/api/research/batch-step", {
+        action: "status",
+        jobId: storedId,
+      });
+      const job = res.job;
+      if (!job || job.terminal || job.pending <= 0) {
+        clearStoredResearchJobId(campaignId);
+        setResumableJob(null);
+        return;
+      }
+      setResumableJob({
+        jobId: job.jobId,
+        status: job.status,
+        done: job.done,
+        verified: job.verified,
+        skipped: job.skipped,
+        total: job.total,
+        pending: job.pending,
+      });
+    } catch {
+      // Stale or unreachable job: let the user start a fresh run.
+      clearStoredResearchJobId(campaignId);
+      setResumableJob(null);
+    }
+  }, [campaignId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (!cancelled) void refreshResumableJob();
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [refreshResumableJob]);
 
   const reload = useCallback(async () => {
     try {
@@ -649,27 +712,32 @@ export default function ResearchPage() {
     }
   };
 
-  /** Campaign-wide research in safe 3-lead steps, with a live progress strip. */
-  const startResearchBatch = async (limit?: number) => {
+  /** Campaign-wide research in durable 3-lead steps, with a live progress strip. */
+  const startResearchBatch = async (limit?: number, resumeJobId?: string) => {
     if (researchBatch || !campaignId) return;
     const campaignLeads = leads.filter((lead) => lead.campaign_id === campaignId);
-    const plan = buildResearchBatchPlan({ leads: campaignLeads, mode: "campaign", limit });
-    if (plan.leadIds.length === 0) {
+    const plan = resumeJobId
+      ? { leadIds: [] as string[], chunks: [] as string[][], skipped: [] as { leadId: string; business: string | null; reason: string }[] }
+      : buildResearchBatchPlan({ leads: campaignLeads, mode: "campaign", limit });
+    if (!resumeJobId && plan.leadIds.length === 0) {
       toast.info("Nothing to research", "Every lead in this campaign already has verified research.");
       return;
     }
     researchControl.current = { paused: false, stopped: false };
+    const resumedProgress = resumeJobId && resumableJob?.jobId === resumeJobId ? resumableJob : null;
     setResearchBatch({
       paused: false,
-      done: 0,
-      verified: 0,
-      skipped: plan.skipped.length,
-      total: plan.leadIds.length,
+      done: resumedProgress?.done ?? 0,
+      verified: resumedProgress?.verified ?? 0,
+      skipped: resumedProgress?.skipped ?? plan.skipped.length,
+      total: resumedProgress?.total ?? plan.leadIds.length,
     });
     try {
       const outcome = await runResearchBatch({
         chunks: plan.chunks,
         control: researchControl.current,
+        campaignId,
+        jobId: resumeJobId,
         onProgress: (progress) =>
           setResearchBatch({
             paused: researchControl.current.paused,
@@ -680,14 +748,41 @@ export default function ResearchPage() {
           }),
       });
       await reload();
-      toast.success(
-        outcome.stopped ? "Research stopped" : "Batch research finished",
-        `${outcome.verified} verified · ${outcome.skipped + plan.skipped.length} skipped.`,
-      );
+      if (outcome.stopped && outcome.jobId && !outcome.job?.terminal) {
+        setResumableJob({
+          jobId: outcome.jobId,
+          status: outcome.job?.status ?? "paused",
+          done: outcome.job?.done ?? 0,
+          verified: outcome.job?.verified ?? 0,
+          skipped: outcome.job?.skipped ?? 0,
+          total: outcome.job?.total ?? plan.leadIds.length,
+          pending: outcome.job?.pending ?? Math.max(0, (outcome.job?.total ?? plan.leadIds.length) - (outcome.job?.done ?? 0)),
+        });
+        toast.info("Research paused", "Saved progress is kept. Resume any time.");
+      } else {
+        setResumableJob(null);
+        toast.success(
+          outcome.job?.status === "completed_with_errors" ? "Batch research finished with issues" : "Batch research finished",
+          `${outcome.verified} verified · ${outcome.skipped + plan.skipped.length} skipped.`,
+        );
+      }
     } catch (err) {
       setError(errorMessage(err));
+      void refreshResumableJob();
     } finally {
       setResearchBatch(null);
+    }
+  };
+
+  const cancelResumableJob = async (jobId: string) => {
+    try {
+      await authedPost("/api/research/batch-step", { action: "cancel", jobId });
+      clearStoredResearchJobId(campaignId);
+      setResumableJob(null);
+      toast.info("Research job cancelled", "Unprocessed leads stay unchanged.");
+      await reload();
+    } catch (err) {
+      setError(errorMessage(err));
     }
   };
 
@@ -804,6 +899,32 @@ export default function ResearchPage() {
                   { label: "New campaign", onSelect: () => router.push("/campaigns") },
                 ]}
               />
+              {resumableJob && !researchBatch && (
+                <div
+                  className="row"
+                  style={{ gap: 8, flexWrap: "wrap", marginTop: 12, alignItems: "center" }}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="tiny strong">
+                    Saved research job: {resumableJob.done} / {resumableJob.total} processed · {resumableJob.pending} waiting
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void startResearchBatch(undefined, resumableJob.jobId)}
+                  >
+                    Resume research
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => void cancelResumableJob(resumableJob.jobId)}
+                  >
+                    Cancel job
+                  </button>
+                </div>
+              )}
               {researchBatch && (
                 <div className="stack" style={{ gap: 6, marginTop: 12 }} role="status" aria-live="polite">
                   <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>

@@ -3,6 +3,7 @@
 import { MUTATING_TOOLS, sanitizeRoute, type AppRoute } from "./agent-meta";
 import { authedGet, authedPost, errorMessage } from "./client";
 import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
+import { approvalGateRefusal } from "./gatekeeper/approval-gate";
 import type { ComposedEmail } from "./compose";
 import {
   addKnowledgeSource,
@@ -1405,7 +1406,20 @@ export async function executeAgentTool(
         if (!msg) {
           return { ok: false, summary: `Message ${messageId} not found.`, data: { error: "Message not found" } };
         }
-        // Approving from chat is the same gate as approving in the UI.
+        // Approving from chat is the same gate as approving in the UI: a held
+        // or blocked email can never be approved from here either.
+        const chatGateRefusal = approvalGateRefusal({
+          gatekeeperStatus: msg.gatekeeper_status,
+          subject: msg.subject,
+          body: msg.body,
+        });
+        if (chatGateRefusal) {
+          return {
+            ok: false,
+            summary: `Held ${messageId}: ${chatGateRefusal}`,
+            data: { error: chatGateRefusal, code: "gatekeeper_blocked" },
+          };
+        }
         const [approvalLeads, approvalSettings] = await Promise.all([listLeads(uid), getSettings(uid)]);
         const approvalLead = approvalLeads.find((lead) => lead.id === msg.lead_id) ?? null;
         const protocol = runProtocol({

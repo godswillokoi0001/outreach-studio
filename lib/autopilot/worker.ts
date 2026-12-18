@@ -183,11 +183,15 @@ async function runRewriteMission(
     "Gatekeeper",
   );
   let repaired = false;
+  const blockedInspection = inspection.blocked ?? [];
+  const failingEntries = [...inspection.held, ...blockedInspection];
   let heldReasons: string[] =
-    inspection.held[0]?.report.checks
-      .filter((check) => !check.passed)
-      .map((check) => check.reason)
-      .filter((reason): reason is string => Boolean(reason)) ?? [];
+    (failingEntries[0]?.report.reasons?.length
+      ? failingEntries[0].report.reasons
+      : failingEntries[0]?.report.checks
+          .filter((check) => !check.passed)
+          .map((check) => check.reason)
+          .filter((reason): reason is string => Boolean(reason))) ?? [];
 
   // 4) Autonomous self-repair loop (deterministic fix, then a fresh rewrite
   //    that quotes the Gatekeeper's own feedback).
@@ -195,7 +199,7 @@ async function runRewriteMission(
     0,
     Math.min(mission.config?.autoRepairAttempts ?? AUTOPILOT_MAX_REPAIRS, AUTOPILOT_MAX_REPAIRS),
   );
-  for (let attempt = 1; attempt <= maxRepairs && inspection.held.length > 0; attempt += 1) {
+  for (let attempt = 1; attempt <= maxRepairs && (inspection.held.length > 0 || (inspection.blocked ?? []).length > 0); attempt += 1) {
     await updateMissionItem(ctx.ownerId, item.id, { step: "auto_repair", repairAttempts: attempt });
     if (attempt === 1) {
       const fix: ApplyGatekeeperFixesResult = await withTimeout(
@@ -205,7 +209,7 @@ async function runRewriteMission(
       );
       if (fix.ready.includes(item.message_id)) {
         repaired = true;
-        inspection = { passed: inspection.held, held: [] };
+        inspection = { passed: inspection.held, held: [], blocked: [] };
         break;
       }
       heldReasons = fix.held[0]?.reasons?.length ? fix.held[0].reasons : heldReasons;
@@ -243,7 +247,7 @@ async function runRewriteMission(
   }
 
   // 5) Strict zero-bypass: never promote, send or schedule a failing email.
-  if (inspection.held.length > 0 || inspection.passed.length === 0) {
+  if (inspection.held.length > 0 || (inspection.blocked ?? []).length > 0 || inspection.passed.length === 0) {
     const reason = firstReason(heldReasons);
     return {
       kind: "held",

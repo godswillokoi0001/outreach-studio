@@ -11,6 +11,7 @@ import {
   validateAndNormalizeSubject,
 } from "./outreach-rules";
 import { inspectEmailDeterministically } from "./gatekeeper/inspect";
+import { approvalGateRefusal } from "./gatekeeper/approval-gate";
 import type { GatekeeperLead, GatekeeperReport } from "./gatekeeper/types";
 import {
   advanceBackgroundJobStep,
@@ -2254,6 +2255,7 @@ export type RewriteSkipReason =
   | "missing_copy"
   | "changed_on_server"
   | "failed_protocol"
+  | "gatekeeper_blocked"
   | "not_found";
 
 export interface RewriteSkip {
@@ -2432,6 +2434,23 @@ export async function approveRewrittenMessages(input: {
       continue;
     }
 
+    // A Gatekeeper-held or blocked email can never be approved with the same
+    // copy. Editing the copy re-runs the deterministic protocol below; a
+    // blocked email must be corrected and re-evaluated through the Gatekeeper
+    // fix route (apply-fix) before it can be approved.
+    const copyChanged =
+      subject.trim() !== (ownedMsg.subject ?? "").trim() ||
+      body.trim() !== (ownedMsg.body ?? "").trim();
+    const gateRefusal = approvalGateRefusal({
+      gatekeeperStatus: ownedMsg.gatekeeper_status,
+      subject,
+      body,
+    });
+    if (gateRefusal && !(ownedMsg.gatekeeper_status === "held" && copyChanged)) {
+      skip(id, "gatekeeper_blocked");
+      continue;
+    }
+
     // Stage 1-5 on the exact copy about to become "approved". Nothing is
     // approved on the strength of a rewrite from an earlier turn.
     const approval = runProtocol({
@@ -2443,11 +2462,28 @@ export async function approveRewrittenMessages(input: {
       intent: "approve",
       explicitIds: explicitIds.length > 0 ? explicitIds : [id],
     });
-    // Rewrite Studio saves the draft here; the Gatekeeper is the only judge and
-    // it runs at Schedule/Send. A copy-rule miss never blocks an approval, but
-    // the protocol's deterministic clean-up is still applied.
     if (approval.subject) subject = approval.subject;
     if (approval.body) body = approval.body;
+    if (!approval.passed) {
+      // The protocol may have deterministically normalised the copy (for
+      // example a polluted greeting). Approve only when the exact normalised
+      // copy passes the same protocol again.
+      const recheck = runProtocol({
+        message: { id, subject, body, kind: ownedMsg.kind, status: ownedMsg.status },
+        lead: (lead ?? null) as unknown as ProtocolLead,
+        senderName: snap.settings.sender_name,
+        senderCompany: snap.settings.sender_company,
+        senderRole: snap.settings.sender_role,
+        intent: "approve",
+        explicitIds: explicitIds.length > 0 ? explicitIds : [id],
+      });
+      if (!recheck.passed) {
+        skip(id, "failed_protocol");
+        continue;
+      }
+      if (recheck.subject) subject = recheck.subject;
+      if (recheck.body) body = recheck.body;
+    }
 
     const row = await store.updateMessageFields(input.ownerId, id, {
       subject,
@@ -2456,6 +2492,8 @@ export async function approveRewrittenMessages(input: {
       rationale: item?.analysis?.chosenPattern.overallReason ?? ownedMsg.rationale,
       status: "approved",
       approved_at: nowIso,
+      // An edited held email must pass the Gatekeeper again before sending.
+      ...(ownedMsg.gatekeeper_status === "held" && copyChanged ? { gatekeeper_status: "pending" } : {}),
     });
 
     if (!row || row.status !== "approved") {

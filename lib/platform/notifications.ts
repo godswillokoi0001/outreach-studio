@@ -247,7 +247,7 @@ export async function syncLiveSystemNotifications(): Promise<void> {
       supabaseServer
         .from("admin_ai_keys")
         .select("id, provider, label, health_status, last_error")
-        .in("health_status", ["cooling_down", "invalid", "exhausted"])
+        .in("health_status", ["cooldown", "degraded", "rate_limited", "quota_exhausted", "billing_blocked", "invalid"])
         .limit(15),
     ]);
 

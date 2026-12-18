@@ -1,6 +1,7 @@
 import { supabaseServer } from "./supabase-server";
 import type { OperatorBatchStepOutcome } from "./operator-batch";
 import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
+import { approvalGateRefusal } from "./gatekeeper/approval-gate";
 
 /**
  * Server-side mutations for the Operator's chunked bulk jobs.
@@ -40,14 +41,22 @@ export async function setOperatorMessageStatuses(input: {
 
   const { data, error } = await supabaseServer
     .from("messages")
-    .select("id, status, lead_id, subject, body, kind")
+    .select("id, status, lead_id, subject, body, kind, gatekeeper_status")
     .eq("owner_id", input.ownerId)
     .in("id", ids);
   if (error) throw new Error(`Could not read the selected emails: ${error.message}`);
 
   const rows = new Map<
     string,
-    { id: string; status: string; lead_id: string | null; subject: string; body: string; kind: string }
+    {
+      id: string;
+      status: string;
+      lead_id: string | null;
+      subject: string;
+      body: string;
+      kind: string;
+      gatekeeper_status: string | null;
+    }
   >();
   for (const row of (data ?? []) as Record<string, unknown>[]) {
     rows.set(String(row.id), {
@@ -57,6 +66,7 @@ export async function setOperatorMessageStatuses(input: {
       subject: String(row.subject ?? ""),
       body: String(row.body ?? ""),
       kind: String(row.kind ?? "initial"),
+      gatekeeper_status: row.gatekeeper_status ? String(row.gatekeeper_status) : null,
     });
   }
 
@@ -68,7 +78,9 @@ export async function setOperatorMessageStatuses(input: {
   for (const part of chunkArray(leadIds, 100)) {
     const { data: leadRows } = await supabaseServer
       .from("leads")
-      .select("*")
+      .select(
+        "id, owner_id, business, contact_name, role, email, email_norm, website, status, score, research, research_at, research_ok, do_not_contact, email_verified, email_source, email_evidence_url, email_verified_at",
+      )
       .eq("owner_id", input.ownerId)
       .in("id", part);
     for (const lead of (leadRows ?? []) as Record<string, unknown>[]) {
@@ -91,6 +103,15 @@ export async function setOperatorMessageStatuses(input: {
       const email = row.lead_id ? leadEmailById.get(row.lead_id) ?? "" : "";
       if (!EMAIL_SHAPE.test(email)) {
         failed.push({ id, error: "Contact has no usable email address." });
+        continue;
+      }
+      const gateRefusal = approvalGateRefusal({
+        gatekeeperStatus: row.gatekeeper_status,
+        subject: row.subject,
+        body: row.body,
+      });
+      if (gateRefusal) {
+        failed.push({ id, error: gateRefusal });
         continue;
       }
       // Bulk approval runs the same five stages as the UI: an email that fails

@@ -1,3 +1,6 @@
+import type { AiErrorClass } from "./error-class";
+export type { AiErrorClass };
+
 export type GatewayProviderId =
   | "google"
   | "nvidia"
@@ -550,7 +553,19 @@ export function getModelContextWindow(provider: GatewayProviderId, modelId: stri
 
 export type TaskSeat = "smart" | "balanced" | "fast";
 export type RoutingStrategy = "balanced" | "smartest" | "fastest" | "reliable";
-export type KeyHealthStatus = "healthy" | "cooldown" | "invalid";
+export type KeyHealthStatus =
+  | "healthy"
+  | "degraded"
+  | "rate_limited"
+  | "cooldown"
+  | "quota_exhausted"
+  | "billing_blocked"
+  | "invalid";
+
+/** True for states that must not be cleared by a manual cooldown reset. */
+export function isRestrictedKeyHealth(status: KeyHealthStatus): boolean {
+  return status === "billing_blocked" || status === "invalid" || status === "quota_exhausted";
+}
 
 export interface ModelCapabilities {
   json: boolean;
@@ -1204,6 +1219,10 @@ export interface GatewayReceipt {
   latencyMs: number;
   status: "success" | "failed";
   errorSummary?: string;
+  errorClass?: AiErrorClass;
+  retryCount?: number;
+  jobId?: string | null;
+  fallbackSucceeded?: boolean;
 }
 
 export interface AiExecutionLogRecord {
@@ -1222,5 +1241,9 @@ export interface AiExecutionLogRecord {
   latencyMs: number;
   status: "success" | "failed";
   errorSummary?: string | null;
+  errorClass?: AiErrorClass | null;
+  retryCount?: number;
+  jobId?: string | null;
+  fallbackSucceeded?: boolean;
   createdAt: string;
 }

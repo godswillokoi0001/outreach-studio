@@ -14,6 +14,7 @@ import { receiptReasons, runProtocol, type ProtocolLead } from "../protocol/pipe
 import { validateAndNormalizeSubject } from "../outreach-rules";
 import { inspectEmailDeterministically } from "./inspect";
 import { contentHash } from "./hash";
+import { criticalGatekeeperBlocks, gatekeeperVerdict } from "./approval-gate";
 import {
   generateVerifiedGatekeeperFix,
   sanitizeGatekeeperCopy,
@@ -35,6 +36,7 @@ export type GatekeeperIntent = "send" | "schedule";
 export interface GatekeeperBatchResult {
   passed: GatekeeperInspection[];
   held: GatekeeperInspection[];
+  blocked: GatekeeperInspection[];
 }
 
 function mapMessageRow(row: Record<string, unknown>): GatekeeperMessageInput {
@@ -170,7 +172,7 @@ async function loadKnowledgeDigest(ownerId: string): Promise<{ masterKnowledge: 
 async function persistReport(
   ownerId: string,
   messageId: string,
-  status: "passed" | "held",
+  status: "passed" | "held" | "blocked",
   report: GatekeeperReport,
 ): Promise<void> {
   if (!storeOverride && !supabaseServer) return;
@@ -235,6 +237,7 @@ async function checkOne(input: {
     const report: GatekeeperReport = {
       checkedAt: new Date().toISOString(),
       passed: false,
+      outcome: "block",
       score: 0,
       fixable: "human_only_blocker",
       checks: [
@@ -248,7 +251,34 @@ async function checkOne(input: {
       ],
       reasons: ["This email has no linked prospect record."],
     };
-    return { messageId: message.id, report, status: "held" };
+    return { messageId: message.id, report, status: "blocked" };
+  }
+
+  // Critical issues BLOCK immediately: a message with no usable recipient, an
+  // empty subject/body or a stopped contact must never reach approval.
+  const criticalBlocks = criticalGatekeeperBlocks({
+    recipientEmail: lead.email,
+    contactStatus: lead.status,
+    subject: message.subject,
+    body: message.body,
+  });
+  if (gatekeeperVerdict({ blocks: criticalBlocks, checksPassed: false }) === "block") {
+    const report: GatekeeperReport = {
+      checkedAt: new Date().toISOString(),
+      passed: false,
+      outcome: "block",
+      score: 0,
+      fixable: "human_only_blocker",
+      checks: criticalBlocks.map((reason) => ({
+        id: "contact_safety" as const,
+        label: "Critical issue",
+        passed: false,
+        reason,
+        layer: "deterministic" as const,
+      })),
+      reasons: criticalBlocks.slice(0, 6),
+    };
+    return { messageId: message.id, report, status: "blocked" };
   }
 
   // Live name confirmation when the stored evidence isn't enough on its own.
@@ -411,9 +441,11 @@ async function checkOne(input: {
   }
 
   const passed = checks.every((check) => check.passed) && protocol.passed;
+  const outcome = gatekeeperVerdict({ blocks: [], checksPassed: passed });
   const report: GatekeeperReport = {
     checkedAt: new Date().toISOString(),
     passed,
+    outcome,
     score: scoreChecks(checks),
     checks,
     reasons: passed ? [] : Array.from(new Set(reasons)).slice(0, 6),
@@ -447,7 +479,7 @@ async function checkOne(input: {
     report,
     status: passed ? "passed" : "held",
     ...(autoFixedSubject ? { autoFixedSubject } : {}),
-  };
+  } as GatekeeperInspection & { autoFixedSubject?: string };
 }
 
 /** Inspect up to a handful of emails (the API route chunks larger batches). */
@@ -460,7 +492,7 @@ export async function inspectGatekeeperBatch(input: {
     throw new Error("The workspace database is not configured.");
   }
   const ids = Array.from(new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
-  if (ids.length === 0) return { passed: [], held: [] };
+  if (ids.length === 0) return { passed: [], held: [], blocked: [] };
 
   const store = gatekeeperStore();
   const [messageRows, settings, knowledge] = await Promise.all([
@@ -493,6 +525,7 @@ export async function inspectGatekeeperBatch(input: {
 
   const passed: GatekeeperInspection[] = [];
   const held: GatekeeperInspection[] = [];
+  const blocked: GatekeeperInspection[] = [];
 
   for (const id of ids) {
     const message = messages.get(id);
@@ -518,10 +551,11 @@ export async function inspectGatekeeperBatch(input: {
     void _omit;
     await persistReport(input.ownerId, id, cleanInspection.status, cleanInspection.report);
     if (cleanInspection.status === "passed") passed.push(cleanInspection);
+    else if (cleanInspection.status === "blocked") blocked.push(cleanInspection);
     else held.push(cleanInspection);
   }
 
-  return { passed, held };
+  return { passed, held, blocked };
 }
 
 export interface TrustedVerificationResult {

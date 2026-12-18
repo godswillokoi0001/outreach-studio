@@ -97,18 +97,33 @@ function formatTime(iso: string): string {
   }
 }
 
-function llmKeyStatus(k: AdminAiKeyPublic): "active" | "paused" | "cooldown" | "invalid" {
+function llmKeyStatus(
+  k: AdminAiKeyPublic,
+):
+  | "active"
+  | "paused"
+  | "cooldown"
+  | "degraded"
+  | "invalid"
+  | "billing_blocked"
+  | "quota_exhausted" {
   if (!k.enabled) return "paused";
   if (k.healthStatus === "invalid") return "invalid";
-  if (k.healthStatus === "cooldown") return "cooldown";
+  if (k.healthStatus === "billing_blocked") return "billing_blocked";
+  if (k.healthStatus === "quota_exhausted") return "quota_exhausted";
+  if (k.healthStatus === "cooldown" || k.healthStatus === "rate_limited") return "cooldown";
+  if (k.healthStatus === "degraded") return "degraded";
   return "active";
 }
 
 const STATUS_BADGE: Record<string, { tone?: string; label: string }> = {
   active: { tone: "ok", label: "Active" },
   paused: { tone: "warn", label: "Paused (Reserve)" },
-  cooldown: { tone: "warn", label: "Cooldown" },
+  cooldown: { tone: "warn", label: "Rate limited / Cooldown" },
+  degraded: { tone: "warn", label: "Degraded" },
   invalid: { tone: "bad", label: "Invalid Key" },
+  billing_blocked: { tone: "bad", label: "Billing Blocked" },
+  quota_exhausted: { tone: "bad", label: "Quota Exhausted" },
   not_configured: { label: "Not Configured" },
   exhausted: { tone: "bad", label: "Exhausted" },
   near_limit: { tone: "warn", label: "Near Limit" },
@@ -513,7 +528,15 @@ export function AdminProvidersTab({
     const searchActive = keyedSearch.filter((s) => s.status === "active" || s.status === "near_limit").length;
     const searchPaused = keyedSearch.filter((s) => s.status === "paused").length;
     const cooldown =
-      keys.filter((k) => k.healthStatus === "cooldown").length +
+      keys.filter(
+        (k) =>
+          k.enabled &&
+          (k.healthStatus === "cooldown" ||
+            k.healthStatus === "rate_limited" ||
+            k.healthStatus === "degraded" ||
+            k.healthStatus === "quota_exhausted" ||
+            k.healthStatus === "billing_blocked"),
+      ).length +
       keyedSearch.filter((s) => s.status === "cooldown" || s.status === "exhausted").length;
     const notConfigured = keyedSearch.filter((s) => s.status === "not_configured").length;
     return {
@@ -762,7 +785,10 @@ export function AdminProvidersTab({
                 keys.map((k, index) => {
                   const meta = getProviderMeta(k.provider);
                   const status = llmKeyStatus(k);
-                  const cooldownLeft = status === "cooldown" ? formatCooldownRemaining(k.cooldownUntil) : null;
+                  const cooldownLeft =
+                    status === "cooldown" || status === "quota_exhausted"
+                      ? formatCooldownRemaining(k.cooldownUntil)
+                      : null;
                   const keyLogs = executionLogs.filter((log) => log.actualKeyId === k.id);
                   const okLogs = keyLogs.filter((log) => log.status === "success");
                   const successPct = keyLogs.length
@@ -1472,7 +1498,11 @@ function ReceiptsTable({
                 {expanded === log.id && (
                   <tr>
                     <td colSpan={8} className="tiny muted" style={{ whiteSpace: "pre-wrap" }}>
-                      {`Requested: ${log.requestedModel ?? "auto"} · Provider: ${log.actualProvider ?? "—"} · Model: ${log.actualModel ?? "—"} · Hops: ${log.fallbackHops}\n${
+                      {`Requested: ${log.requestedModel ?? "auto"} · Provider: ${log.actualProvider ?? "—"} · Model: ${log.actualModel ?? "—"} · Hops: ${log.fallbackHops}${
+                        log.retryCount ? ` · Retries ${log.retryCount}` : ""
+                      }${log.errorClass ? ` · Class ${log.errorClass}` : ""}${
+                        log.jobId ? ` · Job ${log.jobId}` : ""
+                      }${log.fallbackSucceeded ? " · Fallback succeeded" : ""}\n${
                         log.errorSummary ? `Error: ${log.errorSummary}` : "No error recorded."
                       }`}
                       {log.actualKeyId && (

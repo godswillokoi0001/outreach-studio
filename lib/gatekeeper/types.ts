@@ -42,9 +42,13 @@ export interface GatekeeperFix {
   summary: string;
 }
 
+export type GatekeeperOutcome = "pass" | "review" | "block";
+
 export interface GatekeeperReport {
   checkedAt: string;
   passed: boolean;
+  /** PASS = ready for review, REVIEW = needs human attention, BLOCK = critical issue. */
+  outcome?: GatekeeperOutcome;
   score: number;
   checks: GatekeeperCheck[];
   reasons: string[];
@@ -69,7 +73,7 @@ export interface GatekeeperReport {
   verifiedAt?: string;
 }
 
-export type GatekeeperStatus = "pending" | "passed" | "held";
+export type GatekeeperStatus = "pending" | "passed" | "held" | "blocked";
 
 export interface GatekeeperLead {
   id: string;
@@ -130,5 +134,5 @@ export interface GatekeeperDeterministicResult {
 export interface GatekeeperInspection {
   messageId: string;
   report: GatekeeperReport;
-  status: Extract<GatekeeperStatus, "passed" | "held">;
+  status: Extract<GatekeeperStatus, "passed" | "held" | "blocked">;
 }

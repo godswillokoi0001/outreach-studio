@@ -6,7 +6,12 @@ import { validateApiKeyInput } from "@/lib/key-vault";
 import { summarizeKeyAnalytics } from "@/lib/llm/analytics";
 import { LLMGateway } from "@/lib/llm/gateway";
 import { fetchProviderCatalogModels } from "@/lib/llm/providers";
-import { clearAllInMemoryModelCooldowns, evaluateKeyHeadroom } from "@/lib/llm/router";
+import {
+  clearAllInMemoryModelCooldowns,
+  clearKeyModelCooldowns,
+  evaluateKeyHeadroom,
+} from "@/lib/llm/router";
+import { classifyProbeError } from "@/lib/llm/error-class";
 import {
   decryptStoredGatewayKey,
   deleteAdminAiKey,
@@ -27,6 +32,7 @@ import {
 import {
   getProviderMeta,
   getSearchProviderMeta,
+  isRestrictedKeyHealth,
   isSearchProviderId,
   normalizeSearchProviderId,
   normalizeGatewayProviderId,
@@ -35,6 +41,7 @@ import {
   type AdminAiKeyRecord,
   type GatewayModelConfig,
   type GatewayProviderId,
+  type KeyHealthStatus,
   type RoutingStrategy,
 } from "@/lib/llm/types";
 import { requireAdmin } from "@/lib/platform/admin-auth";
@@ -473,14 +480,29 @@ export async function POST(req: NextRequest) {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Probe failed";
+          const errorClass = classifyProbeError(msg);
+          const failedStatus: KeyHealthStatus =
+            errorClass === "invalid_credentials"
+              ? "invalid"
+              : errorClass === "billing_restricted"
+                ? "billing_blocked"
+                : errorClass === "quota_exhausted"
+                  ? "quota_exhausted"
+                  : "cooldown";
+          const cooldownUntil =
+            failedStatus === "invalid" || failedStatus === "billing_blocked"
+              ? null
+              : new Date(
+                  Date.now() + (failedStatus === "quota_exhausted" ? 24 * 60 * 60_000 : 2 * 60_000),
+                ).toISOString();
           await persistAdminKeyHealth(existing.id, {
-            healthStatus: /401|403|invalid|rejected/i.test(msg) ? "invalid" : "cooldown",
-            cooldownUntil: new Date(Date.now() + 2 * 60_000).toISOString(),
-            cooldownStep: 1,
+            healthStatus: failedStatus,
+            cooldownUntil,
+            cooldownStep: existing.cooldownStep + 1,
             lastError: msg,
           });
           return NextResponse.json(
-            { ok: false, error: msg, payload: await buildAdminGatewayPayload() },
+            { ok: false, error: msg, errorClass, payload: await buildAdminGatewayPayload() },
             { status: 400 },
           );
         }
@@ -553,7 +575,14 @@ export async function POST(req: NextRequest) {
       clearAllInMemoryModelCooldowns();
       const allKeys = await listAdminAiKeys();
       const clearedIds: string[] = [];
+      const skipped: { id: string; status: KeyHealthStatus }[] = [];
       for (const k of allKeys) {
+        // Billing blocks, invalid credentials and exhausted external quotas
+        // are not temporary: a reset must not claim they are restored.
+        if (isRestrictedKeyHealth(k.healthStatus)) {
+          skipped.push({ id: k.id, status: k.healthStatus });
+          continue;
+        }
         if (k.healthStatus !== "healthy" || k.cooldownUntil) {
           clearedIds.push(k.id);
           await persistAdminKeyHealth(k.id, {
@@ -571,10 +600,14 @@ export async function POST(req: NextRequest) {
         action: "gateway_all_cooldowns_cleared",
         targetType: "admin_ai_keys",
         targetId: "all",
-        details: { clearedCount: clearedIds.length, clearedIds },
+        details: { clearedCount: clearedIds.length, clearedIds, skipped },
         req,
       });
-      return NextResponse.json(await buildAdminGatewayPayload());
+      return NextResponse.json({
+        ...(await buildAdminGatewayPayload()),
+        clearedCount: clearedIds.length,
+        skippedRestricted: skipped,
+      });
     }
 
     if (body.action === "update_key" || body.action === "toggle_key" || body.action === "clear_cooldown") {
@@ -583,6 +616,18 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Key not found." }, { status: 404 });
       }
       if (body.action === "clear_cooldown") {
+        if (isRestrictedKeyHealth(existing.healthStatus)) {
+          const reason =
+            existing.healthStatus === "billing_blocked"
+              ? "This key is blocked for billing. Fix the provider account or rotate the key, then test the connection."
+              : existing.healthStatus === "quota_exhausted"
+                ? "This key has an exhausted external quota. It recovers automatically at the provider reset window."
+                : "This key failed authentication. Rotate the key before using it again.";
+          return NextResponse.json({ error: reason, keyStatus: existing.healthStatus }, { status: 409 });
+        }
+        // Clear both the authoritative DB row and this instance's per-model
+        // cooldown cache so the router sees the reset immediately.
+        clearKeyModelCooldowns(existing.id);
         await persistAdminKeyHealth(existing.id, {
           healthStatus: "healthy",
           cooldownUntil: null,

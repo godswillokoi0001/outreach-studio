@@ -154,12 +154,13 @@ function classifyHttpFailure(
       (Array.isArray(errObj?.details) &&
         errObj.details.some((d) => JSON.stringify(d).includes("PerDay"))));
 
-  const authFailed = res.status === 401 || res.status === 403;
   const creditsExhausted =
     res.status === 402 ||
-    /insufficient.*(?:credit|balance|quota|funds)|no resource package|resource package|billing|quota.*balance|top.?up|payment required/i.test(
+    /insufficient[_ ]?(?:credit|balance|funds|quota)|no resource package|resource package|billing (?:not enabled|account|disabled|required|issue|limit)|payment required|top.?up|credit balance is too low|out of credits/i.test(
       detail,
     );
+  // A 403 that names billing is a billing block, not a bad credential.
+  const authFailed = res.status === 401 || (res.status === 403 && !creditsExhausted);
   const rateLimited = res.status === 429 && !payloadTooLarge;
   const modelNotFound = res.status === 404 || /model.*not found|does not exist/i.test(detail);
   // Payload/context-size errors (400/413/422) or unsupported request shapes (tools, JSON mode)

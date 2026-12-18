@@ -1,0 +1,88 @@
+/**
+ * Backend enforcement of the Gatekeeper before approval and sending.
+ *
+ * One shared pure rule set so every API route, background worker and chat tool
+ * refuses the same message for the same reason. REVIEW (held) and BLOCK
+ * (blocked) messages can never be approved or sent until the Gatekeeper is
+ * re-run and passes (`apply-fix` sets `gatekeeper_status = 'passed'`).
+ */
+
+export const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export interface ApprovalGateInput {
+  gatekeeperStatus?: string | null;
+  subject?: string | null;
+  body?: string | null;
+}
+
+/** Returns a plain-English refusal reason, or null when approval may proceed. */
+export function approvalGateRefusal(input: ApprovalGateInput): string | null {
+  if (input.gatekeeperStatus === "blocked") {
+    return "This email is blocked by the Gatekeeper. Fix the flagged issue and re-run the Gatekeeper before approving it.";
+  }
+  if (input.gatekeeperStatus === "held") {
+    return "This email is held for review by the Gatekeeper. Apply the fix or edit it and pass the Gatekeeper before approving it.";
+  }
+  if (!String(input.subject ?? "").trim()) {
+    return "This email has no subject line, so it cannot be approved.";
+  }
+  if (!String(input.body ?? "").trim()) {
+    return "This email has an empty body, so it cannot be approved.";
+  }
+  return null;
+}
+
+/** Returns a refusal reason for the send path, or null when sending may proceed. */
+export function sendGateRefusal(input: ApprovalGateInput & { alreadySent?: boolean }): string | null {
+  if (input.alreadySent) {
+    return "This email was already sent; duplicate sending is blocked.";
+  }
+  if (input.gatekeeperStatus === "blocked") {
+    return "This email is blocked by the Gatekeeper and cannot be sent. Fix it and re-run the Gatekeeper first.";
+  }
+  if (input.gatekeeperStatus === "held") {
+    return "This email is held for review by the Gatekeeper and cannot be sent until it passes.";
+  }
+  const approval = approvalGateRefusal(input);
+  return approval;
+}
+
+/** Critical Gatekeeper reasons that must BLOCK instead of asking for review. */
+export interface GatekeeperBlockInput {
+  recipientEmail?: string | null;
+  contactStatus?: string | null;
+  subject?: string | null;
+  body?: string | null;
+}
+
+export function criticalGatekeeperBlocks(input: GatekeeperBlockInput): string[] {
+  const blocks: string[] = [];
+  const email = String(input.recipientEmail ?? "").trim();
+  if (!email) {
+    blocks.push("Recipient email address is missing.");
+  } else if (!EMAIL_ADDRESS_RE.test(email)) {
+    blocks.push("Recipient email address is not valid.");
+  }
+  const status = String(input.contactStatus ?? "").toLowerCase();
+  if (status === "suppressed" || status === "unsubscribed" || status === "bounced" || status === "disqualified") {
+    blocks.push(`This contact cannot be emailed (status: ${status}).`);
+  }
+  if (!String(input.subject ?? "").trim()) {
+    blocks.push("Subject line is missing.");
+  }
+  if (!String(input.body ?? "").trim()) {
+    blocks.push("Email body is empty or incomplete.");
+  }
+  return blocks;
+}
+
+export type GatekeeperVerdict = "pass" | "review" | "block";
+
+export function gatekeeperVerdict(input: {
+  blocks: string[];
+  checksPassed: boolean;
+  missingProspect?: boolean;
+}): GatekeeperVerdict {
+  if (input.missingProspect || input.blocks.length > 0) return "block";
+  return input.checksPassed ? "pass" : "review";
+}

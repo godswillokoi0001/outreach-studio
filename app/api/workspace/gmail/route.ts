@@ -20,6 +20,7 @@ import { receiptReasons, runProtocol, type ProtocolLead } from "@/lib/protocol/p
 import { getSupabaseSettingsServer, supabaseServer } from "@/lib/supabase-server";
 import { clientIpFromHeaders, hashSenderIp } from "@/lib/tracking-guard";
 import { gateScheduledSend } from "@/lib/gatekeeper/inspect";
+import { sendGateRefusal } from "@/lib/gatekeeper/approval-gate";
 import { sanitizeRecipientEmail } from "@/lib/scheduled-repair";
 import {
   verifyOrRecoverRealEmail,
@@ -232,6 +233,8 @@ export async function POST(req: NextRequest) {
       let existingGatekeeperReport: unknown = null;
       let existingTrackingId: string | null = null;
       let resolvedRecipientInput = body.email.to;
+      let linkedMessageGatekeeperStatus: string | null = null;
+      let linkedMessageAlreadySent = false;
       if (supabaseServer && (tracking?.leadId || tracking?.messageId)) {
         let leadRow: Partial<Lead> | null = null;
         let campRow: Partial<Campaign> | null = null;
@@ -240,7 +243,7 @@ export async function POST(req: NextRequest) {
         if (tracking.messageId) {
           const { data: msgData } = await supabaseServer
             .from("messages")
-            .select("lead_id, campaign_id, kind, to_email, gatekeeper_report, tracking_id")
+            .select("lead_id, campaign_id, kind, to_email, gatekeeper_report, tracking_id, gatekeeper_status, gmail_id, sent_at, status")
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId)
             .maybeSingle();
@@ -251,11 +254,19 @@ export async function POST(req: NextRequest) {
             to_email?: string | null;
             gatekeeper_report?: unknown;
             tracking_id?: string | null;
+            gatekeeper_status?: string | null;
+            gmail_id?: string | null;
+            sent_at?: string | null;
+            status?: string | null;
           } | null;
           if (msgObj?.kind) msgKind = msgObj.kind;
           if (msgKind === "followup" || msgKind === "reply") linkedKind = msgKind;
           existingGatekeeperReport = msgObj?.gatekeeper_report ?? null;
           existingTrackingId = msgObj?.tracking_id?.trim() || null;
+          linkedMessageGatekeeperStatus = msgObj?.gatekeeper_status ? String(msgObj.gatekeeper_status) : null;
+          linkedMessageAlreadySent = Boolean(
+            msgObj?.gmail_id || msgObj?.sent_at || msgObj?.status === "sent",
+          );
           if (msgObj?.to_email && !resolvedRecipientInput) resolvedRecipientInput = msgObj.to_email;
           const targetLeadId = tracking.leadId ?? msgObj?.lead_id;
           if (targetLeadId) {
@@ -359,6 +370,37 @@ export async function POST(req: NextRequest) {
             });
             return NextResponse.json(
               { error: gate.reason || "Prospect failed qualification or deliverability gate.", code: gate.code, diagnosis },
+              { status: 400 },
+            );
+          }
+        }
+      }
+
+      // 2b. Server-side idempotency + Gatekeeper firewall. A sent email is never
+      // sent twice, and a held/blocked email cannot bypass the Gatekeeper from
+      // any frontend route that reaches this single dispatch endpoint.
+      if (tracking?.messageId) {
+        if (linkedMessageAlreadySent) {
+          return NextResponse.json(
+            {
+              error: "This email was already sent; duplicate sending is blocked.",
+              code: "ALREADY_SENT",
+            },
+            { status: 409 },
+          );
+        }
+        if (linkedKind !== "reply") {
+          const gateRefusal = sendGateRefusal({
+            gatekeeperStatus: linkedMessageGatekeeperStatus,
+            subject: body.email.subject,
+            body: body.email.body,
+          });
+          if (gateRefusal) {
+            return NextResponse.json(
+              {
+                error: gateRefusal,
+                code: linkedMessageGatekeeperStatus === "blocked" ? "GATEKEEPER_BLOCKED" : "GATEKEEPER_HELD",
+              },
               { status: 400 },
             );
           }

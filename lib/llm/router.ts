@@ -149,6 +149,34 @@ export function clearAllInMemoryModelCooldowns(): void {
   googleGroundingBlockedKeys.clear();
 }
 
+/** Clear only temporary per-model cooldowns for one key (manual reset). */
+export function clearKeyModelCooldowns(keyId: string): number {
+  const prefix = `${keyId}:`;
+  let removed = 0;
+  for (const signature of [...keyModelCooldowns.keys()]) {
+    if (signature.startsWith(prefix)) {
+      keyModelCooldowns.delete(signature);
+      removed += 1;
+    }
+  }
+  for (const signature of [...quarantinedModels]) {
+    if (signature.startsWith(prefix)) {
+      quarantinedModels.delete(signature);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+function countActivePairCooldowns(keyId: string, now: number): number {
+  const prefix = `${keyId}:`;
+  let count = 0;
+  for (const [signature, entry] of keyModelCooldowns.entries()) {
+    if (signature.startsWith(prefix) && entry.untilMs > now) count += 1;
+  }
+  return count;
+}
+
 /**
  * Shortest remaining per-(key, model) cooldown, in milliseconds. The gateway
  * answers with one friendly "resets in ~Xs" message instead of firing a burst
@@ -199,9 +227,24 @@ export function describeProviderAvailability(
       rows.push({ provider, state: "auth error" });
       continue;
     }
+    if (enabled.every((k) => k.healthStatus === "billing_blocked")) {
+      rows.push({ provider, state: "billing blocked" });
+      continue;
+    }
+    if (enabled.every((k) => k.healthStatus === "quota_exhausted")) {
+      rows.push({ provider, state: "quota exhausted" });
+      continue;
+    }
+    if (enabled.every((k) => k.healthStatus === "billing_blocked" || k.healthStatus === "invalid")) {
+      rows.push({ provider, state: "billing/auth blocked" });
+      continue;
+    }
     const cooldowns = enabled
       .map((k) => {
-        const until = k.healthStatus === "cooldown" && k.cooldownUntil ? Date.parse(k.cooldownUntil) : NaN;
+        const until =
+          (k.healthStatus === "cooldown" || k.healthStatus === "rate_limited" || k.healthStatus === "quota_exhausted") && k.cooldownUntil
+            ? Date.parse(k.cooldownUntil)
+            : NaN;
         if (Number.isFinite(until) && until > now) return until - now;
         const prefix = `${k.id}:`;
         let soonest: number | null = null;
@@ -238,27 +281,69 @@ export function recoverExpiredCooldowns(keys: AdminAiKeyRecord[], now = Date.now
     }
   }
   for (const key of keys) {
-    if (key.healthStatus !== "cooldown" || !key.cooldownUntil) continue;
+    if (key.healthStatus === "quota_exhausted") {
+      const until = key.cooldownUntil ? Date.parse(key.cooldownUntil) : NaN;
+      if (!Number.isFinite(until) || until <= now) {
+        key.healthStatus = "healthy";
+        key.cooldownUntil = null;
+        key.cooldownStep = 0;
+        key.lastError = null;
+        recovered += 1;
+        void persistAdminKeyHealth(key.id, {
+          healthStatus: "healthy",
+          cooldownUntil: null,
+          cooldownStep: 0,
+          lastError: null,
+        }).catch(() => {});
+      }
+      continue;
+    }
+    // Temporary cooldowns heal on their own. Billing blocks and invalid
+    // credentials never clear automatically: they need a real fix or probe.
+    if (key.healthStatus !== "cooldown" && key.healthStatus !== "rate_limited") continue;
+    if (!key.cooldownUntil) {
+      key.healthStatus = "healthy";
+      key.cooldownStep = 0;
+      recovered += 1;
+      continue;
+    }
     const until = Date.parse(key.cooldownUntil);
     if (Number.isFinite(until) && until <= now) {
       key.healthStatus = "healthy";
       key.cooldownUntil = null;
       key.cooldownStep = 0;
+      key.lastError = null;
       recovered += 1;
+      void persistAdminKeyHealth(key.id, {
+        healthStatus: "healthy",
+        cooldownUntil: null,
+        cooldownStep: 0,
+        lastError: null,
+      }).catch(() => {});
     }
   }
   return recovered;
 }
 
-export function isCandidateCoolingDown(key: AdminAiKeyRecord, modelId: string, now = Date.now()): boolean {
-  if (!key.enabled) return true;
-  if (key.healthStatus === "invalid") return true;
-  if (isCandidateQuarantined(key.id, modelId)) return true;
-
-  if (key.healthStatus === "cooldown" && key.cooldownUntil) {
-    const dbUntil = Date.parse(key.cooldownUntil);
-    if (!Number.isNaN(dbUntil) && dbUntil > now) return true;
+/** Why a key cannot be used at all right now, or null when it can. */
+export function keyBlockedReason(key: AdminAiKeyRecord, now = Date.now()): string | null {
+  if (!key.enabled) return "key paused";
+  if (key.healthStatus === "invalid") return "key failed auth";
+  if (key.healthStatus === "billing_blocked") return "key billing blocked";
+  if (key.healthStatus === "quota_exhausted") {
+    const until = key.cooldownUntil ? Date.parse(key.cooldownUntil) : NaN;
+    if (!Number.isFinite(until) || until > now) return "key quota exhausted";
   }
+  if (key.healthStatus === "cooldown" || key.healthStatus === "rate_limited") {
+    const until = key.cooldownUntil ? Date.parse(key.cooldownUntil) : NaN;
+    if (Number.isFinite(until) && until > now) return "key cooling down";
+  }
+  return null;
+}
+
+export function isCandidateCoolingDown(key: AdminAiKeyRecord, modelId: string, now = Date.now()): boolean {
+  if (keyBlockedReason(key, now)) return true;
+  if (isCandidateQuarantined(key.id, modelId)) return true;
 
   const pair = keyModelCooldowns.get(`${key.id}:${modelId}`);
   if (pair && pair.untilMs > now) return true;
@@ -290,18 +375,59 @@ export function recordCandidateFailure(
 ): { healthStatus: KeyHealthStatus; cooldownMs: number } {
   const errSummary = `${err.status}: ${err.message}`.slice(0, 260);
 
-  // 401/403 -> key itself is invalid/rejected -> bench across the platform
+  // 401/403 -> key itself is invalid/rejected -> bench until credentials change
   if (err.authFailed) {
     key.healthStatus = "invalid";
     key.lastError = errSummary;
     key.cooldownUntil = null;
+    key.cooldownStep = 0;
     void persistAdminKeyHealth(key.id, {
       healthStatus: "invalid",
       cooldownUntil: null,
-      cooldownStep: key.cooldownStep,
+      cooldownStep: 0,
       lastError: errSummary,
     }).catch(() => {});
     return { healthStatus: "invalid", cooldownMs: 0 };
+  }
+
+  // 402 / explicit balance wording -> billing block. Retrying the key cannot
+  // fix an unpaid account, so it is not benched on a timer and a cooldown
+  // reset must not pretend the account is funded again.
+  if (err.creditsExhausted) {
+    key.healthStatus = "billing_blocked";
+    key.lastError = errSummary;
+    key.cooldownUntil = null;
+    key.cooldownStep = 0;
+    void persistAdminKeyHealth(key.id, {
+      healthStatus: "billing_blocked",
+      cooldownUntil: null,
+      cooldownStep: 0,
+      lastError: errSummary,
+    }).catch(() => {});
+    return { healthStatus: "billing_blocked", cooldownMs: 0 };
+  }
+
+  // Explicit daily/monthly quota exhaustion -> hold until the provider reset
+  // window. It auto-recovers at that time; a manual reset does not clear it.
+  if (err.dailyQuotaExhausted) {
+    const cooldownMs = DAILY_EXHAUSTION_COOLDOWN_MS;
+    const untilIso = new Date(now + cooldownMs).toISOString();
+    keyModelCooldowns.set(`${key.id}:${modelId}`, {
+      untilMs: now + cooldownMs,
+      step: 1,
+      reason: errSummary,
+    });
+    key.healthStatus = "quota_exhausted";
+    key.cooldownUntil = untilIso;
+    key.cooldownStep = (key.cooldownStep ?? 0) + 1;
+    key.lastError = errSummary;
+    void persistAdminKeyHealth(key.id, {
+      healthStatus: "quota_exhausted",
+      cooldownUntil: untilIso,
+      cooldownStep: key.cooldownStep,
+      lastError: errSummary,
+    }).catch(() => {});
+    return { healthStatus: "quota_exhausted", cooldownMs };
   }
 
   // HTTP 400 / 413 / 422 / missing / unsupported request shapes (context overflow, tools refused):
@@ -317,7 +443,7 @@ export function recordCandidateFailure(
   }
 
   // Timeout (504) or upstream 5xx (502/503): cool down ONLY this specific (key, model) pair for 2m.
-  // Never bench the provider's other healthy models!
+  // Never bench the provider's other healthy models, and never class a timeout as a bad key.
   if (!err.rateLimited && !err.creditsExhausted && !err.dailyQuotaExhausted) {
     const ms = TRANSIENT_PAIR_COOLDOWN_MS;
     keyModelCooldowns.set(`${key.id}:${modelId}`, {
@@ -325,7 +451,19 @@ export function recordCandidateFailure(
       step: 1,
       reason: errSummary,
     });
-    return { healthStatus: "healthy", cooldownMs: ms };
+    // Three or more distinct models failing transiently is a degraded key:
+    // still usable, but ranked behind fully healthy peers.
+    if (countActivePairCooldowns(key.id, now) >= 3 && key.healthStatus === "healthy") {
+      key.healthStatus = "degraded";
+      key.lastError = errSummary;
+      void persistAdminKeyHealth(key.id, {
+        healthStatus: "degraded",
+        cooldownUntil: key.cooldownUntil ?? null,
+        cooldownStep: (key.cooldownStep ?? 0) + 1,
+        lastError: errSummary,
+      }).catch(() => {});
+    }
+    return { healthStatus: key.healthStatus, cooldownMs: ms };
   }
 
   // A plain burst 429 (RPM/TPM, with no explicit daily or balance signal)
@@ -339,32 +477,10 @@ export function recordCandidateFailure(
       step: 0,
       reason: errSummary,
     });
-    return { healthStatus: "healthy", cooldownMs };
+    return { healthStatus: key.healthStatus, cooldownMs };
   }
 
-  // Only an explicit daily/monthly exhaustion or an empty balance benches the
-  // whole key, until its real reset window.
-  const cooldownMs = DAILY_EXHAUSTION_COOLDOWN_MS;
-  const untilIso = new Date(now + cooldownMs).toISOString();
-  keyModelCooldowns.set(`${key.id}:${modelId}`, {
-    untilMs: now + cooldownMs,
-    step: 1,
-    reason: errSummary,
-  });
-
-  // Escalate key-level DB cooldown strictly on explicit rate-limit / quota / credit exhaustion
-  key.healthStatus = "cooldown";
-  key.cooldownUntil = untilIso;
-  key.cooldownStep = 1;
-  key.lastError = errSummary;
-  void persistAdminKeyHealth(key.id, {
-    healthStatus: "cooldown",
-    cooldownUntil: untilIso,
-    cooldownStep: key.cooldownStep,
-    lastError: errSummary,
-  }).catch(() => {});
-
-  return { healthStatus: "cooldown", cooldownMs };
+  return { healthStatus: key.healthStatus, cooldownMs: 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -611,8 +727,9 @@ export function rankPoolCandidates(input: {
   };
 
   for (const key of input.keys) {
-    if (!key.enabled || key.healthStatus === "invalid") {
-      skip(key, "", key.enabled ? "key failed auth" : "key paused");
+    const blocked = keyBlockedReason(key, now);
+    if (blocked) {
+      skip(key, "", blocked);
       continue;
     }
     // Hard-exclude Cloudflare from tool-calling, operator_chat, Growth Advisor, research, and qualify.
@@ -713,6 +830,9 @@ export function rankPoolCandidates(input: {
 
       // 1. Headroom steering: healthy headroom strictly outranks keys >= 85% cap
       score += headroom.lowHeadroom ? -200 : 120 - Math.round(headroom.utilization * 40);
+      // Repeated transient failures degrade priority until a success clears it.
+      if (key.healthStatus === "degraded") score -= 80;
+      if (key.healthStatus === "rate_limited") score -= 60;
 
       // 2. Tiered curated ranking: fast Tier-1 models always outrank generic
       // Tier-2 fallbacks, and Cloudflare stays a last-resort text fallback.

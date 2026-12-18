@@ -20,6 +20,7 @@ import {
   OperationType,
 } from "./db-client";
 import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
+import { approvalGateRefusal } from "./gatekeeper/approval-gate";
 
 import {
   extractEmailsFromRow,
@@ -1326,7 +1327,10 @@ function mapMessage(id: string, data: Record<string, unknown>): Message {
     error: data.error ? String(data.error) : null,
     approved_at: data.approved_at ? String(data.approved_at) : null,
     gatekeeper_status:
-      data.gatekeeper_status === "passed" || data.gatekeeper_status === "held" || data.gatekeeper_status === "pending"
+      data.gatekeeper_status === "passed" ||
+      data.gatekeeper_status === "held" ||
+      data.gatekeeper_status === "blocked" ||
+      data.gatekeeper_status === "pending"
         ? data.gatekeeper_status
         : null,
     gatekeeper_score: Number.isFinite(Number(data.gatekeeper_score)) ? Number(data.gatekeeper_score) : null,
@@ -1936,6 +1940,18 @@ export async function approveMessagesInCampaign(
       suppressedEmails: supSet,
     });
     if (!gate.eligible) continue;
+
+    // A Gatekeeper-held or blocked email can never be approved from bulk
+    // approval until it has been corrected and re-checked.
+    const gateRefusal = approvalGateRefusal({
+      gatekeeperStatus: m.gatekeeper_status,
+      subject: m.subject,
+      body: m.body,
+    });
+    if (gateRefusal) {
+      protocolRefusals.push(`${lead.business || lead.email || m.id}: ${gateRefusal}`);
+      continue;
+    }
 
     // The five-stage protocol is the approval gate, not an optional extra: a
     // message that fails it is never written as approved.

@@ -261,9 +261,17 @@ function mapSqlAdminKeyRow(r: Record<string, unknown>): AdminAiKeyRecord {
     models,
     rpmLimit: Number(r.rpm_limit ?? meta.defaultRpmLimit),
     rpdLimit: Number(r.rpd_limit ?? meta.defaultRpdLimit),
-    healthStatus: (["healthy", "cooldown", "invalid"].includes(String(r.health_status))
-      ? String(r.health_status)
-      : "healthy") as KeyHealthStatus,
+    healthStatus: (({
+      healthy: "healthy",
+      degraded: "degraded",
+      rate_limited: "rate_limited",
+      cooldown: "cooldown",
+      cooling_down: "cooldown",
+      quota_exhausted: "quota_exhausted",
+      exhausted: "quota_exhausted",
+      billing_blocked: "billing_blocked",
+      invalid: "invalid",
+    } as Record<string, KeyHealthStatus>)[String(r.health_status)] ?? "healthy") as KeyHealthStatus,
     cooldownUntil: r.cooldown_until ? String(r.cooldown_until) : null,
     cooldownStep: Number(r.cooldown_step ?? 0),
     lastError: r.last_error ? String(r.last_error) : null,
@@ -1273,7 +1281,7 @@ async function appendAiExecutionLogUnsafe(
     createdAt: nowIso,
   };
 
-  const { error } = await supabaseServer.from("ai_execution_logs").insert({
+  const baseRow = {
     id: row.id,
     owner_id: row.ownerId,
     task_type: row.taskType,
@@ -1290,7 +1298,21 @@ async function appendAiExecutionLogUnsafe(
     status: row.status,
     error_summary: row.errorSummary ? row.errorSummary.slice(0, 400) : null,
     created_at: nowIso,
-  } as never);
+  };
+  const diagnosticRow = {
+    ...baseRow,
+    error_class: row.errorClass ?? null,
+    retry_count: Math.max(0, Math.round(row.retryCount ?? 0)),
+    job_id: row.jobId ?? null,
+    fallback_succeeded: Boolean(row.fallbackSucceeded),
+  };
+
+  let { error } = await supabaseServer.from("ai_execution_logs").insert(diagnosticRow as never);
+  // The diagnostics migration may not be applied yet. Never drop the receipt:
+  // retry with the original columns when the new ones do not exist.
+  if (error && /error_class|retry_count|job_id|fallback_succeeded|schema cache|column/i.test(error.message ?? "")) {
+    ({ error } = await supabaseServer.from("ai_execution_logs").insert(baseRow as never));
+  }
 
   if (!error) {
     // Periodic lightweight trim to protect storage (keep latest 400 rows)
@@ -1384,6 +1406,12 @@ async function listAiExecutionLogsUnsafe(options?: {
         latencyMs: Number(r.latency_ms ?? 0),
         status: r.status === "failed" ? "failed" : "success",
         errorSummary: r.error_summary ? String(r.error_summary) : null,
+        errorClass: r.error_class
+          ? (String(r.error_class) as AiExecutionLogRecord["errorClass"])
+          : null,
+        retryCount: Number(r.retry_count ?? 0),
+        jobId: r.job_id ? String(r.job_id) : null,
+        fallbackSucceeded: Boolean(r.fallback_succeeded),
         createdAt: String(r.created_at ?? ""),
       };
     });

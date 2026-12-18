@@ -242,7 +242,10 @@ function messageFromRow(row: Row): Message {
     last_opened_at: iso(row.last_opened_at),
     open_count: row.open_count === null || row.open_count === undefined ? 0 : num(row.open_count, 0),
     gatekeeper_status:
-      row.gatekeeper_status === "passed" || row.gatekeeper_status === "held" || row.gatekeeper_status === "pending"
+      row.gatekeeper_status === "passed" ||
+      row.gatekeeper_status === "held" ||
+      row.gatekeeper_status === "blocked" ||
+      row.gatekeeper_status === "pending"
         ? row.gatekeeper_status
         : null,
     gatekeeper_score: row.gatekeeper_score === null || row.gatekeeper_score === undefined ? null : num(row.gatekeeper_score),
@@ -567,13 +570,41 @@ export async function scheduleEmailsForBestWindows(
     .filter((message) => !wantedIds || wantedIds.has(message.id))
     .slice(0, options.limit ?? 500);
 
+  // A message explicitly blocked by the Gatekeeper is never scheduled; its
+  // row is kept on Approved with the exact blocking reason.
+  const blockedByGatekeeper = targets.filter((message) => message.gatekeeper_status === "blocked");
+  if (blockedByGatekeeper.length > 0) {
+    await requireClient()
+      .from("messages")
+      .update({
+        status: "approved",
+        scheduled_for: null,
+        schedule_timezone: null,
+        schedule_reason: null,
+        last_send_error:
+          "Blocked by the Gatekeeper: fix the flagged issue and re-run the Gatekeeper before scheduling.",
+        updated_at: new Date().toISOString(),
+      } as never)
+      .eq("owner_id", ownerId)
+      .in("id", blockedByGatekeeper.map((message) => message.id));
+  }
+  const schedulableTargets = targets.filter((message) => message.gatekeeper_status !== "blocked");
+  if (schedulableTargets.length === 0 && blockedByGatekeeper.length > 0) {
+    return {
+      scheduled: 0,
+      nextAt: null,
+      rolledToNextDay: 0,
+      info: `${blockedByGatekeeper.length} email${blockedByGatekeeper.length === 1 ? " is" : "s are"} blocked by the Gatekeeper and cannot be scheduled until fixed.`,
+    };
+  }
+
   const occupied = new Set(
     context.messages
       .filter((message) => message.status === "sent" && message.to_email)
       .map((message) => duplicateScheduleKey(message, message.to_email as string)),
   );
   const duplicateIds: string[] = [];
-  const effectiveTargets = targets.filter((message) => {
+  const effectiveTargets = schedulableTargets.filter((message) => {
     const recipient = message.to_email ?? leadMap.get(message.lead_id)?.email ?? "";
     if (!recipient) return true;
     const key = duplicateScheduleKey(message, recipient);
@@ -1137,6 +1168,9 @@ export function scheduledStopReason(context: OwnerContext, message: Message): st
   }
   if (lead.status === "unsubscribed" || lead.status === "suppressed") {
     return "Stopped automatically — prospect opted out";
+  }
+  if (message.gatekeeper_status === "blocked") {
+    return "Stopped automatically — blocked by the Gatekeeper";
   }
   if (lead.status === "converted") return "Stopped automatically — prospect converted";
   if (lead.status === "disqualified") return "Stopped automatically — prospect disqualified";

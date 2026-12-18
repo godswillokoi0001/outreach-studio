@@ -37,6 +37,10 @@ const STATUS_LABEL: Record<string, string> = {
   paused: "Paused (Reserve)",
   not_configured: "Not Configured",
   cooldown: "Cooldown",
+  rate_limited: "Rate Limited",
+  degraded: "Degraded",
+  quota_exhausted: "Quota Exhausted",
+  billing_blocked: "Billing Blocked",
   exhausted: "Exhausted",
   near_limit: "Near Limit",
   invalid: "Invalid Key",
@@ -46,7 +50,9 @@ const STATUS_LABEL: Record<string, string> = {
 function statusTone(status: string): string {
   if (status === "active") return "ok";
   if (status === "paused" || status === "near_limit") return "warn";
-  if (status === "cooldown" || status === "exhausted" || status === "invalid") return "bad";
+  if (status === "degraded") return "warn";
+  if (status === "cooldown" || status === "rate_limited") return "warn";
+  if (status === "exhausted" || status === "invalid" || status === "quota_exhausted" || status === "billing_blocked") return "bad";
   if (status === "keyless") return "info";
   return "";
 }
@@ -744,6 +750,10 @@ export function ApiKeyAnalyticsDrawer({
                       <div className="tiny muted" style={{ marginTop: 6, whiteSpace: "pre-wrap" }}>
                         Lesson: {log.taskType} seat · model {log.actualModel ?? "—"} · mode {log.requestedMode}
                         {log.grounded ? " · grounded" : ""}
+                        {log.errorClass ? ` · class ${log.errorClass}` : ""}
+                        {log.retryCount ? ` · retries ${log.retryCount}` : ""}
+                        {log.fallbackSucceeded ? " · fallback succeeded" : ""}
+                        {log.jobId ? ` · job ${log.jobId}` : ""}
                         {log.errorSummary ? `\nError: ${log.errorSummary}` : ""}
                       </div>
                     )}

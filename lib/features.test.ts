@@ -1521,8 +1521,21 @@ test("Admin AUTO mode fails over silently on a burst 429 without multi-hour lock
     });
     const fDaily = recordCandidateFailure(testKey, "m3", dailyErr);
     assert.equal(fDaily.cooldownMs, 24 * 60 * 60_000);
-    assert.equal(testKey.healthStatus, "cooldown");
+    assert.equal(testKey.healthStatus, "quota_exhausted");
     assert.ok(testKey.cooldownUntil !== null);
+
+    // 402 / explicit billing block is its own state, not a temporary cooldown.
+    const billedKey = makeSampleAdminKey("adm_billed", "openai", "sk-BilledTest123");
+    const billErr = new GatewayProviderError("402 Payment required: insufficient credits", {
+      status: 402,
+      creditsExhausted: true,
+    });
+    const fBill = recordCandidateFailure(billedKey, "m1", billErr);
+    assert.equal(fBill.healthStatus, "billing_blocked");
+    assert.equal(billedKey.healthStatus, "billing_blocked");
+    assert.equal(billedKey.cooldownUntil, null);
+    // A billing-blocked key is never selected again until a real success.
+    assert.equal(isCandidateCoolingDown(billedKey, "m1"), true);
 
     // 401 benches the key as invalid immediately
     const authErr = new GatewayProviderError("Invalid key", { status: 401, authFailed: true });
