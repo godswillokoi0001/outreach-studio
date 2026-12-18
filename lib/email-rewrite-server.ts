@@ -974,6 +974,7 @@ const RESEARCH_REFRESH_TTL_MS = 10 * 60_000;
 async function refreshLeadResearchForRewrite(
   ownerId: string,
   lead: Lead,
+  opts?: { timeBudgeted?: boolean },
 ): Promise<{ lead: Lead; live: LiveResearchConfirmation }> {
   const cached = researchRefreshCache.get(lead.id);
   if (cached && Date.now() - cached.at < RESEARCH_REFRESH_TTL_MS) return cached;
@@ -990,7 +991,12 @@ async function refreshLeadResearchForRewrite(
   // slices or retries for one lead would otherwise pay the deep audit twice.
   const researchAtMs = lead.research_at ? Date.parse(lead.research_at) : NaN;
   const freshlyRefreshed = Number.isFinite(researchAtMs) && Date.now() - researchAtMs < 10 * 60_000;
-  const needsRefresh = !hasStoredEvidence || (researchNeedsDeepRefresh(lead) && !freshlyRefreshed);
+  // Deep research can take ~25s. Inside a time-budgeted slice with stored
+  // evidence, keep the stored evidence and the fresh live check; rebuilding
+  // research here would leave no time to write the email and force a retry.
+  const needsRefresh =
+    !hasStoredEvidence ||
+    (!opts?.timeBudgeted && researchNeedsDeepRefresh(lead) && !freshlyRefreshed);
 
   let next = lead;
   if (needsRefresh) {
@@ -1192,7 +1198,9 @@ async function rewriteAndSelfCheckOneMessage(input: {
   const totalAttempts = Math.max(1, input.maxRepairLoops ?? MAX_SELF_CHECK_ATTEMPTS);
   // Live-confirmed, fresh evidence before the prompt is built — never a stale
   // record and never a proof point that has vanished from the live site.
-  const { lead, live } = await refreshLeadResearchForRewrite(ownerId, input.lead);
+  const { lead, live } = await refreshLeadResearchForRewrite(ownerId, input.lead, {
+    timeBudgeted: input.deadlineMs !== undefined,
+  });
   const rewriteProof = buildRewriteProofReceipt(lead, live);
   const nowIso = new Date().toISOString();
 
