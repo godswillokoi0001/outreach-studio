@@ -986,7 +986,11 @@ async function refreshLeadResearchForRewrite(
 
   const hasStoredEvidence = (lead.research?.verified_site_issues?.length ?? 0) > 0;
   // Thin, missing, or >24h stale evidence is rebuilt live before drafting.
-  const needsRefresh = !hasStoredEvidence || researchNeedsDeepRefresh(lead);
+  // Research refreshed in the last few minutes is not rebuilt again: repeated
+  // slices or retries for one lead would otherwise pay the deep audit twice.
+  const researchAtMs = lead.research_at ? Date.parse(lead.research_at) : NaN;
+  const freshlyRefreshed = Number.isFinite(researchAtMs) && Date.now() - researchAtMs < 10 * 60_000;
+  const needsRefresh = !hasStoredEvidence || (researchNeedsDeepRefresh(lead) && !freshlyRefreshed);
 
   let next = lead;
   if (needsRefresh) {
@@ -1795,7 +1799,7 @@ function rewriteSleep(ms: number): Promise<void> {
  * continuation endpoint while there is still time to return a response.
  */
 const REWRITE_SLICE_HANDOFF_MS = 20_000;
-const REWRITE_ITEM_DEADLINE_MS = 38_000;
+const REWRITE_ITEM_DEADLINE_MS = 44_000;
 
 class RewriteSliceDeadlineError extends Error {
   constructor() {
@@ -2089,12 +2093,13 @@ export async function runEmailRewriteJobPipeline(input: {
           if (remainingMs <= 4_000) throw new RewriteSliceDeadlineError();
           const itemWork = (async () => {
             const verifiedLead = await verifyLeadEmailForRewrite(input.ownerId, lead, msg.to_email ?? lead.email);
-            const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, verifiedLead, { forceRefresh: true });
-            leadMap.set(lead.id, enrichedLead);
+            leadMap.set(lead.id, verifiedLead);
+            // rewriteAndSelfCheckOneMessage confirms research live and rebuilds
+            // stale/thin records once; pre-refreshing here ran the deep audit twice.
             return await rewriteAndSelfCheckOneMessage({
               ownerId: input.ownerId,
               message: msg,
-              lead: enrichedLead,
+              lead: verifiedLead,
               snap,
               kb,
               existingItem: workspace.itemsByMessageId[msgId],
