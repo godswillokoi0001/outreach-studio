@@ -12,6 +12,7 @@ import {
   RESEARCH_JOB_CHUNK_LIMIT,
   RESEARCH_JOB_LEASE_MS,
   RESEARCH_JOB_MAX_ITEMS,
+  RESEARCH_STEP_HARD_DEADLINE_MS,
   RESEARCH_STEP_TIME_BUDGET_MS,
   canClaimResearchJob,
   classifyResearchError,
@@ -148,6 +149,25 @@ export function mapResearchLeadRow(row: Record<string, unknown>): Lead {
     updated_at: String(row.updated_at ?? ""),
   };
 }
+
+/** Race work against the remaining step time so the request never hits the platform kill at 60s. */
+function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), Math.max(1, ms));
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+const STEP_DEADLINE_MESSAGE = "The step deadline was reached; this lead stays queued.";
 
 export interface LeadResearchOutcome {
   researchStatus: "verified" | "limited_public_info";
@@ -630,7 +650,11 @@ export async function claimAndProcessResearchJob(input: {
     }
 
     try {
-      const outcome = await researchLeadNow(input.ownerId, lead);
+      const work = researchLeadNow(input.ownerId, lead);
+      // If the deadline wins the race, the late result must not become an unhandled rejection.
+      work.catch(() => {});
+      const remainingMs = RESEARCH_STEP_HARD_DEADLINE_MS - (Date.now() - startedAtMs);
+      const outcome = await withDeadline(work, Math.max(4_000, remainingMs), STEP_DEADLINE_MESSAGE);
       await completeItem(item, "completed", {
         outcome: outcome.researchStatus,
         result: { leadId: lead.id, business: lead.business, ...outcome },
@@ -640,6 +664,11 @@ export async function claimAndProcessResearchJob(input: {
       if (outcome.researchStatus === "verified") verified += 1;
     } catch (err) {
       const reason = err instanceof Error ? err.message : "Research failed for this lead.";
+      if (reason === STEP_DEADLINE_MESSAGE) {
+        await completeItem(item, "retry", { error: reason, retryAfterMs: 2_000 });
+        retrying.push({ id: lead.id, error: reason, retryAfterMs: 2_000 });
+        continue;
+      }
       const classification = classifyResearchError(err);
       if (classification.kind === "retry") {
         await completeItem(item, "retry", {

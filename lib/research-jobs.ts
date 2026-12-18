@@ -12,8 +12,13 @@ export const RESEARCH_JOB_MAX_ITEMS = 500;
 export const RESEARCH_JOB_CHUNK_LIMIT = 3;
 export const RESEARCH_JOB_MAX_ATTEMPTS = 5;
 export const RESEARCH_JOB_LEASE_MS = 120_000;
-/** Stop claiming new leads inside one request after this many ms. */
-export const RESEARCH_STEP_TIME_BUDGET_MS = 45_000;
+/** Stop starting new leads inside one request after this many ms. */
+export const RESEARCH_STEP_TIME_BUDGET_MS = 30_000;
+/**
+ * Hard ceiling for one step request. The serverless function is killed at 60s;
+ * stop well before that so the lead is requeued and the response still returns.
+ */
+export const RESEARCH_STEP_HARD_DEADLINE_MS = 52_000;
 
 export type ResearchJobStatus =
   | "queued"
