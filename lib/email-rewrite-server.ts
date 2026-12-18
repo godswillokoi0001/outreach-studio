@@ -2203,6 +2203,36 @@ export async function runEmailRewriteJobPipeline(input: {
       }
     }
 
+    // A slice that already spent most of its time must not also run the
+    // finalisation writes: hand off an empty item list to a fresh function.
+    if (input.continueOrigin && Date.now() - startedMs > REWRITE_SLICE_HANDOFF_MS) {
+      const expMs = Date.now() + 120_000;
+      const sig = signRewriteContinuationToken(input.ownerId, input.jobId, expMs);
+      let handedOff = false;
+      try {
+        const continued = await fetch(
+          `${input.continueOrigin.replace(/\/$/, "")}/api/ai/review-rewrite/continue`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ownerId: input.ownerId,
+              jobId: input.jobId,
+              targetIds: [],
+              instruction: input.instruction ?? "",
+              expMs,
+              sig,
+              finalize: true,
+            }),
+          },
+        );
+        handedOff = continued.ok;
+      } catch {
+        handedOff = false;
+      }
+      if (handedOff) return workspace;
+    }
+
     await advanceBackgroundJobStep(input.ownerId, input.jobId, "cross_patterns", "in_progress");
     const crossLeadSummary = await synthesizeCrossLeadPatterns({
       ownerId: input.ownerId,

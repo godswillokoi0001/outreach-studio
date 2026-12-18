@@ -14,6 +14,7 @@ export async function POST(req: NextRequest) {
       instruction?: string;
       expMs?: number;
       sig?: string;
+      finalize?: boolean;
     };
 
     const ownerId = String(body.ownerId ?? "").trim();
@@ -29,7 +30,9 @@ export async function POST(req: NextRequest) {
       ? body.targetIds.map((x) => String(x).trim()).filter(Boolean)
       : [];
 
-    if (targetIds.length > 0) {
+    // An empty target list with finalize=true runs the final summary and
+    // completion in a fresh serverless slice after the items are done.
+    if (targetIds.length > 0 || body.finalize === true) {
       after(
         runEmailRewriteJobPipeline({
           ownerId,
