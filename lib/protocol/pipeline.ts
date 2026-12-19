@@ -382,9 +382,15 @@ function stage2(input: ProtocolInput): ProtocolStage {
   }
   const sanitized = sanitizeResearchForWriter(research);
   const reasons: string[] = [];
+  // An explicitly limited record (site unreachable / no public site) is a valid
+  // honest-observation-only path: the prompt forbids inventing site flaws and
+  // the copy is still judged by Stage 3. Only an explicit manual-research flag
+  // or a completely missing record refuses the draft.
+  const honestLimitedRecord =
+    research?.research_status === "limited_public_info" && research?.needs_manual_research !== true;
   if (!research) {
     reasons.push("No research record is stored for this prospect, so no claim can be verified.");
-  } else if (sanitized.needsManualResearch) {
+  } else if (sanitized.needsManualResearch && !honestLimitedRecord) {
     reasons.push(...sanitized.reasons);
   }
   return {

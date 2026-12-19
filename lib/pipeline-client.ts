@@ -9,6 +9,7 @@ import {
   createMessage,
   formatKnowledgeDigest,
   getKnowledgeBundle,
+  getLeadDetail,
   getSendQuotaState,
   getSettings,
   listCampaigns,
@@ -33,9 +34,10 @@ import {
   findCancellableFollowupMessageIds,
   resolveUserSendingTier,
 } from "./guardrails";
-import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData } from "./outreach-utils";
+import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData, sanitizeId } from "./outreach-utils";
 import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import type { ComposedEmail } from "./compose";
+import { selectComposeQueue } from "./compose-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 
@@ -72,6 +74,123 @@ export async function buildLiveKnowledgeDigest(uid: string): Promise<string> {
 function scopeLeadsByCampaign(leads: Lead[], campaignId?: string): Lead[] {
   if (!campaignId) return leads;
   return leads.filter((l) => l.campaign_id === campaignId);
+}
+
+/**
+ * Deterministic draft row id. Re-running a batch after an interruption upserts
+ * the same draft instead of piling up duplicate messages for one prospect.
+ */
+export function composeDraftMessageId(
+  leadId: string,
+  campaignId: string | null | undefined,
+  kind: "initial" | "followup",
+  step: number,
+): string {
+  return sanitizeId(`${leadId}_${campaignId ?? "nocampaign"}_${kind}_${step}`, "draft");
+}
+
+export interface PreservedDraft {
+  leadId: string;
+  campaignId: string;
+  step: number;
+  kind: "initial" | "followup";
+  subject: string;
+  body: string;
+  angle: string;
+  rationale: string;
+  service: string;
+  preservedAt: string;
+}
+
+const PRESERVED_DRAFT_KEY = "knowrevo_preserved_drafts_v1";
+
+/** Drafts whose model call succeeded but whose database save failed. */
+export function readPreservedDrafts(): PreservedDraft[] {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(PRESERVED_DRAFT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as PreservedDraft[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePreservedDrafts(list: PreservedDraft[]): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (list.length === 0) window.localStorage.removeItem(PRESERVED_DRAFT_KEY);
+    else window.localStorage.setItem(PRESERVED_DRAFT_KEY, JSON.stringify(list.slice(0, 50)));
+  } catch {
+    /* storage full or blocked: the in-memory return still reports the draft */
+  }
+}
+
+/** Preserve generated content so a database failure never discards a draft. */
+export function preserveGeneratedDraft(draft: Omit<PreservedDraft, "preservedAt">): PreservedDraft {
+  const entry: PreservedDraft = { ...draft, preservedAt: new Date().toISOString() };
+  const existing = readPreservedDrafts().filter(
+    (row) =>
+      !(
+        row.leadId === entry.leadId &&
+        row.campaignId === entry.campaignId &&
+        row.kind === entry.kind &&
+        row.step === entry.step
+      ),
+  );
+  writePreservedDrafts([entry, ...existing]);
+  return entry;
+}
+
+function clearPreservedDraft(draft: Pick<PreservedDraft, "leadId" | "campaignId" | "kind" | "step">): void {
+  writePreservedDrafts(
+    readPreservedDrafts().filter(
+      (row) =>
+        !(
+          row.leadId === draft.leadId &&
+          row.campaignId === draft.campaignId &&
+          row.kind === draft.kind &&
+          row.step === draft.step
+        ),
+    ),
+  );
+}
+
+/**
+ * Save drafts that were generated earlier but failed to persist. Runs before a
+ * new batch so recovery needs no special screen or manual copy-paste.
+ */
+async function flushPreservedDrafts(uid: string, limit = 20): Promise<number> {
+  const pending = readPreservedDrafts();
+  let saved = 0;
+  for (const draft of pending.slice(0, limit)) {
+    try {
+      await createMessage(uid, {
+        id: composeDraftMessageId(draft.leadId, draft.campaignId, draft.kind, draft.step),
+        lead_id: draft.leadId,
+        campaign_id: draft.campaignId || null,
+        step: draft.step,
+        kind: draft.kind,
+        subject: draft.subject,
+        body: draft.body,
+        angle: draft.angle,
+        rationale: draft.rationale,
+        service: draft.service,
+        status: "pending_approval",
+      });
+      await updateLeadFields(uid, draft.leadId, { status: "email_generated" }).catch(() => undefined);
+      await writeLeadEvent(uid, draft.leadId, "email_composed", {
+        step: draft.step,
+        recovered_save: true,
+      }).catch(() => undefined);
+      clearPreservedDraft(draft);
+      saved += 1;
+    } catch {
+      // Stays in the recovery queue for the next run.
+    }
+  }
+  return saved;
 }
 
 export async function runResearchBatch(
@@ -242,28 +361,31 @@ export async function runComposeBatch(
   ]);
   const campaignMap = new Map<string, Campaign>(campaigns.map((c) => [c.id, c]));
   const suppressedSet = new Set(suppressions.map((s) => s.email.toLowerCase()));
-  const existingInitialLeads = new Set(
-    messages
-      .filter((m) => m.kind === "initial" && m.status !== "cancelled" && m.status !== "failed")
-      .map((m) => m.lead_id),
-  );
-
   const scoped = scopeLeadsByCampaign(allLeads, campaignId);
-  const queue = scoped.filter((l) => l.status === "qualified" && !existingInitialLeads.has(l.id));
-  const batch = queue.slice(0, limit);
+  const batch = selectComposeQueue({ leads: allLeads, messages, campaignId, limit });
+  const queue = selectComposeQueue({ leads: allLeads, messages, campaignId, limit: Number.MAX_SAFE_INTEGER });
   const details: string[] = [];
   const errors: string[] = [];
   let processed = 0;
 
+  // First, retry saving any draft that was generated earlier but failed to save.
+  const recovered = await flushPreservedDrafts(uid).catch(() => 0);
+  if (recovered > 0) {
+    processed += recovered;
+    details.push(`Recovered and saved ${recovered} preserved draft${recovered === 1 ? "" : "s"}`);
+  }
+
   const runnable: { lead: Lead; campaign: Campaign }[] = [];
-  for (const lead of batch) {
+  for (const queued of batch) {
+    // List reads intentionally omit the heavy research payload. Load the full
+    // lead row on demand so drafting sees verified research (or lets the compose
+    // route run micro-research when none is stored) instead of a false dead end.
+    const lead = queued.research
+      ? queued
+      : (await getLeadDetail(uid, queued.id).catch(() => null)) ?? queued;
     if (lead.email_norm && suppressedSet.has(lead.email_norm.toLowerCase())) {
       await updateLeadFields(uid, lead.id, { status: "suppressed" });
       details.push(`${lead.email_norm} skipped (suppressed)`);
-      continue;
-    }
-    if (!lead.research) {
-      errors.push(`${lead.business ?? lead.id}: missing stored research.`);
       continue;
     }
     const campaign = lead.campaign_id ? campaignMap.get(lead.campaign_id) : undefined;
@@ -289,27 +411,37 @@ export async function runComposeBatch(
     runnable.push({ lead, campaign });
   }
 
-  // Concurrency-capped (2 max, 300ms stagger) so 5 drafts finish in <25s without flooding rate limits
+  // Concurrency-capped (2 max, 300ms stagger) so 5 drafts finish in <25s without flooding rate limits.
+  // Each lead is independent: one provider or save failure never stops the batch.
   for (let i = 0; i < runnable.length; i += 2) {
     const chunk = runnable.slice(i, i + 2);
-    let quotaHit = false;
     await Promise.all(
       chunk.map(async ({ lead, campaign }, idx) => {
         if (idx > 0) await sleep(300);
+        const label = lead.business ?? lead.email ?? lead.id;
+        let composed: ComposedEmail;
         try {
-          const { composed } = await authedPost<{ composed: ComposedEmail }>("/api/ai/compose", {
+          const res = await authedPost<{ composed: ComposedEmail }>("/api/ai/compose", {
             kind: "initial",
             lead,
-            research: lead.research,
+            research: lead.research ?? null,
             campaign: campaign.config,
             settings,
             knowledge,
             model: settings.model,
           });
-          // HARD LAW: composing/research never approves an email. Every new
-          // draft waits in Awaiting approval until the user acts on it.
-          const msgStatus: Message["status"] = "pending_approval";
+          composed = res.composed;
+        } catch (err) {
+          errors.push(`${label}: ${errorMessage(err)}`);
+          return;
+        }
+        // The model call succeeded. From here on a failure is a SAVE failure:
+        // keep the generated copy and retry persisting it, never discard it.
+        const msgStatus: Message["status"] = "pending_approval";
+        const draftId = composeDraftMessageId(lead.id, campaign.id, "initial", 1);
+        try {
           await createMessage(uid, {
+            id: draftId,
             lead_id: lead.id,
             campaign_id: campaign.id,
             step: 1,
@@ -321,17 +453,34 @@ export async function runComposeBatch(
             service: composed.service,
             status: msgStatus,
           });
+        } catch (saveErr) {
+          preserveGeneratedDraft({
+            leadId: lead.id,
+            campaignId: campaign.id,
+            step: 1,
+            kind: "initial",
+            subject: composed.subject,
+            body: composed.body,
+            angle: composed.angle ?? "",
+            rationale: composed.rationale ?? "",
+            service: composed.service ?? "",
+          });
+          errors.push(
+            `${label}: email was generated but could not be saved (${errorMessage(saveErr)}). Draft preserved and will be saved on the next run.`,
+          );
+          return;
+        }
+        processed += 1;
+        details.push(`Drafted email for ${label}`);
+        // The draft is saved. Bookkeeping failures must not hide that success.
+        try {
           await updateLeadFields(uid, lead.id, { status: "email_generated" });
           await writeLeadEvent(uid, lead.id, "email_composed", { step: 1, status: msgStatus });
-          processed += 1;
-          details.push(`Drafted email for ${lead.business ?? lead.email ?? "Prospect"}`);
-        } catch (err) {
-          errors.push(`${lead.business ?? lead.email ?? lead.id}: ${errorMessage(err)}`);
-          if (isQuotaError(err)) quotaHit = true;
+        } catch {
+          /* the saved draft is the source of truth */
         }
       }),
     );
-    if (quotaHit) break;
     if (i + 2 < runnable.length) await sleep(300);
   }
 
@@ -394,22 +543,47 @@ export async function runFollowupsBatch(
         model: settings.model,
       });
       // Follow-ups wait in Awaiting approval exactly like initial emails.
+      // A deterministic id makes a retry overwrite the same draft row instead
+      // of creating a second follow-up for the prospect.
       const msgStatus: Message["status"] = "pending_approval";
-      await createMessage(uid, {
-        lead_id: candidate.lead.id,
-        campaign_id: candidate.campaign.id,
-        step: candidate.step,
-        kind: "followup",
-        subject: composed.subject,
-        body: composed.body,
-        angle: composed.angle,
-        rationale: composed.rationale,
-        service: composed.service,
-        status: msgStatus,
-      });
-      await updateLeadFields(uid, candidate.lead.id, { status: "email_generated" });
-      await writeLeadEvent(uid, candidate.lead.id, "followup_composed", { step: candidate.step });
+      try {
+        await createMessage(uid, {
+          id: composeDraftMessageId(candidate.lead.id, candidate.campaign.id, "followup", candidate.step),
+          lead_id: candidate.lead.id,
+          campaign_id: candidate.campaign.id,
+          step: candidate.step,
+          kind: "followup",
+          subject: composed.subject,
+          body: composed.body,
+          angle: composed.angle,
+          rationale: composed.rationale,
+          service: composed.service,
+          status: msgStatus,
+        });
+      } catch (saveErr) {
+        preserveGeneratedDraft({
+          leadId: candidate.lead.id,
+          campaignId: candidate.campaign.id,
+          step: candidate.step,
+          kind: "followup",
+          subject: composed.subject,
+          body: composed.body,
+          angle: composed.angle ?? "",
+          rationale: composed.rationale ?? "",
+          service: composed.service ?? "",
+        });
+        errors.push(
+          `${candidate.lead.business ?? candidate.lead.email ?? candidate.lead.id}: follow-up was generated but could not be saved (${errorMessage(saveErr)}). Draft preserved for safe retry.`,
+        );
+        continue;
+      }
       processed += 1;
+      try {
+        await updateLeadFields(uid, candidate.lead.id, { status: "email_generated" });
+        await writeLeadEvent(uid, candidate.lead.id, "followup_composed", { step: candidate.step });
+      } catch {
+        /* the saved draft is the source of truth */
+      }
       details.push(`Follow-up #${candidate.step} prepared for ${candidate.lead.business ?? candidate.lead.email}`);
       if (i < batch.length - 1) await sleep(900);
     } catch (err) {

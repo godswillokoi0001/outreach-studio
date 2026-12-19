@@ -1498,9 +1498,14 @@ export async function createMessage(
     rationale: string;
     service: string;
     status: Message["status"];
+    /**
+     * Optional deterministic id. Passing one makes a retried draft save an
+     * upsert of the same row instead of inserting a duplicate message.
+     */
+    id?: string;
   },
 ): Promise<string> {
-  const id = randomId("msg");
+  const id = input.id ? sanitizeId(input.id, "msg") : randomId("msg");
   const path = `users/${uid}/messages/${id}`;
   const nowIso = new Date().toISOString();
   try {

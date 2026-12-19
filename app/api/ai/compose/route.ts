@@ -63,7 +63,9 @@ export async function POST(req: NextRequest) {
     // A missing research record is no longer a dead end: run the mandatory
     // micro-research pass first, then draft from what the live site proved.
     const draftedLead = await ensureLeadMicroResearch(user.ownerId, body.lead!);
-    const research = body.research ?? draftedLead.research;
+    // Prefer the freshly enriched record over whatever stale copy the client
+    // held; only fall back to the client's copy when nothing was refreshed.
+    const research = draftedLead.research ?? body.research ?? null;
     if (!research) {
       return NextResponse.json(
         { error: "No verified research or public website was available for this prospect." },
@@ -71,7 +73,7 @@ export async function POST(req: NextRequest) {
       );
     }
     const composed = await composeInitialServer(
-      draftedLead,
+      { ...draftedLead, research },
       research,
       body.campaign!,
       body.settings!,

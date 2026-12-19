@@ -36,6 +36,12 @@ export interface ComposedEmail {
   needs_attention?: boolean;
   /** The 5-stage receipt for this draft; only a passing one may be approved. */
   protocol?: ProtocolReceipt;
+  /** The AI provider, model and response time that produced this draft. */
+  provider?: string;
+  model?: string;
+  latency_ms?: number;
+  /** Set only when a corrective regeneration call itself failed (provider side). */
+  validation_provider_error?: string;
 }
 
 export interface DraftCheck {
@@ -583,12 +589,18 @@ async function finalizeDraft(
   regenerate: (issues: string[]) => Promise<ComposedEmail>,
 ): Promise<ComposedEmail> {
   let current = draft;
-  let issues: string[] = [];
   let retried = false;
+  let attempts = 0;
+  let bestDraft: ComposedEmail | null = null;
+  let bestIssues: string[] = [];
+  let bestIssueCount = Number.POSITIVE_INFINITY;
+  let lastIssues: string[] = [];
+  let providerError: string | null = null;
 
   // Attempt 1 + up to 2 fast corrective retries. A passing first draft still
   // costs exactly one LLM call; only a violation triggers another.
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    attempts += 1;
     const det = validateEmailQuality({
       ...qualityInput,
       subject: current.subject,
@@ -601,22 +613,71 @@ async function finalizeDraft(
         check: { passed: true, issues: [], kb_items_used: [], regenerated: retried, needs_attention: false },
       };
     }
-    issues = Array.from(new Set(det.issues));
+    const issues = Array.from(new Set(det.issues));
+    lastIssues = issues;
+    // Keep the strongest attempt so a worse regeneration never overwrites a
+    // nearly-good draft. Fewer issues always wins; ties keep the earlier draft.
+    if (issues.length < bestIssueCount) {
+      bestIssueCount = issues.length;
+      bestDraft = current;
+      bestIssues = issues;
+    }
     if (attempt === 2) break;
     try {
       current = await regenerate(issues);
       retried = true;
-    } catch {
+    } catch (err) {
+      // A provider failure during correction is not a quality verdict: keep
+      // the best generated content and report the provider error separately.
+      providerError = err instanceof Error ? err.message : String(err);
       break;
     }
   }
 
+  const chosen = bestDraft ?? current;
+  const issues = bestDraft ? bestIssues : lastIssues;
+  void attempts;
   // Hard save lock: never present a still-failing draft as clean.
   return {
-    ...current,
+    ...chosen,
     check: { passed: false, issues, kb_items_used: [], regenerated: retried, needs_attention: true },
     needs_attention: true,
+    ...(providerError ? { validation_provider_error: providerError } : {}),
   };
+}
+
+/** Structured execution log for the compose/draft feature. */
+export function logComposeExecution(entry: {
+  feature: string;
+  ownerId?: string;
+  leadId?: string;
+  provider?: string;
+  model?: string;
+  latencyMs?: number;
+  fallbackHops?: number;
+  passed?: boolean;
+  issues?: string[];
+  needsAttention?: boolean;
+  error?: string;
+}): void {
+  const line = {
+    feature: entry.feature,
+    ownerId: entry.ownerId ?? null,
+    leadId: entry.leadId ?? null,
+    provider: entry.provider ?? null,
+    model: entry.model ?? null,
+    latencyMs: entry.latencyMs ?? null,
+    fallbackHops: entry.fallbackHops ?? null,
+    passed: entry.passed ?? null,
+    needsAttention: entry.needsAttention ?? null,
+    issues: entry.issues?.length ? entry.issues.slice(0, 6) : undefined,
+    error: entry.error,
+  };
+  if (entry.error || entry.passed === false || entry.needsAttention) {
+    console.warn(`[compose] ${JSON.stringify(line)}`);
+  } else {
+    console.info(`[compose] ${JSON.stringify(line)}`);
+  }
 }
 
 /**
@@ -876,7 +937,7 @@ Extra instructions from the owner: ${campaign.extra_instructions || "(none)"}
 Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passing all 8 Module 2 gates with ZERO raw {{...}} tags. If no verified contact name is listed above, open with "Hi there," — never "Hi ," and never an invented first name.`;
 
   void model;
-  const { data: draft } = await LLMGateway.completeJSON<ComposedEmail>({
+  const { data: draft, receipt } = await LLMGateway.completeJSON<ComposedEmail>({
     ownerId,
     taskType: "balanced",
     feature: "compose_initial",
@@ -896,10 +957,19 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
     role: lead.role ?? research.decision_maker?.role ?? null,
     contact_name_verified: lead.contact_name_verified,
   };
-  const cleaned = sanitizeComposedDraft(draft, true, sendingTier, greeting, sender, {
-    companyName: lead.business,
-    contactName: lead.contact_name,
+  const withMeta = (d: ComposedEmail, r: typeof receipt): ComposedEmail => ({
+    ...d,
+    provider: r.actualProvider,
+    model: r.actualModel,
+    latency_ms: r.latencyMs,
   });
+  const cleaned = withMeta(
+    sanitizeComposedDraft(draft, true, sendingTier, greeting, sender, {
+      companyName: lead.business,
+      contactName: lead.contact_name,
+    }),
+    receipt,
+  );
 
   const finalized = await finalizeDraft(
     cleaned,
@@ -913,7 +983,7 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
     },
     "initial",
     async (issues) => {
-      const { data: revised } = await LLMGateway.completeJSON<ComposedEmail>({
+      const { data: revised, receipt: retryReceipt } = await LLMGateway.completeJSON<ComposedEmail>({
         ownerId,
         taskType: "fast",
         feature: "compose_initial_rewrite",
@@ -932,13 +1002,35 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
         ],
         schema: SCHEMA,
         maxTokens: 1600,
+      }, {
+        validate: (data) => {
+          if (!String(data?.body ?? "").trim() || !String(data?.subject ?? "").trim()) {
+            throw new Error("Compose rewrite returned an empty subject or body.");
+          }
+        },
       });
-      return sanitizeComposedDraft(revised, true, sendingTier, greeting, sender, {
-        companyName: lead.business,
-        contactName: lead.contact_name,
-      });
+      return withMeta(
+        sanitizeComposedDraft(revised, true, sendingTier, greeting, sender, {
+          companyName: lead.business,
+          contactName: lead.contact_name,
+        }),
+        retryReceipt,
+      );
     },
   );
+  logComposeExecution({
+    feature: "compose_initial",
+    ownerId,
+    leadId: lead.id,
+    provider: finalized.provider,
+    model: finalized.model,
+    latencyMs: finalized.latency_ms,
+    fallbackHops: receipt.fallbackHops,
+    passed: finalized.check?.passed,
+    needsAttention: finalized.needs_attention,
+    issues: finalized.check?.issues,
+    error: finalized.validation_provider_error,
+  });
   return applyProtocolReceipt(finalized, lead, settings, "initial");
 }
 
@@ -992,7 +1084,7 @@ ${original.body}
 This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-thread follow-up adding a fresh angle or binary check with zero guilt-tripping, zero {{...}} placeholders, and a clean greeting (never "Hi ,").`;
 
   void model;
-  const { data: draft } = await LLMGateway.completeJSON<ComposedEmail>({
+  const { data: draft, receipt } = await LLMGateway.completeJSON<ComposedEmail>({
     ownerId,
     taskType: "balanced",
     feature: "compose_followup",
@@ -1008,10 +1100,19 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
     },
   });
   const greeting = { contactName: lead.contact_name, role: lead.role, contact_name_verified: lead.contact_name_verified };
-  const cleaned = sanitizeComposedDraft(draft, false, sendingTier, greeting, sender, {
-    companyName: lead.business,
-    contactName: lead.contact_name,
+  const withMeta = (d: ComposedEmail, r: typeof receipt): ComposedEmail => ({
+    ...d,
+    provider: r.actualProvider,
+    model: r.actualModel,
+    latency_ms: r.latencyMs,
   });
+  const cleaned = withMeta(
+    sanitizeComposedDraft(draft, false, sendingTier, greeting, sender, {
+      companyName: lead.business,
+      contactName: lead.contact_name,
+    }),
+    receipt,
+  );
 
   const finalized = await finalizeDraft(
     cleaned,
@@ -1025,7 +1126,7 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
     },
     "followup",
     async (issues) => {
-      const { data: revised } = await LLMGateway.completeJSON<ComposedEmail>({
+      const { data: revised, receipt: retryReceipt } = await LLMGateway.completeJSON<ComposedEmail>({
         ownerId,
         taskType: "fast",
         feature: "compose_followup_rewrite",
@@ -1044,12 +1145,34 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
         ],
         schema: SCHEMA,
         maxTokens: 1600,
+      }, {
+        validate: (data) => {
+          if (!String(data?.body ?? "").trim() || !String(data?.subject ?? "").trim()) {
+            throw new Error("Compose follow-up rewrite returned an empty subject or body.");
+          }
+        },
       });
-      return sanitizeComposedDraft(revised, false, sendingTier, greeting, sender, {
-        companyName: lead.business,
-        contactName: lead.contact_name,
-      });
+      return withMeta(
+        sanitizeComposedDraft(revised, false, sendingTier, greeting, sender, {
+          companyName: lead.business,
+          contactName: lead.contact_name,
+        }),
+        retryReceipt,
+      );
     },
   );
+  logComposeExecution({
+    feature: "compose_followup",
+    ownerId,
+    leadId: lead.id,
+    provider: finalized.provider,
+    model: finalized.model,
+    latencyMs: finalized.latency_ms,
+    fallbackHops: receipt.fallbackHops,
+    passed: finalized.check?.passed,
+    needsAttention: finalized.needs_attention,
+    issues: finalized.check?.issues,
+    error: finalized.validation_provider_error,
+  });
   return applyProtocolReceipt(finalized, lead, settings, "followup");
 }

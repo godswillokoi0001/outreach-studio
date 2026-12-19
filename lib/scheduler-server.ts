@@ -26,6 +26,7 @@ import {
   resolveProductionAppUrl,
 } from "./outreach-utils";
 import { getSupabaseSettingsServer, supabaseServer } from "./supabase-server";
+import { resolveSenderEmail } from "./compose-batch";
 import {
   DEFAULT_DAILY_SEND_CAP,
   planEmailSchedule,
@@ -138,6 +139,26 @@ export async function saveGoogleConnection(input: {
     { onConflict: "owner_id" },
   );
   if (error) console.warn("[scheduler] could not save Google connection:", error.message);
+}
+
+/**
+ * The connected Gmail address, mirrored server-side when Google was connected.
+ * Used only as the sender identity fallback when Settings has no sender email:
+ * a connected Gmail account is enough to send, drafting never needs it.
+ */
+export async function loadGoogleConnectionEmail(ownerId: string): Promise<string> {
+  if (!supabaseServer) return "";
+  try {
+    const { data } = await supabaseServer
+      .from("google_connections")
+      .select("email")
+      .eq("owner_id", ownerId)
+      .maybeSingle();
+    const email = str((data as Row | null)?.email).trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) ? email : "";
+  } catch {
+    return "";
+  }
 }
 
 export async function deleteGoogleConnection(ownerId: string): Promise<void> {
@@ -1262,9 +1283,19 @@ export async function sendWithGmail(input: {
   recipientEmail?: string;
 }): Promise<SendOutcome> {
   const { message, lead, settings, context } = input;
-  const senderEmail = settings.sender_email?.trim() || "";
+  // Sender identity: Settings first, then the connected Gmail account itself.
+  // A saved address is not mandatory when Gmail is already connected.
+  const senderEmail = resolveSenderEmail(
+    settings.sender_email,
+    await loadGoogleConnectionEmail(input.ownerId),
+  );
   if (!senderEmail) {
-    return { sent: false, retryable: false, error: "No sender email is saved in Settings." };
+    return {
+      sent: false,
+      retryable: false,
+      error:
+        "No sender email is saved in Settings and no Gmail account is connected. Connect Gmail or add your sender email in Settings.",
+    };
   }
   // A stored address can carry angle brackets, a trailing period or a newline
   // from a spreadsheet import. Clean it before it becomes a Gmail 400.
@@ -1951,9 +1982,18 @@ export async function sendFollowUpWithGmail(input: {
   fetchFn?: typeof fetch;
 }): Promise<SendOutcome> {
   const { followUp, lead, settings, context } = input;
-  const senderEmail = settings.sender_email?.trim() || "";
+  // Same sender identity fallback as the initial-email sender.
+  const senderEmail = resolveSenderEmail(
+    settings.sender_email,
+    await loadGoogleConnectionEmail(input.ownerId),
+  );
   if (!senderEmail) {
-    return { sent: false, retryable: false, error: "No sender email is saved in Settings." };
+    return {
+      sent: false,
+      retryable: false,
+      error:
+        "No sender email is saved in Settings and no Gmail account is connected. Connect Gmail or add your sender email in Settings.",
+    };
   }
   const recipient = sanitizeRecipientEmail(followUp.to_email ?? lead.email);
   if (!recipient) {
