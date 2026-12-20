@@ -73,7 +73,7 @@ export interface GatekeeperReport {
   verifiedAt?: string;
 }
 
-export type GatekeeperStatus = "pending" | "passed" | "held" | "blocked";
+export type GatekeeperStatus = "not_checked" | "pending" | "passed" | "held" | "blocked";
 
 export interface GatekeeperLead {
   id: string;
@@ -104,8 +104,16 @@ export interface GatekeeperLead {
       fix?: string;
     }[];
     checked_at?: string;
+    insufficient_data?: boolean;
+    missing_data?: string[];
+    verified_facts?: { fact: string; source: string }[];
+    provenance?: { source_url: string; exact_quote: string }[];
+    contact_verification_status?: string;
+    needs_manual_research?: boolean;
+    research_status?: string;
   } | null;
   research_at?: string | null;
+  research_ok?: boolean | null;
 }
 
 export interface GatekeeperMessageInput {

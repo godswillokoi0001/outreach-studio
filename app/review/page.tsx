@@ -53,7 +53,7 @@ import {
   QUICK_REWRITE_BATCH,
 } from "@/lib/review-queue";
 import {
-  approveMessagesInCampaign,
+  approveMessages,
   BulkApproveError,
   deleteMessage,
   deleteMessages,
@@ -68,6 +68,7 @@ import {
   updateMessageStatus,
 } from "@/lib/store";
 import { fmtDate, label, statusTone } from "@/lib/format";
+import { bulkApprovalSummaryText, type BulkApproveScope } from "@/lib/approval";
 import { isVerifiedSent } from "@/lib/send-counts";
 import { isFailureUnfixable, readFailureDiagnosisFromMessage } from "@/lib/send-failure";
 import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
@@ -505,7 +506,7 @@ export default function ReviewPage() {
       return inCampaign.filter((m) => !hasSendableEmail(m.lead_email) && m.status !== "sent");
     }
     if (tab === "held") {
-      return inCampaign.filter((m) => m.gatekeeper_status === "held");
+      return inCampaign.filter((m) => m.gatekeeper_status === "held" || m.gatekeeper_status === "blocked");
     }
     const allowed = tab === "all" ? null : new Set(tab.split(","));
     const result = inCampaign.filter((m) => {
@@ -543,6 +544,11 @@ export default function ReviewPage() {
     () => searched.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
     [searched, page],
   );
+  // Never strand the user on an empty page when the list shrinks.
+  useEffect(() => {
+    const maxPage = Math.max(1, Math.ceil(searched.length / PAGE_SIZE));
+    if (page > maxPage) setPage(maxPage);
+  }, [searched.length, page, setPage]);
 
   // Live send-window read for exactly what is about to go out (approved only;
   // the scheduled queue already has its own windows).
@@ -584,7 +590,7 @@ export default function ReviewPage() {
         if (row.status === "scheduled" || row.status === "sending" || row.status === "sent") {
           return false;
         }
-        if (row.gatekeeper_status === "held") return false;
+        if (row.gatekeeper_status === "held" || row.gatekeeper_status === "blocked") return false;
         return true;
       }),
     [inCampaign, selectedIds],
@@ -593,7 +599,7 @@ export default function ReviewPage() {
     () => inCampaign.filter((m) => m.status === "cancelled").map((m) => m.id),
     [inCampaign],
   );
-  const heldRows = inCampaign.filter((m) => m.gatekeeper_status === "held");
+  const heldRows = inCampaign.filter((m) => m.gatekeeper_status === "held" || m.gatekeeper_status === "blocked");
 
   const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
   const campaignMap = useMemo(
@@ -622,6 +628,17 @@ export default function ReviewPage() {
       selectedIds.filter((id) => rows.find((message) => message.id === id)?.status === "scheduled"),
     [rows, selectedIds],
   );
+  // Eligibility preview for bulk-approve labels: only Gatekeeper-passed,
+  // awaiting-approval emails can be approved. The server re-checks research,
+  // guardrails and protocol and reports every skip with a reason.
+  const isApprovablePreview = (m: MessageRow) =>
+    m.status === "pending_approval" && m.gatekeeper_status === "passed" && hasSendableEmail(m.lead_email);
+  const selectedApprovableCount = selectedIds.filter((id) => {
+    const row = rows.find((m) => m.id === id);
+    return row ? isApprovablePreview(row) : false;
+  }).length;
+  const viewApprovableCount = searched.filter(isApprovablePreview).length;
+  const campaignApprovableCount = inCampaign.filter(isApprovablePreview).length;
 
   const drawerTiming = useSendTiming({
     messages: review ? [review] : [],
@@ -746,26 +763,48 @@ export default function ReviewPage() {
     }
   };
 
-  /** Approve = save edits + mark approved, with a confirmed toast. */
+  /**
+   * Approve one email through the server approval service. Edited copy (or a
+   * copy that has not passed yet) is saved first — which voids any previous
+   * verdict — then sent through the Gatekeeper checkpoint; only a pass is
+   * approved. Held/blocked/unchecked copy can never be approved from here.
+   */
   const approveMessage = async (message: MessageRow) => {
-    setBusy(`approve:${message.id}`);
     setError(null);
     setNotice(null);
-    try {
-      await updateMessageContent(user.uid, message.id, { subject, body });
-      clearEmailDraft(message.id);
-      await updateMessageStatus(user.uid, message.id, "approved", {
-        approved_at: new Date().toISOString(),
-      });
-      await updateLeadFields(user.uid, message.lead_id, { status: "approved" });
-      toast.success("Approved & moved to Ready to Send", "Your edits are saved.");
-      closeDrawer();
+    const edited = subject !== (message.subject ?? "") || body !== (message.body ?? "");
+    const approvePassed = async (ids: string[]) => {
+      const result = await approveMessages(user.uid, { scope: "selected", ids });
+      if (result.counts.approved > 0) {
+        toast.success("Approved & moved to Ready to Send", "Gatekeeper-passed copy, confirmed in the database.");
+        closeDrawer();
+      } else {
+        setError(result.skipped[0]?.reason ?? "This email could not be approved.");
+      }
       await reload();
+    };
+    if (!edited && message.gatekeeper_status === "passed" && message.status === "pending_approval") {
+      setBusy(`approve:${message.id}`);
+      try {
+        await approvePassed([message.id]);
+      } catch (err) {
+        setError(errorMessage(err));
+        await reload();
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
+    try {
+      if (edited) {
+        await updateMessageContent(user.uid, message.id, { subject, body });
+        clearEmailDraft(message.id);
+      }
     } catch (err) {
       setError(errorMessage(err));
-    } finally {
-      setBusy(null);
+      return;
     }
+    gate([message.id], "schedule", approvePassed);
   };
 
   /**
@@ -938,13 +977,17 @@ export default function ReviewPage() {
         const ok = await reconnectWorkspace();
         if (!ok) throw new Error("Connect Google before sending emails.");
       }
-      await updateMessageContent(user.uid, message.id, { subject, body });
-      clearEmailDraft(message.id);
+      if (subject !== (message.subject ?? "") || body !== (message.body ?? "")) {
+        // Edited copy voids the verdict; the checkpoint already passed the
+        // saved copy, so re-approve through the server service only.
+        await updateMessageContent(user.uid, message.id, { subject, body });
+        clearEmailDraft(message.id);
+      }
       if (message.status !== "approved") {
-        await updateMessageStatus(user.uid, message.id, "approved", {
-          approved_at: new Date().toISOString(),
-        });
-        await updateLeadFields(user.uid, message.lead_id, { status: "approved" });
+        const approval = await approveMessages(user.uid, { scope: "selected", ids: [message.id] });
+        if (approval.counts.approved === 0) {
+          throw new Error(approval.skipped[0]?.reason ?? "This email could not be approved, so it was not sent.");
+        }
       }
       const result = await sendMessageNow(user.uid, message.id);
       setNotice(result.info);
@@ -1383,31 +1426,77 @@ export default function ReviewPage() {
     await scheduleAll([messageId]);
   };
 
+  /**
+   * Three distinct bulk-approve scopes. Selected and current-view never
+   * require a campaign; campaign scope is derived on the server. Counts in
+   * the confirmation and the result come from the database response, and
+   * every skipped email is explained.
+   */
+  const bulkApprove = async (scope: BulkApproveScope) => {
+    const ids =
+      scope === "selected" ? selectedIds : scope === "view" ? searched.map((m) => m.id) : [];
+    const eligiblePreview =
+      scope === "selected"
+        ? selectedApprovableCount
+        : scope === "view"
+          ? viewApprovableCount
+          : campaignApprovableCount;
+    const scopeLabel =
+      scope === "selected"
+        ? `${selectedIds.length} selected email${selectedIds.length === 1 ? "" : "s"}`
+        : scope === "view"
+          ? `the current filtered view (${searched.length} email${searched.length === 1 ? "" : "s"})`
+          : `this campaign`;
+    if (scope !== "campaign" && ids.length === 0) {
+      setNotice(scope === "selected" ? "Select at least one email first." : "No emails in the current view.");
+      return;
+    }
+    if (scope === "campaign" && !campaign) {
+      setError("Select a campaign to approve all eligible emails in that campaign — or use Approve selected / Approve in this view, which need no campaign.");
+      return;
+    }
+    const ok = await confirmDialog({
+      title: `Approve eligible emails in ${scopeLabel}?`,
+      message: `${eligiblePreview} look eligible (Gatekeeper-passed and awaiting approval). Held, blocked, unchecked or incompletely researched emails will be skipped and explained — never approved. Nothing will be sent.`,
+      confirmLabel: "Approve eligible",
+    });
+    if (!ok) return;
+    setBusy(`bulk-approve:${scope}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await approveMessages(user.uid, {
+        scope,
+        ids,
+        campaignId: scope === "campaign" ? campaign : null,
+      });
+      const summary = bulkApprovalSummaryText(result);
+      const reasons = result.skipped.slice(0, 3).map((skip) => skip.reason);
+      setNotice(reasons.length ? `${summary} ${reasons.join(" ")}` : summary);
+      if (result.counts.approved > 0) {
+        toast.success(`Approved ${result.counts.approved} email${result.counts.approved === 1 ? "" : "s"}`, summary);
+        const approvedSet = new Set(result.approvedIds);
+        setSelectedIds((prev) => prev.filter((selected) => !approvedSet.has(selected)));
+      } else {
+        toast.info("Nothing approved", summary);
+      }
+    } catch (err) {
+      setError(err instanceof BulkApproveError ? err.message : errorMessage(err));
+    } finally {
+      setBusy(null);
+      await reload();
+    }
+  };
+
   const act = async (action: "approve_all" | "reject" | "regenerate", id?: string) => {
     setBusy(action);
     setError(null);
     setNotice(null);
     try {
       if (action === "approve_all") {
-        if (!campaign) {
-          setError("Select a campaign to approve in bulk.");
-          return;
-        }
-        // Explicit ids only: the button approves exactly what is visible in
-        // Awaiting approval, never "every row this account owns".
-        const pendingIds = inCampaign
-          .filter((m) => m.status === "pending_approval" && hasSendableEmail(m.lead_email))
-          .map((m) => m.id);
-        if (pendingIds.length === 0) {
-          setNotice("No emails are awaiting approval in this view.");
-          return;
-        }
-        const changed = await approveMessagesInCampaign(user.uid, campaign, pendingIds);
-        setNotice(`${changed} email${changed === 1 ? "" : "s"} approved. They will send during your sending window.`);
-        toast.success(
-          `Approved ${changed} email${changed === 1 ? "" : "s"}`,
-          "They moved to the Approved tab. Nothing was sent yet.",
-        );
+        // Legacy entry point = approve eligible emails in the current
+        // filtered view. No campaign selection is required.
+        await bulkApprove("view");
       } else if (id) {
         const currentMsg = messages.find((m) => m.id === id);
         if (!currentMsg) throw new Error("Message not found.");
@@ -1942,8 +2031,20 @@ export default function ReviewPage() {
               disabled: counts.approved === 0 || busy !== null,
             },
             {
-              label: `Approve all visible${campaign ? "" : " (pick a campaign first)"}`,
-              onSelect: () => void act("approve_all"),
+              label: `Approve selected (${selectedApprovableCount} eligible of ${selectedIds.length} selected)`,
+              onSelect: () => void bulkApprove("selected"),
+              disabled: selectedIds.length === 0 || busy !== null,
+            },
+            {
+              label: `Approve all eligible in this view (${viewApprovableCount} of ${searched.length})`,
+              onSelect: () => void bulkApprove("view"),
+              disabled: searched.length === 0 || busy !== null,
+            },
+            {
+              label: campaign
+                ? `Approve all eligible in campaign (${campaignApprovableCount})`
+                : "Approve all eligible in campaign (pick a campaign)",
+              onSelect: () => void bulkApprove("campaign"),
               disabled: !campaign || busy !== null,
             },
             {
@@ -2041,6 +2142,7 @@ export default function ReviewPage() {
           onChange={(next) => {
             setTab(next);
             setPage(1);
+            setSelectedIds([]);
           }}
           options={TABS.map(([value, label]) => ({
             value,
@@ -2116,6 +2218,7 @@ export default function ReviewPage() {
                 onChange={(e) => {
                   setCampaign(e.target.value);
                   setPage(1);
+                  setSelectedIds([]);
                 }}
               >
                 <option value="">All campaigns</option>
@@ -2136,6 +2239,7 @@ export default function ReviewPage() {
                   onChange={(event) => {
                     setQuery(event.target.value);
                     setPage(1);
+                    setSelectedIds([]);
                   }}
                 />
               </div>
@@ -2631,7 +2735,7 @@ export default function ReviewPage() {
                           onChange={(e) =>
                             setSelectedIds((prev) =>
                               e.target.checked
-                                ? [...prev, message.id]
+                                ? Array.from(new Set([...prev, message.id]))
                                 : prev.filter((id) => id !== message.id),
                             )
                           }

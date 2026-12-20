@@ -11,7 +11,6 @@ import {
   validateAndNormalizeSubject,
 } from "./outreach-rules";
 import { inspectEmailDeterministically } from "./gatekeeper/inspect";
-import { approvalGateRefusal } from "./gatekeeper/approval-gate";
 import type { GatekeeperLead, GatekeeperReport } from "./gatekeeper/types";
 import {
   advanceBackgroundJobStep,
@@ -211,6 +210,10 @@ function mapSqlMessage(row: Record<string, unknown>): Message {
     sent_at: row.sent_at ? String(row.sent_at) : null,
     error: row.error ? String(row.error) : null,
     approved_at: row.approved_at ? String(row.approved_at) : null,
+    gatekeeper_status: (row.gatekeeper_status as Message["gatekeeper_status"]) ?? null,
+    gatekeeper_score: typeof row.gatekeeper_score === "number" ? row.gatekeeper_score : null,
+    gatekeeper_report: (row.gatekeeper_report as Message["gatekeeper_report"]) ?? null,
+    gatekeeper_checked_at: row.gatekeeper_checked_at ? String(row.gatekeeper_checked_at) : null,
     scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
     to_email: row.to_email ? String(row.to_email) : null,
     created_at: String(row.created_at ?? ""),
@@ -276,7 +279,7 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
     supabaseServer
       .from("messages")
       .select(
-        "id, owner_id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, to_email, created_at, updated_at",
+        "id, owner_id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, scheduled_for, schedule_timezone, schedule_reason, to_email, created_at, updated_at",
       )
       .eq("owner_id", ownerId)
       .neq("kind", "followup")
@@ -285,7 +288,7 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
     supabaseServer
       .from("leads")
       .select(
-        "id, owner_id, campaign_id, business, contact_name, role, email, email_norm, website, phone, location, industry, notes, extra, email_source, email_verified, email_evidence_url, email_verified_at, do_not_contact, source, source_ref, sheet_row, status, score, priority, score_reason, research, research_at, research_ok, manual_research, last_contacted_at, created_at, updated_at",
+        "id, owner_id, campaign_id, business, contact_name, contact_name_verified, contact_name_evidence, role, email, email_norm, website, phone, location, industry, notes, extra, email_source, email_verified, email_evidence_url, email_verified_at, do_not_contact, source, source_ref, sheet_row, status, score, priority, score_reason, research, research_at, research_ok, manual_research, last_contacted_at, created_at, updated_at",
       )
       .eq("owner_id", ownerId),
     supabaseServer
@@ -322,6 +325,9 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
     }
   }
 
+  for (const [label, res] of [["emails", msgRes], ["prospects", leadRes], ["campaigns", campRes]] as const) {
+    if (res.error) throw new Error(`Could not load ${label} for Rewrite Studio: ${res.error.message}`);
+  }
   const settings = (userContext.settings ?? {}) as Settings;
   return {
     messages: ((msgRes.data ?? []) as Record<string, unknown>[]).map(mapSqlMessage),
@@ -2419,7 +2425,7 @@ function studioPruneNote(count: number): string {
 }
 
 /** Rows in these states must never be pulled back into the approval queue. */
-const NON_APPROVABLE_STATUSES = new Set<Message["status"]>(["sent", "scheduled", "sending"]);
+const NON_APPROVABLE_STATUSES = new Set<Message["status"]>(["sent", "scheduled", "sending", "cancelled", "failed", "bounced", "skipped"]);
 
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -2549,15 +2555,14 @@ export async function approveRewrittenMessages(input: {
     // copy. Editing the copy re-runs the deterministic protocol below; a
     // blocked email must be corrected and re-evaluated through the Gatekeeper
     // fix route (apply-fix) before it can be approved.
-    const copyChanged =
-      subject.trim() !== (ownedMsg.subject ?? "").trim() ||
-      body.trim() !== (ownedMsg.body ?? "").trim();
-    const gateRefusal = approvalGateRefusal({
-      gatekeeperStatus: ownedMsg.gatekeeper_status,
-      subject,
-      body,
-    });
-    if (gateRefusal && !(ownedMsg.gatekeeper_status === "held" && copyChanged)) {
+    const copyChanged = subject !== (ownedMsg.subject ?? "") || body !== (ownedMsg.body ?? "");
+    if (!subject.trim() || !body.trim()) {
+      skip(id, "missing_copy");
+      continue;
+    }
+    // Blocked copy that has not changed can never be approved; any changed
+    // or unchecked copy is saved as a draft and re-checked below.
+    if (ownedMsg.gatekeeper_status === "blocked" && !copyChanged) {
       skip(id, "gatekeeper_blocked");
       continue;
     }
@@ -2596,15 +2601,64 @@ export async function approveRewrittenMessages(input: {
       if (recheck.body) body = recheck.body;
     }
 
-    const row = await store.updateMessageFields(input.ownerId, id, {
+    // Save the exact copy first as awaiting-approval. A rewrite voids any
+    // previous verdict/approval until the Gatekeeper passes this copy.
+    const alreadyPassedUnchanged = !copyChanged && ownedMsg.gatekeeper_status === "passed";
+    const saved = await store.updateMessageFields(input.ownerId, id, {
       subject,
       body,
       angle: item?.analysis?.chosenPattern.framework ?? ownedMsg.angle,
       rationale: item?.analysis?.chosenPattern.overallReason ?? ownedMsg.rationale,
+      status: "pending_approval",
+      approved_at: null,
+      ...(alreadyPassedUnchanged ? {} : { gatekeeper_status: "pending" as const }),
+    });
+    if (!saved || (saved.subject != null && saved.subject !== subject) || (saved.body != null && saved.body !== body)) {
+      skip(id, "changed_on_server");
+      continue;
+    }
+    if (!alreadyPassedUnchanged) {
+      const deps = studioScheduleDeps ?? defaultStudioScheduleDeps();
+      let inspected: { passed: string[]; held: Array<{ id: string; reasons: string[] }> };
+      try {
+        inspected = await deps.inspect({ ownerId: input.ownerId, messageIds: [id] });
+      } catch (err) {
+        skip(id, "gatekeeper_blocked");
+        if (item) {
+          nextItems[id] = {
+            ...item,
+            rewrittenSubject: subject,
+            rewrittenBody: body,
+            status: "rewritten",
+            statusReason: `Gatekeeper check could not run: ${err instanceof Error ? err.message : "unknown error"}. The rewrite is saved awaiting approval.`,
+            updatedAt: nowIso,
+          };
+        }
+        continue;
+      }
+      if (!inspected.passed.includes(id)) {
+        skip(id, "gatekeeper_blocked");
+        if (item) {
+          nextItems[id] = {
+            ...item,
+            rewrittenSubject: subject,
+            rewrittenBody: body,
+            status: "rewritten",
+            statusReason:
+              inspected.held.find((entry) => entry.id === id)?.reasons[0] ??
+              "Held by the Gatekeeper — fix the flagged issue and check again.",
+            updatedAt: nowIso,
+          };
+        }
+        continue;
+      }
+    }
+    const row = await store.updateMessageFields(input.ownerId, id, {
+      subject,
+      body,
       status: "approved",
       approved_at: nowIso,
-      // An edited held email must pass the Gatekeeper again before sending.
-      ...(ownedMsg.gatekeeper_status === "held" && copyChanged ? { gatekeeper_status: "pending" } : {}),
+      gatekeeper_status: "passed",
     });
 
     if (!row || row.status !== "approved") {
@@ -2738,7 +2792,7 @@ export async function applyRewriteItemAction(input: {
   if (input.action === "accept_all_passed") {
     const nextItems = { ...workspace.itemsByMessageId };
     for (const [id, item] of Object.entries(nextItems)) {
-      if (item.status !== "rewritten" || item.check?.passed === false) continue;
+      if (item.status !== "rewritten" || item.check?.passed !== true) continue;
       // Strict owner check: verify message belongs to active ownerId snapshot
       const ownedMsg = snap.messages.find((m) => m.id === id);
       if (!ownedMsg) continue;
@@ -2753,6 +2807,9 @@ export async function applyRewriteItemAction(input: {
         body: item.rewrittenBody,
         angle: item.analysis?.chosenPattern.framework ?? ownedMsg.angle,
         rationale,
+        status: "pending_approval",
+        approved_at: null,
+        gatekeeper_status: "pending",
       });
       nextItems[id] = { ...item, status: "accepted", acceptedAt: nowIso, updatedAt: nowIso };
       updatedCount += 1;
@@ -2851,6 +2908,9 @@ export async function applyRewriteItemAction(input: {
       body,
       angle: item.analysis?.chosenPattern.framework ?? ownedMsg.angle,
       rationale: item.analysis?.chosenPattern.overallReason ?? ownedMsg.rationale,
+      status: "pending_approval",
+      approved_at: null,
+      gatekeeper_status: "pending",
     });
     if (item.rewriteProof) await persistRewriteProof(input.ownerId, msgId, item.rewriteProof);
     workspace.itemsByMessageId[msgId] = {
@@ -2929,6 +2989,9 @@ export async function applyRewriteItemAction(input: {
       await store.updateMessageFields(input.ownerId, msgId, {
         subject: chosen.subject,
         body: chosen.body,
+        status: "pending_approval",
+        approved_at: null,
+        gatekeeper_status: "pending",
       });
       workspace.itemsByMessageId[msgId] = {
         ...item,
@@ -3207,7 +3270,7 @@ function defaultStudioScheduleDeps(): StudioScheduleDeps {
       const result = await inspectGatekeeperBatch({ ownerId, messageIds, intent: "schedule" });
       return {
         passed: result.passed.map((entry) => entry.messageId),
-        held: result.held.map((entry) => ({
+        held: [...result.held, ...result.blocked].map((entry) => ({
           id: entry.messageId,
           reasons:
             entry.report.reasons.length > 0
@@ -3231,10 +3294,12 @@ function defaultStudioScheduleDeps(): StudioScheduleDeps {
       if (!supabaseServer || ids.length === 0) return [];
       const { data } = await supabaseServer
         .from("messages")
-        .select("id, scheduled_for, schedule_timezone, schedule_reason")
+        .select("id, status, scheduled_for, schedule_timezone, schedule_reason")
         .eq("owner_id", ownerId)
         .in("id", ids);
-      return ((data ?? []) as Record<string, unknown>[]).map((row) => ({
+      return ((data ?? []) as Record<string, unknown>[])
+        .filter((row) => row.status === "scheduled")
+        .map((row) => ({
         id: String(row.id ?? ""),
         scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
         schedule_timezone: row.schedule_timezone ? String(row.schedule_timezone) : null,
@@ -3277,30 +3342,26 @@ export async function scheduleStudioRewrites(input: {
   });
 
   const deps = studioScheduleDeps ?? defaultStudioScheduleDeps();
-  const deadline = Date.now() + GATEKEEPER_TIME_BUDGET_MS;
-  const passedIds: string[] = [];
-  const held: Array<{ id: string; reasons: string[] }> = [];
+  // approveRewrittenMessages already ran the Gatekeeper on the exact saved
+  // copy and only approved passes, so approved ids are the passed ids. No
+  // second subjective inspection, and held/unchecked rows are never approved
+  // first and sorted out later.
+  let passedIds: string[] = [...approval.approvedIds];
+  const held: Array<{ id: string; reasons: string[] }> = approval.skipped
+    .filter((entry) => entry.reason === "gatekeeper_blocked")
+    .map((entry) => ({
+      id: entry.id,
+      reasons: [
+        approval.workspace.itemsByMessageId[entry.id]?.statusReason ??
+          "Held by the Gatekeeper — fix the flagged issue and check again.",
+      ],
+    }));
   const uncheckedIds: string[] = [];
 
-  // A repaired email is already verified: re-run only Layer 1 + its stored hash
-  // so a passing fix can never be held again by a fresh subjective roll.
-  const trustedHashes = input.trustedHashes ?? {};
-  const trustedIds = Object.keys(trustedHashes).filter((id) => approval.approvedIds.includes(id));
-  if (trustedIds.length > 0 && deps.verifyTrusted) {
-    const subset: Record<string, string> = {};
-    for (const id of trustedIds) subset[id] = trustedHashes[id];
-    const verified = await deps.verifyTrusted({ ownerId: input.ownerId, hashes: subset });
-    passedIds.push(...verified.passed.filter((id) => approval.approvedIds.includes(id)));
-    held.push(...verified.held);
-  }
-
   const alreadyFinalizedIds = approval.alreadyFinalizedIds ?? [];
-  // Already-sent rows are neither inspected nor held: they are not in the
-  // user's hands any more, so they were simply pruned from the Studio.
-  const skippedForInspection = approval.skippedIds.filter((id) => !alreadyFinalizedIds.includes(id));
-
-  // A draft the protocol refused never reaches approval, but it must not vanish
-  // from the batch either: inspect it so it comes back held with a verified fix.
+  const skippedForInspection = approval.skippedIds.filter(
+    (id) => !alreadyFinalizedIds.includes(id) && !held.some((entry) => entry.id === id),
+  );
   if (skippedForInspection.length > 0) {
     const inspected = await deps.inspect({
       ownerId: input.ownerId,
@@ -3318,23 +3379,12 @@ export async function scheduleStudioRewrites(input: {
         ],
       });
     }
-  }
-
-  // Anything not already verified (including a repaired email whose copy was
-  // edited afterwards) goes through the normal inspection.
-  const needsInspection = approval.approvedIds.filter(
-    (id) => !passedIds.includes(id) && !held.some((entry) => entry.id === id),
-  );
-
-  for (let index = 0; index < needsInspection.length; index += GATEKEEPER_CHUNK_SIZE) {
-    const chunk = needsInspection.slice(index, index + GATEKEEPER_CHUNK_SIZE);
-    if (Date.now() > deadline) {
-      uncheckedIds.push(...chunk);
-      continue;
+    // Anything inspection neither passed nor held is explained, not dropped.
+    for (const id of skippedForInspection) {
+      if (!held.some((entry) => entry.id === id)) {
+        held.push({ id, reasons: ["This email could not be approved yet."] });
+      }
     }
-    const inspected = await deps.inspect({ ownerId: input.ownerId, messageIds: chunk });
-    passedIds.push(...inspected.passed);
-    held.push(...inspected.held);
   }
 
   let planInfo = "";
@@ -3345,7 +3395,7 @@ export async function scheduleStudioRewrites(input: {
 
   const scheduledRows = await deps.readScheduled(input.ownerId, passedIds);
   const scheduledById = new Map(scheduledRows.map((row) => [row.id, row] as const));
-  const scheduledIds = passedIds.filter((id) => !supabaseServer || scheduledById.has(id));
+  const scheduledIds = passedIds.filter((id) => scheduledById.has(id));
 
   // Scheduled cards leave the Studio; held ones stay, with the exact reason.
   const nextItems = { ...approval.workspace.itemsByMessageId };
@@ -3367,7 +3417,7 @@ export async function scheduleStudioRewrites(input: {
     nextItems[id] = {
       ...item,
       status: "rewritten",
-      statusReason: "Approved, but not checked yet — schedule again to finish.",
+      statusReason: "Not checked yet — schedule again to finish the Gatekeeper check.",
       updatedAt: nowIso,
     };
   }

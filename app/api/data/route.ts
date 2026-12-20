@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
+import { assessResearchCompleteness } from "@/lib/research-completeness";
 import { AuthError, verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
@@ -7,6 +8,7 @@ import {
   buildOwnedWriteRow,
   cleanRowValues,
   dropUnsupportedColumn,
+  guardMessageWrite,
   isStatementTimeoutError,
   logDroppedColumns,
   normalizeWritePayload,
@@ -75,6 +77,60 @@ async function assertOwnership(table: string, id: string, ownerId: string): Prom
   }
 }
 
+/** Fetch the current row so write guards compare against database truth. */
+async function fetchExisting(table: string, id: string, ownerId: string): Promise<Row | null> {
+  if (!supabaseServer) return null;
+  const columns =
+    table === "messages"
+      ? "status, subject, body, gatekeeper_status, gmail_id"
+      : table === "leads"
+        ? "research, research_at"
+        : "id";
+  const { data, error } = await supabaseServer
+    .from(table as never)
+    .select(columns)
+    .eq("id", id)
+    .eq("owner_id", ownerId)
+    .maybeSingle();
+  if (error) {
+    // gatekeeper columns may not exist pre-migration: fall back to basics so
+    // the guard still runs (status/copy), treating verdict as not_checked.
+    if (table === "messages") {
+      const retry = await supabaseServer
+        .from(table as never)
+        .select("status, subject, body, gmail_id")
+        .eq("id", id)
+        .eq("owner_id", ownerId)
+        .maybeSingle();
+      return (retry.data as Row | null) ?? null;
+    }
+    return null;
+  }
+  return (data as Row | null) ?? null;
+}
+
+/** Apply server-side invariants a browser write may never bypass. */
+async function guardWrite(table: string, id: string, ownerId: string, cleaned: Row): Promise<Row> {
+  if (table === "messages") {
+    const existing = await fetchExisting(table, id, ownerId);
+    const guarded = guardMessageWrite(existing, cleaned);
+    if (guarded.refusal) throw new AuthError(guarded.refusal, 422);
+    return guarded.values;
+  }
+  if (table === "leads" && "research" in cleaned) {
+    // research_ok is derived from evidence, never taken on trust.
+    const research = (cleaned.research ?? null) as Parameters<typeof assessResearchCompleteness>[0]["research"];
+    cleaned = {
+      ...cleaned,
+      research_ok: assessResearchCompleteness({
+        research,
+        researchAt: typeof cleaned.research_at === "string" ? cleaned.research_at : null,
+      }).complete,
+    };
+  }
+  return cleaned;
+}
+
 async function upsertRow(
   table: string,
   id: string,
@@ -82,7 +138,7 @@ async function upsertRow(
   values: unknown,
 ): Promise<string[]> {
   if (!supabaseServer) throw new AuthError("Supabase is not configured on this deployment.", 503);
-  let cleaned: Row = buildOwnedWriteRow(table, id, ownerId, values);
+  let cleaned: Row = await guardWrite(table, id, ownerId, buildOwnedWriteRow(table, id, ownerId, values));
   // A research payload with an inline screenshot would store megabytes in the
   // row. Strip oversized base64 images before the write reaches Postgres.
   if (table === "leads" && cleaned.research && typeof cleaned.research === "object") {
@@ -311,7 +367,7 @@ export async function PATCH(req: NextRequest) {
     if (!id) throw new AuthError("An id is required.", 400);
 
     const body = (await req.json().catch(() => ({}))) as { values?: unknown };
-    let values = cleanRowValues(table, body.values);
+    let values = await guardWrite(table, id, user.ownerId, cleanRowValues(table, body.values));
     if (Object.keys(values).length === 0) return NextResponse.json({ ok: true });
 
     let droppedColumns: string[] = [];

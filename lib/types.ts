@@ -236,7 +236,7 @@ export interface Message {
   error: string | null;
   approved_at: string | null;
   /** Outreach Gatekeeper verdict, saved by the pre-send inspection. */
-  gatekeeper_status?: "pending" | "passed" | "held" | "blocked" | null;
+  gatekeeper_status?: "not_checked" | "pending" | "passed" | "held" | "blocked" | null;
   gatekeeper_score?: number | null;
   gatekeeper_report?: import("./gatekeeper/types").GatekeeperReport | null;
   gatekeeper_checked_at?: string | null;

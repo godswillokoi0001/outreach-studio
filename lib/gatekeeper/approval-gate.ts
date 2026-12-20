@@ -2,9 +2,9 @@
  * Backend enforcement of the Gatekeeper before approval and sending.
  *
  * One shared pure rule set so every API route, background worker and chat tool
- * refuses the same message for the same reason. REVIEW (held) and BLOCK
- * (blocked) messages can never be approved or sent until the Gatekeeper is
- * re-run and passes (`apply-fix` sets `gatekeeper_status = 'passed'`).
+ * refuses the same message for the same reason. ONLY `passed` is eligible:
+ * held, blocked, pending, not_checked, NULL/missing and unknown statuses are
+ * all refused until the Gatekeeper is (re-)run and passes.
  */
 
 export const EMAIL_ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -22,6 +22,12 @@ export function approvalGateRefusal(input: ApprovalGateInput): string | null {
   }
   if (input.gatekeeperStatus === "held") {
     return "This email is held for review by the Gatekeeper. Apply the fix or edit it and pass the Gatekeeper before approving it.";
+  }
+  if (input.gatekeeperStatus === "pending" || input.gatekeeperStatus === "not_checked") {
+    return "This email has not passed the Gatekeeper yet. Run the Gatekeeper and only approve it once it passes.";
+  }
+  if (input.gatekeeperStatus !== "passed") {
+    return "This email has no valid Gatekeeper pass on record, so it cannot be approved. Run the Gatekeeper first.";
   }
   if (!String(input.subject ?? "").trim()) {
     return "This email has no subject line, so it cannot be approved.";
@@ -42,6 +48,9 @@ export function sendGateRefusal(input: ApprovalGateInput & { alreadySent?: boole
   }
   if (input.gatekeeperStatus === "held") {
     return "This email is held for review by the Gatekeeper and cannot be sent until it passes.";
+  }
+  if (input.gatekeeperStatus !== "passed") {
+    return "This email has not passed the Gatekeeper, so it cannot be sent. Run the Gatekeeper first.";
   }
   const approval = approvalGateRefusal(input);
   return approval;

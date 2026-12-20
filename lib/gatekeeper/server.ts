@@ -15,6 +15,7 @@ import { validateAndNormalizeSubject } from "../outreach-rules";
 import { inspectEmailDeterministically } from "./inspect";
 import { contentHash } from "./hash";
 import { criticalGatekeeperBlocks, gatekeeperVerdict } from "./approval-gate";
+import { assessResearchCompleteness } from "../research-completeness";
 import {
   generateVerifiedGatekeeperFix,
   sanitizeGatekeeperCopy,
@@ -67,6 +68,7 @@ function mapLeadRow(row: Record<string, unknown>): GatekeeperLead {
     status: row.status ? String(row.status) : null,
     research: (row.research as GatekeeperLead["research"]) ?? null,
     research_at: row.research_at ? String(row.research_at) : null,
+    research_ok: typeof row.research_ok === "boolean" ? row.research_ok : null,
   };
 }
 
@@ -103,7 +105,7 @@ function gatekeeperStore(): GatekeeperStore {
       if (!supabaseServer) throw new Error("The workspace database is not configured.");
       const { data, error } = await supabaseServer
         .from("messages")
-        .select("id, owner_id, lead_id, subject, body, kind, status")
+        .select("id, owner_id, lead_id, subject, body, kind, status, gatekeeper_status, gatekeeper_report, gatekeeper_verified_hash")
         .eq("owner_id", ownerId)
         .neq("kind", "followup")
         .in("id", ids);
@@ -114,7 +116,7 @@ function gatekeeperStore(): GatekeeperStore {
       if (!supabaseServer || ids.length === 0) return [];
       const { data } = await supabaseServer
         .from("leads")
-        .select("id, owner_id, business, website, email, contact_name, role, status, research, research_at")
+        .select("id, owner_id, business, website, email, contact_name, contact_name_verified, contact_name_evidence, role, status, research, research_at, research_ok")
         .eq("owner_id", ownerId)
         .in("id", ids);
       return (data ?? []) as Record<string, unknown>[];
@@ -174,21 +176,25 @@ async function persistReport(
   messageId: string,
   status: "passed" | "held" | "blocked",
   report: GatekeeperReport,
-): Promise<void> {
-  if (!storeOverride && !supabaseServer) return;
+): Promise<boolean> {
+  if (!storeOverride && !supabaseServer) return false;
   try {
-    await gatekeeperStore().updateMessage(ownerId, messageId, {
+    const saved = await gatekeeperStore().updateMessage(ownerId, messageId, {
       gatekeeper_status: status,
       gatekeeper_score: report.score,
       gatekeeper_report: report,
       gatekeeper_checked_at: report.checkedAt,
       ...(status === "passed" && report.verifiedContentHash
         ? { gatekeeper_verified_hash: report.verifiedContentHash }
-        : {}),
+        : status !== "passed"
+          ? { gatekeeper_verified_hash: null }
+          : {}),
     });
+    return Boolean(saved);
   } catch {
-    // Pre-migration databases still work: the report is returned to the UI and
-    // the held email is simply not persisted across a reload.
+    // Persistence failure is reported to the caller: a verdict that did not
+    // reach the database must never be presented as passed/ready.
+    return false;
   }
 }
 
@@ -338,6 +344,22 @@ async function checkOne(input: {
     allowCallAsk: input.allowCallAsk,
   });
   const checks: GatekeeperCheck[] = [...deterministic.checks];
+  // Research evidence is mandatory: incomplete research can never pass,
+  // however good the copy reads.
+  const researchCheck = assessResearchCompleteness({
+    research: lead.research as never,
+    researchAt: lead.research_at,
+    researchOk: lead.research_ok,
+  });
+  if (!researchCheck.complete) {
+    checks.push({
+      id: "proof_confirmed",
+      label: "Research incomplete",
+      passed: false,
+      reason: `Research is incomplete (missing: ${researchCheck.missing.join(", ")}). Finish research before this email can pass.`,
+      layer: "deterministic",
+    });
+  }
   for (const check of checks) if (!check.passed && check.reason) reasons.push(check.reason);
 
   let fix: GatekeeperFix | null = deterministic.fix;
@@ -384,7 +406,7 @@ async function checkOne(input: {
       audit: runAudit,
     });
 
-  if (deterministic.passed) {
+  if (deterministic.passed && researchCheck.complete) {
     const semantic = await runAudit({ ownerId, email: semanticFields });
     if (!semantic.passed) {
       checks.push({
@@ -527,9 +549,37 @@ export async function inspectGatekeeperBatch(input: {
   const held: GatekeeperInspection[] = [];
   const blocked: GatekeeperInspection[] = [];
 
+  const blockedReport = (reason: string): GatekeeperInspection => ({
+    messageId: "",
+    status: "blocked",
+    report: {
+      checkedAt: new Date().toISOString(),
+      passed: false,
+      outcome: "block",
+      score: 0,
+      fixable: "human_only_blocker",
+      checks: [{ id: "contact_safety", label: "Cannot check", passed: false, reason, layer: "deterministic" }],
+      reasons: [reason],
+    },
+  });
   for (const id of ids) {
     const message = messages.get(id);
-    if (!message || message.kind === "followup") continue;
+    if (!message) {
+      blocked.push({ ...blockedReport("This email no longer exists, so it cannot be checked or approved."), messageId: id });
+      continue;
+    }
+    if (message.kind === "followup" || message.kind === "reply") {
+      blocked.push({ ...blockedReport("Follow-ups and replies are checked in their own queues, not here."), messageId: id });
+      continue;
+    }
+    if (!["draft", "pending_approval", "approved"].includes(message.status)) {
+      // Never mutate a finalized row's copy or verdict.
+      blocked.push({
+        ...blockedReport(`This email is ${message.status.replace(/_/g, " ")}, so the Gatekeeper will not change it.`),
+        messageId: id,
+      });
+      continue;
+    }
     const inspection = await checkOne({
       ownerId: input.ownerId,
       message,
@@ -549,7 +599,20 @@ export async function inspectGatekeeperBatch(input: {
     }
     const { autoFixedSubject: _omit, ...cleanInspection } = inspection;
     void _omit;
-    await persistReport(input.ownerId, id, cleanInspection.status, cleanInspection.report);
+    const persisted = await persistReport(input.ownerId, id, cleanInspection.status, cleanInspection.report);
+    if (!persisted && cleanInspection.status === "passed") {
+      // The database never recorded the pass: report held, never passed.
+      held.push({
+        ...cleanInspection,
+        status: "held",
+        report: {
+          ...cleanInspection.report,
+          passed: false,
+          reasons: ["The Gatekeeper pass could not be saved to the database, so this email is held until it can be re-checked."],
+        },
+      });
+      continue;
+    }
     if (cleanInspection.status === "passed") passed.push(cleanInspection);
     else if (cleanInspection.status === "blocked") blocked.push(cleanInspection);
     else held.push(cleanInspection);
@@ -608,10 +671,18 @@ export async function verifyTrustedCopy(input: {
     }
     const message = mapMessageRow(row);
     const currentHash = contentHash(message.subject ?? "", message.body ?? "");
-    if (currentHash !== input.hashes[id]) {
+    // Client-supplied hashes prove nothing: trust only the hash + verdict
+    // stored server-side when this exact copy passed.
+    const storedReport = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
+    const storedHash =
+      (typeof row.gatekeeper_verified_hash === "string" && row.gatekeeper_verified_hash) ||
+      storedReport?.verifiedContentHash ||
+      "";
+    if (row.gatekeeper_status !== "passed" || !storedHash || storedHash !== currentHash) {
       mismatched.push(id);
       continue;
     }
+    void input.hashes[id];
     const verdict = verifyGatekeeperCopy({
       message,
       lead: leads.get(message.lead_id) ?? null,
@@ -631,7 +702,7 @@ export async function verifyTrustedCopy(input: {
       });
       continue;
     }
-    await persistReport(input.ownerId, id, "passed", {
+    const persisted = await persistReport(input.ownerId, id, "passed", {
       checkedAt: new Date().toISOString(),
       passed: true,
       score: 100,
@@ -643,6 +714,10 @@ export async function verifyTrustedCopy(input: {
       verifiedContentHash: currentHash,
       verifiedAt: new Date().toISOString(),
     });
+    if (!persisted) {
+      held.push({ id, reasons: ["The Gatekeeper pass could not be saved to the database, so this email stays held."] });
+      continue;
+    }
     passed.push(id);
   }
 
@@ -721,6 +796,10 @@ export async function applyGatekeeperFixes(input: {
       continue;
     }
     const message = mapMessageRow(row);
+    if (!["draft", "pending_approval", "approved"].includes(message.status)) {
+      failed.push({ id, error: `This email is ${message.status.replace(/_/g, " ")}, so it cannot be repaired or re-checked.` });
+      continue;
+    }
     const lead = leads.get(message.lead_id) ?? null;
     const report = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
 
@@ -848,7 +927,7 @@ export async function applyGatekeeperFixes(input: {
     }
 
     const hash = contentHash(savedMessage.subject, savedMessage.body);
-    await persistReport(input.ownerId, id, "passed", {
+    const persisted = await persistReport(input.ownerId, id, "passed", {
       checkedAt: new Date().toISOString(),
       passed: true,
       score: 100,
@@ -861,6 +940,10 @@ export async function applyGatekeeperFixes(input: {
       verifiedContentHash: hash,
       verifiedAt: new Date().toISOString(),
     });
+    if (!persisted) {
+      failed.push({ id, error: "The repaired copy was saved but its Gatekeeper pass could not be recorded, so it is not ready. Re-run the Gatekeeper." });
+      continue;
+    }
     verifiedHashes[id] = hash;
     ready.push(id);
   }

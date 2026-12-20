@@ -9,6 +9,6 @@ import { createHash } from "node:crypto";
 
 export function contentHash(subject: string | null | undefined, body: string | null | undefined): string {
   return createHash("sha256")
-    .update(`${String(subject ?? "").trim()}\n${String(body ?? "").trim()}`, "utf8")
+    .update(`${String(subject ?? "")}\n${String(body ?? "")}`, "utf8")
     .digest("hex");
 }

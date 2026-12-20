@@ -8504,7 +8504,7 @@ test("expired cooldowns self-heal and failover hops to a distinct provider", asy
 });
 
 test("Studio Approve All persists the rewrite and status=approved in one verified pass", async () => {
-  const { __configureEmailRewriteStoreForTests, applyRewriteItemAction, approveRewrittenMessages } = await import(
+  const { __configureEmailRewriteStoreForTests, __configureStudioScheduleDepsForTests, applyRewriteItemAction, approveRewrittenMessages } = await import(
     "./email-rewrite-server"
   );
   type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
@@ -8615,6 +8615,11 @@ test("Studio Approve All persists the rewrite and status=approved in one verifie
     },
   });
 
+  __configureStudioScheduleDepsForTests({
+    inspect: async ({ messageIds }) => ({ passed: [...messageIds], held: [] }),
+    schedule: async ({ messageIds }) => ({ scheduled: messageIds.length, info: "" }),
+    readScheduled: async (_owner, ids) => ids.map((id) => ({ id, scheduled_for: null, schedule_timezone: null, schedule_reason: null })),
+  });
   try {
     const res = await approveRewrittenMessages({ ownerId: owner });
     assert.equal(res.ok, true);
@@ -8663,6 +8668,7 @@ test("Studio Approve All persists the rewrite and status=approved in one verifie
     assert.equal(rows.get("msg_live")?.subject, "Edited in the Studio");
     assert.equal(rows.get("msg_live")?.status, "approved");
   } finally {
+    __configureStudioScheduleDepsForTests(null);
     __configureEmailRewriteStoreForTests(null);
   }
 });
@@ -8814,7 +8820,7 @@ test("bulk approve refuses empty or missing ids instead of approving every row",
 });
 
 test("Rewrite Studio Approve & Save persists approved copy and drops the card from the view", async () => {
-  const { __configureEmailRewriteStoreForTests, approveRewrittenMessages } = await import(
+  const { __configureEmailRewriteStoreForTests, __configureStudioScheduleDepsForTests, approveRewrittenMessages } = await import(
     "./email-rewrite-server"
   );
   const { buildEmptyUserBusinessProfile } = await import("./global-knowledge/user-context");
@@ -8960,6 +8966,11 @@ test("Rewrite Studio Approve & Save persists approved copy and drops the card fr
     },
   });
 
+  __configureStudioScheduleDepsForTests({
+    inspect: async ({ messageIds }) => ({ passed: [...messageIds], held: [] }),
+    schedule: async ({ messageIds }) => ({ scheduled: messageIds.length, info: "" }),
+    readScheduled: async (_owner, ids) => ids.map((id) => ({ id, scheduled_for: null, schedule_timezone: null, schedule_reason: null })),
+  });
   try {
     const res = await approveRewrittenMessages({
       ownerId: "owner_studio",
@@ -8986,6 +8997,7 @@ test("Rewrite Studio Approve & Save persists approved copy and drops the card fr
       /at least one/i,
     );
   } finally {
+    __configureStudioScheduleDepsForTests(null);
     __configureEmailRewriteStoreForTests(null);
   }
 });
@@ -9684,6 +9696,13 @@ test("rewrite proof receipt cites the strongest live proof and the verified name
 /* ------------------------------------------------------------------ */
 
 const GK_RESEARCH = {
+  summary: "Grace Community Church runs a weekly food pantry and Sunday services.",
+  website_status: "reachable",
+  insufficient_data: false,
+  checked_at: new Date().toISOString(),
+  verified_facts: [
+    { fact: "Weekly food pantry serves 200 families", source: "https://gracechurch.org/about" },
+  ],
   appreciation_hooks: ["Weekly food pantry serves 200 families"],
   verified_site_issues: [
     {
@@ -10709,7 +10728,7 @@ test("Studio prospect labels never show scraped placeholders", async () => {
 });
 
 test("Studio Approve & Move and Approve All Ready save approved copy and clear the queue", async () => {
-  const { __configureEmailRewriteStoreForTests, approveRewrittenMessages, getRewriteJobAndWorkspace } =
+  const { __configureEmailRewriteStoreForTests, __configureStudioScheduleDepsForTests, approveRewrittenMessages, getRewriteJobAndWorkspace } =
     await import("./email-rewrite-server");
   type EmailRewriteWorkspaceState = import("./email-rewrite").EmailRewriteWorkspaceState;
   type RewriteOwnerSnapshot = import("./email-rewrite-server").RewriteOwnerSnapshot;
@@ -10824,6 +10843,11 @@ test("Studio Approve & Move and Approve All Ready save approved copy and clear t
     },
   });
 
+  __configureStudioScheduleDepsForTests({
+    inspect: async ({ messageIds }) => ({ passed: [...messageIds], held: [] }),
+    schedule: async ({ messageIds }) => ({ scheduled: messageIds.length, info: "" }),
+    readScheduled: async (_owner, ids) => ids.map((id) => ({ id, scheduled_for: null, schedule_timezone: null, schedule_reason: null })),
+  });
   try {
     // "Approve & Move": one row is approved and leaves the Studio immediately.
     const one = await approveRewrittenMessages({
@@ -10863,6 +10887,7 @@ test("Studio Approve & Move and Approve All Ready save approved copy and clear t
     assert.deepEqual(Object.keys(reloaded.workspace.itemsByMessageId), []);
     assert.equal(messagesDb.get("m1")?.status, "approved");
   } finally {
+    __configureStudioScheduleDepsForTests(null);
     __configureEmailRewriteStoreForTests(null);
   }
 });
@@ -11151,7 +11176,7 @@ test("Studio Schedule saves, Gatekeeper-checks, schedules passers and holds fail
     assert.deepEqual(scheduledCalls, ["m1", "m2"]);
     assert.deepEqual(res.held.map((entry) => entry.id), ["m3"]);
     assert.equal(messagesDb.get("m1")?.status, "approved");
-    assert.equal(messagesDb.get("m3")?.status, "approved");
+    assert.equal(messagesDb.get("m3")?.status, "pending_approval", "held emails are never approved");
 
     // Scheduled cards leave the Studio; the held one stays with its exact reason.
     assert.equal(res.workspace.itemsByMessageId["m1"], undefined);
@@ -11165,7 +11190,7 @@ test("Studio Schedule saves, Gatekeeper-checks, schedules passers and holds fail
     assert.equal(scheduledMessage?.status, "scheduled");
     assert.equal(scheduledMessage?.scheduled_for, "2026-12-02T14:30:00.000Z");
     const heldMessage = res.updatedMessages.find((m) => m.id === "m3");
-    assert.equal(heldMessage?.status, "approved");
+    assert.equal(heldMessage, undefined, "held emails are not reported as approved updates");
 
     await assert.rejects(
       () => scheduleStudioRewrites({ ownerId, messageIds: [] }),
@@ -11536,6 +11561,7 @@ test("the checkpoint releases the passing half by itself and never re-judges a v
 test("Studio mixed batch saves the unsent emails, reports the exact finalized ids and prunes only those", async () => {
   const {
     __configureEmailRewriteStoreForTests,
+    __configureStudioScheduleDepsForTests,
     approveRewrittenMessages,
     getRewriteJobAndWorkspace,
   } = await import("./email-rewrite-server");
@@ -11653,6 +11679,11 @@ test("Studio mixed batch saves the unsent emails, reports the exact finalized id
     },
   });
 
+  __configureStudioScheduleDepsForTests({
+    inspect: async ({ messageIds }) => ({ passed: [...messageIds], held: [] }),
+    schedule: async ({ messageIds }) => ({ scheduled: messageIds.length, info: "" }),
+    readScheduled: async (_owner, ids) => ids.map((id) => ({ id, scheduled_for: null, schedule_timezone: null, schedule_reason: null })),
+  });
   try {
     const res = await approveRewrittenMessages({
       ownerId,
@@ -11683,6 +11714,7 @@ test("Studio mixed batch saves the unsent emails, reports the exact finalized id
     assert.ok(opened.workspace.itemsByMessageId.keep, "an unsent queued card is never pruned");
     assert.equal(wsDb.get(ownerId)!.itemsByMessageId.stale, undefined, "the prune is persisted");
   } finally {
+    __configureStudioScheduleDepsForTests(null);
     __configureEmailRewriteStoreForTests(null);
   }
 });

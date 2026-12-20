@@ -19,8 +19,9 @@ import {
   handleDataError,
   OperationType,
 } from "./db-client";
-import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
 import { approvalGateRefusal } from "./gatekeeper/approval-gate";
+import { bulkApprovalSummaryText, type BulkApprovalResult, type BulkApproveScope } from "./approval";
+export type { BulkApprovalResult, BulkApproveScope } from "./approval";
 
 import {
   extractEmailsFromRow,
@@ -1330,7 +1331,8 @@ function mapMessage(id: string, data: Record<string, unknown>): Message {
       data.gatekeeper_status === "passed" ||
       data.gatekeeper_status === "held" ||
       data.gatekeeper_status === "blocked" ||
-      data.gatekeeper_status === "pending"
+      data.gatekeeper_status === "pending" ||
+      data.gatekeeper_status === "not_checked"
         ? data.gatekeeper_status
         : null,
     gatekeeper_score: Number.isFinite(Number(data.gatekeeper_score)) ? Number(data.gatekeeper_score) : null,
@@ -1901,98 +1903,59 @@ export async function scheduleMessages(
 }
 
 /**
- * Approve an explicit list of emails. `ids` is REQUIRED: a missing or empty
- * list raises a 400-style error instead of falling through to every row owned
- * by the account. Each write is a single row; nothing here guesses.
+ * Approve emails through the one server approval service
+ * (`/api/emails/approve`). Scopes are distinct and none of them silently
+ * widens: "selected" = ticked ids, "view" = ids in the current filtered
+ * view (neither requires a campaign), "campaign" = every awaiting-approval
+ * email in that campaign, derived on the server. The result carries exact
+ * approved ids plus a reason for every skipped email.
+ */
+export async function approveMessages(
+  uid: string,
+  input: { scope: BulkApproveScope; ids?: string[]; campaignId?: string | null },
+): Promise<BulkApprovalResult> {
+  void uid;
+  const ids = Array.from(new Set((input.ids ?? []).map((id) => String(id).trim()).filter(Boolean)));
+  if (input.scope !== "campaign" && ids.length === 0) {
+    throw new BulkApproveError(
+      input.scope === "selected"
+        ? "Select at least one email to approve."
+        : "There are no emails in the current view to approve.",
+    );
+  }
+  if (input.scope === "campaign" && !input.campaignId) {
+    throw new BulkApproveError("Choose a campaign to approve its eligible emails.");
+  }
+  const result = await authedPost<BulkApprovalResult & { ok: boolean }>("/api/emails/approve", {
+    scope: input.scope,
+    ids,
+    campaignId: input.campaignId ?? null,
+  });
+  invalidateDataCache("messages");
+  invalidateDataCache("leads");
+  return result;
+}
+
+/**
+ * Back-compat wrapper: approve explicit ids, optionally scoped to a
+ * campaign. Returns how many were actually approved; when none were, the
+ * error explains why (held/blocked/unchecked/incomplete research…).
  */
 export async function approveMessagesInCampaign(
   uid: string,
   campaignId: string | null,
   ids: string[],
 ): Promise<number> {
-  const { evaluateLeadSendEligibility } = await import("./guardrails");
-  const [messages, leads, campaigns, suppressions, settings] = await Promise.all([
-    listMessages(uid),
-    listLeads(uid),
-    listCampaigns(uid),
-    listSuppressions(uid),
-    getSettings(uid),
-  ]);
-  const target = campaignRef(campaignId);
-  const targets = resolveBulkApproveIds(messages, ids, target);
-  if (targets.length === 0) {
-    throw new BulkApproveError("None of the selected emails are awaiting approval in this campaign.");
-  }
-
-  const byId = new Map(messages.map((m) => [m.id, m] as const));
-  const leadMap = new Map(leads.map((l) => [l.id, l]));
-  const campaign = target ? campaigns.find((c) => c.id === target) ?? null : null;
-  const supSet = new Set(suppressions.map((s) => s.email.toLowerCase()));
-  const nowIso = new Date().toISOString();
-  let approvedCount = 0;
-  const protocolRefusals: string[] = [];
-
-  for (const id of targets) {
-    const m = byId.get(id);
-    if (!m) continue;
-    const lead = leadMap.get(m.lead_id);
-    if (!lead) continue;
-    const gate = evaluateLeadSendEligibility({
-      lead,
-      campaign: campaign ?? campaigns.find((c) => c.id === m.campaign_id) ?? null,
-      minScore: campaign?.config.min_score ?? settings.min_score,
-      senderEmail: settings.sender_email,
-      suppressedEmails: supSet,
-    });
-    if (!gate.eligible) continue;
-
-    // A Gatekeeper-held or blocked email can never be approved from bulk
-    // approval until it has been corrected and re-checked.
-    const gateRefusal = approvalGateRefusal({
-      gatekeeperStatus: m.gatekeeper_status,
-      subject: m.subject,
-      body: m.body,
-    });
-    if (gateRefusal) {
-      protocolRefusals.push(`${lead.business || lead.email || m.id}: ${gateRefusal}`);
-      continue;
-    }
-
-    // The five-stage protocol is the approval gate, not an optional extra: a
-    // message that fails it is never written as approved.
-    const protocol = runProtocol({
-      message: { id: m.id, subject: m.subject ?? "", body: m.body ?? "", kind: m.kind, status: m.status },
-      lead: lead as unknown as ProtocolLead,
-      senderName: settings.sender_name,
-      senderCompany: settings.sender_company,
-      senderRole: settings.sender_role,
-      intent: "approve",
-      explicitIds: [m.id],
-    });
-    if (!protocol.passed) {
-      protocolRefusals.push(
-        `${lead.business || lead.email || m.id}: ${receiptReasons(protocol)[0] ?? "failed the outreach protocol"}`,
-      );
-      continue;
-    }
-
-    await updateMessageStatus(uid, id, "approved", { approved_at: nowIso });
-    await updateLeadFields(uid, m.lead_id, { status: "approved" });
-    approvedCount += 1;
-  }
-
-  await writeAuditLog(uid, "messages_approved_bulk", "campaign", target ?? "selected", {
-    count: approvedCount,
-    requested: targets.length,
-    scope: "explicit_ids",
-  });
-  if (approvedCount === 0) {
+  const result = await approveMessages(uid, { scope: "selected", ids, campaignId });
+  if (result.counts.approved === 0) {
+    const first = result.skipped[0]?.reason;
     throw new BulkApproveError(
-      protocolRefusals[0] ??
-        "None of those emails passed the send guardrails, so nothing was approved.",
+      first
+        ? `${bulkApprovalSummaryText(result)} First reason: ${first}`
+        : "None of those emails were eligible for approval, so nothing was approved.",
     );
   }
-  return approvedCount;
+  return result.counts.approved;
 }
 
 // ---------------------------------------------------------------------------

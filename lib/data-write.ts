@@ -25,13 +25,14 @@ export const DATA_COLUMNS: Record<string, string[]> = {
     "id", "owner_id", "campaign_id", "business", "contact_name", "role", "email",
     "email_norm", "website", "phone", "location", "industry", "notes", "extra",
     "email_source", "email_verified", "email_evidence_url", "email_verified_at", "do_not_contact",
-    "source", "source_ref", "sheet_row", "status", "score", "priority",
+    "source", "source_ref", "sheet_row", "status", "score", "priority", "contact_name_verified", "contact_name_evidence",
     "score_reason", "research", "research_at", "research_ok", "manual_research",
     "last_contacted_at", "created_at", "updated_at",
   ],
   messages: [
     "id", "owner_id", "lead_id", "campaign_id", "step", "kind", "subject", "body",
     "angle", "rationale", "service", "status", "gmail_id", "thread_id",
+    "gatekeeper_status", "gatekeeper_score", "gatekeeper_report", "gatekeeper_checked_at", "gatekeeper_verified_hash",
     "rfc_message_id", "sent_at", "error", "approved_at", "scheduled_for",
     "schedule_timezone", "schedule_reason", "processing_started_at", "send_attempts",
     "last_send_error", "to_email", "tracking_id", "opened_at", "last_opened_at", "open_count",
@@ -64,9 +65,22 @@ export const DATA_COLUMNS: Record<string, string[]> = {
   ],
 };
 
+/**
+ * Columns the browser may READ but never write. Gatekeeper verdicts and
+ * contact-name verification are server-issued proof; letting the client
+ * write them would let anyone forge a pass through /api/data.
+ */
+export const READ_ONLY_COLUMNS: Record<string, string[]> = {
+  messages: [
+    "gatekeeper_status", "gatekeeper_score", "gatekeeper_report",
+    "gatekeeper_checked_at", "gatekeeper_verified_hash",
+  ],
+  leads: ["contact_name_verified", "contact_name_evidence"],
+};
+
 const TIMESTAMP_COLUMNS = new Set([
   "created_at", "updated_at", "approved_at", "scheduled_for", "processing_started_at", "sent_at", "research_at",
-  "last_contacted_at", "received_at", "opened_at", "at", "started_at", "ended_at",
+  "last_contacted_at", "received_at", "opened_at", "at", "started_at", "ended_at", "gatekeeper_checked_at",
 ]);
 
 /** Global intelligence and system security tables are never browser data. */
@@ -229,10 +243,12 @@ export function resolveOrder(table: string, raw: string | null): { column: strin
 export function cleanRowValues(table: string, raw: unknown): DataRow {
   if (!raw || typeof raw !== "object") return {};
   const allowed = new Set(DATA_COLUMNS[table] ?? []);
+  const readOnly = new Set(READ_ONLY_COLUMNS[table] ?? []);
   const out: DataRow = {};
 
   for (const [key, value] of Object.entries(raw as DataRow)) {
     if (key === "id" || key === "owner_id" || key === "ownerId") continue;
+    if (readOnly.has(key)) continue;
     if (!allowed.has(key) || value === undefined) continue;
     if (typeof value === "string" && value.trim() === "" && TIMESTAMP_COLUMNS.has(key)) {
       out[key] = null;
@@ -558,4 +574,87 @@ export function partialSaveResponse(droppedColumns: string[]): {
     body: { ok: true, droppedColumns: [...droppedColumns] },
     headers: { [DROPPED_COLUMNS_HEADER]: droppedColumns.join(",") },
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Message write guard (server-side Gatekeeper/approval enforcement)   */
+/* ------------------------------------------------------------------ */
+
+export interface ExistingMessageRow {
+  status?: string | null;
+  subject?: string | null;
+  body?: string | null;
+  gatekeeper_status?: string | null;
+  gmail_id?: string | null;
+}
+
+/**
+ * Enforce, on every browser write to `messages`:
+ * - a new row can never be created pre-approved/scheduled/sent;
+ * - `approved`/`scheduled` requires an existing Gatekeeper `passed` verdict
+ *   on the exact copy being approved (no simultaneous edit);
+ * - editing subject/body invalidates approval + Gatekeeper pass and returns
+ *   the email to Awaiting approval (unscheduling it);
+ * - sent/sending copy is immutable from the browser;
+ * - `sent` requires a real Gmail id.
+ * Returns the values to write, or a refusal reason.
+ */
+export function guardMessageWrite(
+  existing: ExistingMessageRow | null,
+  values: DataRow,
+): { values: DataRow; refusal: string | null } {
+  const next: DataRow = { ...values };
+  const wantedStatus = typeof next.status === "string" ? next.status : null;
+  if (!existing) {
+    const isSentReply = wantedStatus === "sent" && next.kind === "reply" && String(next.gmail_id ?? "").trim();
+    if (wantedStatus && ["approved", "scheduled", "sending", "sent"].includes(wantedStatus) && !isSentReply) {
+      return { values: next, refusal: "A new email cannot be created already approved, scheduled or sent. It must pass the Gatekeeper and be approved first." };
+    }
+    return { values: next, refusal: null };
+  }
+  const contentChanged =
+    ("subject" in next && String(next.subject ?? "") !== String(existing.subject ?? "")) ||
+    ("body" in next && String(next.body ?? "") !== String(existing.body ?? ""));
+  if (contentChanged && (existing.status === "sent" || existing.status === "sending")) {
+    return { values: next, refusal: "This email has already been sent (or is sending), so its copy cannot be edited." };
+  }
+  if (contentChanged) {
+    // Any copy change voids the previous verdict and approval.
+    next.gatekeeper_status = "pending";
+    next.gatekeeper_verified_hash = null;
+    next.approved_at = null;
+    if (
+      existing.status === "approved" || existing.status === "scheduled" ||
+      wantedStatus === "approved" || wantedStatus === "scheduled" || wantedStatus === "sending"
+    ) {
+      next.status = "pending_approval";
+      next.scheduled_for = null;
+      next.schedule_timezone = null;
+      next.schedule_reason = null;
+      next.processing_started_at = null;
+    }
+    return { values: next, refusal: null };
+  }
+  if (wantedStatus === "approved" || wantedStatus === "scheduled") {
+    if (existing.gatekeeper_status !== "passed") {
+      const state = existing.gatekeeper_status ?? "not_checked";
+      return {
+        values: next,
+        refusal: `This email cannot be ${wantedStatus} because its Gatekeeper status is "${state}", not "passed". Run the Gatekeeper first.`,
+      };
+    }
+    if (existing.status === "sent" || existing.status === "sending") {
+      return { values: next, refusal: "This email was already sent; it cannot be approved again." };
+    }
+  }
+  if (wantedStatus === "sent") {
+    const gmailId = String(next.gmail_id ?? existing.gmail_id ?? "").trim();
+    if (!gmailId) {
+      return { values: next, refusal: "An email can only be marked sent with a real Gmail message id." };
+    }
+    if (existing.gatekeeper_status !== "passed" && existing.status !== "sending") {
+      return { values: next, refusal: "This email has not passed the Gatekeeper, so it cannot be marked sent." };
+    }
+  }
+  return { values: next, refusal: null };
 }
