@@ -144,10 +144,27 @@ grant execute on function public.claim_scheduled_followups(text, integer, timest
 -- Existing security-definer RPCs revoked only from anon/authenticated, but
 -- Postgres grants EXECUTE to PUBLIC by default and anon inherits it: anyone
 -- with the public anon key could claim scheduled messages for any owner.
-revoke all on function public.claim_scheduled_messages(text, integer, timestamptz) from public, anon, authenticated;
-grant execute on function public.claim_scheduled_messages(text, integer, timestamptz) to service_role;
-revoke all on function public.admin_reset_2fa(text) from public, anon, authenticated;
-grant execute on function public.admin_reset_2fa(text) to service_role;
+-- Guarded by existence: production may not have every earlier migration
+-- applied (admin_reset_2fa was confirmed absent in production on
+-- 2026-12-20), and a missing function must not abort this whole migration.
+-- When 20270115000000_admin_2fa_recovery.sql is later applied, its
+-- grant-to-service_role still leaves PUBLIC execute in place, so re-run
+-- the revoke below (or the standalone urgent SQL) after applying it.
+do $$
+begin
+  if to_regprocedure('public.claim_scheduled_messages(text,integer,timestamptz)') is not null then
+    revoke all on function public.claim_scheduled_messages(text, integer, timestamptz) from public, anon, authenticated;
+    grant execute on function public.claim_scheduled_messages(text, integer, timestamptz) to service_role;
+  else
+    raise notice 'claim_scheduled_messages(text,integer,timestamptz) not found; skipping revoke';
+  end if;
+  if to_regprocedure('public.admin_reset_2fa(text)') is not null then
+    revoke all on function public.admin_reset_2fa(text) from public, anon, authenticated;
+    grant execute on function public.admin_reset_2fa(text) to service_role;
+  else
+    raise notice 'admin_reset_2fa(text) not found; skipping revoke';
+  end if;
+end $$;
 
 -- 5. Database backstop for Gatekeeper/approval invariants on messages.
 --    - Copy edits to an approved/scheduled email void approval + verdict.
