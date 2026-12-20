@@ -104,7 +104,8 @@ create unique index if not exists scheduled_followups_parent_step_live_idx
     and status in ('scheduled', 'sending', 'sent');
 
 alter table public.scheduled_followups enable row level security;
-revoke all on public.scheduled_followups from anon, authenticated;
+revoke all on public.scheduled_followups from public, anon, authenticated;
+grant all on public.scheduled_followups to service_role;
 
 -- Atomic claim for due follow-ups (FOR UPDATE SKIP LOCKED), mirroring
 -- claim_scheduled_messages so overlapping workers cannot double-send.
@@ -137,7 +138,16 @@ as $$
   returning f.*;
 $$;
 
-revoke all on function public.claim_scheduled_followups(text, integer, timestamptz) from anon, authenticated;
+revoke all on function public.claim_scheduled_followups(text, integer, timestamptz) from public, anon, authenticated;
+grant execute on function public.claim_scheduled_followups(text, integer, timestamptz) to service_role;
+
+-- Existing security-definer RPCs revoked only from anon/authenticated, but
+-- Postgres grants EXECUTE to PUBLIC by default and anon inherits it: anyone
+-- with the public anon key could claim scheduled messages for any owner.
+revoke all on function public.claim_scheduled_messages(text, integer, timestamptz) from public, anon, authenticated;
+grant execute on function public.claim_scheduled_messages(text, integer, timestamptz) to service_role;
+revoke all on function public.admin_reset_2fa(text) from public, anon, authenticated;
+grant execute on function public.admin_reset_2fa(text) to service_role;
 
 -- 5. Database backstop for Gatekeeper/approval invariants on messages.
 --    - Copy edits to an approved/scheduled email void approval + verdict.
