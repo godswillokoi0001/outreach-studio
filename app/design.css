@@ -24,7 +24,7 @@
   /* Ink */
   --ink: #111318;
   --ink-2: #525866;
-  --muted: #868c98;
+  --muted: #656d7a; /* AA contrast for small muted text */
 
   /* Lines */
   --line: #e5e7eb;
@@ -89,7 +89,7 @@ html[data-theme="dark"] {
   --surface-sunken: #101317;
   --ink: #f2f3f5;
   --ink-2: #b6bcc7;
-  --muted: #8b929e;
+  --muted: #9aa3af;
   --line: #262b33;
   --line-soft: #1e232a;
   --line-active: #f2f3f5;
@@ -3177,3 +3177,8 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
 @media (prefers-reduced-motion: reduce) {
   .spin { animation-duration: 2.4s; }
 }
+
+/* Cards are information, not buttons: no hover lift from older layers. */
+.card { box-shadow: none; }
+.card:hover { transform: none; }
+.card-title { margin: 0; }

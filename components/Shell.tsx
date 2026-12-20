@@ -677,6 +677,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                     className={`nav-link${active ? " active" : ""}`}
                     onClick={() => setOpen(false)}
                     title={collapsed ? item.label : undefined}
+                    aria-label={count ? `${item.label}, ${count} waiting` : item.label}
                     aria-current={active ? "page" : undefined}
                     data-agent-nav={item.href}
                     data-tier={CORE_GROUPS.has(group.group) ? "core" : "supporting"}
@@ -698,6 +699,7 @@ function ShellInner({ children }: { children: ReactNode }) {
             <button
               type="button"
               className="gmail-status"
+              aria-label={workspaceToken ? "Gmail and Sheets connected. Reconnect Google" : "Connect Google"}
               data-connected={workspaceToken ? "true" : "false"}
               onClick={() => void reconnectWorkspace()}
               title={
@@ -713,6 +715,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           <Link
             href="/settings"
             className="nav-link"
+            aria-label={`${displayName} · Profile & Settings`}
             title={collapsed ? `${displayName} · Profile & Settings` : undefined}
             style={{ width: "100%" }}
           >

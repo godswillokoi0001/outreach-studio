@@ -27,7 +27,7 @@ export function Card({
       {(title || actions) && (
         <header className="card-head" style={tight ? { padding: "16px 18px 0", marginBottom: 12 } : undefined}>
           <div>
-            {title && <div className="card-title">{title}</div>}
+            {title && <h2 className="card-title">{title}</h2>}
             {sub && <div className="card-sub">{sub}</div>}
           </div>
           {actions && <div className="row-end row">{actions}</div>}
@@ -82,7 +82,7 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 
 export function Banner({ tone, children }: { tone?: string; children: ReactNode }) {
   return (
-    <div className="banner" data-tone={tone}>
+    <div className="banner" data-tone={tone} role="status">
       <div>{children}</div>
     </div>
   );
