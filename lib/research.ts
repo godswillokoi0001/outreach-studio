@@ -10,6 +10,7 @@ import {
 import { getLeadBouncedEmails } from "./send-failure";
 import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./micro-research";
 import { supabaseServer } from "./supabase-server";
+import { assessResearchCompleteness } from "./research-completeness";
 import { stripOversizedInlineImages } from "./data-write";
 import { isFetchableUrl } from "./outreach-utils";
 import { sanitizeContactName, sanitizeContactNameKeepingTitle } from "./contact-name";
@@ -946,7 +947,9 @@ export async function runDeepLeadResearch(
     severity: issue.severity ?? "major",
   }));
 
-  const researchStatus = issues.length > 0 ? "verified" : "limited_public_info";
+  // Provisional only: "verified" is finalised from evidence completeness in
+  // researchLeadIndependent, never from merely finding (or not finding) issues.
+  const researchStatus = snapshot?.reachable ? "verified" : "limited_public_info";
 
   const research: ResearchResult = {
     business_name_confirmed: Boolean(lead.business),
@@ -965,7 +968,7 @@ export async function runDeepLeadResearch(
         : lead.research?.summary || "No publicly verifiable website issue was found on the live site.",
     website_status: snapshot?.reachable ? "reachable" : website ? "unreachable" : "no_site_known",
     website_facts: websiteFacts,
-    verified_facts: issues.map((issue) => ({ fact: issue.issue, source: issue.proof })),
+    verified_facts: issues.map((issue) => ({ fact: `${issue.issue} (${issue.proof})`, source: website ?? "" })),
     findings,
     inferences: [],
     opportunities: lead.research?.opportunities ?? [],
@@ -1249,7 +1252,7 @@ export async function runIndependentProspectResearch(
     : null;
   const stamp = new Date(options?.now ?? Date.now()).toISOString();
 
-  const research: ResearchResult = {
+  const draftResearch: ResearchResult = {
     ...deep.research,
     appreciation_hooks: appreciationHooks,
     decision_maker: decisionMaker,
@@ -1263,26 +1266,43 @@ export async function runIndependentProspectResearch(
       ]),
     ).slice(0, 6),
     provenance: provenance.slice(0, 24),
-    research_status: needsManualResearch || issues.length === 0 ? "limited_public_info" : "verified",
+    research_status: "limited_public_info",
     checked_at: stamp,
     missing_data: needsManualResearch
       ? Array.from(new Set([...(deep.research.missing_data ?? []), "Verified personalization facts"]))
       : deep.research.missing_data,
   };
+  // Honest finalisation: verified only when summary, timestamp, website
+  // check and sourced evidence are all present. A reachable site with
+  // sourced appreciation evidence but no website issues can be verified;
+  // issues without evidence/timestamp cannot. Missing items are explicit.
+  const completeness = assessResearchCompleteness({ research: draftResearch, researchAt: stamp });
+  const research: ResearchResult = {
+    ...draftResearch,
+    research_status: completeness.complete ? "verified" : "limited_public_info",
+    missing_data: completeness.complete
+      ? []
+      : Array.from(new Set([...(draftResearch.missing_data ?? []), ...completeness.missing])),
+  };
 
   if (options?.persist !== false && supabaseServer) {
     try {
-      await supabaseServer
+      const { error: persistError } = await supabaseServer
         .from("leads")
         .update({
           research,
           research_at: stamp,
-          research_ok: research.research_status === "verified",
+          research_ok: completeness.complete,
         } as never)
         .eq("id", lead.id)
         .eq("owner_id", ownerId);
-    } catch {
-      /* mirror table without research columns: the fresh record still grounds the draft */
+      if (persistError) {
+        console.error(`[research] Failed to persist research for lead ${lead.id}: ${persistError.message}`);
+      }
+    } catch (err) {
+      console.error(
+        `[research] Failed to persist research for lead ${lead.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 

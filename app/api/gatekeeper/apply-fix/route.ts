@@ -24,6 +24,12 @@ export async function POST(req: NextRequest) {
       ? body.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)
       : [];
     const intent = body.intent === "schedule" ? "schedule" : "send";
+    if (messageIds.length > 50) {
+      return NextResponse.json(
+        { error: "Check at most 50 emails at a time so each one gets a full Gatekeeper inspection." },
+        { status: 400 },
+      );
+    }
     if (messageIds.length === 0) {
       return NextResponse.json({ error: "Select at least one held email." }, { status: 400 });
     }

@@ -165,9 +165,15 @@ begin
 
   if new.status in ('approved', 'scheduled')
      and coalesce(new.gatekeeper_status, 'not_checked') <> 'passed' then
-    raise exception 'Email % cannot be %: Gatekeeper status is %, not passed',
-      new.id, new.status, coalesce(new.gatekeeper_status, 'not_checked')
-      using errcode = '23514';
+    -- Demote rather than raise: a held/blocked/unchecked verdict recorded
+    -- against an approved row must return it to Awaiting approval, never
+    -- leave an approved-but-unpassed row and never lose the verdict.
+    new.status := 'pending_approval';
+    new.approved_at := null;
+    new.scheduled_for := null;
+    new.schedule_timezone := null;
+    new.schedule_reason := null;
+    new.processing_started_at := null;
   end if;
 
   if new.status = 'sent' and coalesce(new.gmail_id, '') = '' and new.kind <> 'reply' then

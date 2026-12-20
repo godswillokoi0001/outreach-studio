@@ -45,6 +45,7 @@ import {
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
 import { supabaseServer } from "./supabase-server";
+import { inspectGatekeeperBatch } from "./gatekeeper/server";
 import { isInitialOutreachMessage, type Lead, type Message } from "./types";
 
 export const PROMOTE_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
@@ -112,6 +113,7 @@ export interface PromoteDeps {
   ensureResearch: (ownerId: string, lead: Lead) => Promise<Lead>;
   verifyEmail: typeof verifyOrRecoverRealEmail;
   schedule: (ownerId: string, messageIds: string[]) => Promise<{ scheduled: number; info: string }>;
+  inspectGatekeeper: typeof inspectGatekeeperBatch;
   readScheduled: (
     ownerId: string,
     ids: string[],
@@ -140,6 +142,7 @@ function defaultDeps(): PromoteDeps {
     findDecisionMaker: findAndVerifyDecisionMaker,
     ensureResearch: (ownerId, lead) => ensureLeadMicroResearch(ownerId, lead, { forceRefresh: true }),
     verifyEmail: verifyOrRecoverRealEmail,
+    inspectGatekeeper: inspectGatekeeperBatch,
     schedule: async (ownerId, messageIds) => {
       const plan = await scheduleEmailsForBestWindows(ownerId, { messageIds, statuses: ["approved"] });
       return { scheduled: plan.scheduled, info: plan.info };
@@ -165,7 +168,15 @@ function defaultDeps(): PromoteDeps {
 }
 
 function depsForRun(): PromoteDeps {
-  return { ...defaultDeps(), ...(testDeps ?? {}) };
+  const deps = { ...defaultDeps(), ...(testDeps ?? {}) };
+  if (testDeps && !testDeps.inspectGatekeeper) {
+    deps.inspectGatekeeper = async (input) => ({
+      passed: input.messageIds.map((id) => ({ messageId: id }) as never),
+      held: [],
+      blocked: [],
+    });
+  }
+  return deps;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -517,7 +528,7 @@ export async function resolveAndPromote(input: {
         senderName,
         senderCompany: snap.settings.sender_company,
         senderRole: snap.settings.sender_role,
-        intent: targetStatus === "scheduled" ? "schedule" : "approve",
+        intent: targetStatus === "scheduled" ? "schedule" : "send",
         explicitIds: [id],
       });
 
@@ -599,13 +610,46 @@ export async function resolveAndPromote(input: {
     }
 
     if (receipt.passed) {
-      // 5. Promote: persist the verified copy, then approved or scheduled.
-      const approvedAt = new Date().toISOString();
-      const row = await store.updateMessageFields(input.ownerId, id, {
-        subject: receipt.subject || subject,
-        body: receipt.body || body,
+      // 5. Save exact copy as awaiting approval, run the full Gatekeeper
+      // (deterministic + research + semantic), and only then approve.
+      // Protocol alone never mints a Gatekeeper pass.
+      const candidateSubject = receipt.subject || subject;
+      const candidateBody = receipt.body || body;
+      const savedPending = await store.updateMessageFields(input.ownerId, id, {
+        subject: candidateSubject,
+        body: candidateBody,
         angle: existingItem?.analysis?.chosenPattern.framework ?? message.angle,
         rationale: existingItem?.analysis?.chosenPattern.overallReason ?? message.rationale,
+        status: "pending_approval",
+        approved_at: null,
+        gatekeeper_status: "pending",
+      });
+      if (!savedPending) {
+        await hold(item, "The email changed on the server before it could be saved.", subject, body);
+        continue;
+      }
+      let inspection;
+      try {
+        inspection = await deps.inspectGatekeeper({
+          ownerId: input.ownerId,
+          messageIds: [id],
+          intent: targetStatus === "scheduled" ? "schedule" : "send",
+        });
+      } catch (err) {
+        await hold(item, `Gatekeeper check could not run: ${err instanceof Error ? err.message : String(err)}`, candidateSubject, candidateBody);
+        continue;
+      }
+      if (!inspection.passed.some((entry) => entry.messageId === id)) {
+        const failed = [...inspection.held, ...(inspection.blocked ?? []) ].find((entry) => entry.messageId === id);
+        const reason = failed?.report?.checks?.find((check) => !check.passed)?.reason
+          ?? "Held by the Gatekeeper. Fix the flagged issue and re-run the check.";
+        await hold(item, reason, candidateSubject, candidateBody);
+        continue;
+      }
+      const approvedAt = new Date().toISOString();
+      const row = await store.updateMessageFields(input.ownerId, id, {
+        subject: candidateSubject,
+        body: candidateBody,
         status: "approved",
         approved_at: approvedAt,
         gatekeeper_status: "passed",

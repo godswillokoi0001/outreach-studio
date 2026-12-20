@@ -2,6 +2,7 @@ import { supabaseServer } from "./supabase-server";
 import type { OperatorBatchStepOutcome } from "./operator-batch";
 import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
 import { approvalGateRefusal } from "./gatekeeper/approval-gate";
+import { assessResearchCompleteness } from "./research-completeness";
 
 /**
  * Server-side mutations for the Operator's chunked bulk jobs.
@@ -133,21 +134,38 @@ export async function setOperatorMessageStatuses(input: {
         failed.push({ id, error: receiptReasons(protocol)[0] ?? "Failed the outreach protocol." });
         continue;
       }
+      const leadRow = row.lead_id ? leadById.get(row.lead_id) as unknown as Record<string, unknown> | undefined : undefined;
+      const research = assessResearchCompleteness({
+        research: (leadRow?.research ?? null) as never,
+        researchAt: (leadRow?.research_at ?? null) as string | null,
+        researchOk: (leadRow?.research_ok ?? null) as boolean | null,
+      });
+      if (!research.complete) {
+        failed.push({ id, error: `Research is incomplete: missing ${research.missing.join(", ")}.` });
+        continue;
+      }
+      if (row.status !== "pending_approval") {
+        failed.push({ id, error: `Email is ${row.status}, not awaiting approval.` });
+        continue;
+      }
     }
 
     const patch =
       input.status === "approved"
         ? { status: "approved", approved_at: nowIso() }
         : { status: "pending_approval", approved_at: null };
-    const { data: updated, error: updateError } = await supabaseServer
+    let updateQuery = supabaseServer
       .from("messages")
       .update({ ...patch, updated_at: nowIso() } as never)
       .eq("id", id)
-      .eq("owner_id", input.ownerId)
-      .select("id, status");
+      .eq("owner_id", input.ownerId);
+    if (input.status === "approved") {
+      updateQuery = updateQuery.eq("status", "pending_approval").eq("gatekeeper_status", "passed").eq("subject", row.subject).eq("body", row.body);
+    }
+    const { data: updated, error: updateError } = await updateQuery.select("id, status");
     const saved = Array.isArray(updated) ? (updated[0] as { id?: unknown; status?: unknown } | undefined) : undefined;
     if (updateError || !saved?.id) {
-      failed.push({ id, error: updateError?.message || "The update did not reach the database." });
+      failed.push({ id, error: updateError?.message || "The email changed before it could be updated, so it was left untouched." });
       continue;
     }
     if (String(saved.status) !== input.status) {
@@ -213,7 +231,7 @@ export async function addOperatorLeadsToCampaign(input: {
       .select("id, campaign_id");
     const saved = Array.isArray(updated) ? (updated[0] as { id?: unknown; campaign_id?: unknown } | undefined) : undefined;
     if (updateError || !saved?.id) {
-      failed.push({ id, error: updateError?.message || "The update did not reach the database." });
+      failed.push({ id, error: updateError?.message || "The email changed before it could be updated, so it was left untouched." });
       continue;
     }
     if (String(saved.campaign_id ?? "") !== campaignId) {

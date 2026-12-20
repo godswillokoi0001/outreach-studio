@@ -12933,8 +12933,8 @@ test("the scheduler never claims sent without a Gmail id and never fails silentl
   assert.match(source, /const errorText =\s*\(outcome\.error \?\? ""\)\.trim\(\) \|\|/);
   assert.match(source, /MAX_ATTEMPTS = 5/);
 
-  // Unfixable copy is parked as approved + held, never failed.
-  assert.match(source, /status: "approved",\s*\n\s*scheduled_for: null,[\s\S]{0,400}gatekeeper_status: "held"/);
+  // Unfixable copy returns to Awaiting approval as held, never approved or failed.
+  assert.match(source, /status: "pending_approval",\s*\n\s*approved_at: null,[\s\S]{0,400}gatekeeper_status: "held"/);
   assert.match(source, /fastSelfHealScheduledCopy/);
 });
 

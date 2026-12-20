@@ -591,31 +591,33 @@ export async function scheduleEmailsForBestWindows(
     .filter((message) => !wantedIds || wantedIds.has(message.id))
     .slice(0, options.limit ?? 500);
 
-  // A message explicitly blocked by the Gatekeeper is never scheduled; its
-  // row is kept on Approved with the exact blocking reason.
-  const blockedByGatekeeper = targets.filter((message) => message.gatekeeper_status === "blocked");
+  // Only Gatekeeper-passed emails may be scheduled. Held, blocked, pending
+  // and unchecked rows return to Awaiting approval with the exact reason —
+  // scheduling never fabricates a pass.
+  const blockedByGatekeeper = targets.filter((message) => message.gatekeeper_status !== "passed");
   if (blockedByGatekeeper.length > 0) {
     await requireClient()
       .from("messages")
       .update({
-        status: "approved",
+        status: "pending_approval",
+        approved_at: null,
         scheduled_for: null,
         schedule_timezone: null,
         schedule_reason: null,
         last_send_error:
-          "Blocked by the Gatekeeper: fix the flagged issue and re-run the Gatekeeper before scheduling.",
+          "Not Gatekeeper-passed: run the Gatekeeper and only schedule it once it passes.",
         updated_at: new Date().toISOString(),
       } as never)
       .eq("owner_id", ownerId)
       .in("id", blockedByGatekeeper.map((message) => message.id));
   }
-  const schedulableTargets = targets.filter((message) => message.gatekeeper_status !== "blocked");
+  const schedulableTargets = targets.filter((message) => message.gatekeeper_status === "passed");
   if (schedulableTargets.length === 0 && blockedByGatekeeper.length > 0) {
     return {
       scheduled: 0,
       nextAt: null,
       rolledToNextDay: 0,
-      info: `${blockedByGatekeeper.length} email${blockedByGatekeeper.length === 1 ? " is" : "s are"} blocked by the Gatekeeper and cannot be scheduled until fixed.`,
+      info: `${blockedByGatekeeper.length} email${blockedByGatekeeper.length === 1 ? " is" : "s are"} not Gatekeeper-passed and cannot be scheduled until checked and passed.`,
     };
   }
 
@@ -779,7 +781,20 @@ export async function scheduleEmailsForBestWindows(
       continue;
     }
     if (repair.body !== (message.body ?? "") || repair.subject !== (message.subject ?? "")) {
-      repairedById.set(message.id, { subject: repair.subject, body: repair.body });
+      // Changed copy has not passed the Gatekeeper: park it for a fresh
+      // check instead of scheduling it under the old verdict.
+      blocked.push({
+        id: message.id,
+        result: {
+          passed: false,
+          subject: repair.subject,
+          body: repair.body,
+          reasons: ["Copy needed repair before scheduling, so it needs a fresh Gatekeeper check."],
+          report: repair.report ?? null,
+          source: repair.source,
+        },
+      });
+      continue;
     }
     schedulable.push(message);
   }
@@ -790,11 +805,15 @@ export async function scheduleEmailsForBestWindows(
     await client
       .from("messages")
       .update({
-        status: "approved",
+        status: "pending_approval",
+        approved_at: null,
         scheduled_for: null,
         schedule_timezone: null,
         schedule_reason: null,
+        subject: held.result.subject,
+        body: held.result.body,
         gatekeeper_status: "held",
+        gatekeeper_verified_hash: null,
         gatekeeper_score: held.result.report?.score ?? 0,
         gatekeeper_report: held.result.report ?? heldReportFor(held.result, held.result),
         gatekeeper_checked_at: nowIso,
@@ -834,7 +853,6 @@ export async function scheduleEmailsForBestWindows(
   let scheduled = 0;
   let dbFailed = 0;
   for (const entry of plan.entries) {
-    const repaired = repairedById.get(entry.id);
     const scheduledMessage = schedulable.find((message) => message.id === entry.id);
     const scheduledLead = scheduledMessage ? leadMap.get(scheduledMessage.lead_id) : null;
     const nowIso = new Date().toISOString();
@@ -852,11 +870,11 @@ export async function scheduleEmailsForBestWindows(
         to_email: scheduledLead?.email ?? scheduledMessage?.to_email ?? null,
         gatekeeper_status: "passed",
         gatekeeper_checked_at: nowIso,
-        ...(repaired ? { subject: repaired.subject, body: repaired.body } : {}),
         updated_at: nowIso,
       } as never)
       .eq("owner_id", ownerId)
       .eq("id", entry.id)
+      .eq("gatekeeper_status", "passed")
       .select("id, status, scheduled_for")
       .single();
     if (error) {
@@ -2355,6 +2373,14 @@ export async function processDueInitialEmails(
           continue;
         }
 
+        if (message.gatekeeper_status !== "passed") {
+          const nowIso = new Date().toISOString();
+          const reason = "Not Gatekeeper-passed: returned to Awaiting approval. Run the Gatekeeper and approve it before scheduling.";
+          await client.from("messages").update({ status: "pending_approval", approved_at: null, scheduled_for: null, schedule_timezone: null, schedule_reason: null, processing_started_at: null, last_send_error: reason, error: reason, updated_at: nowIso } as never).eq("owner_id", ownerId).eq("id", message.id);
+          summary.skipped += 1;
+          continue;
+        }
+
         const repairContext: ScheduledRepairContext = {
           message: {
             id: message.id,
@@ -2378,7 +2404,8 @@ export async function processDueInitialEmails(
           await client
             .from("messages")
             .update({
-              status: "approved",
+              status: "pending_approval",
+              approved_at: null,
               scheduled_for: null,
               schedule_timezone: null,
               schedule_reason: null,
@@ -2424,17 +2451,14 @@ export async function processDueInitialEmails(
         }
 
         if (repaired.body !== (message.body ?? "") || repaired.subject !== (message.subject ?? "")) {
-          await client
-            .from("messages")
-            .update({
-              subject: repaired.subject,
-              body: repaired.body,
-              gatekeeper_status: "passed",
-              gatekeeper_checked_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
+          // Copy changed after approval: save it, void the verdict and return
+          // to Awaiting approval. Deterministic repair alone is not a
+          // Gatekeeper pass, and changed copy is never sent unchecked.
+          const nowIso = new Date().toISOString();
+          const reason = "Copy needed repair before sending, so it was returned to Awaiting approval for a fresh Gatekeeper check.";
+          await client.from("messages").update({ subject: repaired.subject, body: repaired.body, status: "pending_approval", approved_at: null, scheduled_for: null, schedule_timezone: null, schedule_reason: null, processing_started_at: null, gatekeeper_status: "pending", gatekeeper_verified_hash: null, last_send_error: reason, error: reason, updated_at: nowIso } as never).eq("owner_id", ownerId).eq("id", message.id);
+          summary.skipped += 1;
+          continue;
         }
 
         if (!accessToken) {
@@ -3085,7 +3109,8 @@ export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSumm
       await client
         .from("messages")
         .update({
-          status: "approved",
+          status: "pending_approval",
+          approved_at: null,
           scheduled_for: null,
           schedule_timezone: null,
           schedule_reason: null,
@@ -3103,19 +3128,23 @@ export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSumm
       continue;
     }
 
+    // Repaired copy returns to Awaiting approval for a full Gatekeeper
+    // check; deterministic repair alone never mints a pass or approval.
     await client
       .from("messages")
       .update({
-        status: "approved",
+        status: "pending_approval",
+        approved_at: null,
         subject: repair.subject,
         body: repair.body,
         scheduled_for: null,
         schedule_timezone: null,
         schedule_reason: null,
-        gatekeeper_status: "passed",
+        gatekeeper_status: "pending",
+        gatekeeper_verified_hash: null,
         gatekeeper_checked_at: nowIso,
         send_attempts: 0,
-        last_send_error: null,
+        last_send_error: "Repaired and waiting for a Gatekeeper check before approval.",
         error: null,
         processing_started_at: null,
         updated_at: nowIso,
@@ -3125,14 +3154,9 @@ export async function requeueFailedAndHeld(ownerId: string): Promise<RequeueSumm
     repairedIds.push(message.id);
   }
 
-  let scheduled = 0;
-  if (repairedIds.length > 0) {
-    const result = await scheduleEmailsForBestWindows(ownerId, {
-      messageIds: repairedIds,
-      limit: repairedIds.length,
-    });
-    scheduled = result.scheduled;
-  }
+  // Repaired rows are not scheduled until they pass the Gatekeeper and are
+  // approved again, so nothing is queued here.
+  const scheduled = 0;
 
   return { examined: targets.length, repaired: repairedIds.length, held, scheduled };
 }

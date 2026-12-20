@@ -3346,7 +3346,7 @@ export async function scheduleStudioRewrites(input: {
   // copy and only approved passes, so approved ids are the passed ids. No
   // second subjective inspection, and held/unchecked rows are never approved
   // first and sorted out later.
-  let passedIds: string[] = [...approval.approvedIds];
+  const passedIds: string[] = [...approval.approvedIds];
   const held: Array<{ id: string; reasons: string[] }> = approval.skipped
     .filter((entry) => entry.reason === "gatekeeper_blocked")
     .map((entry) => ({

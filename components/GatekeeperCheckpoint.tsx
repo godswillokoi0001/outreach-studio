@@ -96,14 +96,15 @@ export function GatekeeperCheckpoint({
           isRetryable: (err) => !cancelled.current && isRetryableProcessError(err),
           onRetry: (event) => setRetry({ ...event, chunkLabel: `${chunk.length} email${chunk.length === 1 ? "" : "s"}` }),
           execute: () =>
-            authedPost<{ passed: GatekeeperInspection[]; held: GatekeeperInspection[] }>(
+            authedPost<{ passed: GatekeeperInspection[]; held: GatekeeperInspection[]; blocked?: GatekeeperInspection[] }>(
               "/api/gatekeeper/inspect-batch",
               { messageIds: chunk, intent },
             ),
         });
         setRetry(null);
         passedAll.push(...result.passed);
-        heldAll.push(...result.held);
+        // Blocked emails are shown with their reasons, never silently dropped.
+        heldAll.push(...result.held, ...(result.blocked ?? []));
         setPassed([...passedAll]);
         setHeld([...heldAll]);
         setDone((prev) => prev + chunk.length);

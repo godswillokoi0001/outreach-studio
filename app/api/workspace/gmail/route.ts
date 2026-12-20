@@ -141,6 +141,11 @@ async function gmailFetch<T>(token: string, path: string, init?: RequestInit): P
       );
     }
 
+    if (res.status === 401 || /invalid_grant|invalid credentials|unauthenticated/i.test(rawErrMsg)) {
+      throw new Error(
+        "The Gmail connection expired or was revoked. Reconnect Gmail and Sheets from Settings \u2192 Integrations, then retry — nothing was sent.",
+      );
+    }
     throw new Error(rawErrMsg);
   }
   return json as T;
@@ -235,6 +240,10 @@ export async function POST(req: NextRequest) {
       let resolvedRecipientInput = body.email.to;
       let linkedMessageGatekeeperStatus: string | null = null;
       let linkedMessageAlreadySent = false;
+      let linkedMessageFound = false;
+      let linkedMessageStatus: string | null = null;
+      let linkedMessageSubject: string | null = null;
+      let linkedMessageBody: string | null = null;
       if (supabaseServer && (tracking?.leadId || tracking?.messageId)) {
         let leadRow: Partial<Lead> | null = null;
         let campRow: Partial<Campaign> | null = null;
@@ -243,7 +252,7 @@ export async function POST(req: NextRequest) {
         if (tracking.messageId) {
           const { data: msgData } = await supabaseServer
             .from("messages")
-            .select("lead_id, campaign_id, kind, to_email, gatekeeper_report, tracking_id, gatekeeper_status, gmail_id, sent_at, status")
+            .select("lead_id, campaign_id, kind, subject, body, to_email, gatekeeper_report, tracking_id, gatekeeper_status, gmail_id, sent_at, status")
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId)
             .maybeSingle();
@@ -258,7 +267,13 @@ export async function POST(req: NextRequest) {
             gmail_id?: string | null;
             sent_at?: string | null;
             status?: string | null;
+            subject?: string | null;
+            body?: string | null;
           } | null;
+          linkedMessageFound = Boolean(msgObj);
+          linkedMessageStatus = msgObj?.status ? String(msgObj.status) : null;
+          linkedMessageSubject = msgObj?.subject ?? null;
+          linkedMessageBody = msgObj?.body ?? null;
           if (msgObj?.kind) msgKind = msgObj.kind;
           if (msgKind === "followup" || msgKind === "reply") linkedKind = msgKind;
           existingGatekeeperReport = msgObj?.gatekeeper_report ?? null;
@@ -379,7 +394,48 @@ export async function POST(req: NextRequest) {
       // 2b. Server-side idempotency + Gatekeeper firewall. A sent email is never
       // sent twice, and a held/blocked email cannot bypass the Gatekeeper from
       // any frontend route that reaches this single dispatch endpoint.
+      if (!tracking?.messageId && !body.email.threadId) {
+        // Cold outreach must be a stored, approved, Gatekeeper-passed email.
+        // An unlinked payload can never bypass approval/Gatekeeper; replies
+        // are the only unlinked sends and they must be in an existing thread.
+        return NextResponse.json(
+          {
+            error: "This send is not linked to an approved email, so it was blocked. Approve the email in Email Review first.",
+            code: "UNLINKED_SEND_BLOCKED",
+          },
+          { status: 400 },
+        );
+      }
       if (tracking?.messageId) {
+        if (!linkedMessageFound) {
+          return NextResponse.json(
+            { error: "The linked email no longer exists, so nothing was sent.", code: "MESSAGE_NOT_FOUND" },
+            { status: 404 },
+          );
+        }
+        if (linkedKind !== "reply") {
+          if (!["approved", "scheduled", "sending"].includes(linkedMessageStatus ?? "")) {
+            return NextResponse.json(
+              {
+                error: `This email is ${String(linkedMessageStatus ?? "not approved").replace(/_/g, " ")}, so it cannot be sent. Approve it first.`,
+                code: "NOT_APPROVED",
+              },
+              { status: 400 },
+            );
+          }
+          if (
+            String(body.email.subject ?? "") !== String(linkedMessageSubject ?? "") ||
+            String(body.email.body ?? "") !== String(linkedMessageBody ?? "")
+          ) {
+            return NextResponse.json(
+              {
+                error: "The copy being sent differs from the approved copy. Save it and re-run the Gatekeeper before sending.",
+                code: "COPY_CHANGED_SINCE_APPROVAL",
+              },
+              { status: 400 },
+            );
+          }
+        }
         if (linkedMessageAlreadySent) {
           return NextResponse.json(
             {

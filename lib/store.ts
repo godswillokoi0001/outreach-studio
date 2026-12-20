@@ -19,7 +19,6 @@ import {
   handleDataError,
   OperationType,
 } from "./db-client";
-import { approvalGateRefusal } from "./gatekeeper/approval-gate";
 import { bulkApprovalSummaryText, type BulkApprovalResult, type BulkApproveScope } from "./approval";
 export type { BulkApprovalResult, BulkApproveScope } from "./approval";
 

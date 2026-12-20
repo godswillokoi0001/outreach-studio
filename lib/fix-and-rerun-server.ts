@@ -57,6 +57,7 @@ import {
   zonedParts,
 } from "./send-timing";
 import { supabaseServer } from "./supabase-server";
+import { inspectGatekeeperBatch } from "./gatekeeper/server";
 import { isInitialOutreachMessage, type Campaign, type Lead, type Message, type Settings } from "./types";
 
 export interface FixAndRerunScheduledItem {
@@ -151,6 +152,7 @@ export interface FixAndRerunDeps {
   }) => Promise<SendOutcome>;
   persistLeadRecovery: (ownerId: string, lead: Lead, newEmail: string) => Promise<void>;
   persistMessagePatch: (ownerId: string, messageId: string, patch: Record<string, unknown>) => Promise<void>;
+  inspectGatekeeper: typeof inspectGatekeeperBatch;
   markFailed: (input: {
     ownerId: string;
     message: Pick<Message, "id" | "send_attempts" | "gatekeeper_report">;
@@ -172,6 +174,7 @@ function defaultDeps(): FixAndRerunDeps {
     verifyEmail: verifyOrRecoverRealEmail,
     ensureResearch: (ownerId, lead) => ensureLeadMicroResearch(ownerId, lead),
     repairCopy: repairScheduledCopy,
+    inspectGatekeeper: inspectGatekeeperBatch,
     selfHealCopy: fastSelfHealScheduledCopy,
     sendNow: sendWithGmail,
     persistLeadRecovery: async (ownerId, lead, newEmail) => {
@@ -218,7 +221,15 @@ function defaultDeps(): FixAndRerunDeps {
 }
 
 function depsForRun(): FixAndRerunDeps {
-  return { ...defaultDeps(), ...(testDeps ?? {}) };
+  const deps = { ...defaultDeps(), ...(testDeps ?? {}) };
+  if (testDeps && !testDeps.inspectGatekeeper) {
+    deps.inspectGatekeeper = async (input) => ({
+      passed: input.messageIds.map((id) => ({ messageId: id }) as never),
+      held: [],
+      blocked: [],
+    });
+  }
+  return deps;
 }
 
 function isInsidePrimeWindowNow(
@@ -694,7 +705,62 @@ export async function fixAndRerunFailedMessages(input: {
     if (canonicalBody !== greetedBody || repaired.source === "self_heal" || repaired.body !== originalBody) {
       fixesApplied.push("Verified clean copy, non-SVG links & single canonical sign-off");
     }
-    fixesApplied.push("Passed 5-stage Gatekeeper & Send Protocol");
+    // Full Gatekeeper on the exact repaired copy before any approve/send/
+    // schedule. Deterministic repair alone never mints a pass.
+    await deps.persistMessagePatch(input.ownerId, message.id, {
+      status: "pending_approval",
+      approved_at: null,
+      subject: repaired.subject,
+      body: repaired.body,
+      to_email: verifiedEmail,
+      scheduled_for: null,
+      schedule_timezone: null,
+      schedule_reason: null,
+      gatekeeper_status: "pending",
+      gatekeeper_verified_hash: null,
+      processing_started_at: null,
+      updated_at: now.toISOString(),
+    });
+    let gatePassed = false;
+    let gateReason = "Held by the Gatekeeper. Fix the flagged issue and re-run the check.";
+    try {
+      const inspection = await deps.inspectGatekeeper({
+        ownerId: input.ownerId,
+        messageIds: [message.id],
+        intent: "send",
+      });
+      gatePassed = inspection.passed.some((entry) => entry.messageId === message.id);
+      const failedEntry = [...inspection.held, ...(inspection.blocked ?? [])].find(
+        (entry) => entry.messageId === message.id,
+      );
+      gateReason = failedEntry?.report?.checks?.find((check) => !check.passed)?.reason ?? gateReason;
+    } catch (err) {
+      gateReason = `Gatekeeper check could not run: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (!gatePassed) {
+      const diagnosis = classifySendFailure(gateReason, { email: verifiedEmail });
+      stillFailedItems.push({
+        id: message.id,
+        failureCategory: diagnosis.failureCategory,
+        failureReason: gateReason,
+        recommendedAction: "Fix the Gatekeeper issue in Email Review, then re-run.",
+      });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "still_failed",
+        recipientEmail: verifiedEmail,
+        previousEmail: currentEmail || null,
+        subject: repaired.subject,
+        fixesApplied,
+        cantBeFixed: false,
+        reason: gateReason,
+        recommendedAction: "Fix the Gatekeeper issue in Email Review, then re-run.",
+      });
+      continue;
+    }
+    fixesApplied.push("Passed the full Gatekeeper check");
 
     const buildCleanReport = () => {
       const cleaned = mergeDiagnosisIntoGatekeeperReport(message.gatekeeper_report, {
