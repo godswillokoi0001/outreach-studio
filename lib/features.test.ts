@@ -11551,7 +11551,7 @@ test("the checkpoint releases the passing half by itself and never re-judges a v
     checkpoint.includes('current.intent !== "schedule"'),
     "scheduling auto-releases while sending still needs an explicit click",
   );
-  assert.ok(checkpoint.includes("held aside for quick fix"), "the split result is spelled out");
+  assert.ok(checkpoint.includes("need fixes"), "the split result is spelled out in plain words");
 
   // Phase 2: a repaired, verified copy is scheduled by hash, not by a new audit.
   assert.ok(studio.includes("res.verifiedHashes"), "apply-fix's hashes reach the schedule call");
@@ -12085,7 +12085,7 @@ test("Studio manual remove (single and bulk) clears only the working queue and n
     assert.equal(rows.get("m1")?.status, "pending_approval", "the email row is untouched");
     assert.equal(rows.get("m1")?.subject, "original subject m1");
 
-    // Bulk "Remove Selected" / "Clear Studio Queue".
+    // Bulk "Remove selected" / "Clear Studio queue".
     const bulk = await applyRewriteItemAction({
       ownerId,
       action: "remove",
@@ -12111,8 +12111,8 @@ test("Studio manual remove (single and bulk) clears only the working queue and n
   const { resolve } = await import("node:path");
   const studio = readFileSync(resolve(process.cwd(), "components/EmailRewriteWorkspace.tsx"), "utf8");
   assert.ok(studio.includes("studio-row-remove"), "every queue row has a hover/focus × control");
-  assert.ok(studio.includes("Remove Selected ("), "bulk remove sits right above the queue list");
-  assert.ok(studio.includes("Clear Studio Queue"), "the More menu can clear the working queue");
+  assert.ok(studio.includes("Remove selected ("), "bulk remove sits right above the queue list");
+  assert.ok(studio.includes("Clear Studio queue"), "the More menu can clear the working queue");
   assert.ok(studio.includes('postAction("remove"'), "removal is persisted through the API");
   assert.ok(studio.includes("alreadyFinalizedIds"), "finalized rows are pruned from the queue state");
   assert.ok(studio.includes("already scheduled or sent"), "the prune toast never reads as an error wall");
