@@ -991,7 +991,7 @@ export function EmailRewriteWorkspace({
   // failure survived every automatic attempt.
   const filterPills: Array<[StatusFilter, string, number]> = [
     ["all", "All", rows.length],
-    ["ready", "Ready", counts.ready],
+    ["ready", "Ready to approve", counts.ready],
     ["pending", "Pending", counts.pending],
     ...(counts.retry > 0 ? ([["retry", "Needs Retry", counts.retry]] as Array<[StatusFilter, string, number]>) : []),
   ];
@@ -1084,7 +1084,7 @@ export function EmailRewriteWorkspace({
                         style={{ height: 36 }}
                         disabled={busy || activeRunning}
                         onClick={() => (void schedule(readyIds, "all"))}
-                        title="Saves every ready rewrite, checks it with the Gatekeeper and puts it in the prospect's prime window"
+                        title="Saves every ready rewrite, checks it with the Gatekeeper and puts it in the prospect's best send time"
                       >
                         {busyAction === "schedule_all" ? (
                           <>
@@ -1094,7 +1094,7 @@ export function EmailRewriteWorkspace({
                         ) : (
                           <>
                             <CalendarClock size={13} aria-hidden="true" />
-                            Schedule All Ready ({counts.ready})
+                            Schedule all ready ({counts.ready})
                           </>
                         )}
                       </button>
@@ -1116,7 +1116,7 @@ export function EmailRewriteWorkspace({
                         ) : (
                           <>
                             <Check size={13} aria-hidden="true" />
-                            Save All to Approved ({counts.ready})
+                            Save all to Approved ({counts.ready})
                           </>
                         )}
                       </button>
@@ -1127,7 +1127,7 @@ export function EmailRewriteWorkspace({
                         ...(retryTargets.length > 0
                           ? [
                               {
-                                label: `Retry Remaining (${retryTargets.length})`,
+                                label: `Retry remaining (${retryTargets.length})`,
                                 onSelect: () =>
                                   void enqueueAndRun(retryTargets.map((t) => t.messageId)),
                                 disabled: busy || activeRunning,
@@ -1136,7 +1136,7 @@ export function EmailRewriteWorkspace({
                             ]
                           : []),
                         {
-                          label: "Clear Studio Queue",
+                          label: "Clear Studio queue",
                           onSelect: clearStudioQueue,
                           disabled: busy || activeRunning || rows.length === 0,
                           title:
@@ -1159,6 +1159,8 @@ export function EmailRewriteWorkspace({
                 }}
                 role="progressbar"
                 aria-label="Rewrite progress"
+                aria-valuemin={0}
+                aria-valuemax={100}
                 aria-valuenow={progressPct}
               >
                 <div
@@ -1346,7 +1348,8 @@ export function EmailRewriteWorkspace({
                     <button
                       key={key}
                       type="button"
-                      className={`btn btn-sm ${statusFilter === key ? "btn-primary" : "btn-ghost"}`}
+                      aria-pressed={statusFilter === key}
+                      className={`btn btn-sm ${statusFilter === key ? "segmented-on" : "btn-ghost"}`}
                       style={{ whiteSpace: "nowrap" }}
                       onClick={() => setStatusFilter(key)}
                     >
@@ -1375,7 +1378,7 @@ export function EmailRewriteWorkspace({
                           Removing…
                         </>
                       ) : (
-                        <>Remove Selected ({selectedQueueIds.length})</>
+                        <>Remove selected ({selectedQueueIds.length})</>
                       )}
                     </button>
                     <button
@@ -1399,7 +1402,15 @@ export function EmailRewriteWorkspace({
                       borderRadius: 10,
                     }}
                   >
-                    Nothing in this filter — pick another one.
+                    <div>Nothing in this filter.</div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ marginTop: 10 }}
+                      onClick={() => setStatusFilter("all")}
+                    >
+                      Show all
+                    </button>
                   </div>
                 ) : (
                   <div className="rewrite-layout">
@@ -1538,7 +1549,7 @@ export function EmailRewriteWorkspace({
                             {activeRow.rewriteProof && <ProofBadge proof={activeRow.rewriteProof} />}
                             <button
                               type="button"
-                              className={`btn btn-sm ${compareOriginal ? "btn-primary" : "btn-ghost"}`}
+                              className={`btn btn-sm ${compareOriginal ? "segmented-on" : "btn-ghost"}`}
                               onClick={() => setCompareOriginal((v) => !v)}
                               aria-pressed={compareOriginal}
                               title="Show the original email next to the rewrite"
@@ -1615,7 +1626,7 @@ export function EmailRewriteWorkspace({
                                       Fixing &amp; scheduling…
                                     </>
                                   ) : (
-                                    "Apply Fix & Schedule"
+                                    "Apply fix & schedule"
                                   )}
                                 </button>
                               </div>
@@ -1689,7 +1700,7 @@ export function EmailRewriteWorkspace({
                                       key={opt}
                                       type="button"
                                       className={`btn btn-sm ${
-                                        opt === activeRow.rewrittenSubject ? "btn-primary" : "btn-ghost"
+                                        opt === activeRow.rewrittenSubject ? "segmented-on" : "btn-ghost"
                                       }`}
                                       style={{ padding: "2px 8px", fontSize: 11.5 }}
                                       disabled={busy}
@@ -1812,7 +1823,7 @@ export function EmailRewriteWorkspace({
                                 className="btn btn-sm btn-primary"
                                 disabled={busy || !isReadyRow(activeRow)}
                                 onClick={() => void schedule([activeRow.messageId], "one")}
-                                title="Saves the rewrite, checks it with the Gatekeeper and schedules it in the prospect's prime window"
+                                title="Saves the rewrite, checks it with the Gatekeeper and schedules it in the prospect's best send time"
                               >
                                 {busyAction === `schedule:${activeRow.messageId}` ? (
                                   <>
@@ -1822,7 +1833,7 @@ export function EmailRewriteWorkspace({
                                 ) : (
                                   <>
                                     <CalendarClock size={13} aria-hidden="true" />
-                                    Schedule
+                                    Schedule this one
                                   </>
                                 )}
                               </button>
@@ -1844,7 +1855,7 @@ export function EmailRewriteWorkspace({
                                 ) : (
                                   <>
                                     <Check size={13} aria-hidden="true" />
-                                    Save to Approved
+                                    Save this one to Approved
                                   </>
                                 )}
                               </button>
@@ -1858,7 +1869,7 @@ export function EmailRewriteWorkspace({
                               aria-expanded={regenOpen}
                             >
                               <Pencil size={12} aria-hidden="true" />
-                              Rewrite Again
+                              Rewrite again
                             </button>
 
                             <div className="row" style={{ gap: 6, marginLeft: "auto" }}>
@@ -1869,7 +1880,7 @@ export function EmailRewriteWorkspace({
                                   disabled={busy || !hasRewriteCopy}
                                   onClick={() => void saveDraft()}
                                 >
-                                  {busyAction === `accept:${activeRow.messageId}` ? "Saving…" : "Save Draft"}
+                                  {busyAction === `accept:${activeRow.messageId}` ? "Saving…" : "Keep as draft"}
                                 </button>
                               )}
                               <button
@@ -1880,7 +1891,7 @@ export function EmailRewriteWorkspace({
                                 title="Removes this card from the Studio. The email itself is not deleted."
                               >
                                 <X size={12} aria-hidden="true" />
-                                Remove
+                                Remove from Studio
                               </button>
                               <button
                                 type="button"
@@ -1985,14 +1996,14 @@ function StatusBadge({
       </span>
     );
   }
-  if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Held" : "Ready"}</Badge>;
+  if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Needs fixes" : "Ready to approve"}</Badge>;
   if (status === "accepted") return <Badge tone="info">Saved</Badge>;
-  if (status === "system_retry") return <Badge tone="warn">Retry</Badge>;
+  if (status === "system_retry") return <Badge tone="warn">Needs retry</Badge>;
   if (status === "skipped") return <Badge>Skipped</Badge>;
   if (status === "failed" || status === "rejected" || status === "needs_attention" || status === "held_by_gatekeeper") {
-    return <Badge tone="bad">Needs Retry</Badge>;
+    return <Badge tone="bad">Needs retry</Badge>;
   }
-  return <Badge>Pending</Badge>;
+  return <Badge>Waiting</Badge>;
 }
 
 /**

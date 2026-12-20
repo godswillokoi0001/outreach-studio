@@ -86,7 +86,7 @@ const NAV = [
   {
     group: "OUTREACH",
     items: [
-      { href: "/review", label: "Email review", icon: CheckSquare },
+      { href: "/review", label: "Email Review", icon: CheckSquare },
       { href: "/sent", label: "Sent emails", icon: Send },
       { href: "/conversations", label: "Conversations", icon: MessageSquare },
       { href: "/follow-ups", label: "Follow-ups", icon: Clock },

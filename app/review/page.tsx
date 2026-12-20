@@ -2520,7 +2520,7 @@ export default function ReviewPage() {
                           : `${unfixableIds.length} unfixable failed email${unfixableIds.length === 1 ? "" : "s"} ready to remove`)}
                     </span>
                     <span className="tiny muted">
-                      Fixable emails get their wording, subjects and addresses repaired one by one. Emails that can't be fixed can be deleted in one click.
+                      Fixable emails get their wording, subjects and addresses repaired one by one. Emails that can&apos;t be fixed can be deleted in one click.
                     </span>
                   </div>
                   <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>

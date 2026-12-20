@@ -331,7 +331,7 @@ export function GatekeeperCheckpoint({
               {passed.length} email{passed.length === 1 ? "" : "s"}{" "}
               {run.intent === "send" ? "sent immediately" : "scheduled immediately"}
               {held.length > 0
-                ? ` · ${held.length} held aside for quick fix`
+                ? ` · ${held.length} need fixes`
                 : " · nothing left behind"}
             </span>
           </div>
@@ -385,8 +385,8 @@ export function GatekeeperCheckpoint({
         {!checking && held.length > 0 && (
           <div className="stack" style={{ gap: 10 }}>
             <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <Badge tone="warn">✋ {held.length} held aside</Badge>
-              <span className="tiny muted">We kept these out so nothing shaky goes out.</span>
+              <Badge tone="warn">{held.length} need{held.length === 1 ? "s" : ""} fixes</Badge>
+              <span className="tiny muted">These were kept back so nothing weak gets sent. Fix them here, or leave them in the Held tab.</span>
             </div>
 
             {fixableHeld.length > 1 && (
@@ -402,8 +402,8 @@ export function GatekeeperCheckpoint({
                     ? "Fixing & sending…"
                     : "Fixing & scheduling…"
                   : run.repairOnly
-                    ? `Fix All (${fixableHeld.length})`
-                    : `Fix All & ${intentLabel} (${fixableHeld.length})`}
+                    ? `Fix all (${fixableHeld.length})`
+                    : `Fix all & ${intentLabel.toLowerCase()} (${fixableHeld.length})`}
               </button>
             )}
 
@@ -428,19 +428,29 @@ export function GatekeeperCheckpoint({
                 >
                   <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                     <span className="strong tiny">{label}</span>
-                    <Badge tone="warn">Score {entry.report.score}</Badge>
+                    <Badge tone="warn">Needs fixes</Badge>
                   </div>
-                  <ul className="tiny" style={{ margin: 0, paddingLeft: 16 }}>
-                    {entry.report.reasons.slice(0, 4).map((reason) => (
-                      <li key={reason} style={{ marginBottom: 3 }}>
-                        {reason}
-                      </li>
-                    ))}
-                  </ul>
+                  {entry.report.reasons.length > 0 && (
+                    <div className="tiny">{entry.report.reasons[0]}</div>
+                  )}
+                  {entry.report.reasons.length > 1 && (
+                    <details>
+                      <summary className="tiny strong" style={{ cursor: "pointer" }}>
+                        {entry.report.reasons.length - 1} more reason{entry.report.reasons.length === 2 ? "" : "s"} ▸
+                      </summary>
+                      <ul className="tiny" style={{ margin: "6px 0 0", paddingLeft: 16 }}>
+                        {entry.report.reasons.slice(1, 4).map((reason) => (
+                          <li key={reason} style={{ marginBottom: 3 }}>
+                            {reason}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
                   {entry.report.suggestedBody ? (
                     <details>
                       <summary className="tiny strong" style={{ cursor: "pointer" }}>
-                        Preview Fixed Email ▸
+                        Preview fixed email ▸
                       </summary>
                       <div className="stack tiny" style={{ gap: 6, marginTop: 8 }}>
                         {entry.report.fixSummary && <div className="muted">{entry.report.fixSummary}</div>}
@@ -456,7 +466,7 @@ export function GatekeeperCheckpoint({
                     </span>
                   ) : (
                     <span className="tiny muted">
-                      This one is copy-fixable. Auto-Fix Now rebuilds it from your research and re-checks it before
+                      This can be fixed automatically: we rebuild it from your research and check it again before
                       anything moves.
                     </span>
                   )}
@@ -464,7 +474,7 @@ export function GatekeeperCheckpoint({
                     {entry.report.suggestedBody ? (
                       <button
                         type="button"
-                        className="btn btn-sm btn-primary"
+                        className={fixableHeld.length > 1 ? "btn btn-sm" : "btn btn-sm btn-primary"}
                         disabled={busy !== null}
                         onClick={() => void runFix([entry.messageId], "/api/gatekeeper/apply-fix")}
                       >
@@ -474,16 +484,16 @@ export function GatekeeperCheckpoint({
                             {run.intent === "schedule" ? "Fixing & scheduling…" : "Fixing & sending…"}
                           </>
                         ) : run.repairOnly ? (
-                          "Apply Fix & Allow"
+                          "Apply fix"
                         ) : (
-                          `Apply Fix & ${intentLabel}`
+                          `Apply fix & ${intentLabel.toLowerCase()}`
                         )}
                       </button>
                     ) : (
                       !humanOnly && (
                         <button
                           type="button"
-                          className="btn btn-sm btn-primary"
+                          className={fixableHeld.length > 1 ? "btn btn-sm" : "btn btn-sm btn-primary"}
                           disabled={busy !== null}
                           onClick={() => void runFix([entry.messageId], "/api/gatekeeper/auto-fix")}
                         >
@@ -507,25 +517,28 @@ export function GatekeeperCheckpoint({
                       disabled={busy !== null}
                       onClick={() => setHeld((prev) => prev.filter((item) => item.messageId !== entry.messageId))}
                     >
-                      Fix later
+                      Leave held
                     </button>
                   </div>
                 </div>
               );
             })}
 
-            {!checking && passed.length > 0 && (
+            <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <p className="tiny muted" style={{ margin: 0 }}>
                 <AlertTriangle size={11} aria-hidden="true" /> Held emails stay in{" "}
-                <strong>Email review → Held by Gatekeeper</strong> until you fix them.
+                <strong>Email Review → Held</strong> until you fix them.
               </p>
-            )}
+              <button type="button" className="btn btn-sm" onClick={close} disabled={busy !== null}>
+                Close
+              </button>
+            </div>
           </div>
         )}
 
         {!checking && passed.length === 0 && held.length === 0 && !error && (
           <p className="tiny muted" style={{ margin: 0 }}>
-            Nothing to check.
+            Nothing to check here — every email in this batch has been dealt with.
           </p>
         )}
       </div>
