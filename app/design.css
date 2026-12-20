@@ -3095,3 +3095,85 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
   .db-figures { grid-template-columns: minmax(0, 1fr); }
   .db-clear { padding: 14px; }
 }
+
+/* --------------------------------------------------------------------------
+   Simplification pass (2026-12-20): calmer hierarchy, one obvious action.
+   Presentation only — tokens/brand unchanged. This file loads last, so
+   these rules intentionally settle earlier duplicates for the pieces below.
+--------------------------------------------------------------------------- */
+
+/* Email Review: selection summary stays visible while ticking rows. */
+.review-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--accent-soft, var(--surface-2));
+  font-size: 13px;
+}
+
+/* Prospect name is a real button (keyboard path into the drawer). */
+.review-row-open {
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.review-row-open:hover { text-decoration: underline; }
+
+/* Drawer decision buttons stay reachable instead of sitting mid-scroll. */
+.review-drawer-actions {
+  position: sticky;
+  bottom: 0;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 12px 0 4px;
+  margin-top: 4px;
+  background: var(--surface);
+  border-top: 1px solid var(--line-soft, var(--line));
+}
+
+/* Selected segmented/tab choice reads as "selected", not as a second
+   primary action competing with the screen's real primary button. */
+.segmented .btn.segmented-on,
+.btn.segmented-on {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--surface);
+}
+.segmented .btn.segmented-on:hover,
+.btn.segmented-on:hover { background: var(--ink); color: var(--surface); }
+
+/* Overflow menus: roomy, readable items with a clear danger tone. */
+.action-menu { min-width: 260px; max-width: min(92vw, 360px); }
+.action-menu-item {
+  min-height: 38px;
+  padding: 8px 12px;
+  font-size: 13px;
+  text-align: left;
+  white-space: normal;
+}
+
+/* Comfortable tap targets on touch devices without inflating desktop. */
+@media (pointer: coarse) {
+  .btn-sm { min-height: 40px; }
+  .action-menu-item { min-height: 44px; }
+  input[type="checkbox"] { width: 20px; height: 20px; }
+}
+
+/* Calmer table rhythm in the review queue. */
+.table-wrap table td { padding-top: 12px; padding-bottom: 12px; vertical-align: middle; }
+
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation-duration: 2.4s; }
+}

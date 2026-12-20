@@ -838,6 +838,9 @@ body:has(.m-sheet) {
 .m-status-dot[data-tone="info"]::before {
   background: var(--accent);
 }
+.m-status-dot[data-tone="neutral"]::before {
+  background: var(--muted, #94a3b8);
+}
 
 /* Search + filter strip above a feed. */
 .m-search {

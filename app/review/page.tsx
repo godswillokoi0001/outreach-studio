@@ -17,7 +17,6 @@ import {
   Send,
   Trash2,
   Undo2,
-  X,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import {
@@ -28,7 +27,7 @@ import {
   type SendSplit,
 } from "@/components/SendTimingPanel";
 import { Badge, Banner, Card, EmptyState, ErrorBanner, LoadingState, Modal, Pager } from "@/components/ui";
-import { ActionSplitButton } from "@/components/ui/PageActionBar";
+import { ActionSplitButton, MoreActionsMenu } from "@/components/ui/PageActionBar";
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
@@ -67,7 +66,7 @@ import {
   updateMessageContent,
   updateMessageStatus,
 } from "@/lib/store";
-import { fmtDate, label, statusTone } from "@/lib/format";
+import { fmtDate, label } from "@/lib/format";
 import { bulkApprovalSummaryText, type BulkApproveScope } from "@/lib/approval";
 import { isVerifiedSent } from "@/lib/send-counts";
 import { isFailureUnfixable, readFailureDiagnosisFromMessage } from "@/lib/send-failure";
@@ -122,14 +121,55 @@ interface MessageRow extends Message {
 
 const TABS = [
   ["pending_approval", "Awaiting approval"],
-  ["approved", "Approved Initial Emails"],
-  ["held", "Held by Gatekeeper"],
-  ["scheduled", "Scheduled Initial Emails"],
+  ["approved", "Approved"],
+  ["held", "Held"],
+  ["scheduled", "Scheduled"],
   ["sent", "Sent"],
   ["cancelled,failed,bounced", "Failed"],
-  ["missing_email", "Missing email (cannot send)"],
-  ["all", "All initial emails"],
+  ["missing_email", "Missing email"],
+  ["all", "All"],
 ] as const;
+
+/**
+ * One plain-language status per email, so the queue reads as a to-do list
+ * instead of a status-code table. Gatekeeper detail (reasons, fixes) stays
+ * one click away in the drawer; this only chooses the words.
+ */
+function plainStatus(message: MessageRow): { text: string; tone: "ok" | "warn" | "bad" | "info" | "neutral" } {
+  if (message.status === "pending_approval") {
+    if (message.gatekeeper_status === "passed") return { text: "Ready to approve", tone: "ok" };
+    if (message.gatekeeper_status === "held") return { text: "Needs fixes", tone: "warn" };
+    if (message.gatekeeper_status === "blocked") return { text: "Blocked", tone: "bad" };
+    return { text: "Not checked yet", tone: "neutral" };
+  }
+  if (message.gatekeeper_status === "held" && message.status !== "scheduled" && message.status !== "sent") {
+    return { text: "Needs fixes", tone: "warn" };
+  }
+  if (message.gatekeeper_status === "blocked" && message.status !== "scheduled" && message.status !== "sent") {
+    return { text: "Blocked", tone: "bad" };
+  }
+  switch (message.status) {
+    case "approved":
+      return { text: "Approved", tone: "ok" };
+    case "scheduled":
+      return { text: "Scheduled", tone: "info" };
+    case "sending":
+      return { text: "Sending…", tone: "info" };
+    case "sent":
+      return { text: "Sent", tone: "ok" };
+    case "failed":
+    case "bounced":
+      return { text: "Failed", tone: "bad" };
+    case "cancelled":
+      return { text: "Cancelled", tone: "neutral" };
+    case "draft":
+      return { text: "Draft", tone: "neutral" };
+    case "skipped":
+      return { text: "Skipped", tone: "neutral" };
+    default:
+      return { text: label(message.status), tone: "neutral" };
+  }
+}
 
 const PAGE_SIZE = 20;
 const DISMISSED_MISSIONS_KEY = "knowrevo_dismissed_missions";
@@ -1488,6 +1528,31 @@ export default function ReviewPage() {
     }
   };
 
+  /**
+   * Approve a single Gatekeeper-passed email straight from its row, through
+   * the same server approval service as bulk approval. The server re-checks
+   * everything; a skip comes back with its reason instead of a fake success.
+   */
+  const approveRow = async (message: MessageRow) => {
+    setBusy(`approve:${message.id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await approveMessages(user.uid, { scope: "selected", ids: [message.id] });
+      if (result.counts.approved > 0) {
+        toast.success("Approved", `${message.displayName} is ready to schedule. Nothing was sent.`);
+        setSelectedIds((prev) => prev.filter((id) => id !== message.id));
+      } else {
+        setError(result.skipped[0]?.reason ?? "This email could not be approved.");
+      }
+    } catch (err) {
+      setError(err instanceof BulkApproveError ? err.message : errorMessage(err));
+    } finally {
+      setBusy(null);
+      await reload();
+    }
+  };
+
   const act = async (action: "approve_all" | "reject" | "regenerate", id?: string) => {
     setBusy(action);
     setError(null);
@@ -1851,9 +1916,10 @@ export default function ReviewPage() {
   return (
     <main className="page">
       <WorkspaceHeader
-        eyebrow="Initial Emails ONLY"
-        title="Review queue"
-        summary="Initial first-touch outreach only. Follow-ups run separately in /follow-ups."
+        eyebrow="Initial emails"
+        title="Email Review"
+        summary="Check each draft, approve the ones that passed Gatekeeper, then schedule them. Follow-ups live in Follow-ups."
+        moreLabel="More tools"
         primary={
             tab === "cancelled,failed,bounced" && fixableFailedIds.length > 0 ? (
               <button
@@ -1862,16 +1928,32 @@ export default function ReviewPage() {
                 disabled={busy !== null}
                 onClick={() => void fixAndRerun(fixableFailedIds)}
               >
-                {busy === "fix_all_failed" ? "Fixing…" : `Fix fixable (${fixableFailedIds.length})`}
+                {busy === "fix_all_failed" ? "Fixing…" : `Fix failed emails (${fixableFailedIds.length})`}
               </button>
-            ) : (
+            ) : tab === "held" ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={heldRows.length === 0 || busy !== null}
+                onClick={() =>
+                  gate(
+                    heldRows.map((message) => message.id),
+                    "schedule",
+                    () => undefined,
+                    true,
+                  )
+                }
+              >
+                Review held emails ({heldRows.length})
+              </button>
+            ) : tab === "approved" || tab === "scheduled" || tab === "sent" ? (
               <ActionSplitButton
                 label={`Schedule approved (${counts.approved})`}
                 icon={<CalendarClock size={13} aria-hidden="true" />}
                 disabled={counts.approved === 0 || busy !== null}
                 busy={scheduleBusy}
                 onClick={() => openScheduleBatch("next10")}
-                title="Queue approved emails into each prospect's next prime window"
+                title="Queue approved emails for each prospect's best send time"
                 options={[
                   {
                     label: "Send now instead…",
@@ -1900,46 +1982,56 @@ export default function ReviewPage() {
                   },
                 ]}
               />
+            ) : (
+              <ActionSplitButton
+                label={`Approve eligible (${viewApprovableCount})`}
+                icon={<Check size={13} aria-hidden="true" />}
+                disabled={(viewApprovableCount === 0 && selectedApprovableCount === 0) || busy !== null}
+                busy={busy !== null && busy.startsWith("bulk-approve")}
+                onClick={() => void bulkApprove("view")}
+                title="Approve every Gatekeeper-passed email in the current view. Nothing is sent."
+                options={[
+                  {
+                    label: `Approve selected (${selectedApprovableCount} eligible of ${selectedIds.length} selected)`,
+                    onSelect: () => void bulkApprove("selected"),
+                    disabled: selectedIds.length === 0 || busy !== null,
+                  },
+                  {
+                    label: `Approve all eligible in this view (${viewApprovableCount} of ${searched.length})`,
+                    onSelect: () => void bulkApprove("view"),
+                    disabled: searched.length === 0 || busy !== null,
+                  },
+                  {
+                    label: campaign
+                      ? `Approve all eligible in campaign (${campaignApprovableCount})`
+                      : "Approve all eligible in campaign (pick a campaign first)",
+                    onSelect: () => void bulkApprove("campaign"),
+                    disabled: !campaign || busy !== null,
+                  },
+                ]}
+              />
             )
           }
           secondary={
-            <div className="row" style={{ gap: 6 }}>
-              <button type="button" className="btn btn-sm" onClick={openStudio} title="Open the Rewrite Studio queue">
-                Rewrite Studio{studioCount > 0 ? ` (${studioCount})` : ""}
-              </button>
-              {campaign && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={campaignAllRewriteIds.length === 0 || busy !== null}
-                  onClick={() => launchRewrite(campaignAllRewriteIds, { campaignBatch: true })}
-                  title="Rewrite every eligible email in the selected campaign"
-                >
-                  Rewrite all in campaign ({campaignAllRewriteIds.length})
-                </button>
-              )}
-            </div>
+            <button type="button" className="btn btn-sm" onClick={openStudio} title="Open the Rewrite Studio queue">
+              Rewrite Studio{studioCount > 0 ? ` (${studioCount})` : ""}
+            </button>
           }
           more={[
             {
-              label: "Auto-fix, rewrite & approve all waiting",
+              label: "Auto-fix & approve everything waiting",
               onSelect: () => void startAutopilot("full_to_approved"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: "Auto-fix, rewrite & schedule all waiting",
+              label: "Auto-fix & schedule everything waiting",
               onSelect: () => void startAutopilot("full_to_scheduled"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: "Rewrite only (keep in review)",
+              label: "Rewrite everything waiting (keep in review)",
               onSelect: () => void startAutopilot("research_and_rewrite"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
-            },
-            {
-              label: `Send ready now (${counts.approved})`,
-              onSelect: () => setSendOpen(true),
-              disabled: counts.approved === 0 || busy !== null,
             },
             {
               label: `Research next ${RESEARCH_BATCH_NEXT}`,
@@ -2011,44 +2103,13 @@ export default function ReviewPage() {
                   },
                 ]
               : []),
-            ...(heldRows.length > 0
-              ? [
-                  {
-                    label: `Review held emails (${heldRows.length})`,
-                    onSelect: () =>
-                      gate(
-                        heldRows.map((message) => message.id),
-                        "schedule",
-                        () => undefined,
-                        true,
-                      ),
-                  },
-                ]
-              : []),
             {
               label: `Move approved back to review (${counts.approved})`,
               onSelect: () => void revertToReview({ scope: "all" }),
               disabled: counts.approved === 0 || busy !== null,
             },
             {
-              label: `Approve selected (${selectedApprovableCount} eligible of ${selectedIds.length} selected)`,
-              onSelect: () => void bulkApprove("selected"),
-              disabled: selectedIds.length === 0 || busy !== null,
-            },
-            {
-              label: `Approve all eligible in this view (${viewApprovableCount} of ${searched.length})`,
-              onSelect: () => void bulkApprove("view"),
-              disabled: searched.length === 0 || busy !== null,
-            },
-            {
-              label: campaign
-                ? `Approve all eligible in campaign (${campaignApprovableCount})`
-                : "Approve all eligible in campaign (pick a campaign)",
-              onSelect: () => void bulkApprove("campaign"),
-              disabled: !campaign || busy !== null,
-            },
-            {
-              label: "Auto-fix & re-queue failed emails",
+              label: "Auto-fix failed emails",
               onSelect: () => void autoFixFailed(),
               disabled: busy !== null,
             },
@@ -2073,14 +2134,12 @@ export default function ReviewPage() {
             },
           ]}
         meta={
-          filtered.length > 0 ? (
-            <>
-              <strong>{filtered.length} in this view</strong>
-              {counts.approved > 0
-                ? `${counts.approved} approved · ready to schedule`
-                : "Nothing waiting to schedule"}
-            </>
-          ) : null
+          <>
+            <strong>{viewApprovableCount} ready to approve</strong>
+            {counts.approved > 0
+              ? `${counts.approved} approved · ready to schedule`
+              : "Nothing waiting to schedule"}
+          </>
         }
       />
 
@@ -2131,7 +2190,7 @@ export default function ReviewPage() {
         )}
 
         {(loading || busy !== null) && (
-          <div className="progress-track" role="progressbar" aria-label="Working" aria-valuetext={loading ? "Loading emails" : "Working"}>
+          <div className="progress-track" role="progressbar" aria-label="Working" aria-busy="true" aria-valuemin={0} aria-valuemax={100} aria-valuetext={loading ? "Loading emails" : "Working"}>
             <span />
           </div>
         )}
@@ -2153,6 +2212,7 @@ export default function ReviewPage() {
 
         <Card tight>
           <div style={{ padding: "12px 16px 0" }}>
+            {(tab === "approved" || tab === "scheduled") && (
             <SendWindowStrip
               messages={initialMessages}
               leads={leads}
@@ -2160,6 +2220,7 @@ export default function ReviewPage() {
               campaignId={campaign || undefined}
               scheduled={initialMessages.filter((message) => message.status === "scheduled")}
             />
+            )}
             <div className="filter-strip">
             {tab === "scheduled" && counts.scheduled > 0 && (
               <div
@@ -2189,7 +2250,7 @@ export default function ReviewPage() {
                     title="Tighten all unsent scheduled emails into 1-minute intervals starting now + 1 minute"
                   >
                     <CalendarClock size={12} aria-hidden="true" />
-                    {busy === "repack" ? "Re-packing…" : "Re-pack to 1-Min Gaps"}
+                    {busy === "repack" ? "Tightening…" : "Tighten schedule"}
                   </button>
                   {dueScheduled.length > 0 && (
                     <button
@@ -2204,7 +2265,7 @@ export default function ReviewPage() {
                         }).catch((err) => setError(errorMessage(err)));
                       }}
                     >
-                      Send Due Now ({dueScheduled.length})
+                      Send due now ({dueScheduled.length})
                     </button>
                   )}
                 </div>
@@ -2212,6 +2273,7 @@ export default function ReviewPage() {
             )}
             <div className="row" style={{ paddingBottom: 14 }}>
               <select
+                aria-label="Campaign"
                 className="select"
                 style={{ maxWidth: 320 }}
                 value={campaign}
@@ -2243,8 +2305,39 @@ export default function ReviewPage() {
                   }}
                 />
               </div>
-              <span className="filter-note">{searched.length} in this view</span>
+              <span className="filter-note">{searched.length} email{searched.length === 1 ? "" : "s"}</span>
             </div>
+            {selectedIds.length > 0 && (
+              <div className="review-selection-bar" role="status">
+                <span>
+                  <strong>{selectedIds.length} selected</strong>
+                  {selectedApprovableCount > 0
+                    ? ` · ${selectedApprovableCount} ready to approve`
+                    : " · none ready to approve yet"}
+                  {selectedIds.length > selectedApprovableCount
+                    ? ` · ${selectedIds.length - selectedApprovableCount} will be skipped with a reason`
+                    : ""}
+                </span>
+                <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={selectedApprovableCount === 0 || busy !== null}
+                    onClick={() => void bulkApprove("selected")}
+                  >
+                    {busy === "bulk-approve:selected" ? "Approving…" : `Approve selected (${selectedApprovableCount})`}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={busy !== null}
+                    onClick={() => setSelectedIds([])}
+                  >
+                    Clear selection
+                  </button>
+                </span>
+              </div>
+            )}
             {(tab === "approved" || tab === "held") && scheduleLiveState && (
               <FixAndRerunReport
                 variant="schedule"
@@ -2282,7 +2375,7 @@ export default function ReviewPage() {
                     {heldRows.length} email{heldRows.length === 1 ? "" : "s"} held by Gatekeeper
                   </span>
                   <span className="tiny muted">
-                    Auto-fix rewrites failing copy, repairs subjects, checks real emails, and schedules them 1-by-1.
+                    These need fixes before they can be approved. Auto-fix rewrites the wording, repairs subjects, checks addresses, then schedules them one by one.
                   </span>
                 </div>
                 <button
@@ -2297,7 +2390,7 @@ export default function ReviewPage() {
                       Auto-Fixing…
                     </>
                   ) : (
-                    `Auto-Fix & Schedule All (${heldRows.length})`
+                    `Auto-fix & schedule all (${heldRows.length})`
                   )}
                 </button>
               </div>
@@ -2386,7 +2479,7 @@ export default function ReviewPage() {
                     {cancelledIds.length} canceled email{cancelledIds.length === 1 ? "" : "s"} can return to Approved
                   </span>
                   <span className="tiny muted">
-                    Moves them cleanly back to Approved with their verified copy intact so you can Send Now or Re-schedule.
+                    Move them back to Approved, wording intact, so you can send or schedule them again.
                   </span>
                 </div>
                 <button
@@ -2397,7 +2490,7 @@ export default function ReviewPage() {
                 >
                   {busy === "cancel_schedules_bulk"
                     ? "Moving…"
-                    : `Move All Canceled to Approved (${cancelledIds.length})`}
+                    : `Move all cancelled to Approved (${cancelledIds.length})`}
                 </button>
               </div>
             )}
@@ -2427,7 +2520,7 @@ export default function ReviewPage() {
                           : `${unfixableIds.length} unfixable failed email${unfixableIds.length === 1 ? "" : "s"} ready to remove`)}
                     </span>
                     <span className="tiny muted">
-                      Fixable emails repair copy bridges, subjects, and real prospect addresses 1-by-1; unfixable emails can be permanently deleted in one click.
+                      Fixable emails get their wording, subjects and addresses repaired one by one. Emails that can't be fixed can be deleted in one click.
                     </span>
                   </div>
                   <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -2446,7 +2539,7 @@ export default function ReviewPage() {
                         <Trash2 size={12} aria-hidden="true" />
                         {busy === "delete_unfixable"
                           ? "Deleting…"
-                          : `Delete All Unfixable (${unfixableIds.length})`}
+                          : `Delete all that can't be fixed (${unfixableIds.length})`}
                       </button>
                     )}
                     {fixableFailedIds.length > 0 && (
@@ -2462,7 +2555,7 @@ export default function ReviewPage() {
                             Fixing…
                           </>
                         ) : (
-                          `Fix & Re-run Fixable (${fixableFailedIds.length})`
+                          `Fix & retry (${fixableFailedIds.length})`
                         )}
                       </button>
                     )}
@@ -2492,9 +2585,30 @@ export default function ReviewPage() {
             <LoadingState label="Loading the review queue…" lines={3} />
           ) : paged.length === 0 ? (
             <EmptyState
-              title={tab === "missing_email" ? "No missing addresses" : "Nothing in this view"}
+              title={
+                tab === "missing_email"
+                  ? "No missing addresses"
+                  : query.trim() || campaign
+                    ? "No emails match"
+                    : tab === "pending_approval"
+                      ? "All caught up"
+                      : "Nothing here yet"
+              }
               actions={
-                tab === "missing_email" ? undefined : (
+                query.trim() || campaign ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setQuery("");
+                      resetCampaign();
+                      resetPage();
+                      setSelectedIds([]);
+                    }}
+                  >
+                    Clear search &amp; campaign
+                  </button>
+                ) : tab === "missing_email" ? undefined : (
                   <Link className="btn btn-sm" href="/research">
                     Research prospects
                   </Link>
@@ -2502,8 +2616,12 @@ export default function ReviewPage() {
               }
             >
               {tab === "missing_email"
-                ? "Every email in this campaign has a deliverable address, so nothing needs chasing."
-                : "Email is written from qualified prospects. Nothing was changed, so research a lead and the draft appears here."}
+                ? "Every email here has a deliverable address, so nothing needs chasing."
+                : query.trim() || campaign
+                  ? "Try a different search, or clear the campaign filter to see everything."
+                  : tab === "pending_approval"
+                    ? "No drafts are waiting for approval. New drafts appear here after research."
+                    : "Emails you research and write will appear here."}
             </EmptyState>
           ) : (
             <>
@@ -2519,6 +2637,21 @@ export default function ReviewPage() {
                 return (
                   <div key={message.id} className="stack" style={{ gap: 6 }}>
                     <MobileFeedRow
+                      leading={
+                        <input
+                          type="checkbox"
+                          aria-label={`Select email for ${message.displayName}`}
+                          checked={selectedIds.includes(message.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) =>
+                            setSelectedIds((prev) =>
+                              e.target.checked
+                                ? Array.from(new Set([...prev, message.id]))
+                                : prev.filter((id) => id !== message.id),
+                            )
+                          }
+                        />
+                      }
                       title={message.displayName}
                       subtitle={
                         diagnosis
@@ -2530,11 +2663,23 @@ export default function ReviewPage() {
                           ? diagnosis.recommendedAction
                           : `${hasSendableEmail(message.lead_email) ? message.lead_email : "no email"} · ${fmtDate(message.created_at)}`
                       }
-                      side={message.score ?? "—"}
-                      status={isUnfixable ? "Can't Be Fixed" : label(message.status)}
-                      statusTone={(isUnfixable ? "bad" : statusTone(message.status)) as "ok" | "warn" | "bad" | "info"}
+                      status={isUnfixable ? "Can't be fixed" : plainStatus(message).text}
+                      statusTone={isUnfixable ? "bad" : plainStatus(message).tone}
                       onClick={() => openReview(message)}
                     />
+                    {isApprovablePreview(message) && (
+                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy !== null}
+                          onClick={() => void approveRow(message)}
+                        >
+                          <Check size={12} aria-hidden="true" />
+                          {busy === `approve:${message.id}` ? "Approving…" : "Approve"}
+                        </button>
+                      </div>
+                    )}
                     {message.status === "cancelled" && (
                       <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
                         <button
@@ -2551,7 +2696,7 @@ export default function ReviewPage() {
                           disabled={busy !== null || !hasSendableEmail(message.lead_email)}
                           onClick={() => void sendCancelledNow(message.id)}
                         >
-                          Send Now
+                          Send now
                         </button>
                         <button
                           type="button"
@@ -2571,7 +2716,7 @@ export default function ReviewPage() {
                           disabled={busy !== null || !hasSendableEmail(message.lead_email)}
                           onClick={() => void sendScheduledNow(message.id)}
                         >
-                          Send Now
+                          Send now
                         </button>
                         <button
                           type="button"
@@ -2673,7 +2818,7 @@ export default function ReviewPage() {
                           disabled={busy !== null}
                           onClick={() => void scheduleAll([message.id])}
                         >
-                          Auto-Fix &amp; Schedule
+                          Auto-fix &amp; schedule
                         </button>
                         <button
                           type="button"
@@ -2708,12 +2853,10 @@ export default function ReviewPage() {
                         }
                       />
                     </th>
-                    <th style={{ width: "24%" }}>Prospect</th>
-                    <th style={{ width: "32%" }}>Subject</th>
-                    <th style={{ width: "10%" }}>Type</th>
-                    <th className="num" style={{ width: "8%" }}>Score</th>
-                    <th style={{ width: "14%" }}>Status</th>
-                    <th style={{ width: "12%" }}>Actions</th>
+                    <th style={{ width: "26%" }}>Prospect</th>
+                    <th style={{ width: "38%" }}>Subject</th>
+                    <th style={{ width: "16%" }}>Status</th>
+                    <th style={{ width: "20%" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -2742,7 +2885,16 @@ export default function ReviewPage() {
                         />
                       </td>
                       <td>
-                        <div className="strong">{message.displayName}</div>
+                        <button
+                          type="button"
+                          className="review-row-open strong"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openReview(message);
+                          }}
+                        >
+                          {message.displayName}
+                        </button>
                         <div className="tiny">
                           {hasSendableEmail(message.lead_email) ? message.lead_email : "no email"}
                         </div>
@@ -2779,26 +2931,26 @@ export default function ReviewPage() {
                           </div>
                         )}
                       </td>
-                      <td className="tiny">
-                        {message.kind === "followup"
-                          ? `Follow-up ${message.step}`
-                          : message.kind === "reply"
-                            ? "Your reply"
-                            : "Initial"}
-                      </td>
-                      <td className="num">{message.score ?? "—"}</td>
                       <td style={{ minWidth: 0 }}>
                         {diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)) ? (
-                          <Badge tone="bad">Can&apos;t Be Fixed</Badge>
-                        ) : message.gatekeeper_status === "held" &&
-                          message.status !== "scheduled" &&
-                          message.status !== "sent" ? (
-                          <Badge tone="warn">Held</Badge>
+                          <Badge tone="bad">Can&apos;t be fixed</Badge>
                         ) : (
-                          <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
+                          <Badge tone={plainStatus(message).tone}>{plainStatus(message).text}</Badge>
                         )}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
+                        {isApprovablePreview(message) && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            style={{ marginRight: 4 }}
+                            disabled={busy !== null}
+                            onClick={() => void approveRow(message)}
+                          >
+                            <Check size={12} aria-hidden="true" />
+                            {busy === `approve:${message.id}` ? "Approving…" : "Approve"}
+                          </button>
+                        )}
                         {diagnosis ? (
                           rowUnfixable ? (
                             <>
@@ -2891,11 +3043,11 @@ export default function ReviewPage() {
                               type="button"
                               className="btn btn-sm btn-primary"
                               style={{ marginRight: 4 }}
-                              title="Auto-fix copy issues and schedule for next prime window"
+                              title="Auto-fix the wording and schedule for the best send time"
                               disabled={busy !== null}
                               onClick={() => void scheduleAll([message.id])}
                             >
-                              Auto-Fix &amp; Schedule
+                              Auto-fix &amp; schedule
                             </button>
                             <button
                               type="button"
@@ -3091,17 +3243,7 @@ export default function ReviewPage() {
                 title={rewriteBusy ? "Automatic rewriting is still running" : "Back to the email list"}
               >
                 <ChevronLeft size={13} aria-hidden="true" />
-                {rewriteBusy ? "Rewriting…" : "Back to Email List"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={closeDrawer}
-                disabled={drawerMode === "rewrite" && rewriteBusy}
-                aria-label="Close review panel"
-                title={rewriteBusy ? "Automatic rewriting is still running" : "Close review panel"}
-              >
-                <X size={14} aria-hidden="true" />
+                {rewriteBusy ? "Rewriting…" : "Back to list"}
               </button>
             </div>
 
@@ -3116,7 +3258,7 @@ export default function ReviewPage() {
                   type="button"
                   role="tab"
                   aria-selected={drawerPane === "draft"}
-                  className={drawerPane === "draft" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  className={drawerPane === "draft" ? "btn btn-sm segmented-on" : "btn btn-sm"}
                   onClick={() => setDrawerPane("draft")}
                 >
                   Draft
@@ -3125,10 +3267,10 @@ export default function ReviewPage() {
                   type="button"
                   role="tab"
                   aria-selected={drawerPane === "assist"}
-                  className={drawerPane === "assist" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+                  className={drawerPane === "assist" ? "btn btn-sm segmented-on" : "btn btn-sm"}
                   onClick={() => setDrawerPane("assist")}
                 >
-                  Ask AI (Verify &amp; Refine)
+                  Ask AI
                 </button>
               </div>
             )}
@@ -3158,10 +3300,12 @@ export default function ReviewPage() {
                   <span className="strong" style={{ fontSize: 16 }}>
                     {review.displayName}
                   </span>
-                  <Badge tone={statusTone(review.status)}>{label(review.status)}</Badge>
-                  {review.gatekeeper_status === "held" && <Badge tone="warn">Held by Gatekeeper</Badge>}
-                  {review.service && <Badge tone="info">{review.service}</Badge>}
-                  {review.angle && <Badge tone="gold">{review.angle}</Badge>}
+                  <Badge tone={plainStatus(review).tone}>{plainStatus(review).text}</Badge>
+                  {(review.service || review.angle) && (
+                    <span className="tiny muted">
+                      {[review.service, review.angle].filter(Boolean).join(" · ")}
+                    </span>
+                  )}
                 </div>
 
                 <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
@@ -3196,9 +3340,10 @@ export default function ReviewPage() {
                 )}
 
                 <div className="field">
-                  <span className="label">Subject</span>
+                  <label className="label" htmlFor="review-subject">Subject</label>
                   <div className="row reply-subject-row">
                     <input
+                      id="review-subject"
                       className="input"
                       value={subject}
                       onChange={(e) => setSubject(e.target.value)}
@@ -3242,9 +3387,9 @@ export default function ReviewPage() {
                   </div>
                 )}
 
-                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <div className="row review-drawer-actions">
                   <button
-                    className="btn btn-sm btn-primary"
+                    className={review.status === "pending_approval" ? "btn btn-sm btn-primary" : "btn btn-sm"}
                     onClick={() => void approveMessage(review)}
                     disabled={busy !== null || !hasSendableEmail(review.lead_email)}
                     type="button"
@@ -3325,7 +3470,9 @@ export default function ReviewPage() {
                   )}
                   <button
                     className={
-                      drawerCta.primaryAction === "schedule" ? "btn btn-sm btn-primary" : "btn btn-sm"
+                      drawerCta.primaryAction === "schedule" && review.status !== "pending_approval"
+                        ? "btn btn-sm btn-primary"
+                        : "btn btn-sm"
                     }
                     onClick={() =>
                       review.status === "cancelled"
@@ -3344,7 +3491,9 @@ export default function ReviewPage() {
                   </button>
                   <button
                     className={
-                      drawerCta.primaryAction === "send" ? "btn btn-sm btn-primary" : "btn btn-sm"
+                      drawerCta.primaryAction === "send" && review.status !== "pending_approval"
+                        ? "btn btn-sm btn-primary"
+                        : "btn btn-sm"
                     }
                     onClick={() =>
                       review.status === "cancelled"
@@ -3360,23 +3509,23 @@ export default function ReviewPage() {
                         ? "Force send"
                         : "Send now"}
                   </button>
-                  <button
-                    className="btn btn-sm btn-danger"
-                    onClick={() => void act("reject", review.id)}
-                    disabled={busy !== null}
-                    type="button"
-                  >
-                    Reject
-                  </button>
-                  <button
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => void removeMessage(review)}
-                    disabled={busy !== null}
-                    type="button"
-                  >
-                    <Trash2 size={12} aria-hidden="true" />
-                    {busy === `delete:${review.id}` ? "Deleting…" : "Delete"}
-                  </button>
+                  <MoreActionsMenu
+                    label="More"
+                    items={[
+                      {
+                        label: "Reject (never send)",
+                        onSelect: () => void act("reject", review.id),
+                        disabled: busy !== null,
+                        tone: "danger" as const,
+                      },
+                      {
+                        label: busy === `delete:${review.id}` ? "Deleting…" : "Delete draft",
+                        onSelect: () => void removeMessage(review),
+                        disabled: busy !== null,
+                        tone: "danger" as const,
+                      },
+                    ]}
+                  />
                 </div>
 
                 {(review.status === "failed" || review.status === "bounced") && (

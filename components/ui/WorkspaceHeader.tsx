@@ -17,6 +17,7 @@ export function WorkspaceHeader({
   primary,
   secondary,
   more,
+  moreLabel,
   meta,
   children,
 }: {
@@ -26,6 +27,8 @@ export function WorkspaceHeader({
   primary?: ReactNode;
   secondary?: ReactNode;
   more?: ActionMenuItem[];
+  /** Label for the overflow trigger; defaults to a quiet "⋯". */
+  moreLabel?: string;
   /** Quiet right-hand context: the next send, today's cap, the account. */
   meta?: ReactNode;
   /** Optional extra band rendered under the title (a search row, a note). */
@@ -58,7 +61,7 @@ export function WorkspaceHeader({
                 <span className="truncate">{soloAction.label}</span>
               </button>
             ) : (
-              more && more.length > 0 && <MoreActionsMenu items={more} />
+              more && more.length > 0 && <MoreActionsMenu items={more} label={moreLabel} />
             )}
           </div>
         )}

@@ -23,7 +23,7 @@ export function MobileFeedRow({
   side?: ReactNode;
   leading?: ReactNode;
   status?: string;
-  statusTone?: "ok" | "warn" | "bad" | "info";
+  statusTone?: "ok" | "warn" | "bad" | "info" | "neutral";
   onClick?: () => void;
   ariaLabel?: string;
 }) {
