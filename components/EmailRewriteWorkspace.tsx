@@ -12,6 +12,7 @@ import {
   Loader2,
   Pencil,
   Play,
+  RotateCcw,
   ShieldCheck,
   Square,
   PenLine,
@@ -255,11 +256,11 @@ export function EmailRewriteWorkspace({
     const wasActive = prev.endsWith(":running") || prev.endsWith(":queued");
     if (!wasActive) return;
     if (job.status === "succeeded") {
-      toast.success("Rewrite batch finished", job.currentStep || "Every rewrite is ready to approve.");
+      toast.success("Rewriting finished", job.currentStep || "Every rewrite is ready.");
     } else if (job.status === "completed_with_errors") {
-      toast.info("Rewrite batch finished with errors", job.errorMessage || job.currentStep);
+      toast.info("Rewriting finished with some failures", job.errorMessage || job.currentStep);
     } else if (job.status === "failed") {
-      toast.info("Rewrite batch failed", job.errorMessage || "No emails were rewritten. Retry when ready.");
+      toast.info("Rewriting failed", job.errorMessage || "No emails were rewritten. Try again when ready.");
     }
   }, [job, toast]);
 
@@ -447,18 +448,18 @@ export function EmailRewriteWorkspace({
       setBusyAction(null);
       if (result.stopped) {
         toast.info(
-          "Queue stopped",
-          `${result.done} rewritten · ${result.failed} failed. Nothing else was sent to the AI.`,
+          "Rewriting stopped",
+          `${result.done} rewritten · ${result.failed} failed. The rest were left as they were.`,
         );
       } else if (result.failed > 0) {
         toast.info(
           `Finished ${result.total} email${result.total === 1 ? "" : "s"}`,
-          `${result.done} ready · ${result.failed} failed — use Retry Remaining for just those.`,
+          `${result.done} ready · ${result.failed} failed — Retry remaining covers just those.`,
         );
       } else {
         toast.success(
           `Finished ${result.total} email${result.total === 1 ? "" : "s"}`,
-          "Every rewrite is ready to approve.",
+          "Every rewrite is ready.",
         );
       }
     },
@@ -734,7 +735,7 @@ export function EmailRewriteWorkspace({
     } else if (pruned > 0) {
       toast.info(`Removed ${pruned} already finalized email${pruned === 1 ? "" : "s"} from Studio.`);
     } else if (failedExhausted.length > 0) {
-      toast.info("Needs another try", `${failedExhausted.length} email${failedExhausted.length === 1 ? "" : "s"} failed after 8 attempts.`);
+      toast.info("Needs another try", `${failedExhausted.length} email${failedExhausted.length === 1 ? "" : "s"} could not be finished after several tries.`);
     } else {
       toast.info("Nothing to save", "Those emails are no longer in the Studio.");
     }
@@ -791,7 +792,7 @@ export function EmailRewriteWorkspace({
           scheduled === 1 && first
             ? `Scheduled for ${scheduleLabelFor(first)}`
             : `Scheduled ${scheduled} email${scheduled === 1 ? "" : "s"}`,
-          "It will send in the prospect's local prime window.",
+          "It will send at their best local time.",
         );
       } else if (held.length > 0) {
         setHolds((prev) => {
@@ -799,9 +800,9 @@ export function EmailRewriteWorkspace({
           for (const entry of held) next[entry.id] = entry.reasons;
           return next;
         });
-        toast.info("Still held", held[0]?.reasons[0] ?? "The copy still needs a real fix.");
+        toast.info("Still held by Gatekeeper", held[0]?.reasons[0] ?? "The draft still needs a fix.");
       } else {
-        toast.info("Saved, not scheduled", "Press Schedule again to finish.");
+        toast.info("Saved, not scheduled yet", "Choose Schedule again to finish.");
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -830,7 +831,7 @@ export function EmailRewriteWorkspace({
               "This one still needs a human fix before it can be scheduled.",
             ],
         }));
-        toast.info("Still held", "The Gatekeeper needs a real fix: check the contact and the copy.");
+        toast.info("Still held by Gatekeeper", "Check the contact and the wording, then try again.");
         return;
       }
       // The copy is already verified: schedule it by hash instead of asking a
@@ -1009,7 +1010,7 @@ export function EmailRewriteWorkspace({
       ? `${job.currentStep || "Rewriting…"} · ${job.progressPct}%`
       : rows.length === 0
         ? "Nothing queued — load a batch to start."
-        : `${counts.ready} ready · ${counts.pending} pending${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}${counts.retry > 0 ? ` · ${counts.retry} needs retry` : ""}`;
+        : `${counts.ready} ready · ${counts.pending} waiting${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}${counts.retry > 0 ? ` · ${counts.retry} needs retry` : ""}`;
 
   const progressPct = queueRunning
     ? Math.round(((Math.max(1, queue!.index) - 1) / Math.max(1, queue!.total)) * 100)
@@ -1021,12 +1022,12 @@ export function EmailRewriteWorkspace({
   // failure survived every automatic attempt.
   const filterPills: Array<[StatusFilter, string, number]> = [
     ["all", "All", rows.length],
-    ["ready", "Ready to approve", counts.ready],
-    ["pending", "Pending", counts.pending],
+    ["ready", "Ready", counts.ready],
+    ["pending", "Waiting", counts.pending],
     ...(counts.blocked > 0
       ? ([["blocked", "Blocked", counts.blocked]] as Array<[StatusFilter, string, number]>)
       : []),
-    ...(counts.retry > 0 ? ([["retry", "Needs Retry", counts.retry]] as Array<[StatusFilter, string, number]>) : []),
+    ...(counts.retry > 0 ? ([["retry", "Needs retry", counts.retry]] as Array<[StatusFilter, string, number]>) : []),
   ];
 
   return (
@@ -1066,7 +1067,7 @@ export function EmailRewriteWorkspace({
       )}
 
       {showPanel && (
-        <section className="card" style={{ padding: 0 }}>
+        <section className="card tight" aria-label="Rewrite Studio">
           {/* Sticky header: title + status on the left, at most three controls on the right. */}
           <div
             style={{
@@ -1075,9 +1076,9 @@ export function EmailRewriteWorkspace({
               zIndex: 5,
               background: "var(--surface)",
               borderBottom: "1px solid var(--line)",
-              borderTopLeftRadius: 12,
-              borderTopRightRadius: 12,
-              padding: "14px 18px 10px",
+              borderTopLeftRadius: "var(--radius-lg)",
+              borderTopRightRadius: "var(--radius-lg)",
+              padding: "16px 18px 12px",
             }}
           >
             <div
@@ -1085,14 +1086,18 @@ export function EmailRewriteWorkspace({
               style={{ justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}
             >
               <div style={{ minWidth: 0, flex: "1 1 220px" }}>
-                <div className="strong" style={{ fontSize: 16, lineHeight: 1.3 }}>
+                <div
+                  className="strong"
+                  style={{
+                    fontSize: 17,
+                    lineHeight: 1.25,
+                    fontFamily: "var(--font-display)",
+                    letterSpacing: "-0.02em",
+                  }}
+                >
                   Rewrite Studio
                 </div>
-                <div
-                  className="tiny muted"
-                  style={{ marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-                  title={headerStatus}
-                >
+                <div className="tiny muted" style={{ marginTop: 3, lineHeight: 1.5 }}>
                   {headerStatus}
                 </div>
               </div>
@@ -1115,12 +1120,12 @@ export function EmailRewriteWorkspace({
                         className="btn btn-primary"
                         disabled={busy || activeRunning}
                         onClick={() => (void schedule(readyIds, "all"))}
-                        title="Saves every ready rewrite, checks it with the Gatekeeper and puts it in the prospect's best send time"
+                        title="Save every ready rewrite, check it with Gatekeeper, and schedule it for their best send time"
                       >
                         {busyAction === "schedule_all" ? (
                           <>
                             <Loader2 size={12} className="spin" aria-hidden="true" />
-                            Checking Gatekeeper &amp; scheduling…
+                            Checking &amp; scheduling…
                           </>
                         ) : (
                           <>
@@ -1157,20 +1162,26 @@ export function EmailRewriteWorkspace({
                         ...(retryTargets.length > 0
                           ? [
                               {
-                                label: `Retry remaining (${retryTargets.length})`,
+                                label: "Retry remaining",
+                                section: "Queue",
+                                icon: <RotateCcw size={14} aria-hidden="true" />,
+                                hint: String(retryTargets.length),
                                 onSelect: () =>
                                   void enqueueAndRun(retryTargets.map((t) => t.messageId)),
                                 disabled: busy || activeRunning,
-                                title: "Rewrites every pending and failed email, one at a time",
+                                title: "Rewrite every waiting and failed email, one at a time",
                               },
                             ]
                           : []),
                         {
                           label: "Clear Studio queue",
+                          section: "Queue",
+                          icon: <X size={14} aria-hidden="true" />,
+                          hint: rows.length > 0 ? String(rows.length) : undefined,
                           onSelect: clearStudioQueue,
                           disabled: busy || activeRunning || rows.length === 0,
                           title:
-                            "Removes every card from this working queue. The emails stay in Review.",
+                            "Remove every card from this queue. The emails themselves stay in Review.",
                         },
                       ]}
                     />
@@ -1180,27 +1191,16 @@ export function EmailRewriteWorkspace({
             </div>
             {progressPct !== null && (
               <div
-                style={{
-                  marginTop: 9,
-                  height: 3,
-                  borderRadius: 999,
-                  background: "var(--line)",
-                  overflow: "hidden",
-                }}
+                className="progress-track"
+                style={{ marginTop: 10 }}
                 role="progressbar"
                 aria-label="Rewrite progress"
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={progressPct}
+                data-determinate="true"
               >
-                <div
-                  style={{
-                    height: "100%",
-                    width: `${Math.max(3, progressPct)}%`,
-                    background: "var(--teal, #20ccc8)",
-                    transition: "width 0.3s ease",
-                  }}
-                />
+                <span style={{ width: `${Math.max(3, progressPct)}%` }} />
               </div>
             )}
           </div>
@@ -1220,10 +1220,10 @@ export function EmailRewriteWorkspace({
                 (autoDeleted.length > 0 ? 1 : 0) + (kbGaps.length > 0 ? 1 : 0) + (summary ? 1 : 0);
               if (noticeCount === 0) return null;
               const parts = [
-                autoDeleted.length > 0
-                  ? `${autoDeleted.length} removed automatically`
+                autoDeleted.length > 0 ? `${autoDeleted.length} removed` : null,
+                kbGaps.length > 0
+                  ? `${kbGaps.length} missing detail${kbGaps.length === 1 ? "" : "s"}`
                   : null,
-                kbGaps.length > 0 ? `${kbGaps.length} Knowledge Base gap${kbGaps.length === 1 ? "" : "s"}` : null,
                 summary ? "patterns across prospects" : null,
               ].filter(Boolean);
               return (
@@ -1231,7 +1231,7 @@ export function EmailRewriteWorkspace({
                   style={{
                     marginBottom: 12,
                     border: "1px solid var(--line)",
-                    borderRadius: 10,
+                    borderRadius: "var(--radius)",
                     background: "var(--surface-2)",
                   }}
                 >
@@ -1260,7 +1260,10 @@ export function EmailRewriteWorkspace({
                     <div id="rewrite-studio-notices" className="stack" style={{ gap: 12, padding: "0 12px 12px" }}>
                       {autoDeleted.length > 0 && (
                         <div className="stack" style={{ gap: 4 }}>
-                          <strong className="tiny">Removed automatically ({autoDeleted.length})</strong>
+                          <strong className="tiny">Removed ({autoDeleted.length})</strong>
+                          <span className="tiny muted">
+                            These could not be contacted, so they were taken out of the queue.
+                          </span>
                           {autoDeleted.slice(-5).reverse().map((entry) => (
                             <span key={`${entry.messageId}:${entry.deletedAt}`} className="tiny muted">
                               {entry.prospect}: {entry.reason}
@@ -1271,9 +1274,11 @@ export function EmailRewriteWorkspace({
                       {kbGaps.length > 0 && (
                         <div>
                           <div className="row" style={{ justifyContent: "space-between", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
-                            <span className="strong tiny">Knowledge Base gaps ({kbGaps.length})</span>
+                            <span className="strong tiny">
+                              Missing from your Knowledge Base ({kbGaps.length})
+                            </span>
                             <Link href="/knowledge" className="tiny" style={{ textDecoration: "underline" }}>
-                              Fix in Knowledge Base
+                              Add in Knowledge Base
                             </Link>
                           </div>
                           <ul className="tiny" style={{ paddingLeft: 16, margin: 0 }}>
@@ -1285,14 +1290,16 @@ export function EmailRewriteWorkspace({
                           </ul>
                           {kbGaps.length > 3 && (
                             <p className="tiny muted" style={{ margin: "6px 0 0" }}>
-                              And {kbGaps.length - 3} more in the Knowledge Base.
+                              And {kbGaps.length - 3} more to add.
                             </p>
                           )}
                         </div>
                       )}
                       {summary && (
                         <div>
-                          <div className="strong tiny" style={{ marginBottom: 6 }}>Insights</div>
+                          <div className="strong tiny" style={{ marginBottom: 6 }}>
+                            Patterns across prospects
+                          </div>
                           <div className="tiny muted" style={{ marginBottom: 8 }}>{summary.label}</div>
                           {summary.patterns.map((pattern, idx) => (
                             <div key={idx} className="tiny" style={{ marginBottom: 6 }}>
@@ -1311,7 +1318,7 @@ export function EmailRewriteWorkspace({
             {workspace === null && !error ? (
               <div className="stack" style={{ gap: 8, padding: "26px 18px", alignItems: "center" }} role="status" aria-live="polite">
                 <Loader2 size={18} className="spin" aria-hidden="true" />
-                <span className="tiny muted">Loading your saved Studio queue…</span>
+                <span className="tiny muted">Loading your Studio queue…</span>
               </div>
             ) : rows.length === 0 ? (
               <div
@@ -1319,23 +1326,23 @@ export function EmailRewriteWorkspace({
                 style={{
                   gap: 10,
                   padding: "26px 18px",
-                  border: "1px dashed var(--line)",
-                  borderRadius: 12,
+                  border: "1px dashed var(--line-strong)",
+                  borderRadius: "var(--radius-lg)",
                   alignItems: "center",
                   textAlign: "center",
                 }}
               >
-                <PenLine size={22} aria-hidden="true" />
-                <div className="strong" style={{ fontSize: 14 }}>
+                <PenLine size={22} aria-hidden="true" style={{ color: "var(--muted)" }} />
+                <div className="strong" style={{ fontSize: 15, fontFamily: "var(--font-display)" }}>
                   Nothing queued yet
                 </div>
-                <div className="tiny muted" style={{ maxWidth: 420 }}>
-                  Load a batch and the Studio writes each email from verified research, one at a time. Close this
-                  drawer any time — the queue is saved and waiting here when you come back.
+                <div className="tiny muted" style={{ maxWidth: 420, lineHeight: 1.6 }}>
+                  Load a batch and each email is rewritten from the research we verified, one at
+                  a time. Close this any time — the queue is saved here for when you come back.
                 </div>
                 <input
                   className="input"
-                  style={{ maxWidth: 420, width: "100%", height: 34, fontSize: 12.5 }}
+                  style={{ maxWidth: 420, width: "100%" }}
                   placeholder="Optional note for this batch (e.g. keep it under 80 words)…"
                   value={batchInstruction}
                   onChange={(e) => setBatchInstruction(e.target.value)}
@@ -1354,7 +1361,7 @@ export function EmailRewriteWorkspace({
                         Loading…
                       </>
                     ) : (
-                      <>Load Next {BATCH_SIZES[0]}</>
+                      <>Load next {BATCH_SIZES[0]}</>
                     )}
                   </button>
                   <button
@@ -1365,10 +1372,10 @@ export function EmailRewriteWorkspace({
                     title={
                       selectedIds.length === 0
                         ? "Select emails in the review list first"
-                        : `Load the ${selectedIds.length} selected email(s)`
+                        : `Load the ${selectedIds.length} selected email${selectedIds.length === 1 ? "" : "s"}`
                     }
                   >
-                    Load Selected ({selectedIds.length})
+                    Load selected ({selectedIds.length})
                   </button>
                   <button
                     type="button"
@@ -1376,48 +1383,40 @@ export function EmailRewriteWorkspace({
                     disabled={busy}
                     onClick={() => void loadNext(BATCH_SIZES[1])}
                   >
-                    Load Next {BATCH_SIZES[1]}
+                    Load next {BATCH_SIZES[1]}
                   </button>
                 </div>
               </div>
             ) : (
               <>
-                <div
-                  className="row"
-                  style={{
-                    gap: 6,
-                    marginBottom: 12,
-                    flexWrap: "nowrap",
-                    overflowX: "auto",
-                    paddingBottom: 2,
-                  }}
-                >
+                <div className="segmented" role="group" aria-label="Filter Studio queue" style={{ marginBottom: 12 }}>
                   {filterPills.map(([key, text, count]) => (
                     <button
                       key={key}
                       type="button"
                       aria-pressed={statusFilter === key}
-                      className={`btn btn-sm ${statusFilter === key ? "segmented-on" : "btn-ghost"}`}
-                      style={{ whiteSpace: "nowrap" }}
+                      className={`btn btn-sm ${statusFilter === key ? "segmented-on" : ""}`}
                       onClick={() => setStatusFilter(key)}
                     >
-                      {text} ({count})
+                      {text}
+                      <span className="tab-count">{count}</span>
                     </button>
                   ))}
                 </div>
 
                 {selectedQueueIds.length > 0 && (
-                  <div
-                    className="row"
-                    style={{ gap: 8, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}
-                  >
-                    <span className="tiny muted">{selectedQueueIds.length} selected</span>
+                  <div className="selection-bar" role="status" style={{ marginBottom: 12 }}>
+                    <span>
+                      <strong>{selectedQueueIds.length} selected</strong>
+                      <span className="muted"> · removing only takes them out of the Studio</span>
+                    </span>
                     <button
                       type="button"
-                      className="btn btn-sm btn-ghost"
+                      className="btn btn-sm"
+                      style={{ marginLeft: "auto" }}
                       disabled={busy}
                       onClick={() => void removeFromStudio(selectedQueueIds)}
-                      title="Removes only these cards from the Studio. The emails stay in Review."
+                      title="Remove only these cards from the Studio. The emails stay in Review."
                     >
                       {busyAction === "remove" ? (
                         <>
@@ -1444,11 +1443,11 @@ export function EmailRewriteWorkspace({
                     style={{
                       padding: "22px 10px",
                       textAlign: "center",
-                      border: "1px dashed var(--line)",
-                      borderRadius: 10,
+                      border: "1px dashed var(--line-strong)",
+                      borderRadius: "var(--radius)",
                     }}
                   >
-                    <div>Nothing in this filter.</div>
+                    <div>Nothing here under this filter.</div>
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -1470,9 +1469,10 @@ export function EmailRewriteWorkspace({
                             key={row.messageId}
                             className="studio-row"
                             style={{
-                              borderRadius: 10,
-                              border: `1.5px solid ${selected ? "var(--teal, #20ccc8)" : "var(--line)"}`,
+                              borderRadius: "var(--radius)",
+                              border: `1px solid ${selected ? "var(--accent)" : "var(--line)"}`,
                               background: selected ? "var(--accent-soft)" : "var(--surface)",
+                              boxShadow: selected ? "inset 2px 0 0 var(--accent)" : undefined,
                             }}
                           >
                             <input
@@ -1501,8 +1501,15 @@ export function EmailRewriteWorkspace({
                             >
                               <div className="row" style={{ justifyContent: "space-between", gap: 6, minWidth: 0 }}>
                                 <span
-                                  className="strong tiny"
-                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                  className="strong"
+                                  style={{
+                                    fontSize: 13,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    minWidth: 0,
+                                  }}
+                                  title={row.label}
                                 >
                                   {row.label}
                                 </span>
@@ -1525,19 +1532,12 @@ export function EmailRewriteWorkspace({
                                   whiteSpace: "nowrap",
                                 }}
                               >
-                                {row.rewrittenSubject || row.originalSubject || "(no subject)"}
+                                {row.rewrittenSubject || row.originalSubject || "No subject yet"}
                               </div>
                               {row.blocker && (
                                 <div
                                   className="tiny"
-                                  title={row.blocker}
-                                  style={{
-                                    marginTop: 3,
-                                    color: "var(--bad, #dc2626)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
+                                  style={{ marginTop: 3, color: "var(--bad)", lineHeight: 1.45 }}
                                 >
                                   {row.blocker}
                                 </div>
@@ -1547,16 +1547,13 @@ export function EmailRewriteWorkspace({
                                 row.effectiveStatus !== "accepted" && (
                                   <div
                                     className="tiny"
-                                    title={row.failureReason}
                                     style={{
                                       marginTop: 3,
+                                      lineHeight: 1.45,
                                       color:
                                         row.effectiveStatus === "system_retry"
-                                          ? "var(--warn, #d97706)"
-                                          : "var(--bad, #dc2626)",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
+                                          ? "var(--warn)"
+                                          : "var(--bad)",
                                     }}
                                   >
                                     {row.failureReason}
@@ -1594,7 +1591,9 @@ export function EmailRewriteWorkspace({
                             <div
                               className="strong"
                               style={{
-                                fontSize: 15,
+                                fontSize: 16,
+                                fontFamily: "var(--font-display)",
+                                letterSpacing: "-0.02em",
                                 overflow: "hidden",
                                 textOverflow: "ellipsis",
                                 whiteSpace: "nowrap",
@@ -1604,7 +1603,7 @@ export function EmailRewriteWorkspace({
                               {activeRow.label}
                             </div>
                             <div className="tiny muted" style={{ marginTop: 2 }}>
-                              {activeRow.leadEmail || "no email address on file"}
+                              {activeRow.leadEmail || "No email address on file"}
                             </div>
                           </div>
                           <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
@@ -1614,9 +1613,9 @@ export function EmailRewriteWorkspace({
                               className={`btn btn-sm ${compareOriginal ? "segmented-on" : "btn-ghost"}`}
                               onClick={() => setCompareOriginal((v) => !v)}
                               aria-pressed={compareOriginal}
-                              title="Show the original email next to the rewrite"
+                              title="Show the original draft above the rewrite"
                             >
-                              Compare Original
+                              Compare original
                             </button>
                             {!editing ? (
                               <button
@@ -1657,27 +1656,25 @@ export function EmailRewriteWorkspace({
 
                         {activeRow.blocker && (
                           <Banner tone="warn">
-                            <strong>Blocked:</strong> {activeRow.blocker}. This email cannot be
-                            approved or scheduled while the contact is in this state, so it is
-                            not counted as ready.{" "}
+                            <strong>Blocked:</strong> {activeRow.blocker}. It is not counted as
+                            ready and cannot be approved or scheduled.{" "}
                             <Link href="/leads" style={{ textDecoration: "underline" }}>
-                              Review the contact in Leads
-                            </Link>{" "}
-                            — re-qualifying or fixing the address there, then reloading the
-                            Studio, clears this. Nothing was saved or sent.
+                              Fix the contact in Leads
+                            </Link>
+                            , then reload the Studio. Nothing was saved or sent.
                           </Banner>
                         )}
 
                         {holds[activeRow.messageId] && (
                           <Banner tone="warn">
                             <div className="stack" style={{ gap: 6 }}>
-                              <div className="strong row" style={{ gap: 6 }}>
-                                <ShieldCheck size={13} aria-hidden="true" />
-                                Gatekeeper held this email — nothing was scheduled
+                              <div className="strong row" style={{ gap: 6, fontSize: 13.5 }}>
+                                <ShieldCheck size={14} aria-hidden="true" />
+                                Held by Gatekeeper — nothing was scheduled
                               </div>
-                              <ul style={{ margin: 0, paddingLeft: 18 }}>
+                              <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3, fontSize: 13, lineHeight: 1.55 }}>
                                 {holds[activeRow.messageId].slice(0, 3).map((reason, index) => (
-                                  <li key={index} className="tiny">
+                                  <li key={index}>
                                     {reason}
                                   </li>
                                 ))}
@@ -1705,7 +1702,9 @@ export function EmailRewriteWorkspace({
 
                         {activeRow.failureReason && !activeRow.blocker && !isReadyRow(activeRow) && (
                           <Banner tone={activeRow.effectiveStatus === "pending" ? "info" : "warn"}>
-                            <strong>{activeRow.effectiveStatus === "failed" ? "Failed:" : "Note:"}</strong>{" "}
+                            <strong>
+                              {activeRow.effectiveStatus === "failed" ? "Rewrite failed:" : "Note:"}
+                            </strong>{" "}
                             {activeRow.failureReason}
                           </Banner>
                         )}
@@ -1713,48 +1712,59 @@ export function EmailRewriteWorkspace({
                         {compareOriginal && (
                           <div
                             style={{
-                              padding: 12,
-                              borderRadius: 10,
-                              border: "1px solid var(--line)",
+                              padding: 14,
+                              borderRadius: "var(--radius)",
+                              border: "1px solid var(--line-soft)",
                               background: "var(--surface-2)",
                             }}
                           >
                             <div className="tiny strong muted" style={{ marginBottom: 6 }}>
-                              ORIGINAL — preserved until you approve
+                              Original draft — kept until you approve the rewrite
                             </div>
-                            <div className="strong" style={{ fontSize: 13, marginBottom: 6 }}>
-                              {activeRow.originalSubject || "(no subject)"}
+                            <div className="strong" style={{ fontSize: 13.5, marginBottom: 6 }}>
+                              {activeRow.originalSubject || "No subject yet"}
                             </div>
-                            <div className="tiny" style={{ whiteSpace: "pre-wrap", lineHeight: 1.6 }}>
-                              {activeRow.originalBody || "(no body)"}
+                            <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.65, fontSize: 13.5 }}>
+                              {activeRow.originalBody || "No body saved."}
                             </div>
                           </div>
                         )}
 
                         <div
                           style={{
-                            padding: 14,
-                            borderRadius: 10,
-                            border: "1px solid var(--teal, #20ccc8)",
+                            padding: 18,
+                            borderRadius: "var(--radius-lg)",
+                            border: "1px solid var(--line)",
                             background: "var(--surface)",
+                            boxShadow: "var(--shadow-card)",
                             minHeight: 220,
                           }}
                         >
                           {editing ? (
-                            <div className="stack" style={{ gap: 8 }}>
-                              <input
-                                className="input"
-                                value={editSubject}
-                                onChange={(e) => setEditSubject(e.target.value)}
-                                aria-label="Subject"
-                              />
-                              <textarea
-                                className="textarea"
-                                style={{ minHeight: 220 }}
-                                value={editBody}
-                                onChange={(e) => setEditBody(e.target.value)}
-                                aria-label="Email body"
-                              />
+                            <div className="stack" style={{ gap: 10 }}>
+                              <div className="field">
+                                <label className="label" htmlFor="studio-edit-subject">
+                                  Subject
+                                </label>
+                                <input
+                                  id="studio-edit-subject"
+                                  className="input"
+                                  value={editSubject}
+                                  onChange={(e) => setEditSubject(e.target.value)}
+                                />
+                              </div>
+                              <div className="field">
+                                <label className="label" htmlFor="studio-edit-body">
+                                  Email
+                                </label>
+                                <textarea
+                                  id="studio-edit-body"
+                                  className="textarea"
+                                  style={{ minHeight: 220 }}
+                                  value={editBody}
+                                  onChange={(e) => setEditBody(e.target.value)}
+                                />
+                              </div>
                             </div>
                           ) : hasRewriteCopy ? (
                             <>
@@ -1763,15 +1773,15 @@ export function EmailRewriteWorkspace({
                                   className="row"
                                   style={{ gap: 4, flexWrap: "wrap", marginBottom: 10, alignItems: "center" }}
                                 >
-                                  <span className="tiny muted">Subject:</span>
+                                  <span className="tiny muted">Subject options</span>
                                   {activeRow.subjectOptions.slice(0, 3).map((opt) => (
                                     <button
                                       key={opt}
                                       type="button"
                                       className={`btn btn-sm ${
-                                        opt === activeRow.rewrittenSubject ? "segmented-on" : "btn-ghost"
+                                        opt === activeRow.rewrittenSubject ? "segmented-on" : ""
                                       }`}
-                                      style={{ padding: "2px 8px", fontSize: 11.5 }}
+                                      aria-pressed={opt === activeRow.rewrittenSubject}
                                       disabled={busy}
                                       onClick={() =>
                                         void postAction("edit", {
@@ -1786,10 +1796,13 @@ export function EmailRewriteWorkspace({
                                   ))}
                                 </div>
                               )}
-                              <div className="strong" style={{ fontSize: 14, marginBottom: 8 }}>
-                                {activeRow.rewrittenSubject || "(no subject)"}
+                              <div
+                                className="strong"
+                                style={{ fontSize: 15, marginBottom: 10, lineHeight: 1.4 }}
+                              >
+                                {activeRow.rewrittenSubject || "No subject yet"}
                               </div>
-                              <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.68, fontSize: 13.5 }}>
+                              <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.7, fontSize: 14 }}>
                                 {activeRow.rewrittenBody}
                               </div>
                             </>
@@ -1808,24 +1821,24 @@ export function EmailRewriteWorkspace({
                               activeRow.effectiveStatus === "pending" ? (
                                 <Loader2 size={20} className="spin" aria-hidden="true" />
                               ) : (
-                                <AlertTriangle size={20} aria-hidden="true" />
+                                <AlertTriangle size={20} aria-hidden="true" style={{ color: "var(--warn)" }} />
                               )}
-                              <div className="strong" style={{ fontSize: 13.5 }}>
+                              <div className="strong" style={{ fontSize: 14 }}>
                                 {isRewriting(activeRow.messageId)
-                                  ? "Writing fresh email from verified research…"
+                                  ? "Writing this email…"
                                   : activeRow.effectiveStatus === "pending"
-                                    ? "Waiting in queue…"
+                                    ? "Waiting its turn"
                                     : activeRow.effectiveStatus === "system_retry"
-                                      ? "Temporary AI/network error — ready to retry"
+                                      ? "Something interrupted this — ready to retry"
                                       : activeRow.effectiveStatus === "skipped"
                                         ? "Skipped — no usable email address"
                                         : "No rewrite yet"}
                               </div>
-                              <div className="tiny muted" style={{ maxWidth: 380 }}>
+                              <div className="tiny muted" style={{ maxWidth: 380, lineHeight: 1.6 }}>
                                 {isRewriting(activeRow.messageId) || activeRow.effectiveStatus === "pending"
-                                  ? "Grounded in live research and your Knowledge Base — this takes a moment."
+                                  ? "Based on the research we verified for this prospect. This takes a moment."
                                   : activeRow.failureReason ||
-                                    "Use Rewrite Again to write a fresh email from verified research."}
+                                    "Use Rewrite again to write a fresh version from the verified research."}
                               </div>
                             </div>
                           )}
@@ -1837,10 +1850,10 @@ export function EmailRewriteWorkspace({
                               <input
                                 className="input"
                                 style={{ flex: 1, minWidth: 180 }}
-                                placeholder="Optional tweak…"
+                                placeholder="Optional note, e.g. shorter and warmer…"
                                 value={regenInstruction}
                                 onChange={(e) => setRegenInstruction(e.target.value)}
-                                aria-label="Optional tweak for the rewrite"
+                                aria-label="Optional note for the rewrite"
                               />
                               <button
                                 type="button"
@@ -1851,12 +1864,12 @@ export function EmailRewriteWorkspace({
                                 {busyAction === `regenerate:${activeRow.messageId}` ? (
                                   <>
                                     <Loader2 size={12} className="spin" aria-hidden="true" />
-                                    Running…
+                                    Rewriting…
                                   </>
                                 ) : (
                                   <>
                                     <Play size={12} aria-hidden="true" />
-                                    Run
+                                    Rewrite
                                   </>
                                 )}
                               </button>
@@ -1892,7 +1905,7 @@ export function EmailRewriteWorkspace({
                                 className="btn btn-sm btn-primary"
                                 disabled={busy || !isReadyRow(activeRow)}
                                 onClick={() => void schedule([activeRow.messageId], "one")}
-                                title="Saves the rewrite, checks it with the Gatekeeper and schedules it in the prospect's best send time"
+                                title="Save the rewrite, check it with Gatekeeper, and schedule it for their best send time"
                               >
                                 {busyAction === `schedule:${activeRow.messageId}` ? (
                                   <>
@@ -1914,7 +1927,7 @@ export function EmailRewriteWorkspace({
                                 className="btn btn-sm"
                                 disabled={busy || !isReadyRow(activeRow)}
                                 onClick={() => void saveToApproved([activeRow.messageId], "one")}
-                                title="Saves the rewrite and moves it to the Approved tab"
+                                title="Save the rewrite and move it to the Approved tab"
                               >
                                 {busyAction === `approve:${activeRow.messageId}` ? (
                                   <>
@@ -1936,8 +1949,8 @@ export function EmailRewriteWorkspace({
                               disabled={busy || Boolean(activeRow.blocker)}
                               title={
                                 activeRow.blocker
-                                  ? "Rewriting cannot clear a contact blocker — fix the contact in Leads first"
-                                  : undefined
+                                  ? "Rewriting cannot clear a blocked contact — fix it in Leads first"
+                                  : "Write a fresh version of this email"
                               }
                               onClick={() => setRegenOpen((v) => !v)}
                               aria-expanded={regenOpen}
@@ -1946,7 +1959,7 @@ export function EmailRewriteWorkspace({
                               Rewrite again
                             </button>
 
-                            <div className="row" style={{ gap: 6, marginLeft: "auto" }}>
+                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                               {!editing && (
                                 <button
                                   type="button"
@@ -1962,7 +1975,7 @@ export function EmailRewriteWorkspace({
                                 className="btn btn-sm btn-ghost"
                                 disabled={busy}
                                 onClick={() => void removeFromStudio([activeRow.messageId])}
-                                title="Removes this card from the Studio. The email itself is not deleted."
+                                title="Remove this card from the Studio. The email itself is not deleted."
                               >
                                 <X size={12} aria-hidden="true" />
                                 Remove from Studio
@@ -1972,9 +1985,9 @@ export function EmailRewriteWorkspace({
                                 className="btn btn-sm btn-ghost"
                                 disabled={busy}
                                 onClick={() => void skip()}
-                                title="Removes this card from the Studio without approving, scheduling or changing the email"
+                                title="Skip this one for now, without changing the email"
                               >
-                                Skip
+                                Skip for now
                               </button>
                             </div>
                           </div>
@@ -2005,17 +2018,19 @@ export function EmailRewriteWorkspace({
                 <div
                   key={v.versionId}
                   style={{
-                    padding: 12,
-                    borderRadius: 10,
-                    border: "1px solid var(--line)",
+                    padding: 14,
+                    borderRadius: "var(--radius)",
+                    border: "1px solid var(--line-soft)",
                     background: "var(--surface-2)",
                   }}
                 >
                   <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
                     <div className="row" style={{ gap: 6 }}>
-                      <Badge tone={v.source === "original" ? undefined : "info"}>{v.source.replace(/_/g, " ")}</Badge>
+                      <Badge tone={v.source === "original" ? undefined : "info"}>
+                        {v.source.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase())}
+                      </Badge>
                       <span className="tiny muted">{new Date(v.createdAt).toLocaleString()}</span>
-                      {v.instruction && <span className="tiny">Instruction: &ldquo;{v.instruction}&rdquo;</span>}
+                      {v.instruction && <span className="tiny muted">Note: &ldquo;{v.instruction}&rdquo;</span>}
                     </div>
                     <button
                       type="button"
@@ -2037,10 +2052,10 @@ export function EmailRewriteWorkspace({
                       Restore this version
                     </button>
                   </div>
-                  <div className="strong tiny" style={{ marginBottom: 4 }}>
+                  <div className="strong" style={{ fontSize: 13.5, marginBottom: 6 }}>
                     {v.subject}
                   </div>
-                  <div className="tiny" style={{ whiteSpace: "pre-wrap" }}>
+                  <div style={{ whiteSpace: "pre-wrap", fontSize: 13.5, lineHeight: 1.65 }}>
                     {v.body}
                   </div>
                 </div>
@@ -2052,7 +2067,7 @@ export function EmailRewriteWorkspace({
   );
 }
 
-/** One crisp badge per queue row: Pending, Rewriting…, Ready, Failed, Held. */
+/** One status per queue row, in the same words as Email Review. */
 function StatusBadge({
   status,
   rewriting,
@@ -2073,12 +2088,17 @@ function StatusBadge({
     );
   }
   if (blocked && status !== "accepted") return <Badge tone="bad">Blocked</Badge>;
-  if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Needs fixes" : "Ready to approve"}</Badge>;
+  if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Needs fixes" : "Ready"}</Badge>;
   if (status === "accepted") return <Badge tone="info">Saved</Badge>;
-  if (status === "system_retry") return <Badge tone="warn">Needs retry</Badge>;
   if (status === "skipped") return <Badge>Skipped</Badge>;
-  if (status === "failed" || status === "rejected" || status === "needs_attention" || status === "held_by_gatekeeper") {
-    return <Badge tone="bad">Needs retry</Badge>;
+  if (
+    status === "system_retry" ||
+    status === "failed" ||
+    status === "rejected" ||
+    status === "needs_attention" ||
+    status === "held_by_gatekeeper"
+  ) {
+    return <Badge tone="warn">Needs retry</Badge>;
   }
   return <Badge>Waiting</Badge>;
 }
@@ -2090,22 +2110,22 @@ function StatusBadge({
 function ProofBadge({ proof }: { proof: RewriteProofReceipt }) {
   const liveCopy =
     proof.liveCheck === "reachable"
-      ? "Live site re-checked"
+      ? "Website re-checked"
       : proof.liveCheck === "unreachable"
-        ? "Site was unreachable; stored proof used"
+        ? "Website unreachable; saved research used"
         : "No website on file";
   return (
     <details className="proof-badge">
       <summary title={`${liveCopy} · ${new Date(proof.verifiedAt).toLocaleString()}`}>
         {proof.researchStatus === "verified"
-          ? "✓ Research Verified"
+          ? "✓ Research verified"
           : proof.researchStatus === "not_checked"
             ? "Research not checked"
-            : "Research limited — needs check"}
+            : "Research limited"}
       </summary>
       <div className="proof-badge-body tiny">
         <div>
-          <strong>Live check:</strong> {liveCopy}
+          <strong>Website check:</strong> {liveCopy}
         </div>
         <div>
           <strong>Source:</strong>{" "}
@@ -2118,22 +2138,22 @@ function ProofBadge({ proof }: { proof: RewriteProofReceipt }) {
           )}
         </div>
         <div>
-          <strong>Appreciation hook:</strong>{" "}
+          <strong>Opening hook:</strong>{" "}
           {proof.confirmedHook ??
             (proof.researchStatus === "verified"
-              ? "none — opening written from verified facts"
-              : "none verified")}
+              ? "None — opening written from verified facts"
+              : "None verified")}
         </div>
         <div>
-          <strong>Site proof{proof.issueSeverity ? ` (${proof.issueSeverity})` : ""}:</strong>{" "}
-          {proof.confirmedIssue ?? "none cited"}
+          <strong>Issue found{proof.issueSeverity ? ` (${proof.issueSeverity})` : ""}:</strong>{" "}
+          {proof.confirmedIssue ?? "None cited"}
           {proof.issueProof ? ` — ${proof.issueProof}` : ""}
         </div>
         <div>
-          <strong>Decision-maker name:</strong>{" "}
+          <strong>Contact name:</strong>{" "}
           {proof.nameProofStatus === "verified"
-            ? "verified on their live site"
-            : "not verified — safe greeting used"}
+            ? "Verified on their website"
+            : "Not verified — a safe greeting was used"}
         </div>
       </div>
     </details>

@@ -263,7 +263,7 @@ export function GatekeeperCheckpoint({
       );
       if (result.failed.length > 0) {
         toast.info(
-          "Some emails still need you",
+          "Some still need your help",
           result.failed
             .map((item) => item.error)
             .slice(0, 2)
@@ -276,8 +276,8 @@ export function GatekeeperCheckpoint({
         // is a real human blocker, shown as-is.
         const blocker = result.held[0]?.reasons[0];
         toast.info(
-          "Still held",
-          blocker ?? "This one needs a human edit before it can pass the Gatekeeper.",
+          "Couldn't fix this yet",
+          blocker ?? "This one needs an edit from you before it can pass.",
         );
         return;
       }
@@ -285,7 +285,7 @@ export function GatekeeperCheckpoint({
         setHeld(stillHeldAfter);
         toast.success(
           `Fixed ${result.ready.length} email${result.ready.length === 1 ? "" : "s"}`,
-          "It passed every check and stays approved, ready to send.",
+          "It passed every check and is ready to schedule or send.",
         );
         return;
       }
@@ -305,10 +305,23 @@ export function GatekeeperCheckpoint({
 
   const fixableHeld = held.filter((entry) => entry.report.fixable !== "human_only_blocker");
   const title = run.repairOnly
-    ? "Gatekeeper fixes"
+    ? "Fix held emails"
     : run.intent === "approve"
-      ? `Checking & approving ${total} email${total === 1 ? "" : "s"}`
-      : `${intentLabel === "Send" ? "Sending" : "Scheduling"} ${total} email${total === 1 ? "" : "s"}`;
+      ? `Checking ${total} email${total === 1 ? "" : "s"} before approval`
+      : `Checking ${total} email${total === 1 ? "" : "s"} before ${intentLabel === "Send" ? "sending" : "scheduling"}`;
+
+  const advancedCount =
+    run.intent === "approve" && approvedCount !== null ? approvedCount : passed.length;
+  const advancedVerb =
+    run.intent === "send" ? "sent" : run.intent === "approve" ? "approved" : "scheduled";
+  const fixBusyLabel =
+    run.intent === "send"
+      ? "Fixing & sending…"
+      : run.intent === "approve"
+        ? "Fixing & approving…"
+        : run.repairOnly
+          ? "Fixing…"
+          : "Fixing & scheduling…";
 
   return (
     <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0} closeDisabled={busy !== null}>
@@ -316,13 +329,15 @@ export function GatekeeperCheckpoint({
         {error && <Banner tone="bad">{error}</Banner>}
 
         {checking && (
-          <div className="stack" style={{ gap: 8 }} role="status" aria-live="polite">
+          <div className="stack" style={{ gap: 10 }} role="status" aria-live="polite">
             <div className="row" style={{ gap: 8, alignItems: "center" }}>
               <Loader2 size={15} className="spin" aria-hidden="true" />
-              <span className="tiny strong">
+              <span className="strong" style={{ fontSize: 13.5 }}>
                 {retry
-                  ? `Retrying ${retry.chunkLabel} (Attempt ${retry.attempt + 1} of ${retry.maxAttempts}) · switching AI provider…`
-                  : `Gatekeeper is double-checking ${done} of ${total} emails (names, live site proof, first lines & Master Knowledge)…`}
+                  ? `That check hit a snag — trying again (attempt ${retry.attempt + 1} of ${retry.maxAttempts})`
+                  : total === 1
+                    ? "Checking this email…"
+                    : `Checking email ${Math.min(done + 1, total)} of ${total}…`}
               </span>
             </div>
             <div
@@ -344,116 +359,110 @@ export function GatekeeperCheckpoint({
             </div>
             <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span className="tiny muted">
-                {passed.length} passed · {held.length} held · {blocked.length} blocked so far. Cancel stops
-                checking; passes already recorded stay ready to approve.
+                Names, contact details and claims are checked against the research.
+                {done > 0
+                  ? ` So far: ${passed.length} passed · ${held.length} held · ${blocked.length} blocked.`
+                  : ""}
               </span>
               <button type="button" className="btn btn-sm btn-ghost" onClick={close}>
-                Cancel
+                Stop checking
               </button>
             </div>
           </div>
         )}
 
         {!checking && advanced && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="row"
-            style={{
-              gap: 10,
-              alignItems: "center",
-              flexWrap: "wrap",
-              padding: 12,
-              borderRadius: 10,
-              border: "1px solid rgba(22, 101, 52, 0.25)",
-              background: "rgba(22, 101, 52, 0.06)",
-            }}
-          >
-            <CheckCircle2 size={16} style={{ color: "var(--ok, #15803d)" }} aria-hidden="true" />
-            <span className="strong tiny">
-              {run.intent === "approve" && approvedCount !== null ? approvedCount : passed.length} email
-              {(run.intent === "approve" && approvedCount !== null ? approvedCount : passed.length) === 1 ? "" : "s"}{" "}
-              {run.intent === "send"
-                ? "sent immediately"
-                : run.intent === "approve"
-                  ? "approved (only Gatekeeper passes)"
-                  : "scheduled immediately"}
-              {held.length > 0 ? ` · ${held.length} held` : ""}
-              {blocked.length > 0 ? ` · ${blocked.length} blocked` : ""}
-              {held.length === 0 && blocked.length === 0 ? " · nothing left behind" : ""}
-            </span>
+          <div role="status" aria-live="polite">
+            <Banner tone="ok">
+              <span className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <CheckCircle2 size={16} style={{ color: "var(--ok)" }} aria-hidden="true" />
+                <span>
+                  <strong>
+                    {advancedCount} email{advancedCount === 1 ? "" : "s"} {advancedVerb}.
+                  </strong>
+                  {held.length > 0 ? ` ${held.length} held back for fixes.` : ""}
+                  {blocked.length > 0 ? ` ${blocked.length} blocked.` : ""}
+                  {held.length === 0 && blocked.length === 0 ? " Nothing was held back." : ""}
+                </span>
+              </span>
+            </Banner>
           </div>
         )}
 
         {!checking && !advanced && passed.length > 0 && (
-          <div
-            className="stack"
-            style={{
-              gap: 8,
-              padding: 12,
-              borderRadius: 10,
-              border: "1px solid rgba(22, 101, 52, 0.25)",
-              background: "rgba(22, 101, 52, 0.06)",
-            }}
-          >
-            <div className="row" style={{ gap: 8, alignItems: "center" }}>
-              <CheckCircle2 size={16} style={{ color: "var(--ok, #15803d)" }} aria-hidden="true" />
-              <span className="strong tiny">
-                {passed.length} email{passed.length === 1 ? "" : "s"} passed every check
-              </span>
+          <Banner tone="ok">
+            <div className="stack" style={{ gap: 10 }}>
+              <div className="row" style={{ gap: 8, alignItems: "center" }}>
+                <CheckCircle2 size={16} style={{ color: "var(--ok)" }} aria-hidden="true" />
+                <span className="strong" style={{ fontSize: 13.5 }}>
+                  {passed.length} email{passed.length === 1 ? "" : "s"} passed every check
+                </span>
+              </div>
+              {run.repairOnly ? (
+                <span className="tiny muted">
+                  {passed.length === 1 ? "It is" : "They are"} ready to schedule or send from
+                  Email Review.
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  style={{ alignSelf: "flex-start" }}
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void proceed(
+                      passed.map((entry) => entry.messageId),
+                      held.length === 0 && blocked.length === 0,
+                    )
+                  }
+                >
+                  {busy === "proceed" ? (
+                    <>
+                      <Loader2 size={13} className="spin" aria-hidden="true" />
+                      {intentLabel === "Send" ? "Sending…" : intentLabel === "Approve" ? "Approving…" : "Scheduling…"}
+                    </>
+                  ) : (
+                    <>
+                      <Check size={13} aria-hidden="true" />
+                      {intentLabel} {passed.length} passing email{passed.length === 1 ? "" : "s"}
+                    </>
+                  )}
+                </button>
+              )}
             </div>
-            {!run.repairOnly && (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={busy !== null}
-                onClick={() =>
-                  void proceed(
-                    passed.map((entry) => entry.messageId),
-                    held.length === 0 && blocked.length === 0,
-                  )
-                }
-              >
-                {busy === "proceed" ? (
-                  <>
-                    <Loader2 size={13} className="spin" aria-hidden="true" />
-                    {intentLabel === "Send" ? "Sending…" : intentLabel === "Approve" ? "Approving…" : "Scheduling…"}
-                  </>
-                ) : (
-                  <>
-                    <Check size={13} aria-hidden="true" />
-                    {intentLabel} {passed.length} passing email{passed.length === 1 ? "" : "s"}
-                  </>
-                )}
-              </button>
-            )}
-          </div>
+          </Banner>
         )}
 
         {!checking && (held.length > 0 || blocked.length > 0) && (
           <div className="stack" style={{ gap: 10 }}>
-            <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              {held.length > 0 && <Badge tone="warn">{held.length} held</Badge>}
-              {blocked.length > 0 && <Badge tone="bad">{blocked.length} blocked</Badge>}
-              <span className="tiny muted">These were kept back so nothing weak gets approved or sent. Fix held emails here, or leave them in the Held tab.</span>
+            <div className="stack" style={{ gap: 4 }}>
+              <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <span className="strong" style={{ fontSize: 14 }}>
+                  Held back
+                </span>
+                {held.length > 0 && <Badge tone="warn">{held.length} needs fixes</Badge>}
+                {blocked.length > 0 && <Badge tone="bad">{blocked.length} blocked</Badge>}
+              </div>
+              <span className="tiny muted">
+                {run.repairOnly
+                  ? "These still need work. Fix them here, or leave them under Held in Email Review."
+                  : `These did not pass, so they were not ${advancedVerb}. Fix them here, or leave them under Held in Email Review.`}
+              </span>
             </div>
 
             {fixableHeld.length > 1 && (
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
+                style={{ alignSelf: "flex-start" }}
                 disabled={busy !== null}
                 onClick={() => void runFix(fixableHeld.map((entry) => entry.messageId), "/api/gatekeeper/auto-fix")}
               >
                 <Wrench size={13} aria-hidden="true" />
                 {busy
-                  ? run.intent === "send"
-                    ? "Fixing & sending…"
-                    : run.intent === "approve"
-                      ? "Fixing & approving…"
-                      : "Fixing & scheduling…"
+                  ? fixBusyLabel
                   : run.repairOnly
-                    ? `Fix all (${fixableHeld.length})`
+                    ? `Fix all ${fixableHeld.length}`
                     : `Fix all & ${intentLabel.toLowerCase()} (${fixableHeld.length})`}
               </button>
             )}
@@ -466,35 +475,41 @@ export function GatekeeperCheckpoint({
               const fixing = busy?.split(",").includes(entry.messageId) ?? false;
               const humanOnly = entry.report.fixable === "human_only_blocker";
               const isBlocked = entry.status === "blocked";
+              const reasons = entry.report.reasons ?? [];
               return (
                 <div
                   key={entry.messageId}
                   className="stack"
                   style={{
                     gap: 8,
-                    padding: 12,
-                    borderRadius: 10,
-                    border: "1px solid rgba(180, 83, 9, 0.28)",
-                    background: "rgba(180, 83, 9, 0.05)",
+                    padding: "12px 14px",
+                    borderRadius: "var(--radius)",
+                    border: "1px solid var(--line)",
+                    borderLeft: `3px solid ${isBlocked ? "var(--bad)" : "var(--warn)"}`,
+                    background: "var(--surface)",
+                    fontSize: 13,
+                    lineHeight: 1.55,
                   }}
                 >
-                  <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <span className="strong tiny">{label}</span>
+                  <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <span className="strong" style={{ fontSize: 13.5 }}>{label}</span>
                     {isBlocked ? <Badge tone="bad">Blocked</Badge> : <Badge tone="warn">Needs fixes</Badge>}
                   </div>
-                  {entry.report.reasons.length > 0 && (
-                    <div className="tiny">{entry.report.reasons[0]}</div>
+                  {reasons.length > 0 && (
+                    <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3 }}>
+                      {reasons.slice(0, 4).map((reason) => (
+                        <li key={reason}>{reason}</li>
+                      ))}
+                    </ul>
                   )}
-                  {entry.report.reasons.length > 1 && (
+                  {reasons.length > 4 && (
                     <details>
                       <summary className="tiny strong" style={{ cursor: "pointer" }}>
-                        {entry.report.reasons.length - 1} more reason{entry.report.reasons.length === 2 ? "" : "s"} ▸
+                        {reasons.length - 4} more reason{reasons.length === 5 ? "" : "s"}
                       </summary>
-                      <ul className="tiny" style={{ margin: "6px 0 0", paddingLeft: 16 }}>
-                        {entry.report.reasons.slice(1, 4).map((reason) => (
-                          <li key={reason} style={{ marginBottom: 3 }}>
-                            {reason}
-                          </li>
+                      <ul className="tiny" style={{ margin: "6px 0 0", paddingLeft: 18, display: "grid", gap: 3 }}>
+                        {reasons.slice(4).map((reason) => (
+                          <li key={reason}>{reason}</li>
                         ))}
                       </ul>
                     </details>
@@ -502,9 +517,20 @@ export function GatekeeperCheckpoint({
                   {entry.report.suggestedBody ? (
                     <details>
                       <summary className="tiny strong" style={{ cursor: "pointer" }}>
-                        Preview fixed email ▸
+                        See the suggested fix
                       </summary>
-                      <div className="stack tiny" style={{ gap: 6, marginTop: 8 }}>
+                      <div
+                        className="stack tiny"
+                        style={{
+                          gap: 6,
+                          marginTop: 8,
+                          padding: 12,
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--line-soft)",
+                          background: "var(--surface-2)",
+                          lineHeight: 1.6,
+                        }}
+                      >
                         {entry.report.fixSummary && <div className="muted">{entry.report.fixSummary}</div>}
                         <div className="strong">{entry.report.suggestedSubject}</div>
                         <div style={{ whiteSpace: "pre-wrap", maxHeight: 200, overflowY: "auto" }}>
@@ -514,16 +540,18 @@ export function GatekeeperCheckpoint({
                     </details>
                   ) : isBlocked ? (
                     <span className="tiny muted">
-                      Blocked emails cannot be approved. Fix the contact in Leads if this is wrong, then check again.
+                      Blocked emails cannot be approved or sent. If the contact looks wrong, fix
+                      it in Leads and check again.
                     </span>
                   ) : humanOnly ? (
                     <span className="tiny muted">
-                      This one needs a valid recipient first — add the address in Leads, then check again.
+                      This needs a valid recipient first. Add the address in Leads, then check
+                      again.
                     </span>
                   ) : (
                     <span className="tiny muted">
-                      This can be fixed automatically: we rebuild it from your research and check it again before
-                      anything moves.
+                      This can be fixed for you: the draft is repaired from the research and
+                      checked again before anything moves.
                     </span>
                   )}
                   {!isBlocked && (
@@ -538,7 +566,7 @@ export function GatekeeperCheckpoint({
                         {fixing ? (
                           <>
                             <Loader2 size={12} className="spin" aria-hidden="true" />
-                            {run.intent === "schedule" ? "Fixing & scheduling…" : run.intent === "approve" ? "Fixing & approving…" : "Fixing & sending…"}
+                            {fixBusyLabel}
                           </>
                         ) : run.repairOnly ? (
                           "Apply fix"
@@ -557,12 +585,12 @@ export function GatekeeperCheckpoint({
                           {fixing ? (
                             <>
                               <Loader2 size={12} className="spin" aria-hidden="true" />
-                              Auto-fixing…
+                              {fixBusyLabel}
                             </>
                           ) : (
                             <>
                               <Wrench size={12} aria-hidden="true" />
-                              Auto-Fix Now
+                              Fix it for me
                             </>
                           )}
                         </button>
@@ -574,7 +602,7 @@ export function GatekeeperCheckpoint({
                       disabled={busy !== null}
                       onClick={() => setHeld((prev) => prev.filter((item) => item.messageId !== entry.messageId))}
                     >
-                      Leave held
+                      Leave for later
                     </button>
                   </div>
                   )}
@@ -584,20 +612,30 @@ export function GatekeeperCheckpoint({
 
             <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <p className="tiny muted" style={{ margin: 0 }}>
-                <AlertTriangle size={11} aria-hidden="true" /> Held emails stay in{" "}
-                <strong>Email Review → Held</strong> until you fix them.
+                <AlertTriangle size={11} aria-hidden="true" /> Anything left here stays under{" "}
+                <strong>Held</strong> in Email Review.
               </p>
-              <button type="button" className="btn btn-sm" onClick={close} disabled={busy !== null}>
-                Close
+              <button
+                type="button"
+                className={fixableHeld.length > 1 ? "btn btn-sm" : "btn btn-sm btn-primary"}
+                onClick={close}
+                disabled={busy !== null}
+              >
+                Done
               </button>
             </div>
           </div>
         )}
 
         {!checking && passed.length === 0 && held.length === 0 && blocked.length === 0 && !error && (
-          <p className="tiny muted" style={{ margin: 0 }}>
-            Nothing to check here — every email in this batch has been dealt with.
-          </p>
+          <div className="stack" style={{ gap: 10, alignItems: "flex-start" }}>
+            <p className="tiny muted" style={{ margin: 0 }}>
+              All done — nothing left to check.
+            </p>
+            <button type="button" className="btn btn-sm btn-primary" onClick={close}>
+              Done
+            </button>
+          </div>
         )}
       </div>
     </Modal>
