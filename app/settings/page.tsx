@@ -58,6 +58,44 @@ function readDeveloperMode(): boolean {
   }
 }
 
+const SEND_DAY_OPTIONS = [
+  { value: 1, label: "Mon" },
+  { value: 2, label: "Tue" },
+  { value: 3, label: "Wed" },
+  { value: 4, label: "Thu" },
+  { value: 5, label: "Fri" },
+  { value: 6, label: "Sat" },
+  { value: 7, label: "Sun" },
+] as const;
+
+function parseSendDays(value: string): number[] {
+  return value
+    .split(",")
+    .map((part) => Number(part.trim()))
+    .filter((day) => day >= 1 && day <= 7);
+}
+
+function hourLabel(hour: number): string {
+  return `${String(hour).padStart(2, "0")}:00`;
+}
+
+function utcOffsetLabel(minutes: number): string {
+  if (minutes === 0) return "UTC (no offset)";
+  const sign = minutes > 0 ? "+" : "−";
+  const abs = Math.abs(minutes);
+  const hours = Math.floor(abs / 60);
+  const mins = abs % 60;
+  return `UTC${sign}${hours}${mins ? `:${String(mins).padStart(2, "0")}` : ""}`;
+}
+
+/** Every whole/half hour offset, plus the saved value if it is unusual. */
+function utcOffsetOptions(current: number): number[] {
+  const options: number[] = [];
+  for (let minutes = -720; minutes <= 840; minutes += 30) options.push(minutes);
+  if (!options.includes(current)) options.push(current);
+  return options.sort((a, b) => a - b);
+}
+
 export default function SettingsPage() {
   const { user, patchUserLocal } = useAuth();
   const confirmDialog = useConfirm();
@@ -161,6 +199,30 @@ export default function SettingsPage() {
     setForm((prev) => ({ ...prev, [key]: value }));
 
   const save = async () => {
+    // Say what is wrong here instead of letting the store silently clamp a
+    // value and then reporting "Settings saved" for rules that never applied.
+    const problems: string[] = [];
+    if (!Number.isFinite(form.daily_limit) || form.daily_limit < 1 || form.daily_limit > 500)
+      problems.push("Daily send limit must be between 1 and 500 emails.");
+    if (!Number.isFinite(form.campaign_limit) || form.campaign_limit < 1 || form.campaign_limit > 500)
+      problems.push("Campaign send limit must be between 1 and 500 emails.");
+    if (!Number.isFinite(form.interval_seconds) || form.interval_seconds < 30 || form.interval_seconds > 900)
+      problems.push("Gap between emails must be between 30 seconds and 15 minutes (900 seconds).");
+    if (form.send_window_end <= form.send_window_start)
+      problems.push("Sending must end after it starts — check the start and end times.");
+    if (parseSendDays(form.send_days).length === 0)
+      problems.push("Pick at least one sending day.");
+    if (!Number.isFinite(form.followup_days) || form.followup_days < 1 || form.followup_days > 30)
+      problems.push("Default follow-up gap must be between 1 and 30 days.");
+    if (!Number.isFinite(form.min_score) || form.min_score < 0 || form.min_score > 100)
+      problems.push("Default minimum score must be between 0 and 100.");
+    if (form.sender_email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.sender_email.trim()))
+      problems.push("Reply-to address does not look like an email address.");
+    if (problems.length > 0) {
+      setFailure(problems.join(" "));
+      toast.error("Settings were not saved", problems[0]);
+      return;
+    }
     setBusy(true);
     setFailure(null);
     try {
@@ -177,7 +239,10 @@ export default function SettingsPage() {
   };
 
   const block = async () => {
-    if (!email.trim()) return;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setFailure("Enter a valid email address to suppress it.");
+      return;
+    }
     setFailure(null);
     try {
       await addSuppression(user.uid, email, reason || "Added manually");
@@ -327,9 +392,11 @@ export default function SettingsPage() {
         <a href="#profile">Profile</a>
         <a href="#sign-in">Sign-in</a>
         <a href="#sender">Sender</a>
+        <a href="#footer">Footer</a>
+        <a href="#ai-engine">AI engine</a>
+        <a href="#operator">Operator</a>
         <a href="#sending">Sending rules</a>
         <a href="#suppression">Suppression</a>
-        <a href="#ai-engine">AI engine</a>
         <a href="#data">Data</a>
       </nav>
 
@@ -450,6 +517,7 @@ export default function SettingsPage() {
             <Field label="Reply-to address (optional)" hint="Defaults to the connected Gmail address.">
               <input
                 className="input"
+                type="email"
                 value={form.sender_email}
                 onChange={(e) => set("sender_email", e.target.value)}
                 placeholder="you@gmail.com"
@@ -466,6 +534,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="footer"
           title="Email footer & signature"
           sub="One footer and template, applied to every email you send — initial outreach, follow-ups and replies."
         >
@@ -477,7 +546,8 @@ export default function SettingsPage() {
                   <button
                     key={option.id}
                     type="button"
-                    className={`btn btn-sm${normalizeEmailTemplate(form.email_template) === option.id ? " btn-primary" : ""}`}
+                    className={`btn btn-sm${normalizeEmailTemplate(form.email_template) === option.id ? " segmented-on" : ""}`}
+                    aria-pressed={normalizeEmailTemplate(form.email_template) === option.id}
                     onClick={() => set("email_template", option.id)}
                     title={option.blurb}
                   >
@@ -546,6 +616,7 @@ export default function SettingsPage() {
         </div>
 
         <Card
+          id="operator"
           title="Operator"
           sub="How the assistant behaves in your workspace."
         >
@@ -601,7 +672,7 @@ export default function SettingsPage() {
           sub="Conservatively enforced to stay inside Gmail limits and anti-spam expectations."
         >
           <div className="grid grid-3">
-            <Field label="Daily send limit" hint="200/day default cap (1–500 allowed).">
+            <Field label="Most emails per day" hint="Across all campaigns. Default 200; 1–500 allowed.">
               <input
                 className="input"
                 type="number"
@@ -611,7 +682,7 @@ export default function SettingsPage() {
                 onChange={(e) => set("daily_limit", Number(e.target.value))}
               />
             </Field>
-            <Field label="Campaign send limit">
+            <Field label="Most emails per campaign, per day" hint="1–500 allowed.">
               <input
                 className="input"
                 type="number"
@@ -621,7 +692,7 @@ export default function SettingsPage() {
                 onChange={(e) => set("campaign_limit", Number(e.target.value))}
               />
             </Field>
-            <Field label="Seconds between emails">
+            <Field label="Gap between emails (seconds)" hint="30 seconds to 15 minutes (900). A longer gap looks less automated.">
               <input
                 className="input"
                 type="number"
@@ -631,44 +702,66 @@ export default function SettingsPage() {
                 onChange={(e) => set("interval_seconds", Number(e.target.value))}
               />
             </Field>
-            <Field label="Sending starts (hour)">
-              <input
-                className="input"
-                type="number"
-                min={0}
-                max={23}
+            <Field label="Sending starts at" hint="In your time zone below.">
+              <select
+                className="select"
                 value={form.send_window_start}
                 onChange={(e) => set("send_window_start", Number(e.target.value))}
-              />
+              >
+                {Array.from({ length: 24 }, (_, hour) => (
+                  <option key={hour} value={hour}>{hourLabel(hour)}</option>
+                ))}
+              </select>
             </Field>
-            <Field label="Sending ends (hour)">
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={24}
+            <Field label="Sending ends at" hint="Must be after the start time.">
+              <select
+                className="select"
                 value={form.send_window_end}
                 onChange={(e) => set("send_window_end", Number(e.target.value))}
-              />
+              >
+                {Array.from({ length: 24 }, (_, index) => index + 1).map((hour) => (
+                  <option key={hour} value={hour}>{hourLabel(hour)}</option>
+                ))}
+              </select>
             </Field>
-            <Field label="Sending days" hint="1 = Monday … 7 = Sunday">
-              <input
-                className="input"
-                value={form.send_days}
-                onChange={(e) => set("send_days", e.target.value)}
-              />
-            </Field>
-            <Field label="Timezone offset (minutes from UTC)" hint="60 = UTC+1 (WAT).">
-              <input
-                className="input"
-                type="number"
-                min={-720}
-                max={840}
+            <div className="field">
+              <span className="label" id="settings-send-days-label">Sending days</span>
+              <div className="row" role="group" aria-labelledby="settings-send-days-label" style={{ gap: 6, flexWrap: "wrap" }}>
+                {SEND_DAY_OPTIONS.map((day) => {
+                  const selected = parseSendDays(form.send_days).includes(day.value);
+                  return (
+                    <button
+                      key={day.value}
+                      type="button"
+                      className={`btn btn-sm${selected ? " segmented-on" : ""}`}
+                      aria-pressed={selected}
+                      onClick={() => {
+                        const current = parseSendDays(form.send_days);
+                        const next = selected
+                          ? current.filter((value) => value !== day.value)
+                          : [...current, day.value].sort((a, b) => a - b);
+                        set("send_days", next.join(","));
+                      }}
+                    >
+                      {day.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <span className="hint">Emails only go out on the days you pick. Pick at least one.</span>
+            </div>
+            <Field label="Your time zone" hint="The sending times above are read in this zone. Nigeria (WAT) is UTC+1.">
+              <select
+                className="select"
                 value={form.timezone_offset}
                 onChange={(e) => set("timezone_offset", Number(e.target.value))}
-              />
+              >
+                {utcOffsetOptions(form.timezone_offset).map((minutes) => (
+                  <option key={minutes} value={minutes}>{utcOffsetLabel(minutes)}</option>
+                ))}
+              </select>
             </Field>
-            <Field label="Default follow-up gap (days)">
+            <Field label="Default follow-up gap (days)" hint="1–30 days after the first email.">
               <input
                 className="input"
                 type="number"
@@ -678,7 +771,7 @@ export default function SettingsPage() {
                 onChange={(e) => set("followup_days", Number(e.target.value))}
               />
             </Field>
-            <Field label="Default minimum score">
+            <Field label="Default minimum lead score" hint="0–100. New campaigns start from this bar.">
               <input
                 className="input"
                 type="number"
@@ -716,6 +809,8 @@ export default function SettingsPage() {
               className="input"
               style={{ maxWidth: 280 }}
               placeholder="email@example.com"
+              aria-label="Email address to suppress"
+              type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
             />
@@ -723,6 +818,7 @@ export default function SettingsPage() {
               className="input"
               style={{ maxWidth: 280 }}
               placeholder="Reason (optional)"
+              aria-label="Reason for suppressing (optional)"
               value={reason}
               onChange={(e) => setReason(e.target.value)}
             />
