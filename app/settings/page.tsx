@@ -97,7 +97,7 @@ function utcOffsetOptions(current: number): number[] {
 }
 
 export default function SettingsPage() {
-  const { user, patchUserLocal } = useAuth();
+  const { user, patchUserLocal, workspaceToken, workspaceEmail, workspaceCanSend, reconnectWorkspace } = useAuth();
   const confirmDialog = useConfirm();
   const toast = useToast();
   const avatarFileRef = useRef<HTMLInputElement | null>(null);
@@ -391,6 +391,7 @@ export default function SettingsPage() {
       <nav className="settings-nav" aria-label="Settings sections">
         <a href="#profile">Profile</a>
         <a href="#sign-in">Sign-in</a>
+        <a href="#google">Google</a>
         <a href="#sender">Sender</a>
         <a href="#footer">Footer</a>
         <a href="#ai-engine">AI engine</a>
@@ -458,7 +459,11 @@ export default function SettingsPage() {
           <Card
             id="sign-in"
             title={user.hasPassword ? "Change password" : "Set password"}
-            sub="Sign in with email & password in addition to Google Sign-In."
+            sub={
+              user.hasPassword
+                ? "Sign in with email & password in addition to Google."
+                : "You sign in with Google, so no password is needed. Set one only if you also want email & password sign-in."
+            }
           >
             <form onSubmit={(e) => void handleSavePassword(e)} className="stack" style={{ gap: 10 }}>
               {passwordError && <Banner tone="bad">{passwordError}</Banner>}
@@ -490,6 +495,32 @@ export default function SettingsPage() {
             </form>
           </Card>
         </div>
+
+        <Card
+          id="google"
+          title="Google connection"
+          sub="Gmail sending and Sheets access. Managed in full on the Integrations page."
+        >
+          <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <span className="tiny">
+              {!workspaceToken
+                ? "Not connected — approved emails cannot be sent."
+                : workspaceCanSend === false
+                  ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""}, but Gmail cannot send: this grant has no send permission.`
+                  : workspaceCanSend === true
+                    ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} and Gmail can send.`
+                    : `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Send permission has not been verified.`}
+            </span>
+            {(!workspaceToken || workspaceCanSend === false) && (
+              <button type="button" className="btn btn-sm btn-primary" onClick={() => void reconnectWorkspace(Boolean(workspaceToken))}>
+                {workspaceToken ? "Reconnect Gmail" : "Connect Google"}
+              </button>
+            )}
+            <Link href="/integrations" className="btn btn-sm">
+              Manage in Integrations
+            </Link>
+          </div>
+        </Card>
 
         <Card id="sender" title="Sender identity" sub="Used in every email and in the signature.">
           <div className="grid grid-3">
@@ -574,7 +605,7 @@ export default function SettingsPage() {
             </Field>
             <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
               <span className="tiny">
-                {form.email_footer.length}/4000 characters · added at send time
+                {form.email_footer.length.toLocaleString()} / 4,000 characters · added at send time
               </span>
               <button
                 className="btn btn-primary btn-sm"
@@ -750,7 +781,12 @@ export default function SettingsPage() {
               </div>
               <span className="hint">Emails only go out on the days you pick. Pick at least one.</span>
             </div>
-            <Field label="Your time zone" hint="The sending times above are read in this zone. Nigeria (WAT) is UTC+1.">
+            <Field
+              label="Your time zone"
+              hint={`Sending times above are read at this fixed offset. Your browser zone is ${
+                typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "unknown"
+              }; daylight-saving changes are not tracked automatically, so re-check the offset when clocks change. Nigeria (WAT) is UTC+1.`}
+            >
               <select
                 className="select"
                 value={form.timezone_offset}
@@ -760,6 +796,14 @@ export default function SettingsPage() {
                   <option key={minutes} value={minutes}>{utcOffsetLabel(minutes)}</option>
                 ))}
               </select>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ justifySelf: "start" }}
+                onClick={() => set("timezone_offset", -new Date().getTimezoneOffset())}
+              >
+                Use my current zone ({typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "browser"})
+              </button>
             </Field>
             <Field label="Default follow-up gap (days)" hint="1–30 days after the first email.">
               <input
@@ -787,8 +831,16 @@ export default function SettingsPage() {
               checked={Boolean(form.include_opt_out_footer)}
               onChange={(checked) => set("include_opt_out_footer", checked)}
               label="Include opt-out line in email footer"
-              hint="Off by default so cold emails stay personal and concise. Enable if you want every draft to include a plain-text opt-out line."
+              hint="Recommended on: every email carries a plain opt-out line, which many anti-spam rules require."
             />
+            {!form.include_opt_out_footer && (
+              <div style={{ marginTop: 10 }}>
+                <Banner tone="warn">
+                  Opt-out line is off. Cold email without an opt-out can breach anti-spam rules and
+                  hurt deliverability — turn it on unless you have a specific reason not to.
+                </Banner>
+              </div>
+            )}
           </div>
           <div className="row">
             <button

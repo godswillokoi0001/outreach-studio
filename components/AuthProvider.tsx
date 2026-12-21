@@ -16,6 +16,7 @@ import {
   ensureWorkspaceToken,
   readWorkspaceToken,
   startGoogleConnection,
+  workspaceCanSend,
   workspaceStatus,
 } from "@/lib/workspace";
 import { clearWorkspaceToken, writeWorkspaceToken } from "@/lib/workspace-token";
@@ -27,8 +28,11 @@ import { PreAuth } from "./PreAuth";
 import { Shell } from "./Shell";
 
 export interface WorkspaceIssue {
-  /** "verification" means Google itself blocked the Gmail/Sheets consent screen. */
-  kind: "verification" | "other";
+  /**
+   * "verification" = Google blocked consent; "send-permission" = connected
+   * but the grant cannot send Gmail; "other" = anything else.
+   */
+  kind: "verification" | "send-permission" | "other";
   message: string;
 }
 
@@ -40,10 +44,12 @@ interface AuthContextValue {
   workspaceEmail: string | null;
   /** True when the server has a stored refresh token, so Gmail/Sheets survive reloads. */
   workspacePersistent: boolean;
+  /** true/false when the backend reports Gmail send scope; null = not reported. */
+  workspaceCanSend: boolean | null;
   /** Set when connecting Google failed, so the UI can explain how to fix it. */
   workspaceIssue: WorkspaceIssue | null;
   clearWorkspaceIssue: () => void;
-  reconnectWorkspace: () => Promise<boolean>;
+  reconnectWorkspace: (force?: boolean) => Promise<boolean>;
   /** Clears the stored Google access immediately, without a page reload. */
   disconnectWorkspace: () => Promise<void>;
   refreshWorkspace: () => Promise<void>;
@@ -129,6 +135,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
   const [workspaceEmail, setWorkspaceEmail] = useState<string | null>(null);
   const [workspacePersistent, setWorkspacePersistent] = useState(false);
+  const [canSend, setCanSend] = useState<boolean | null>(null);
   const [workspaceIssue, setWorkspaceIssue] = useState<WorkspaceIssue | null>(null);
   // A deployment without Supabase credentials starts settled, with the reason
   // already shown: asking the placeholder client for a session never resolves.
@@ -145,7 +152,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWorkspaceToken(ready ? readWorkspaceToken() : null);
     setWorkspaceEmail(status.email);
     setWorkspacePersistent(Boolean(status.configured && status.connected));
-    if (ready) setWorkspaceIssue(null);
+    const sendable = workspaceCanSend(status);
+    setCanSend(sendable);
+    if (sendable === false) {
+      setWorkspaceIssue({
+        kind: "send-permission",
+        message:
+          "Google is connected, but this connection was granted without permission to send Gmail. Nothing can be sent until you reconnect and approve sending.",
+      });
+    } else if (ready) {
+      setWorkspaceIssue(null);
+    }
     return ready;
   }, []);
 
@@ -168,6 +185,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setWorkspaceToken(null);
         setWorkspaceEmail(null);
         setWorkspacePersistent(false);
+        setCanSend(null);
         setWorkspaceReady(false);
         setLoading(false);
         return;
@@ -238,10 +256,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const reconnectWorkspace = useCallback(async (): Promise<boolean> => {
+  const reconnectWorkspace = useCallback(async (force = false): Promise<boolean> => {
     setWorkspaceIssue(null);
-    const ready = await hydrateWorkspace();
-    if (ready) return true;
+    // A scope-short connection still has a token, so "already connected"
+    // must not short-circuit a deliberate reconnect: force goes straight
+    // back to Google consent to re-grant the missing permission.
+    if (!force) {
+      const ready = await hydrateWorkspace();
+      if (ready) return true;
+    }
 
     // The server-side client stores a refresh token, so the connection survives
     // reloads; there is no session-only popup fallback any more.
@@ -257,7 +280,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWorkspaceIssue({
       kind: "other",
       message:
-        "Persistent Google connection is not configured. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to the server environment, then try again.",
+        "A permanent Google connection is not available on this deployment yet, so Gmail and Sheets cannot be reconnected here. Nothing was changed.",
     });
     return false;
   }, [hydrateWorkspace]);
@@ -268,6 +291,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWorkspaceToken(null);
     setWorkspaceEmail(null);
     setWorkspacePersistent(false);
+    setCanSend(null);
     setWorkspaceIssue(null);
     try {
       const { disconnectWorkspace: clearOnServer } = await import("@/lib/workspace");
@@ -307,6 +331,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         workspaceToken,
         workspaceEmail,
         workspacePersistent,
+        workspaceCanSend: canSend,
         workspaceIssue,
         clearWorkspaceIssue: () => setWorkspaceIssue(null),
         reconnectWorkspace,

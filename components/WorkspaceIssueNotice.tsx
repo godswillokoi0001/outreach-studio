@@ -11,21 +11,24 @@ import { Banner } from "./ui";
  * notice names the exact page instead of leaving the failure invisible.
  */
 export function WorkspaceIssueNotice() {
-  const { user, workspaceIssue, clearWorkspaceIssue } = useAuth();
+  const { user, workspaceIssue, clearWorkspaceIssue, reconnectWorkspace } = useAuth();
   if (!workspaceIssue) return null;
 
   const audienceUrl = `https://console.cloud.google.com/auth/audience`;
   const apisUrl = `https://console.cloud.google.com/apis/dashboard`;
   const email = user.email ?? "your Google account";
   const blocked = workspaceIssue.kind === "verification";
+  const cannotSend = workspaceIssue.kind === "send-permission";
 
   return (
     <Banner tone={blocked ? "warn" : "bad"}>
       <div style={{ display: "grid", gap: 8, minWidth: 0, flex: 1 }}>
         <strong>
-          {blocked
-            ? "Google is blocking Gmail and Sheets access — it takes two clicks to unblock"
-            : "Google connection failed"}
+          {cannotSend
+            ? "Gmail cannot send — reconnect to grant send permission"
+            : blocked
+              ? "Google is blocking Gmail and Sheets access — it takes two clicks to unblock"
+              : "Google connection failed"}
         </strong>
         <span>{workspaceIssue.message}</span>
 
@@ -68,6 +71,15 @@ export function WorkspaceIssueNotice() {
         )}
 
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          {cannotSend && (
+            <button
+              className="btn btn-sm btn-primary"
+              type="button"
+              onClick={() => void reconnectWorkspace(true)}
+            >
+              Reconnect Gmail
+            </button>
+          )}
           {blocked && (
             <a className="btn btn-sm" href={audienceUrl} target="_blank" rel="noreferrer">
               <span>Open Google Auth Platform</span>

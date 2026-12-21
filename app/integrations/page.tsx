@@ -20,11 +20,11 @@ import { Badge, Banner, Card } from "@/components/ui";
 import { getAccessToken } from "@/lib/auth";
 import { getProviderMeta, type UserAiKeyPublic, type UserAiSettings } from "@/lib/llm/types";
 import { authedPost, errorMessage } from "@/lib/client";
-import { EMPTY_WORKSPACE_STATUS, workspaceStatus, type WorkspaceStatus } from "@/lib/workspace";
+import { EMPTY_WORKSPACE_STATUS, workspaceCanSend, workspaceStatus, type WorkspaceStatus } from "@/lib/workspace";
 
 export default function IntegrationsPage() {
   const params = useSearchParams();
-  const { user, workspaceToken, reconnectWorkspace, disconnectWorkspace } = useAuth();
+  const { user, workspaceToken, workspaceCanSend: authCanSend, reconnectWorkspace, disconnectWorkspace } = useAuth();
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad" | "info"; text: string } | null>(null);
@@ -35,7 +35,7 @@ export default function IntegrationsPage() {
   // state from an effect.
   const redirectNote = useMemo<{ tone: "ok" | "bad"; text: string } | null>(() => {
     if (params.get("google") === "connected") {
-      return { tone: "ok", text: "Google connected. Sheets and Gmail are now available and will stay connected." };
+      return { tone: "ok", text: "Google connected. Check below that Gmail can send before scheduling anything." };
     }
     if (params.get("google") === "error") {
       return { tone: "bad", text: params.get("reason") || "Google connection failed." };
@@ -114,7 +114,9 @@ export default function IntegrationsPage() {
     setBusy("workspace");
     setNote(null);
     try {
-      const ok = await reconnectWorkspace();
+      // Force a fresh consent when already connected: a scope-short grant
+      // keeps its token, so only re-consenting can add send permission.
+      const ok = await reconnectWorkspace(Boolean(workspaceToken || status?.connected));
       if (ok) {
         await loadStatus();
         setNote({ tone: "ok", text: "Google access verified. Gmail and Google Sheets are ready." });
@@ -142,7 +144,8 @@ export default function IntegrationsPage() {
   };
 
   const persistent = Boolean(status?.configured && status.connected);
-  const connected = Boolean(workspaceToken);
+  const connected = Boolean(workspaceToken || status?.connected);
+  const canSend = workspaceCanSend(status) ?? authCanSend;
 
   return (
     <main className="page">
@@ -179,10 +182,14 @@ export default function IntegrationsPage() {
           title="Google Workspace — Gmail and Sheets"
           sub="Send approved outreach from your own inbox, read replies, import spreadsheets and write statuses back."
           actions={
-            connected ? (
-              <Badge tone="ok">{persistent ? "Connected · persistent" : "Connected · session"}</Badge>
-            ) : (
+            !connected ? (
               <Badge tone="warn">Not connected</Badge>
+            ) : canSend === false ? (
+              <Badge tone="bad">Connected · Gmail cannot send</Badge>
+            ) : canSend === true ? (
+              <Badge tone="ok">{persistent ? "Connected · can send" : "Connected for now · can send"}</Badge>
+            ) : (
+              <Badge tone="warn">Connected · send permission not verified</Badge>
             )
           }
         >
@@ -201,9 +208,27 @@ export default function IntegrationsPage() {
             </div>
           </div>
 
-          <div className="row" style={{ gap: 10 }}>
+          {connected && canSend === false && (
+            <div style={{ marginBottom: 12 }}>
+              <Banner tone="bad">
+                <strong>Gmail cannot send with this connection.</strong> It was granted without send
+                permission, so approved emails will not go out. Reconnect and approve sending on
+                Google&apos;s consent screen.
+              </Banner>
+            </div>
+          )}
+          {connected && canSend === null && (
+            <div style={{ marginBottom: 12 }}>
+              <Banner tone="warn">
+                Google is connected, but send permission has not been verified. If sending fails,
+                reconnect here and approve sending on Google&apos;s consent screen.
+              </Banner>
+            </div>
+          )}
+
+          <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
             <button
-              className={connected ? "btn btn-sm" : "btn btn-primary btn-sm"}
+              className={!connected || canSend === false ? "btn btn-primary btn-sm" : "btn btn-sm"}
               onClick={() => void connectGoogle()}
               disabled={busy !== null}
               type="button"
@@ -212,9 +237,11 @@ export default function IntegrationsPage() {
               <span>
                 {busy === "workspace"
                   ? "Opening Google…"
-                  : connected
-                    ? "Reconnect or switch account"
-                    : "Connect Google"}
+                  : canSend === false
+                    ? "Reconnect Gmail"
+                    : connected
+                      ? "Reconnect or switch account"
+                      : "Connect Google"}
               </span>
             </button>
             {connected && (
@@ -225,32 +252,18 @@ export default function IntegrationsPage() {
             )}
             <span className="tiny">
               {persistent
-                ? "Your refresh token is stored encrypted, so Gmail and Sheets stay connected across reloads."
-                : "Temporary access: you will be asked again after a reload."}
+                ? "Stays connected across reloads. Access is stored encrypted."
+                : connected
+                  ? "Connected for this session only — you may be asked to reconnect after a reload."
+                  : "Connect once to send approved email and sync replies."}
             </span>
           </div>
 
-          {!status?.configured && (
-            <div style={{ marginTop: 14 }}>
-              <Banner tone="info">
-                <strong>Make the connection permanent (one-time setup).</strong>
-                <ol className="setup-steps">
-                  <li>
-                    Google Cloud Console → <strong>APIs &amp; Services</strong> → <strong>Credentials</strong> → create
-                    an <strong>OAuth client ID</strong> of type <strong>Web application</strong>.
-                  </li>
-                  <li>
-                    Add authorised redirect URI{" "}
-                    <code>{typeof window !== "undefined" ? `${window.location.origin}/api/google/callback` : "/api/google/callback"}</code>
-                  </li>
-                  <li>
-                    Put the client id and secret in <code>.env.local</code> as <code>GOOGLE_CLIENT_ID</code> and{" "}
-                    <code>GOOGLE_CLIENT_SECRET</code>, then restart the dev server.
-                  </li>
-                  <li>Come back here and press Connect Google once. It will stay connected.</li>
-                </ol>
-              </Banner>
-            </div>
+          {status && !status.configured && (
+            <p className="tiny muted" style={{ marginTop: 12 }}>
+              A permanent connection is not available on this deployment yet, so Google may ask you to
+              reconnect from time to time. Your data is not affected.
+            </p>
           )}
         </Card>
 

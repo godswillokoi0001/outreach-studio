@@ -19,6 +19,26 @@ export interface WorkspaceStatus {
   needsReconnect: boolean;
   reconnectPath: string;
   reason: string | null;
+  /** Legacy/optional aliases older responses may carry. */
+  canSend?: boolean | null;
+  gmailSend?: boolean | null;
+  sendPermission?: boolean | null;
+}
+
+/** true = can send, false = connected without send permission, null = unknown. */
+export function workspaceCanSend(status: WorkspaceStatus | null | undefined): boolean | null {
+  if (!status) return null;
+  if (status.scopeState === "verified" || status.scopeState === "missing_scopes") {
+    return status.canSendGmail;
+  }
+  if (typeof status.canSend === "boolean") return status.canSend;
+  if (typeof status.gmailSend === "boolean") return status.gmailSend;
+  if (typeof status.sendPermission === "boolean") return status.sendPermission;
+  if (status.missingScopes?.some((scope) => /gmail\.send|gmail\.compose|mail\.google\.com/.test(scope))) return false;
+  if (status.scopes?.length) {
+    return status.scopes.some((scope) => /gmail\.send|gmail\.compose|mail\.google\.com/.test(scope));
+  }
+  return null;
 }
 
 export const EMPTY_WORKSPACE_STATUS: WorkspaceStatus = {

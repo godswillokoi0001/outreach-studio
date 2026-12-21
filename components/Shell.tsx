@@ -151,6 +151,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     workspaceReady,
     workspaceToken,
     workspaceEmail,
+    workspaceCanSend,
     workspaceIssue,
     reconnectWorkspace,
     signOut,
@@ -272,13 +273,25 @@ function ShellInner({ children }: { children: ReactNode }) {
     writeSignalMarks(uid, emptySignalMarks());
   }, [uid]);
 
+  const [badgeRefreshKey, setBadgeRefreshKey] = useState(0);
+  useEffect(() => {
+    const onRefreshed = () => setBadgeRefreshKey((k) => k + 1);
+    window.addEventListener("os:data-refreshed", onRefreshed);
+    window.addEventListener("os:counts-refresh", onRefreshed);
+    return () => {
+      window.removeEventListener("os:data-refreshed", onRefreshed);
+      window.removeEventListener("os:counts-refresh", onRefreshed);
+    };
+  }, []);
+  // Re-subscribing fetches fresh counts at once: after an approve/check
+  // action (os:data-refreshed) and on every page change, not just the poll.
   useEffect(() => {
     if (!user?.uid) return;
     const unsub = subscribeBadgeCounts(user.uid, (next) => {
       setCounts({ review: next.review, replies: next.replies, followups: next.followups });
     });
     return () => unsub();
-  }, [user?.uid]);
+  }, [user?.uid, badgeRefreshKey, pathname]);
 
   const fetchAlerts = useCallback(async () => {
     if (!uid) return;
@@ -693,16 +706,28 @@ function ShellInner({ children }: { children: ReactNode }) {
         </nav>
         <div className="sidebar-foot">
           {workspaceReady ? (
-            workspaceToken ? (
+            workspaceCanSend === false ? (
+              <button
+                type="button"
+                className="gmail-status"
+                aria-label="Gmail cannot send. Reconnect Gmail to grant send permission"
+                data-connected="false"
+                onClick={() => void reconnectWorkspace(true)}
+                title="Google is connected without send permission. Reconnect to grant it."
+              >
+                <span className="dot" aria-hidden="true" />
+                <span>Gmail cannot send — reconnect</span>
+              </button>
+            ) : workspaceToken ? (
               <Link
                 href="/integrations"
                 className="gmail-status"
-                aria-label={`Gmail and Sheets connected${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Manage connection in Integrations`}
+                aria-label={`${workspaceCanSend ? "Gmail and Sheets connected" : "Google connected"}${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Manage connection in Integrations`}
                 data-connected="true"
                 title="Manage the Google connection in Integrations"
               >
                 <span className="dot" aria-hidden="true" />
-                <span>Gmail &amp; Sheets connected</span>
+                <span>{workspaceCanSend ? "Gmail & Sheets connected" : "Google connected"}</span>
               </Link>
             ) : (
               <button
@@ -798,7 +823,17 @@ function ShellInner({ children }: { children: ReactNode }) {
             ) : null}
 
             <div className="topbar-group" aria-label="Workspace actions">
-            {!workspaceReady || workspaceToken ? null : (
+            {!workspaceReady ? null : workspaceCanSend === false ? (
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={() => void reconnectWorkspace(true)}
+                type="button"
+                title="Google is connected without send permission. Reconnect to grant it."
+              >
+                <Plug size={13} aria-hidden="true" />
+                <span className="topbar-collapse">Reconnect Gmail</span>
+              </button>
+            ) : workspaceToken ? null : (
               <button
                 className="btn btn-sm btn-primary"
                 onClick={() => void reconnectWorkspace()}
@@ -1029,7 +1064,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         displayName={displayName}
         email={user.email}
         photoURL={user.photoURL}
-        workspaceConnected={Boolean(workspaceToken)}
+        workspaceConnected={Boolean(workspaceToken) && workspaceCanSend !== false}
         workspaceEmail={workspaceEmail}
         syncing={syncing}
         onSync={() => void runSync()}
