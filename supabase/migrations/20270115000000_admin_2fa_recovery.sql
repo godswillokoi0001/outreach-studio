@@ -19,38 +19,29 @@ DO $$
 DECLARE
   acct Record;
   kb_content text;
-  kb_accounts jsonb;
-  found_match boolean;
 BEGIN
   FOR acct IN SELECT id, email, backup_codes_hashes FROM public.admin_accounts LOOP
     -- Check if backup_codes_hashes is still default (empty jsonb)
     IF acct.backup_codes_hashes IS NULL OR acct.backup_codes_hashes = '[]'::jsonb THEN
       -- Try to read from knowledge table fallback
       SELECT content INTO kb_content
-      FROM knowledge
+      FROM public.knowledge
       WHERE id = 'system_admin_accounts'
       AND owner_id = '__platform_admin__';
 
-      IF kb_content IS NOT NULL THEN
-        found_match := false;
-        kb_accounts := kb_content::jsonb;
-        -- Look for matching email in knowledge store
-        FOREACH ak IN SELECT * FROM jsonb_array_elements(kb_accounts) AS ak(id text, email text, backup_codes_hashes jsonb) LOOP
-          IF ak.email = acct.email THEN
-            -- Copy backup_codes_hashes from knowledge fallback
-            UPDATE public.admin_accounts
-            SET backup_codes_hashes = COALESCE(ak.backup_codes_hashes, '[]'::jsonb)
-            WHERE id = acct.id;
-            found_match := true;
-            EXIT;
-          END IF;
-        END LOOP;
-        IF NOT found_match THEN
-          -- Initialize empty backup codes hash
-          UPDATE public.admin_accounts
-          SET backup_codes_hashes = '[]'::jsonb
-          WHERE id = acct.id;
-        END IF;
+      IF kb_content IS NOT NULL AND jsonb_typeof(kb_content::jsonb) = 'array' THEN
+        -- Copy backup_codes_hashes for the matching email, if present
+        UPDATE public.admin_accounts a
+        SET backup_codes_hashes = COALESCE(
+          (
+            SELECT elem -> 'backup_codes_hashes'
+            FROM jsonb_array_elements(kb_content::jsonb) AS elem
+            WHERE lower(elem ->> 'email') = lower(acct.email)
+            LIMIT 1
+          ),
+          '[]'::jsonb
+        )
+        WHERE a.id = acct.id;
       ELSE
         -- No knowledge fallback, just ensure default
         UPDATE public.admin_accounts
@@ -78,7 +69,7 @@ DECLARE
 BEGIN
   -- Verify the account exists and is the rightful admin (exact match, case-insensitive)
   SELECT id INTO target_id
-  FROM admin_accounts
+  FROM public.admin_accounts
   WHERE lower(email) = lower(admin_email);
 
   IF NOT FOUND THEN
@@ -87,12 +78,12 @@ BEGIN
 
   -- Invalidate outstanding login challenges / rate-limiting state.
   -- The SQL table stores the raw identifier (email); delete it.
-  DELETE FROM admin_login_attempts
+  DELETE FROM public.admin_login_attempts
   WHERE identifier = admin_email;
 
   -- Clear the TOTP enrollment: preserve the account row but reset 2FA fields.
   -- totp_secret_encrypted is set to empty string (code treats as "no secret").
-  UPDATE admin_accounts
+  UPDATE public.admin_accounts
   SET
     totp_enabled = false,
     totp_secret_encrypted = '',
@@ -102,7 +93,7 @@ BEGIN
   WHERE id = target_id;
 
   -- Record in audit log (audit_logs has id, owner_id, action, entity, entity_id, detail, created_at)
-  INSERT INTO audit_logs (id, owner_id, action, entity, entity_id, detail, created_at)
+  INSERT INTO public.audit_logs (id, owner_id, action, entity, entity_id, detail, created_at)
   VALUES (
     'recv2fa_' || encode(gen_random_bytes(3), 'hex'),
     '__platform_admin__',
@@ -122,7 +113,9 @@ BEGIN
 
   RETURN;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, extensions;
 
--- 6. Grant execute on the recovery function to service_role
-GRANT EXECUTE ON FUNCTION admin_reset_2fa(text) TO service_role;
+-- 6. Only the service role may execute the recovery function. Postgres
+-- grants EXECUTE to PUBLIC by default, so revoke it explicitly.
+REVOKE ALL ON FUNCTION public.admin_reset_2fa(text) FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.admin_reset_2fa(text) TO service_role;
