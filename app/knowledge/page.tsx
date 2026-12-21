@@ -91,10 +91,25 @@ export default function KnowledgePage() {
   const [savingEntry, setSavingEntry] = useState(false);
 
   const [uploading, setUploading] = useState<string | null>(null);
+  const uploadingRef = useRef(false);
+  const [deletingSectionId, setDeletingSectionId] = useState<string | null>(null);
+  const [restoringVersionId, setRestoringVersionId] = useState<string | null>(null);
+  const [deletingAll, setDeletingAll] = useState(false);
+  const [removingSourceId, setRemovingSourceId] = useState<string | null>(null);
+  const [removingEntryId, setRemovingEntryId] = useState<string | null>(null);
+  const masterRef = useRef("");
+  const savedMasterRef = useRef("");
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const reload = useCallback(async () => {
+  useEffect(() => {
+    masterRef.current = master;
+  }, [master]);
+  useEffect(() => {
+    savedMasterRef.current = savedMaster;
+  }, [savedMaster]);
+
+  const reload = useCallback(async (options?: { forceMaster?: boolean }) => {
     setLoading(true);
     setError(null);
     try {
@@ -106,7 +121,10 @@ export default function KnowledgePage() {
       setData(bundle);
       setStructuredKb(skb);
       setOnboardingAnswers(onb.answers);
-      setMaster(bundle.master ?? "");
+      const hasUnsavedMaster = masterRef.current !== savedMasterRef.current;
+      if (options?.forceMaster || !hasUnsavedMaster) {
+        setMaster(bundle.master ?? "");
+      }
       setSavedMaster(bundle.master ?? "");
     } catch (err) {
       setError(errorMessage(err));
@@ -268,9 +286,18 @@ export default function KnowledgePage() {
       confirmLabel: "Remove section",
       tone: "bad",
     });
-    if (!ok) return;
-    const nextSections = structuredKb.sections.filter((s) => s.id !== sec.id);
-    await persistKbSections(nextSections, `Removed section "${sec.title}"`);
+    if (!ok || deletingSectionId) return;
+    setDeletingSectionId(sec.id);
+    try {
+      const nextSections = structuredKb.sections.filter((s) => s.id !== sec.id);
+      await persistKbSections(nextSections, `Removed section "${sec.title}"`);
+      toast.success("Section removed", "You can restore it from Version history.");
+    } catch (err) {
+      setNote({ tone: "bad", text: errorMessage(err) });
+      toast.error("Could not remove the section", errorMessage(err));
+    } finally {
+      setDeletingSectionId(null);
+    }
   };
 
   const handleRestoreVersion = async (version: KnowledgeVersion) => {
@@ -280,10 +307,18 @@ export default function KnowledgePage() {
       confirmLabel: "Restore version",
       tone: "info",
     });
-    if (!ok) return;
-    await persistKbSections(version.sections, `Restored snapshot: ${version.authorNote}`);
-    setHistoryOpen(false);
-    toast.success("Version restored", "Your Knowledge Base has been rolled back cleanly.");
+    if (!ok || restoringVersionId) return;
+    setRestoringVersionId(version.id);
+    try {
+      await persistKbSections(version.sections, `Restored snapshot: ${version.authorNote}`);
+      setHistoryOpen(false);
+      toast.success("Version restored", "Your Knowledge Base has been rolled back cleanly.");
+    } catch (err) {
+      setNote({ tone: "bad", text: errorMessage(err) });
+      toast.error("Could not restore that version", errorMessage(err));
+    } finally {
+      setRestoringVersionId(null);
+    }
   };
 
   const handleDeleteAllData = async () => {
@@ -294,11 +329,21 @@ export default function KnowledgePage() {
       confirmLabel: "Delete all data",
       tone: "bad",
     });
-    if (!ok) return;
-    await deleteAllUserProfileAndKnowledgeData(user.uid);
-    setStructuredKb(null);
-    await reload();
-    toast.success("All profile & Knowledge Base data deleted", "You can re-run onboarding whenever you like.");
+    if (!ok || deletingAll) return;
+    setDeletingAll(true);
+    try {
+      await deleteAllUserProfileAndKnowledgeData(user.uid);
+      setStructuredKb(null);
+      setMaster("");
+      setSavedMaster("");
+      await reload({ forceMaster: true });
+      toast.success("All profile & Knowledge Base data deleted", "You can re-run onboarding whenever you like.");
+    } catch (err) {
+      setNote({ tone: "bad", text: errorMessage(err) });
+      toast.error("Could not delete knowledge base data", errorMessage(err));
+    } finally {
+      setDeletingAll(false);
+    }
   };
 
   const saveMaster = async () => {
@@ -340,9 +385,15 @@ export default function KnowledgePage() {
   const uploadFiles = async (files: FileList | File[]) => {
     const list = Array.from(files);
     if (!list.length) return;
+    if (uploadingRef.current) {
+      setNote({ tone: "bad", text: "Wait for the current upload to finish before adding more files." });
+      return;
+    }
+    uploadingRef.current = true;
     setNote(null);
     let added = 0;
     const failures: string[] = [];
+    const truncated: string[] = [];
     for (const file of list) {
       setUploading(file.name);
       try {
@@ -361,28 +412,46 @@ export default function KnowledgePage() {
           content: extracted.text,
         });
         added += 1;
+        if (extracted.truncated) truncated.push(file.name);
       } catch (err) {
         failures.push(`${file.name}: ${errorMessage(err)}`);
       }
     }
     setUploading(null);
+    uploadingRef.current = false;
     if (added) await reload();
+    const truncatedNote = truncated.length
+      ? ` ${truncated.join(", ")} ${truncated.length === 1 ? "was" : "were"} too long and only the first part was stored — split ${truncated.length === 1 ? "it" : "them"} to add the rest.`
+      : "";
     if (added && !failures.length) {
       setNote({
-        tone: "ok",
-        text: `${added} file${added === 1 ? "" : "s"} added to your knowledge. The AI reads them on every run.`,
+        tone: truncated.length ? "bad" : "ok",
+        text: `${added} file${added === 1 ? "" : "s"} added to your knowledge. The AI reads them on every run.${truncatedNote}`,
       });
     } else if (failures.length) {
-      setNote({ tone: "bad", text: failures.slice(0, 3).join(" · ") });
+      setNote({ tone: "bad", text: `${failures.slice(0, 3).join(" · ")}${truncatedNote}` });
     }
   };
 
-  const removeSource = async (id: string) => {
+  const removeSource = async (source: KnowledgeSource) => {
+    if (removingSourceId) return;
+    const ok = await confirmDialog({
+      title: `Remove "${source.label}"?`,
+      message: "The AI will no longer read this source. This cannot be undone.",
+      confirmLabel: "Remove source",
+      tone: "bad",
+    });
+    if (!ok) return;
+    setRemovingSourceId(source.id);
     try {
-      await deleteKnowledgeSource(user.uid, id);
+      await deleteKnowledgeSource(user.uid, source.id);
       await reload();
+      toast.success("Source removed");
     } catch (err) {
       setNote({ tone: "bad", text: errorMessage(err) });
+      toast.error("Could not remove the source", errorMessage(err));
+    } finally {
+      setRemovingSourceId(null);
     }
   };
 
@@ -407,12 +476,25 @@ export default function KnowledgePage() {
     }
   };
 
-  const removeEntry = async (id: string) => {
+  const removeEntry = async (entry: KnowledgeEntry) => {
+    if (removingEntryId) return;
+    const ok = await confirmDialog({
+      title: `Delete "${entry.title}"?`,
+      message: "This note will no longer be passed to the AI. This cannot be undone.",
+      confirmLabel: "Delete note",
+      tone: "bad",
+    });
+    if (!ok) return;
+    setRemovingEntryId(entry.id);
     try {
-      await deleteKnowledgeEntry(user.uid, id);
+      await deleteKnowledgeEntry(user.uid, entry.id);
       await reload();
+      toast.success("Note deleted");
     } catch (err) {
       setNote({ tone: "bad", text: errorMessage(err) });
+      toast.error("Could not delete the note", errorMessage(err));
+    } finally {
+      setRemovingEntryId(null);
     }
   };
 
@@ -428,6 +510,8 @@ export default function KnowledgePage() {
           <button
             type="button"
             className="btn btn-sm btn-primary"
+            disabled={loading || !data || Boolean(error)}
+            title={loading || !data ? "Wait for your knowledge base to load" : error ? "Fix the load error first" : undefined}
             onClick={() => setAddingSecOpen((v) => !v)}
             aria-expanded={addingSecOpen}
           >
@@ -576,10 +660,11 @@ export default function KnowledgePage() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-danger"
+                                disabled={deletingSectionId !== null || savingSection}
                                 onClick={() => void handleDeleteSection(sec)}
                               >
                                 <Trash2 size={12} aria-hidden="true" />
-                                Remove
+                                {deletingSectionId === sec.id ? "Removing…" : "Remove"}
                               </button>
                             </>
                           )}
@@ -856,10 +941,11 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
                       </div>
                       <button
                         className="btn btn-sm btn-danger"
-                        onClick={() => void removeSource(source.id)}
+                        disabled={removingSourceId !== null}
+                        onClick={() => void removeSource(source)}
                         type="button"
                       >
-                        Remove
+                        {removingSourceId === source.id ? "Removing…" : "Remove"}
                       </button>
                     </div>
                   ))}
@@ -942,10 +1028,11 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
                       </button>
                       <button
                         className="btn btn-sm btn-danger"
-                        onClick={() => void removeEntry(entry.id)}
+                        disabled={removingEntryId !== null}
+                        onClick={() => void removeEntry(entry)}
                         type="button"
                       >
-                        Delete
+                        {removingEntryId === entry.id ? "Deleting…" : "Delete"}
                       </button>
                     </div>
                   ))}
@@ -975,9 +1062,9 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
             Delete every section, note, source and saved version, plus your setup answers. Your
             leads, campaigns and emails are not touched. This cannot be undone.
           </span>
-          <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleDeleteAllData()}>
+          <button type="button" className="btn btn-sm btn-danger" disabled={deletingAll || loading || !data} onClick={() => void handleDeleteAllData()}>
             <Trash2 size={12} aria-hidden="true" />
-            Delete all knowledge base data
+            {deletingAll ? "Deleting…" : "Delete all knowledge base data"}
           </button>
         </div>
       </section>
@@ -985,6 +1072,7 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
       <Modal
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
+        closeDisabled={restoringVersionId !== null}
         title="Version history"
         large
       >
@@ -1015,10 +1103,11 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={restoringVersionId !== null}
                       onClick={() => void handleRestoreVersion(ver)}
                     >
                       <RotateCcw size={12} />
-                      Restore
+                      {restoringVersionId === ver.id ? "Restoring…" : "Restore"}
                     </button>
                   )}
                 </div>

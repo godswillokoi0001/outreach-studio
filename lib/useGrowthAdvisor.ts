@@ -161,9 +161,7 @@ export function useGrowthAdvisor(
       loadAnalyticsBundle(uid),
       listLeadIndex(uid),
       getGrowthAdvisorReport(uid),
-      authedGet<{ job: BackgroundJobRecord | null }>("/api/ai/growth-advisor/jobs").catch(() => ({
-        job: null,
-      })),
+      authedGet<{ job: BackgroundJobRecord | null }>("/api/ai/growth-advisor/jobs"),
     ])
       .then(([prof, onbState, kBundle, sett, analyticsData, leads, cachedReport, jobRes]) => {
         if (!active) return;
@@ -216,12 +214,14 @@ export function useGrowthAdvisor(
   useEffect(() => {
     if (!isJobActive) return;
     let cancelled = false;
+    let consecutiveFailures = 0;
     const poll = () => {
       // A job poll every 1.8s in a hidden tab is pure transfer for output the
       // user cannot see; it resumes on the next visible tick.
       if (typeof document !== "undefined" && document.hidden) return;
       void authedGet<{ job: BackgroundJobRecord | null }>("/api/ai/growth-advisor/jobs")
         .then(async (res) => {
+          consecutiveFailures = 0;
           if (cancelled || !res.job) return;
           setResearchJob(res.job);
           if (res.job.status === "succeeded") {
@@ -238,8 +238,17 @@ export function useGrowthAdvisor(
             window.dispatchEvent(new CustomEvent(BACKGROUND_JOB_EVENT));
           }
         })
-        .catch(() => {
-          /* continue polling quietly */
+        .catch((err) => {
+          consecutiveFailures += 1;
+          // Stop after repeated failures instead of polling forever with a
+          // spinner that never resolves.
+          if (consecutiveFailures >= 5 && !cancelled) {
+            window.clearInterval(timer);
+            setResearching(false);
+            setError(
+              `Research status could not be checked (${errorMessage(err)}). The job may still be running — refresh this page to check again.`,
+            );
+          }
         });
     };
     const timer = window.setInterval(poll, 1800);
@@ -252,11 +261,11 @@ export function useGrowthAdvisor(
 
   /** "New Analysis": clear the saved thesis and pause auto-refresh until asked. */
   const clearReport = useCallback(async () => {
+    await clearGrowthAdvisorReport(uid);
     setReport(null);
     setResearchJob(null);
     setError(null);
     setAnalysisCleared(true);
-    await clearGrowthAdvisorReport(uid);
   }, [uid]);
 
   // Automatic background refresh when profile/data changes or report expires

@@ -116,9 +116,12 @@ export default function ConversationsPage() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [suppressedEmails, setSuppressedEmails] = useState<string[]>([]);
+  // Unknown is not "nobody is suppressed": if this list fails to load,
+  // sending stays disabled until a refresh succeeds.
+  const [suppressionLoadFailed, setSuppressionLoadFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [draftStatus, setDraftStatus] = useState<Record<string, "saving" | "saved">>({});
+  const [draftStatus, setDraftStatus] = useState<Record<string, "saving" | "saved" | "failed">>({});
   const savedTimers = useRef<Record<string, number>>({});
   const [sending, setSending] = useState<string | null>(null);
   const [subjects, setSubjects] = useState<Record<string, string>>({});
@@ -126,6 +129,7 @@ export default function ConversationsPage() {
   const [subjectBusy, setSubjectBusy] = useState<string | null>(null);
   const [draftBusy, setDraftBusy] = useState<string | null>(null);
   const [savedDraftAt, setSavedDraftAt] = useState<Record<string, string>>({});
+  const [savedDraftBody, setSavedDraftBody] = useState<Record<string, string>>({});
 
   /**
    * Pick up drafts saved from any device: a reply draft is a message row with
@@ -161,6 +165,14 @@ export default function ConversationsPage() {
         }
         return next;
       });
+      setSavedDraftBody((current) => {
+        const next = { ...current };
+        for (const reply of replyList) {
+          const stored = byId.get(replyDraftMessageId(reply.id));
+          if (stored?.status === "draft") next[reply.id] = stored.body ?? "";
+        }
+        return next;
+      });
     },
     [user.uid],
   );
@@ -180,12 +192,15 @@ export default function ConversationsPage() {
         listReplies(user.uid),
         listLeads(user.uid),
         listMessages(user.uid),
-        listSuppressions(user.uid).catch(() => []),
+        listSuppressions(user.uid).catch(() => null),
       ]);
       setReplies(r);
       setLeads(l);
       setMessages(m);
-      setSuppressedEmails(suppressions.map((entry) => entry.email.trim().toLowerCase()));
+      setSuppressionLoadFailed(suppressions === null);
+      if (suppressions) {
+        setSuppressedEmails(suppressions.map((entry) => entry.email.trim().toLowerCase()));
+      }
       applyStoredDrafts(r, m);
     } catch (err) {
       setError(errorMessage(err));
@@ -200,14 +215,17 @@ export default function ConversationsPage() {
       listReplies(user.uid),
       listLeads(user.uid),
       listMessages(user.uid),
-      listSuppressions(user.uid).catch(() => []),
+      listSuppressions(user.uid).catch(() => null),
     ]).then(
       ([r, l, m, suppressions]) => {
         if (!active) return;
         setReplies(r);
         setLeads(l);
         setMessages(m);
-        setSuppressedEmails(suppressions.map((entry) => entry.email.trim().toLowerCase()));
+        setSuppressionLoadFailed(suppressions === null);
+        if (suppressions) {
+          setSuppressedEmails(suppressions.map((entry) => entry.email.trim().toLowerCase()));
+        }
         applyStoredDrafts(r, m);
         setLoading(false);
       },
@@ -299,10 +317,16 @@ export default function ConversationsPage() {
     });
   }, [rows, filter]);
 
+  const maxPage = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, maxPage);
+  // safePage clamps rendering and the pager when the list shrinks.
   const paged = useMemo(
-    () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-    [filtered, page],
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage],
   );
+  // One action at a time across the whole pane: send/save/delete/stop must
+  // never race each other on the same (or a different) reply.
+  const actionBusy = busy !== null || sending !== null || draftBusy !== null || subjectBusy !== null;
 
   // The reading pane always shows a real reply, even before the first click.
   const activeReply = useMemo(
@@ -311,6 +335,7 @@ export default function ConversationsPage() {
   );
 
   const toggleHandled = async (reply: ReplyRow) => {
+    if (actionBusy) return;
     setBusy(reply.id);
     setError(null);
     setNotice(null);
@@ -330,6 +355,7 @@ export default function ConversationsPage() {
    * sync remembers the dismissal, so the next sync does not import it again.
    */
   const deleteReplyRecord = async (reply: ReplyRow) => {
+    if (actionBusy) return;
     const proceed = await confirmDialog({
       title: "Delete this reply?",
       message:
@@ -355,6 +381,7 @@ export default function ConversationsPage() {
   };
 
   const suppressReply = async (reply: ReplyRow) => {
+    if (actionBusy) return;
     const proceed = await confirmDialog({
       title: "Stop contact with this prospect?",
       message: "They will be added to the do-not-contact list and never emailed again.",
@@ -407,15 +434,17 @@ export default function ConversationsPage() {
    */
   const changeDraft = (replyId: string, value: string) => {
     setDrafts((current) => ({ ...current, [replyId]: value }));
-    saveReplyDraft(user.uid, replyId, value);
+    const stored = saveReplyDraft(user.uid, replyId, value);
     setDraftStatus((current) => ({ ...current, [replyId]: "saving" }));
     window.clearTimeout(savedTimers.current[replyId]);
     savedTimers.current[replyId] = window.setTimeout(() => {
-      setDraftStatus((current) => ({ ...current, [replyId]: "saved" }));
+      // Only claim "saved" when the browser write actually succeeded.
+      setDraftStatus((current) => ({ ...current, [replyId]: stored ? "saved" : "failed" }));
     }, 450);
   };
 
   const saveDraft = async (reply: ReplyRow) => {
+    if (actionBusy) return;
     const bodyText = (drafts[reply.id] ?? reply.draft_reply ?? "").trim();
     if (!bodyText) {
       setError("Write a reply before saving it as a draft.");
@@ -435,6 +464,8 @@ export default function ConversationsPage() {
       });
       setSubjects((current) => ({ ...current, [reply.id]: subjectValue }));
       setSavedDraftAt((current) => ({ ...current, [reply.id]: new Date().toISOString() }));
+      setSavedDraftBody((current) => ({ ...current, [reply.id]: bodyText }));
+      setDraftStatus((current) => ({ ...current, [reply.id]: "saved" }));
       setNotice(
         `Draft saved for ${reply.business ?? reply.from_email ?? "this reply"}.`,
       );
@@ -446,6 +477,7 @@ export default function ConversationsPage() {
   };
 
   const discardDraft = async (reply: ReplyRow) => {
+    if (actionBusy) return;
     setDraftBusy(reply.id);
     setError(null);
     try {
@@ -454,6 +486,16 @@ export default function ConversationsPage() {
       setDrafts((current) => ({ ...current, [reply.id]: "" }));
       setSubjects((current) => ({ ...current, [reply.id]: "" }));
       setSavedDraftAt((current) => {
+        const next = { ...current };
+        delete next[reply.id];
+        return next;
+      });
+      setSavedDraftBody((current) => {
+        const next = { ...current };
+        delete next[reply.id];
+        return next;
+      });
+      setDraftStatus((current) => {
         const next = { ...current };
         delete next[reply.id];
         return next;
@@ -467,6 +509,7 @@ export default function ConversationsPage() {
   };
 
   const suggestSubject = async (reply: ReplyRow) => {
+    if (actionBusy) return;
     const bodyText = (drafts[reply.id] ?? reply.draft_reply ?? "").trim();
     if (!bodyText) {
       setError("Write your reply first, then suggest a subject.");
@@ -490,6 +533,15 @@ export default function ConversationsPage() {
   };
 
   const sendReply = async (reply: ReplyRow) => {
+    if (actionBusy) return;
+    if (suppressionLoadFailed) {
+      setError("The do-not-contact list could not be loaded, so sending is paused. Refresh and try again.");
+      return;
+    }
+    if (stoppedReplyIds.has(reply.id)) {
+      setError("This prospect asked to stop contact, so this reply cannot be sent.");
+      return;
+    }
     const body = (drafts[reply.id] ?? reply.draft_reply ?? "").trim();
     if (!body) {
       setError("Write a reply before sending it.");
@@ -537,31 +589,43 @@ export default function ConversationsPage() {
         { requireWorkspace: true },
       );
 
-      await recordOutgoingReply(user.uid, {
-        lead_id: reply.lead_id ?? "",
-        campaign_id: reply.campaign_id,
-        subject,
-        body,
-        gmail_id: sent.id,
-        thread_id: sent.threadId ?? reply.thread_id ?? null,
-      });
-      if (reply.lead_id) {
-        await updateLeadFields(user.uid, reply.lead_id, { status: "replied" });
-      }
-      await updateReplyHandled(user.uid, reply.id, true);
-      // The saved draft has become the sent message; keeping it would leave a
-      // stale copy in the inbox drafts.
+      // Gmail has confirmed the send. Bookkeeping failures from here must
+      // never look like a failed send, or the user will send a duplicate.
+      let bookkeepingError: string | null = null;
       try {
+        await recordOutgoingReply(user.uid, {
+          lead_id: reply.lead_id ?? "",
+          campaign_id: reply.campaign_id,
+          subject,
+          body,
+          gmail_id: sent.id,
+          thread_id: sent.threadId ?? reply.thread_id ?? null,
+        });
+        if (reply.lead_id) {
+          await updateLeadFields(user.uid, reply.lead_id, { status: "replied" });
+        }
+        await updateReplyHandled(user.uid, reply.id, true);
+        // The saved draft has become the sent message; keeping it would leave
+        // a stale copy in the inbox drafts.
         await deleteReplyDraftMessage(user.uid, reply.id);
-      } catch {
-        /* sending already succeeded; a leftover draft row is harmless */
+      } catch (bookErr) {
+        bookkeepingError = errorMessage(bookErr);
       }
       setSavedDraftAt((current) => {
         const next = { ...current };
         delete next[reply.id];
         return next;
       });
-      setNotice(`Reply sent to ${to}.`);
+      setSavedDraftBody((current) => {
+        const next = { ...current };
+        delete next[reply.id];
+        return next;
+      });
+      setNotice(
+        bookkeepingError
+          ? `Reply sent to ${to}. Do not send it again — updating the conversation record failed (${bookkeepingError}). Refresh to check its status.`
+          : `Reply sent to ${to}.`,
+      );
       clearReplyDraft(user.uid, reply.id);
       setDrafts((current) => ({ ...current, [reply.id]: "" }));
       setDraftStatus((current) => ({ ...current, [reply.id]: "saved" }));
@@ -593,6 +657,19 @@ export default function ConversationsPage() {
       <div className="stack">
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
+        {suppressionLoadFailed && (
+          <Banner tone="warn">
+            <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10, flexWrap: "wrap" }}>
+              <span>
+                The do-not-contact list could not be loaded, so sending replies is paused until it
+                can be checked.
+              </span>
+              <button type="button" className="btn btn-sm" disabled={loading} onClick={() => void reload()}>
+                {loading ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+          </Banner>
+        )}
 
         <UnderlineTabs
           ariaLabel="Reply filters"
@@ -679,7 +756,7 @@ export default function ConversationsPage() {
                 ))}
                 {Math.ceil(filtered.length / PAGE_SIZE) > 1 && (
                   <div className="inbox-list-foot">
-                    <Pager page={page} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
+                    <Pager page={safePage} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
                   </div>
                 )}
               </div>
@@ -780,7 +857,7 @@ export default function ConversationsPage() {
                       <button
                         className="btn btn-sm btn-ghost"
                         onClick={() => void suggestSubject(reply)}
-                        disabled={subjectBusy === reply.id || sending !== null}
+                        disabled={actionBusy}
                         type="button"
                         title="Suggest subject lines from your reply"
                       >
@@ -795,6 +872,7 @@ export default function ConversationsPage() {
                             key={idea}
                             className="btn btn-sm btn-ghost"
                             type="button"
+                            disabled={actionBusy}
                             title="Use this subject"
                             onClick={() => setSubjects((current) => ({ ...current, [reply.id]: idea }))}
                           >
@@ -815,15 +893,16 @@ export default function ConversationsPage() {
                       <button
                         className="btn btn-sm btn-primary"
                         onClick={() => void sendReply(reply)}
-                        disabled={sending !== null}
+                        disabled={actionBusy || suppressionLoadFailed || stoppedReplyIds.has(reply.id)}
                         type="button"
+                        title={suppressionLoadFailed ? "Sending is paused until the do-not-contact list loads" : stoppedReplyIds.has(reply.id) ? "This prospect asked to stop contact" : undefined}
                       >
                         {sending === reply.id ? "Sending…" : "Send reply"}
                       </button>
                       <button
                         className="btn btn-sm"
                         onClick={() => void saveDraft(reply)}
-                        disabled={draftBusy === reply.id || sending !== null}
+                        disabled={actionBusy}
                         type="button"
                         title="Save this draft to finish later"
                       >
@@ -834,7 +913,7 @@ export default function ConversationsPage() {
                         <button
                           className="btn btn-sm btn-ghost"
                           onClick={() => changeDraft(reply.id, reply.draft_reply ?? "")}
-                          disabled={sending !== null}
+                          disabled={actionBusy}
                           type="button"
                         >
                           Use suggested reply
@@ -851,16 +930,22 @@ export default function ConversationsPage() {
                         >
                           {draftStatus[reply.id] === "saving"
                             ? "Saving…"
-                            : savedDraftAt[reply.id]
-                              ? "Draft saved"
-                              : "Saved here"}
+                            : draftStatus[reply.id] === "failed"
+                              ? "Not saved in this browser"
+                              : savedDraftAt[reply.id] &&
+                                  (drafts[reply.id] ?? reply.draft_reply ?? "").trim() !==
+                                    (savedDraftBody[reply.id] ?? "").trim()
+                                ? "Unsaved changes"
+                                : savedDraftAt[reply.id]
+                                  ? "Draft saved"
+                                  : "Saved here"}
                         </span>
                       )}
                       {savedDraftAt[reply.id] && (
                         <button
                           className="btn btn-sm btn-ghost"
                           onClick={() => void discardDraft(reply)}
-                          disabled={draftBusy === reply.id || sending !== null}
+                          disabled={actionBusy}
                           type="button"
                           title="Delete the saved draft"
                         >
@@ -874,7 +959,7 @@ export default function ConversationsPage() {
                     <button
                       className="btn btn-sm"
                       onClick={() => void toggleHandled(reply)}
-                      disabled={busy === reply.id}
+                      disabled={actionBusy}
                       type="button"
                     >
                       {reply.handled ? "Mark as needing a reply" : "Mark handled"}
@@ -882,7 +967,7 @@ export default function ConversationsPage() {
                     <button
                       className="btn btn-sm btn-danger"
                       onClick={() => void suppressReply(reply)}
-                      disabled={busy === reply.id || stoppedReplyIds.has(reply.id)}
+                      disabled={actionBusy || stoppedReplyIds.has(reply.id)}
                       type="button"
                     >
                       {stoppedReplyIds.has(reply.id) ? "Stopped" : "Stop contact"}
@@ -890,7 +975,7 @@ export default function ConversationsPage() {
                     <button
                       className="btn btn-sm btn-ghost"
                       onClick={() => void deleteReplyRecord(reply)}
-                      disabled={busy === reply.id}
+                      disabled={actionBusy}
                       type="button"
                       title="Delete this reply"
                     >

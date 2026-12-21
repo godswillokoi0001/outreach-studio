@@ -2727,8 +2727,10 @@ export async function getGrowthProfile(uid: string): Promise<GrowthProfile> {
       idealCustomer: String(raw.idealCustomer ?? ""),
       updatedAt: raw.updatedAt ? String(raw.updatedAt) : undefined,
     };
-  } catch {
-    return { ...EMPTY_GROWTH_PROFILE };
+  } catch (err) {
+    // A load failure must not pose as an empty profile the user then
+    // overwrites by saving.
+    handleDataError(err, OperationType.GET, `users/${uid}/knowledge/${docId}`);
   }
 }
 
@@ -2775,8 +2777,8 @@ export async function getGrowthAdvisorReport(uid: string): Promise<GrowthAdvisor
     const raw = JSON.parse(String(snap.data().content ?? "null")) as GrowthAdvisorReport | null;
     if (!raw || !Array.isArray(raw.recommendations)) return null;
     return raw;
-  } catch {
-    return null;
+  } catch (err) {
+    handleDataError(err, OperationType.GET, `users/${uid}/knowledge/${docId}`);
   }
 }
 

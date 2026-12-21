@@ -15,13 +15,13 @@ import {
 import { useAuth } from "@/components/AuthProvider";
 import { formatApproxEta } from "@/components/BackgroundJobsBar";
 import { GrowthProfileForm } from "@/components/GrowthProfileForm";
-import { Badge, Banner, Card, LoadingState } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, LoadingState } from "@/components/ui";
 import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
 import { fmtDay } from "@/lib/format";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { GrowthExecuteModal } from "@/components/GrowthExecuteModal";
 import { NarratorControl } from "@/components/NarratorControl";
-import { useToast } from "@/components/Feedback";
+import { useConfirm, useToast } from "@/components/Feedback";
 import {
   CATEGORY_LABELS,
   type GrowthRecommendation,
@@ -33,6 +33,8 @@ import { usePersistedPageState } from "@/lib/usePersistedPageState";
 function GrowthAdvisorContent() {
   const { user } = useAuth();
   const toast = useToast();
+  const confirmDialog = useConfirm();
+  const [clearingReport, setClearingReport] = useState(false);
   const searchParams = useSearchParams();
   const highlightId = searchParams.get("highlight");
 
@@ -150,13 +152,30 @@ function GrowthAdvisorContent() {
           report
             ? [
                 {
-                  label: "Start a new analysis",
+                  label: clearingReport ? "Clearing analysis…" : "Start a new analysis",
                   section: "Analysis",
+                  disabled: clearingReport || researching,
                   onSelect: () => {
-                    setExecuteOpen(false);
-                    setSelectedPlayId(null);
-                    void clearReport();
-                    toast.success("Ready for a fresh analysis", "Press Start research when you want a new report. Nothing runs until then.");
+                    void (async () => {
+                      const ok = await confirmDialog({
+                        title: "Start a new analysis?",
+                        message: "The current report and recommendations are deleted. Your business profile stays. This cannot be undone.",
+                        confirmLabel: "Delete report",
+                        tone: "bad",
+                      });
+                      if (!ok) return;
+                      setClearingReport(true);
+                      try {
+                        await clearReport();
+                        setExecuteOpen(false);
+                        setSelectedPlayId(null);
+                        toast.success("Ready for a fresh analysis", "Press Start research when you want a new report. Nothing runs until then.");
+                      } catch (err) {
+                        toast.error("Could not clear the analysis", err instanceof Error ? err.message : "Try again.");
+                      } finally {
+                        setClearingReport(false);
+                      }
+                    })();
                   },
                 },
               ]
@@ -181,7 +200,7 @@ function GrowthAdvisorContent() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => setProfileExpanded((v) => !v)}
+                onClick={() => setProfileExpanded(!profileExpanded)}
                 aria-expanded={profileExpanded}
               >
                 {profileExpanded ? (
@@ -618,6 +637,22 @@ function GrowthAdvisorContent() {
                   : `${completeness.missingFields.length} profile field${completeness.missingFields.length === 1 ? "" : "s"} still needed: ${completeness.missingFields.join(", ")}.`}
               </span>
             </div>
+          </Card>
+        )}
+
+        {report && report.recommendations.length > 0 && filteredRecs.length === 0 && (
+          <Card>
+            <EmptyState
+              title="No recommendations in this category"
+              actions={
+                <button type="button" className="btn btn-sm" onClick={() => setCategoryFilter("all")}>
+                  Show all recommendations
+                </button>
+              }
+            >
+              This report has {report.recommendations.length} recommendation
+              {report.recommendations.length === 1 ? "" : "s"}, but none in the selected category.
+            </EmptyState>
           </Card>
         )}
 

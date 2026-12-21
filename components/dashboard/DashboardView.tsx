@@ -94,7 +94,9 @@ export interface DashboardViewProps {
   firstName: string;
   todayLabel: string;
   onConnectGoogle: () => void;
+  connecting?: boolean;
   onSendDue: () => void;
+  sendingDue?: boolean;
   onClearActivity: () => void;
 }
 
@@ -106,7 +108,9 @@ export function DashboardView({
   firstName,
   todayLabel,
   onConnectGoogle,
+  connecting = false,
   onSendDue,
+  sendingDue = false,
   onClearActivity,
 }: DashboardViewProps) {
   const derived = useMemo(() => {
@@ -151,7 +155,8 @@ export function DashboardView({
     const opened14 = days.reduce((sum, day) => sum + day.opened, 0);
     const thisWeek = days.slice(7).reduce((sum, day) => sum + day.sent, 0);
     const lastWeek = days.slice(0, 7).reduce((sum, day) => sum + day.sent, 0);
-    const trend = lastWeek === 0 ? (thisWeek > 0 ? 100 : 0) : ((thisWeek - lastWeek) / lastWeek) * 100;
+    // No sends last week means there is no percentage trend to report.
+    const trend = lastWeek === 0 ? null : ((thisWeek - lastWeek) / lastWeek) * 100;
     const maxDay = Math.max(1, ...days.map((day) => Math.max(day.sent, day.opened)));
     const chartHasData = days.some((day) => day.sent > 0 || day.opened > 0);
 
@@ -161,7 +166,8 @@ export function DashboardView({
       const needsAttention = campaign.status === "paused" || (campaign.leads > 0 && campaign.sent === 0);
       return { ...campaign, progress, needsAttention };
     });
-    const activeCampaigns = campaigns.filter((campaign) => campaign.status === "running").length;
+    const activeCampaigns = data.campaignTotals?.active ?? campaigns.filter((campaign) => campaign.status === "running").length;
+    const totalCampaigns = data.campaignTotals?.total ?? data.campaigns.length;
 
     // ---- Attention queue ------------------------------------------------------
     const attention: {
@@ -238,7 +244,7 @@ export function DashboardView({
     const setup = [
       { href: "/knowledge", title: "Business knowledge", hint: data.knowledgeEmpty ? "Add your business details" : "Added", done: !data.knowledgeEmpty },
       { href: "/sheets", title: "Leads", hint: data.leads.total ? `${data.leads.total} imported` : "Import a sheet", done: data.leads.total > 0 },
-      { href: "/campaigns", title: "First campaign", hint: data.campaigns.length ? `${data.campaigns.length} created` : "Create your first campaign", done: data.campaigns.length > 0 },
+      { href: "/campaigns", title: "First campaign", hint: totalCampaigns ? `${totalCampaigns} created` : "Create your first campaign", done: totalCampaigns > 0 },
       { href: "/integrations", title: "Google connection", hint: workspaceToken ? "Gmail connected" : "Connect Gmail to send", done: Boolean(workspaceToken) },
     ];
     const setupDone = setup.filter((step) => step.done).length;
@@ -271,6 +277,7 @@ export function DashboardView({
       chartHasData,
       campaigns,
       activeCampaigns,
+      totalCampaigns,
       attention,
       funnel,
       funnelMax,
@@ -302,8 +309,8 @@ export function DashboardView({
           <p className="db-summary">{derived.summary}</p>
           <div className="db-hero-actions">
             {!workspaceToken ? (
-              <button type="button" className="btn btn-primary" onClick={onConnectGoogle}>
-                Connect Google
+              <button type="button" className="btn btn-primary" disabled={connecting} onClick={onConnectGoogle}>
+                {connecting ? "Opening Google…" : "Connect Google"}
                 <ArrowRight size={14} aria-hidden="true" />
               </button>
             ) : primaryAction ? (
@@ -337,9 +344,13 @@ export function DashboardView({
             </div>
           </div>
           {data.dueScheduledCount > 0 && (
-            <button type="button" className="btn btn-sm db-due" onClick={onSendDue}>
+            <button type="button" className="btn btn-sm db-due" disabled={sendingDue} onClick={onSendDue}>
               <Clock size={13} aria-hidden="true" />
-              Send {data.dueScheduledCount} due now
+              {sendingDue
+                ? "Sending…"
+                : data.dueScheduledCount > 8
+                  ? `Send next 8 of ${data.dueScheduledCount} due`
+                  : `Send ${data.dueScheduledCount} due now`}
             </button>
           )}
           <div className="db-meta-row">
@@ -482,11 +493,13 @@ export function DashboardView({
                   </div>
                   <div className="db-perf-caption">
                     Gmail sends, follow-ups included
-                    {derived.lastWeek > 0 || derived.thisWeek > 0 ? (
+                    {derived.trend !== null ? (
                       <span className="db-trend" data-dir={derived.trend >= 0 ? "up" : "down"}>
                         {derived.trend >= 0 ? "+" : ""}
                         {Math.round(derived.trend)}% vs previous week
                       </span>
+                    ) : derived.thisWeek > 0 ? (
+                      <span className="db-trend" data-dir="up">New this week</span>
                     ) : null}
                   </div>
                   <dl className="db-figures">
@@ -503,7 +516,7 @@ export function DashboardView({
                     <div>
                       <dt>Active campaigns</dt>
                       <dd className="num">{derived.activeCampaigns}</dd>
-                      <span className="num">{num.format(data.campaigns.length)} total</span>
+                      <span className="num">{num.format(derived.totalCampaigns)} total</span>
                     </div>
                   </dl>
                 </div>
@@ -578,8 +591,8 @@ export function DashboardView({
                     Campaigns
                   </h2>
                   <p className="db-panel-sub">
-                    {data.campaigns.length
-                      ? `${derived.activeCampaigns} running · ${data.campaigns.length} total`
+                    {derived.totalCampaigns
+                      ? `${derived.activeCampaigns} running · ${derived.totalCampaigns} total`
                       : "Groups of leads with a shared goal"}
                   </p>
                 </div>

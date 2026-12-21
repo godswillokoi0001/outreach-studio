@@ -19,6 +19,7 @@
  */
 
 import { randomId } from "../crypto";
+import { countFinishedFollowUps } from "./cadence";
 import { safeGreeting } from "../contact-name";
 import { isBounceOrDaemonMessage } from "../gmail-bounce";
 import { enforceSingleCanonicalSignOff } from "../outreach-rules";
@@ -1802,7 +1803,7 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
     automation: followUpAutomationState({ settings: autoSettings, gmail }),
     stats: {
       activeCount: active.length,
-      completedCount: completed.length,
+      completedCount: countFinishedFollowUps(completed),
       stoppedCount: stopped.length,
       failedCount: failed.length,
     },

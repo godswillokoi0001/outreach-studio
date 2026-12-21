@@ -3,7 +3,7 @@
 import { BrandLoader } from "@/components/BrandLoader";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { BookOpen, Camera, KeyRound, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { PasswordStrengthInput } from "@/components/PasswordStrengthInput";
@@ -169,6 +169,10 @@ export default function SettingsPage() {
   const [memoryStats, setMemoryStats] = useState<{ count: number; bytes: number; lastAt: number } | null>(null);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [clearingMemory, setClearingMemory] = useState(false);
+  const [suppressionError, setSuppressionError] = useState<string | null>(null);
+  const [suppressionBusy, setSuppressionBusy] = useState<string | null>(null);
+  const [reconnectBusy, setReconnectBusy] = useState(false);
+  const [dangerBusy, setDangerBusy] = useState(false);
   const [clearActivityOpen, setClearActivityOpen] = useState(false);
 
   const changeDeveloperMode = (on: boolean) => {
@@ -176,7 +180,8 @@ export default function SettingsPage() {
       window.localStorage.setItem(DEVELOPER_MODE_KEY, on ? "true" : "false");
       window.dispatchEvent(new Event(DEVELOPER_MODE_KEY));
     } catch {
-      /* storage unavailable */
+      toast.error("Developer mode was not changed", "This browser blocked saving the preference.");
+      return;
     }
     toast.info(
       on ? "Developer mode enabled" : "Developer mode disabled",
@@ -184,33 +189,34 @@ export default function SettingsPage() {
     );
   };
 
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      try {
-        const settings = await getSettings(user.uid);
-        if (active) {
-          setForm(settings);
-          setSavedForm(settings);
-        }
-      } catch (err) {
-        if (active) setFailure(errorMessage(err));
-      }
-      if (active) setLoading(false);
-
-      // The suppression list is optional: a database hiccup must not hide the
-      // settings that did load.
-      try {
-        const sup = await listSuppressions(user.uid);
-        if (active) setSuppressions(sup);
-      } catch {
-        /* ignore */
-      }
-    })();
-    return () => {
-      active = false;
-    };
+  const loadSettings = useCallback(async () => {
+    try {
+      const settings = await getSettings(user.uid);
+      setForm(settings);
+      setSavedForm(settings);
+      setFailure(null);
+    } catch (err) {
+      // Keep savedForm null: the form stays gated so defaults are never
+      // edited or saved over the real settings.
+      setFailure(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+    // A suppression hiccup must not hide settings that did load, but it must
+    // not look like an empty list either.
+    try {
+      const sup = await listSuppressions(user.uid);
+      setSuppressions(sup);
+      setSuppressionError(null);
+    } catch (err) {
+      setSuppressionError(errorMessage(err));
+    }
   }, [user.uid]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void loadSettings(), 0);
+    return () => window.clearTimeout(timer);
+  }, [loadSettings]);
 
   // Which addresses Gmail will really send from on the connected account.
   // Without this, a typed sending address could look saved while Gmail
@@ -249,6 +255,8 @@ export default function SettingsPage() {
         if (!active) return;
         setSendAsInfo(null);
         setSendAsLoadError(errorMessage(err));
+      } finally {
+        if (active) setSendAsLoading(false);
       }
     })();
     return () => {
@@ -297,6 +305,10 @@ export default function SettingsPage() {
     setForm((prev) => ({ ...prev, [key]: value }));
 
   const save = async () => {
+    if (!savedForm) {
+      toast.error("Settings have not loaded yet", "Wait for them to load, or refresh, so defaults are not saved over your real settings.");
+      return;
+    }
     // Say what is wrong here instead of letting the store silently clamp a
     // value and then reporting "Settings saved" for rules that never applied.
     const problems: string[] = [];
@@ -342,25 +354,31 @@ export default function SettingsPage() {
   };
 
   const block = async () => {
+    if (suppressionBusy || suppressionError) return;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       setFailure("Enter a valid email address to suppress it.");
       return;
     }
     setFailure(null);
+    setSuppressionBusy("add");
     try {
       await addSuppression(user.uid, email, reason || "Added manually");
       setEmail("");
       setReason("");
       setSuppressions(await listSuppressions(user.uid));
+      setSuppressionError(null);
       toast.success("Address suppressed", "It will never be contacted.");
     } catch (err) {
       const message = errorMessage(err);
       setFailure(message);
       toast.error("Could not suppress that address", message);
+    } finally {
+      setSuppressionBusy(null);
     }
   };
 
   const unblock = async (value: string) => {
+    if (suppressionBusy) return;
     const ok = await confirmDialog({
       title: `Allow contact with ${value} again?`,
       message: "The address is removed from the suppression list and can be emailed again.",
@@ -369,14 +387,18 @@ export default function SettingsPage() {
     });
     if (!ok) return;
     setFailure(null);
+    setSuppressionBusy(value);
     try {
       await removeSuppression(user.uid, value);
       setSuppressions(await listSuppressions(user.uid));
+      setSuppressionError(null);
       toast.success("Contact allowed again", value);
     } catch (err) {
       const message = errorMessage(err);
       setFailure(message);
       toast.error("Could not update the suppression list", message);
+    } finally {
+      setSuppressionBusy(null);
     }
   };
 
@@ -521,6 +543,8 @@ export default function SettingsPage() {
   }, [loading]);
 
   const dirty = savedForm !== null && JSON.stringify(form) !== JSON.stringify(savedForm);
+  const settingsReady = savedForm !== null;
+  const sendAsBusy = sendAsLoading || Boolean(workspaceToken && !sendAsInfo && !sendAsLoadError);
 
   // Live sender-identity check for the address currently in the form,
   // assessed against the alias list Gmail returned for this account.
@@ -599,7 +623,18 @@ export default function SettingsPage() {
         </nav>
 
       <div className="stack">
-        {failure && <Banner tone="bad">{failure}</Banner>}
+        {failure && (
+          <Banner tone="bad">
+            <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10, flexWrap: "wrap" }}>
+              <span>{failure}{!settingsReady ? " Sender, footer and sending rules stay locked until your real settings load." : ""}</span>
+              {!settingsReady && (
+                <button type="button" className="btn btn-sm" disabled={loading} onClick={() => { setLoading(true); void loadSettings(); }}>
+                  {loading ? "Retrying…" : "Retry"}
+                </button>
+              )}
+            </div>
+          </Banner>
+        )}
         {loading && <BrandLoader />}
 
         <div className="grid grid-2 settings-top" style={{ gap: 14 }}>
@@ -729,8 +764,17 @@ export default function SettingsPage() {
             )}
             <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               {(!workspaceToken || workspaceCanSend === false) && (
-                <button type="button" className="btn btn-sm btn-primary" onClick={() => void reconnectWorkspace(Boolean(workspaceToken))}>
-                  {workspaceToken ? "Reconnect Gmail" : "Connect Google"}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={reconnectBusy}
+                  onClick={() => {
+                    if (reconnectBusy) return;
+                    setReconnectBusy(true);
+                    void reconnectWorkspace(Boolean(workspaceToken)).finally(() => setReconnectBusy(false));
+                  }}
+                >
+                  {reconnectBusy ? "Opening Google…" : workspaceToken ? "Reconnect Gmail" : "Connect Google"}
                 </button>
               )}
               <Link href="/integrations" className="btn btn-sm">
@@ -740,6 +784,7 @@ export default function SettingsPage() {
           </div>
         </Card>
 
+        <fieldset disabled={!settingsReady} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <Card id="sender" title="Sender identity" sub="Used in every email and in the signature.">
           <div className="grid grid-3">
             <Field label="Your name">
@@ -786,7 +831,7 @@ export default function SettingsPage() {
               className="select"
               aria-label="Choose a verified sending address"
               value={senderSelectValue}
-              disabled={!workspaceToken || sendAsLoading}
+              disabled={!workspaceToken || sendAsBusy}
               onChange={(e) => {
                 if (e.target.value !== "__custom__") set("sender_email", e.target.value);
               }}
@@ -825,7 +870,7 @@ export default function SettingsPage() {
               address, so Knowrevo blocks sending until the address is verified. Leave it blank to
               send from the connected account.
             </span>
-            {sendAsLoading && <span className="hint">Checking which addresses Gmail can send from…</span>}
+            {sendAsBusy && <span className="hint">Checking which addresses Gmail can send from…</span>}
             {!workspaceToken && (
               <span className="hint">
                 Connect Google above to check which sending addresses Gmail will accept.
@@ -845,8 +890,8 @@ export default function SettingsPage() {
                 {senderAssessment.message
                   .replace(" Nothing was sent.", " Sending is blocked until this is fixed.")
                   .replace("so nothing was sent rather", "so sending is blocked rather")}{" "}
-                <button type="button" className="btn btn-sm btn-ghost" disabled={sendAsLoading} onClick={() => void loadSendAs()}>
-                  {sendAsLoading ? "Checking…" : "Check again"}
+                <button type="button" className="btn btn-sm btn-ghost" disabled={sendAsBusy} onClick={() => void loadSendAs()}>
+                  {sendAsBusy ? "Checking…" : "Check again"}
                 </button>
               </Banner>
             )}
@@ -863,6 +908,9 @@ export default function SettingsPage() {
           </Field>
         </Card>
 
+        </fieldset>
+
+        <fieldset disabled={!settingsReady} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <Card
           id="footer"
           title="Footer and signature"
@@ -932,6 +980,8 @@ export default function SettingsPage() {
           </div>
         </Card>
 
+        </fieldset>
+
         <div id="ai-engine">
           {!loading && (
             <AiProviderSettingsCard />
@@ -978,6 +1028,7 @@ export default function SettingsPage() {
           )}
         </Card>
 
+        <fieldset disabled={!settingsReady} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <Card
           id="sending"
           title="Sending rules"
@@ -1129,7 +1180,20 @@ export default function SettingsPage() {
           </p>
         </Card>
 
+        </fieldset>
+
+        <fieldset disabled={!settingsReady} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         <Card id="suppression" title="Suppression list" sub="Contacts who must never be emailed again, including automatic opt-outs.">
+          {suppressionError && (
+            <div style={{ marginBottom: 12 }}>
+              <Banner tone="bad">
+                <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10, flexWrap: "wrap" }}>
+                  <span>The suppression list could not be loaded ({suppressionError}). It is not empty — changes are paused until it loads.</span>
+                  <button type="button" className="btn btn-sm" onClick={() => { setLoading(true); void loadSettings(); }}>Retry</button>
+                </div>
+              </Banner>
+            </div>
+          )}
           <div className="row" style={{ marginBottom: 12, alignItems: "flex-end", flexWrap: "wrap", gap: 10 }}>
             <Field label="Email address">
               <input
@@ -1138,6 +1202,7 @@ export default function SettingsPage() {
                 placeholder="email@example.com"
                 type="email"
                 value={email}
+                disabled={suppressionBusy !== null || Boolean(suppressionError)}
                 onChange={(e) => setEmail(e.target.value)}
               />
             </Field>
@@ -1147,14 +1212,15 @@ export default function SettingsPage() {
                 style={{ width: 280, maxWidth: "100%" }}
                 placeholder="Asked to stop"
                 value={reason}
+                disabled={suppressionBusy !== null || Boolean(suppressionError)}
                 onChange={(e) => setReason(e.target.value)}
               />
             </Field>
-            <button className="btn" onClick={() => void block()} type="button">
-              Suppress address
+            <button className="btn" onClick={() => void block()} type="button" disabled={suppressionBusy !== null || Boolean(suppressionError)}>
+              {suppressionBusy === "add" ? "Suppressing…" : "Suppress address"}
             </button>
           </div>
-          {suppressions.length === 0 ? (
+          {suppressionError ? null : suppressions.length === 0 ? (
             <Empty title="No suppressed addresses">
               Addresses are added here automatically when replies are synced and a prospect asks you to stop.
             </Empty>
@@ -1184,13 +1250,16 @@ export default function SettingsPage() {
                   className="btn btn-sm btn-ghost"
                   onClick={() => void unblock(entry.email)}
                   type="button"
+                  disabled={suppressionBusy !== null}
                 >
-                  Allow again
+                  {suppressionBusy === entry.email ? "Updating…" : "Allow again"}
                 </button>
               )}
             />
           )}
         </Card>
+
+        </fieldset>
 
         <Card
           id="knowledge-base"
@@ -1242,15 +1311,16 @@ export default function SettingsPage() {
               title: "Clear operator memory",
               body: "Deletes every saved conversation, message and action log. The operator will not remember any of it.",
               label: clearingMemory ? "Clearing…" : "Clear memory",
-              disabled: clearingMemory || !memoryStats || memoryStats.count === 0,
+              disabled: clearingMemory || dangerBusy || !memoryStats || memoryStats.count === 0,
               onClick: () => void clearMemory(),
             },
             {
               title: "Delete profile and knowledge base",
               body: "Deletes your setup answers, knowledge sections, version history, notes, uploaded documents and Growth Advisor profile. Leads and emails are not touched.",
-              label: "Delete profile and knowledge",
-              disabled: false,
+              label: dangerBusy ? "Deleting…" : "Delete profile and knowledge",
+              disabled: dangerBusy || clearingMemory,
               onClick: async () => {
+                if (dangerBusy) return;
                 const ok = await confirmDialog({
                   title: "Delete all profile and knowledge base data?",
                   message:
@@ -1259,11 +1329,14 @@ export default function SettingsPage() {
                   tone: "bad",
                 });
                 if (!ok) return;
+                setDangerBusy(true);
                 try {
                   await deleteAllUserProfileAndKnowledgeData(user.uid);
                   toast.success("Profile and knowledge base deleted", "Your workspace knowledge has been wiped.");
                 } catch (err) {
                   toast.error("Could not delete data", errorMessage(err));
+                } finally {
+                  setDangerBusy(false);
                 }
               },
             },
@@ -1271,7 +1344,7 @@ export default function SettingsPage() {
               title: "Clear activity log",
               body: "Removes audit records of pipeline activity, automated runs, imports and sends. Leads, campaigns, messages and analysis are never touched.",
               label: "Clear activity",
-              disabled: false,
+              disabled: dangerBusy || clearingMemory,
               onClick: () => setClearActivityOpen(true),
             },
           ].map((row, index) => (

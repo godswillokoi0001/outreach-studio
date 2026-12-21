@@ -4,6 +4,7 @@ import { evaluateGreetingName, isRoleOnlyGreetingName, isTeamGreetingName, safeG
 import { isVerifiedSent } from "./send-counts";
 import { countLeadBuckets } from "./lead-counts";
 import { cappedRate, summarizeOpens } from "./dashboard-metrics";
+import { isInitialOutreachMessage } from "./types";
 import type {
   AuditLog,
   Campaign,
@@ -503,12 +504,15 @@ export function computeDashboardStats(input: {
 
   const verifiedSent = input.messages.filter((m) => isVerifiedSent(m));
   const emails = {
-    generated: input.messages.length,
+    // Funnel "Drafted" is first-touch outreach only: follow-up and reply
+    // rows are not new drafts entering the pipeline.
+    generated: input.messages.filter((m) => isInitialOutreachMessage(m)).length,
     pending: input.messages.filter((m) => m.status === "pending_approval").length,
-    // sent = every Gmail send (initial + follow-ups): the daily-cap basis.
+    // sent = every Gmail send (initial + follow-ups + replies): daily-cap basis.
     sent: verifiedSent.length,
-    sentInitial: verifiedSent.filter((m) => m.kind !== "followup").length,
+    sentInitial: verifiedSent.filter((m) => isInitialOutreachMessage(m)).length,
     sentFollowups: verifiedSent.filter((m) => m.kind === "followup").length,
+    sentReplies: verifiedSent.filter((m) => m.kind === "reply").length,
     failed: input.messages.filter((m) => m.status === "failed").length,
   };
 
@@ -553,7 +557,7 @@ export function computeDashboardStats(input: {
       name: c.name,
       status: c.status,
       leads: campLeads.length,
-      sent: campMsgs.filter((m) => isVerifiedSent(m) && m.kind !== "followup").length,
+      sent: campMsgs.filter((m) => isVerifiedSent(m) && isInitialOutreachMessage(m)).length,
       pending: campMsgs.filter((m) => m.status === "pending_approval").length,
       replies: campReplies.length,
     };
@@ -593,6 +597,11 @@ export function computeDashboardStats(input: {
     followupsDue,
     sends,
     campaigns,
+    // The list above is capped for display; totals must cover every campaign.
+    campaignTotals: {
+      total: input.campaigns.length,
+      active: input.campaigns.filter((c) => c.status === "running").length,
+    },
     activity,
   };
 }
@@ -605,9 +614,19 @@ export function computeAnalyticsMetrics(input: {
 }) {
   const realReplies = input.replies.filter(isNonBounceReply);
   const buckets = countLeadBuckets(input.leads);
+  // Funnel stages count distinct leads, never messages/replies: one lead
+  // with three sends and two replies is still one contacted, replied lead.
+  const contactedLeadIds = new Set(
+    input.messages
+      .filter((m) => isVerifiedSent(m) && isInitialOutreachMessage(m) && m.lead_id)
+      .map((m) => m.lead_id),
+  );
+  const repliedLeadIds = new Set(realReplies.map((r) => r.lead_id).filter(Boolean) as string[]);
   const funnel: Record<string, number> = {
     researched: buckets.researched,
     qualified: buckets.qualified,
+    contacted: contactedLeadIds.size,
+    replied: repliedLeadIds.size,
     converted: input.leads.filter((l) => l.status === "converted").length,
   };
 
@@ -620,8 +639,9 @@ export function computeAnalyticsMetrics(input: {
 
   const delivery = {
     sent: input.messages.filter((m) => isVerifiedSent(m)).length,
-    sentInitial: input.messages.filter((m) => isVerifiedSent(m) && m.kind !== "followup").length,
+    sentInitial: input.messages.filter((m) => isVerifiedSent(m) && isInitialOutreachMessage(m)).length,
     sentFollowups: input.messages.filter((m) => isVerifiedSent(m) && m.kind === "followup").length,
+    sentReplies: input.messages.filter((m) => isVerifiedSent(m) && m.kind === "reply").length,
     failed: input.messages.filter((m) => m.status === "failed").length,
     pending: input.messages.filter((m) => m.status === "pending_approval").length,
   };
@@ -637,14 +657,12 @@ export function computeAnalyticsMetrics(input: {
     .map(([day, c]) => ({ day, c }));
 
   const replyLeadIds = new Set(realReplies.map((r) => r.lead_id).filter(Boolean) as string[]);
-  const sentLeadIds = new Set(
-    input.messages.filter((m) => isVerifiedSent(m)).map((m) => m.lead_id),
-  );
+  const sentLeadIds = contactedLeadIds;
 
   const campaigns = input.campaigns.map((c) => {
     const campLeads = input.leads.filter((l) => l.campaign_id === c.id);
     const campLeadIds = new Set(campLeads.map((l) => l.id));
-    const campMsgs = input.messages.filter((m) => m.campaign_id === c.id && isVerifiedSent(m) && m.kind !== "followup");
+    const campMsgs = input.messages.filter((m) => m.campaign_id === c.id && isVerifiedSent(m) && isInitialOutreachMessage(m));
     const campReplies = realReplies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
     return {
       id: c.id,
@@ -684,7 +702,7 @@ export function computeAnalyticsMetrics(input: {
     .sort((a, b) => b.sent - a.sent)
     .slice(0, 15);
 
-  const replyRate = Math.round(cappedRate(realReplies.length, delivery.sent));
+  const replyRate = Math.round(cappedRate(repliedLeadIds.size, contactedLeadIds.size));
 
   return {
     funnel,
