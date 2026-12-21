@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import {
   chunkEmails,
   countByState,
+  countUnverifiableMx,
+  hasMxRecords,
+  importGateDecision,
   importRowsFor,
   importableResults,
   parsePastedEmails,
@@ -63,4 +66,44 @@ test("CSV export escapes and verifiedCsv filters", () => {
   const verified = verifiedCsv(results);
   assert.match(verified, /a@x\.org/);
   assert.doesNotMatch(verified, /b@x\.org/);
+});
+
+test("unverifiable MX-present imports as needs_contact only on explicit opt-in", () => {
+  const mx = row("c@x.org", "unverifiable"); // mxRecords present
+  const noMx = { ...row("e@x.org", "unverifiable"), mxRecords: [] };
+  const invalid = { ...row("d@x.org", "invalid"), mxRecords: [] };
+  assert.equal(hasMxRecords(mx), true);
+  assert.equal(hasMxRecords(noMx), false);
+  // Default off: rejected, exactly as before.
+  assert.equal(importGateDecision(mx), "reject");
+  assert.equal(importGateDecision(mx, { includeUnverifiableMx: false }), "reject");
+  // Opt-in: needs_contact, never verified/sendable.
+  assert.equal(importGateDecision(mx, { includeUnverifiableMx: true }), "needs_contact");
+  // No-MX / invalid / missing verdict: always rejected, opt-in or not.
+  assert.equal(importGateDecision(noMx, { includeUnverifiableMx: true }), "reject");
+  assert.equal(importGateDecision(invalid, { includeUnverifiableMx: true }), "reject");
+  assert.equal(importGateDecision(undefined, { includeUnverifiableMx: true }), "reject");
+  assert.equal(importGateDecision(null, { includeUnverifiableMx: true }), "reject");
+  // Verified/risky unchanged.
+  assert.equal(importGateDecision(row("a@x.org", "verified")), "verified");
+  assert.equal(importGateDecision(row("b@x.org", "risky")), "needs_contact");
+});
+
+test("importableResults: unverifiable-MX excluded by default, included on opt-in", () => {
+  const results = [
+    row("a@x.org", "verified"),
+    row("b@x.org", "risky"),
+    row("c@x.org", "unverifiable"),
+    { ...row("e@x.org", "unverifiable"), mxRecords: [] },
+    { ...row("d@x.org", "invalid"), mxRecords: [] },
+  ];
+  assert.equal(countUnverifiableMx(results), 1);
+  assert.deepEqual(importableResults(results, false).map((r) => r.email), ["a@x.org"]);
+  assert.deepEqual(importableResults(results, false, true).map((r) => r.email), ["a@x.org", "c@x.org"]);
+  assert.deepEqual(
+    importableResults(results, true, true).map((r) => r.email),
+    ["a@x.org", "b@x.org", "c@x.org"],
+  );
+  const rows = importRowsFor(results, false, true);
+  assert.equal(rows.length, 3); // header + verified + unverifiable-MX
 });
