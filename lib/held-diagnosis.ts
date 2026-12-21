@@ -26,6 +26,45 @@ export interface HeldDiagnosis {
   shortLabel: string;
   /** True when Auto-fix & schedule will genuinely attempt this row. */
   autoFixable: boolean;
+  /** Persisted auto-fix attempts already spent on this email. */
+  autoFixAttempts: number;
+  maxAutoFixAttempts: number;
+}
+
+/** Attempts spent, read defensively from a stored gatekeeper report. */
+export function autoFixAttemptsOf(report: unknown): number {
+  const rec = reportRecord(report);
+  const value = rec?.autoFixAttempts;
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+/**
+ * Merge guard for report writes: attempts are monotonic. A stale workspace
+ * copy or a fresh inspection report must never reset the counter and
+ * resurrect an exhausted email as auto-fixable (the retry loop).
+ */
+export function mergeGatekeeperReportAttempts<T extends Record<string, unknown>>(
+  existingReport: unknown,
+  nextReport: T,
+): T & { autoFixAttempts: number } {
+  const attempts = Math.max(autoFixAttemptsOf(existingReport), autoFixAttemptsOf(nextReport));
+  const existing = reportRecord(existingReport);
+  const exhausted = attempts >= MAX_AUTO_FIX_ATTEMPTS;
+  return {
+    ...nextReport,
+    autoFixAttempts: attempts,
+    // Exhaustion is sticky across merges/reloads too.
+    ...(exhausted && existing?.cantBeFixed === true && nextReport.cantBeFixed !== true
+      ? {
+          cantBeFixed: true,
+          cantBeFixedReason:
+            typeof existing.cantBeFixedReason === "string"
+              ? existing.cantBeFixedReason
+              : `Auto-fix ran ${attempts} times and this email still cannot pass.`,
+          fixable: "human_only_blocker",
+        }
+      : {}),
+  };
 }
 
 export interface HeldDiagnosisInput {
@@ -60,7 +99,7 @@ function stringList(value: unknown): string[] {
     : [];
 }
 
-function humanOnly(reason: string, nextAction: string, shortLabel: string): HeldDiagnosis {
+function humanOnly(reason: string, nextAction: string, shortLabel: string): Omit<HeldDiagnosis, "autoFixAttempts" | "maxAutoFixAttempts"> {
   return { category: "human_only", reason, nextAction, shortLabel, autoFixable: false };
 }
 
@@ -68,7 +107,7 @@ function needsResearchOrContact(
   reason: string,
   nextAction: string,
   shortLabel: string,
-): HeldDiagnosis {
+): Omit<HeldDiagnosis, "autoFixAttempts" | "maxAutoFixAttempts"> {
   return {
     category: "needs_research_or_contact",
     reason,
@@ -86,6 +125,22 @@ function needsResearchOrContact(
  * really does rewrite, re-research and hunt for a verified address.
  */
 export function diagnoseHeldMessage(input: HeldDiagnosisInput): HeldDiagnosis {
+  const diagnosis = diagnoseHeldMessageInner(input);
+  const autoFixAttempts = autoFixAttemptsOf(input.gatekeeperReport);
+  return {
+    ...diagnosis,
+    autoFixAttempts,
+    maxAutoFixAttempts: MAX_AUTO_FIX_ATTEMPTS,
+    nextAction:
+      diagnosis.autoFixable && autoFixAttempts > 0
+        ? `${diagnosis.nextAction} Auto-fix attempts used: ${autoFixAttempts}/${MAX_AUTO_FIX_ATTEMPTS}.`
+        : diagnosis.nextAction,
+  };
+}
+
+function diagnoseHeldMessageInner(
+  input: HeldDiagnosisInput,
+): Omit<HeldDiagnosis, "autoFixAttempts" | "maxAutoFixAttempts"> {
   const report = reportRecord(input.gatekeeperReport);
   const reasons = stringList(report?.reasons);
   const failedCheckReasons = Array.isArray(report?.checks)

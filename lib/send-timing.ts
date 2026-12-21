@@ -1156,22 +1156,49 @@ export interface BestTimeInsight {
 }
 
 /**
- * A "best time so far" note built only from the account's own replies.
- * Below `minEvents` tracked replies/opens it returns null — no invented stats.
+ * A "best time so far" note built only from the account's own replies and
+ * first opens. Repeat opens of the same send count once, and when
+ * `sentMessageIds` is given, opens of messages outside the verified-sent
+ * dataset are excluded — so the sample can never exceed sends + replies
+ * (live bug: "16 of 36" beside 12 sends / 0 replies). Below `minEvents`
+ * tracked replies/first-opens it returns null — no invented stats.
  */
 export function bestSendTimeInsight(
-  events: { replies?: { received_at?: string | null }[]; opens?: { opened_at?: string | null }[] },
+  events: {
+    replies?: { id?: string; received_at?: string | null; classification?: string | null }[];
+    opens?: { opened_at?: string | null; message_id?: string | null }[];
+    sentMessageIds?: Iterable<string>;
+  },
   userTimeZone: string,
   minEvents = 15,
 ): BestTimeInsight | null {
   const zone = isValidTimeZone(userTimeZone) ? userTimeZone : "UTC";
   const stamps: string[] = [];
+  const seenReplies = new Set<string>();
   for (const reply of events.replies ?? []) {
-    if (reply.received_at) stamps.push(reply.received_at);
+    if (!reply.received_at) continue;
+    if (String(reply.classification ?? "").toLowerCase() === "bounce") continue;
+    if (reply.id) {
+      if (seenReplies.has(reply.id)) continue;
+      seenReplies.add(reply.id);
+    }
+    stamps.push(reply.received_at);
   }
+  const sentIds = events.sentMessageIds ? new Set(events.sentMessageIds) : null;
+  const firstOpenByMessage = new Map<string, string>();
   for (const open of events.opens ?? []) {
-    if (open.opened_at) stamps.push(open.opened_at);
+    if (!open.opened_at) continue;
+    if (sentIds && (!open.message_id || !sentIds.has(open.message_id))) continue;
+    if (open.message_id) {
+      const existing = firstOpenByMessage.get(open.message_id);
+      if (!existing || open.opened_at < existing) {
+        firstOpenByMessage.set(open.message_id, open.opened_at);
+      }
+    } else {
+      stamps.push(open.opened_at);
+    }
   }
+  stamps.push(...firstOpenByMessage.values());
   if (stamps.length < minEvents) return null;
 
   const buckets = new Map<string, { count: number; weekday: number; hour: number }>();
@@ -1199,6 +1226,6 @@ export function bestSendTimeInsight(
     label,
     count: best.count,
     sampleSize: stamps.length,
-    sentence: `Best time so far: ${label} — ${best.count} of ${stamps.length} tracked replies and opens landed then.`,
+    sentence: `Best time so far: ${label} — ${best.count} of ${stamps.length} tracked replies and first opens landed then.`,
   };
 }

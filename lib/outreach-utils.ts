@@ -3,10 +3,12 @@ import { formatOutboundEmailMime } from "./email-mime";
 import { evaluateGreetingName, isRoleOnlyGreetingName, isTeamGreetingName, safeGreeting, sanitizeContactName } from "./contact-name";
 import { isVerifiedSent } from "./send-counts";
 import { countLeadBuckets } from "./lead-counts";
+import { cappedRate, summarizeOpens } from "./dashboard-metrics";
 import type {
   AuditLog,
   Campaign,
   CampaignConfig,
+  EmailOpen,
   Lead,
   Message,
   Reply,
@@ -418,7 +420,7 @@ export interface FollowupCandidate {
 
 import { isBounceOrDaemonMessage } from "./gmail-bounce";
 
-function isNonBounceReply(reply: Pick<Reply, "classification" | "from_email" | "subject" | "snippet" | "body">): boolean {
+export function isNonBounceReply(reply: Pick<Reply, "classification" | "from_email" | "subject" | "snippet" | "body">): boolean {
   if (String(reply.classification ?? "").toLowerCase() === "bounce") return false;
   return !isBounceOrDaemonMessage({
     from: reply.from_email,
@@ -486,6 +488,7 @@ export function computeDashboardStats(input: {
   replies: Reply[];
   sendLogs: SendLog[];
   auditLogs: AuditLog[];
+  opens?: EmailOpen[];
 }) {
   const byStatus: Record<string, number> = {};
   for (const lead of input.leads) {
@@ -563,7 +566,17 @@ export function computeDashboardStats(input: {
     detail: a.detail ? JSON.stringify(a.detail) : null,
   }));
 
+  // Engagement from the same dataset as emails.sent: unique opens are
+  // intersected with verified-sent ids and capped, so the open rate can
+  // never exceed 100%; total opens (repeats included) stay separate.
+  const engagement = summarizeOpens(
+    verifiedSent.map((m) => m.id),
+    emails.sent,
+    input.opens ?? [],
+  );
+
   return {
+    engagement,
     leads: {
       total: input.leads.length,
       byStatus,
@@ -671,7 +684,7 @@ export function computeAnalyticsMetrics(input: {
     .sort((a, b) => b.sent - a.sent)
     .slice(0, 15);
 
-  const replyRate = delivery.sent ? Math.round((realReplies.length / delivery.sent) * 100) : 0;
+  const replyRate = Math.round(cappedRate(realReplies.length, delivery.sent));
 
   return {
     funnel,

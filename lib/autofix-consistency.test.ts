@@ -295,3 +295,120 @@ test("apply-fix never claims ready when recipient verification fails", async () 
     __configureGatekeeperRecipientVerifierForTests(null);
   }
 });
+
+test("repeated fix failures are bounded at 3 and attempts survive workspace reload merge", async () => {
+  const {
+    applyGatekeeperFixes,
+    __configureGatekeeperStoreForTests,
+    __configureGatekeeperAuditForTests,
+    __configureGatekeeperRecipientVerifierForTests,
+  } = await import("./gatekeeper/server");
+  const { mergeGatekeeperReportAttempts } = await import("./held-diagnosis");
+
+  const rows = new Map<string, Record<string, unknown>>([
+    [
+      "msg-1",
+      {
+        id: "msg-1",
+        lead_id: "lead-1",
+        subject: "A quick idea for Shiloh",
+        body: message("Hi Pastor Dana,").body,
+        kind: "initial",
+        status: "pending_approval",
+        to_email: "dlanier@shbcwv.com",
+        gatekeeper_status: "held",
+        gatekeeper_report: {
+          reasons: ["Greeting uses an unverified name (Pastor New) instead of the verified contact name."],
+          suggestedSubject: "A quick idea for Shiloh",
+          suggestedBody: message("Hi Pastor Dana,").body,
+          autoFixAttempts: 0,
+        },
+      },
+    ],
+  ]);
+  const leads = new Map([["lead-1", lead({ research: null, research_at: null })]]);
+  __configureGatekeeperStoreForTests({
+    loadMessages: async (_o, ids) =>
+      ids.map((id) => rows.get(id)).filter(Boolean) as Record<string, unknown>[],
+    loadLeads: async (_o, ids) =>
+      ids.map((id) => leads.get(id)).filter(Boolean) as unknown as Record<string, unknown>[],
+    loadSettings: async () => ({ sender_name: "Godswill Okoi", sender_company: "Apex Web" }),
+    updateMessage: async (_o, id, patch) => {
+      const row = rows.get(id);
+      if (!row) return null;
+      Object.assign(row, patch);
+      return row;
+    },
+    loadKnowledge: async () => ({ masterKnowledge: "", samples: "" }),
+  });
+  let auditCalls = 0;
+  __configureGatekeeperAuditForTests(async () => {
+    auditCalls += 1;
+    throw new Error("AI provider unavailable");
+  });
+  __configureGatekeeperRecipientVerifierForTests(null);
+  try {
+    for (let run = 1; run <= MAX_AUTO_FIX_ATTEMPTS; run += 1) {
+      const result = await applyGatekeeperFixes({
+        ownerId: "owner-1",
+        messageIds: ["msg-1"],
+        intent: "schedule",
+      });
+      assert.deepEqual(result.ready, []);
+      assert.equal(result.held.length, 1);
+      assert.equal(result.held[0]!.attempts, run);
+      assert.equal(result.held[0]!.maxAttempts, MAX_AUTO_FIX_ATTEMPTS);
+      const stored = rows.get("msg-1")!.gatekeeper_report as Record<string, unknown>;
+      assert.equal(stored.autoFixAttempts, run);
+
+      // Simulate a workspace reload carrying a stale copy (attempts reset
+      // to 0) merging over the stored report: attempts must not regress.
+      const staleWorkspaceCopy = { reasons: ["stale"], autoFixAttempts: 0 };
+      rows.get("msg-1")!.gatekeeper_report = mergeGatekeeperReportAttempts(
+        stored,
+        staleWorkspaceCopy,
+      );
+      assert.equal(
+        (rows.get("msg-1")!.gatekeeper_report as Record<string, unknown>).autoFixAttempts,
+        run,
+      );
+      // Restore a fixable report shape for the next run, attempts intact.
+      if (run < MAX_AUTO_FIX_ATTEMPTS) rows.get("msg-1")!.gatekeeper_report = {
+        ...(rows.get("msg-1")!.gatekeeper_report as Record<string, unknown>),
+        reasons: ["Greeting uses an unverified name (Pastor New) instead of the verified contact name."],
+        suggestedSubject: "A quick idea for Shiloh",
+        suggestedBody: message("Hi Pastor Dana,").body,
+      };
+    }
+
+    const stored = rows.get("msg-1")!.gatekeeper_report as Record<string, unknown>;
+    assert.equal(stored.autoFixAttempts, MAX_AUTO_FIX_ATTEMPTS);
+    assert.equal(stored.cantBeFixed, true);
+    const diag = diagnoseHeldMessage({
+      gatekeeperStatus: "held",
+      gatekeeperReport: stored,
+      leadEmail: "dlanier@shbcwv.com",
+      leadStatus: "new",
+      leadEmailVerified: true,
+    });
+    assert.equal(diag.autoFixable, false);
+    assert.equal(diag.category, "human_only");
+    assert.equal(diag.autoFixAttempts, MAX_AUTO_FIX_ATTEMPTS);
+
+    // A fourth run is terminal needs-a-person: no further repair attempt.
+    const callsBefore = auditCalls;
+    const fourth = await applyGatekeeperFixes({
+      ownerId: "owner-1",
+      messageIds: ["msg-1"],
+      intent: "schedule",
+    });
+    assert.equal(fourth.held.length, 1);
+    assert.equal(fourth.held[0]!.attempts, MAX_AUTO_FIX_ATTEMPTS);
+    assert.match(fourth.held[0]!.reasons[0]!, /won't be attempted again/);
+    assert.equal(auditCalls, callsBefore, "exhausted email must not burn another repair");
+  } finally {
+    __configureGatekeeperStoreForTests(null);
+    __configureGatekeeperAuditForTests(null);
+    __configureGatekeeperRecipientVerifierForTests(null);
+  }
+});

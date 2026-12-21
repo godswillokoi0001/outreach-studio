@@ -14,6 +14,7 @@ import {
 import { EmptyState } from "@/components/ui";
 import { CountUp } from "@/components/motion/CountUp";
 import { label, statusTone } from "@/lib/format";
+import { cappedRate, engagementLabels } from "@/lib/dashboard-metrics";
 import { formatInTimeZone } from "@/lib/send-timing";
 import type { computeOnboardingCompleteness } from "@/lib/onboarding";
 import type { loadDashboardBundle } from "@/lib/store";
@@ -112,9 +113,19 @@ export function DashboardView({
     const pending = data.emails.pending;
     const queued = data.leads.byStatus.queued_research ?? 0;
     const freshAccount = data.leads.total === 0 && data.campaigns.length === 0;
-    const replyRate = data.emails.sent ? (data.replies.total / data.emails.sent) * 100 : 0;
-    const openedMessages = new Set(data.opens.map((event) => event.message_id)).size;
-    const openRate = data.emails.sent ? (openedMessages / data.emails.sent) * 100 : 0;
+    const replyRate = cappedRate(data.replies.total, data.emails.sent);
+    // Unique opens intersected with verified sends in the bundle; capped
+    // here too so the rate can never render above 100%.
+    const openedMessages = Math.min(data.engagement.uniqueOpened, data.emails.sent);
+    const totalOpens = data.engagement.totalOpens;
+    const openRate = cappedRate(openedMessages, data.emails.sent);
+    const labels = engagementLabels({
+      sent: data.emails.sent,
+      uniqueOpened: openedMessages,
+      totalOpens,
+      repliesTotal: data.replies.total,
+      repliesPositive: data.replies.positive,
+    });
 
     // ---- 14-day series: confirmed Gmail sends and first opens -----------------
     const days: { key: string; short: string; sent: number; opened: number }[] = [];
@@ -131,7 +142,7 @@ export function DashboardView({
       const key = date.toISOString().slice(0, 10);
       days.push({
         key,
-        short: key.slice(8),
+        short: date.toLocaleDateString(undefined, { day: "numeric", month: "short" }),
         sent: sendMap.get(key) ?? 0,
         opened: openByDay.get(key)?.size ?? 0,
       });
@@ -247,6 +258,8 @@ export function DashboardView({
       replyRate,
       openRate,
       openedMessages,
+      totalOpens,
+      labels,
       days,
       sent14,
       opened14,
@@ -480,16 +493,12 @@ export function DashboardView({
                     <div>
                       <dt>Open rate</dt>
                       <dd className="num">{derived.openRate.toFixed(derived.openRate % 1 === 0 ? 0 : 1)}%</dd>
-                      <span className="num">
-                        {num.format(derived.openedMessages)} of {num.format(data.emails.sent)} sends opened
-                      </span>
+                      <span className="num">{derived.labels.openDetail}</span>
                     </div>
                     <div>
                       <dt>Reply rate</dt>
                       <dd className="num">{derived.replyRate.toFixed(derived.replyRate % 1 === 0 ? 0 : 1)}%</dd>
-                      <span className="num">
-                        {num.format(data.replies.positive)} positive of {num.format(data.replies.total)}
-                      </span>
+                      <span className="num">{derived.labels.replyDetail}</span>
                     </div>
                     <div>
                       <dt>Active campaigns</dt>
@@ -503,11 +512,12 @@ export function DashboardView({
                   {derived.chartHasData ? (
                     <>
                       <div className="db-chart-legend">
+                        <span className="db-chart-scale num">Peak {derived.maxDay}/day</span>
                         <span>
-                          <i data-kind="sent" aria-hidden="true" /> Sent
+                          <i data-kind="sent" aria-hidden="true" /> Sent (bars)
                         </span>
                         <span>
-                          <i data-kind="opened" aria-hidden="true" /> Opened
+                          <i data-kind="opened" aria-hidden="true" /> First opens (dots)
                         </span>
                       </div>
                       <div
@@ -535,9 +545,16 @@ export function DashboardView({
                       </div>
                       <div className="db-chart-axis" aria-hidden="true">
                         {derived.days.map((day, index) => (
-                          <span key={day.key}>{index % 3 === 1 || index === 13 ? day.short : ""}</span>
+                          <span key={day.key} data-edge={index === 0 ? "start" : index === 13 ? "end" : undefined}>
+                            {index === 0 || index === 6
+                              ? day.short
+                              : index === 13
+                                ? `Today · ${day.short}`
+                                : ""}
+                          </span>
                         ))}
                       </div>
+                      <p className="db-chart-note">Each column is one day, last 14 days. Dots mark first opens of sends.</p>
                     </>
                   ) : (
                     <div className="db-chart-empty">

@@ -34,7 +34,7 @@ import {
 import { randomId } from "./crypto";
 import { bestSendTimeInsight, evaluateSendTiming } from "./send-timing";
 import { buildFollowupBoard } from "./followups";
-import { sanitizeId, stripUnresolvedPlaceholders, clampReqStr, clampStr, computeAnalyticsMetrics, computeDashboardStats, defaultCampaignConfig, findFollowupCandidatesFromData, getLocalSendParts } from "./outreach-utils";
+import { sanitizeId, stripUnresolvedPlaceholders, clampReqStr, clampStr, computeAnalyticsMetrics, computeDashboardStats, defaultCampaignConfig, findFollowupCandidatesFromData, getLocalSendParts, isNonBounceReply } from "./outreach-utils";
 import {
   INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES,
   MAX_LIST_LIMIT,
@@ -42,6 +42,7 @@ import {
 } from "./data-write";
 import { classifySendFailure, mergeDiagnosisIntoGatekeeperReport } from "./send-failure";
 import { authedPost } from "./client";
+import { VERIFY_CHUNK_SIZE, chunkEmails } from "./email-verification/tool";
 import {
   EMPTY_GROWTH_PROFILE,
   type ExecutedCampaignBlueprint,
@@ -1028,11 +1029,16 @@ export async function importSheetRows(
     .filter((e): e is string => Boolean(e));
   const verdicts = new Map<string, { state: string; reason: string; evidence: string; checkedAt: string }>();
   if (candidateEmails.length > 0) {
-    const res = await authedPost<{ results: { email: string; state: string; reason: string; evidence: string; checkedAt: string }[] }>(
-      "/api/workspace/verify-emails",
-      { emails: Array.from(new Set(candidateEmails)).slice(0, 500) },
-    );
-    for (const r of res.results) verdicts.set(r.email, r);
+    // Chunked like the verification tool: one 500-address request blew the
+    // route's 60s limit and lost the whole import verification.
+    const uniqueCandidates = Array.from(new Set(candidateEmails)).slice(0, 500);
+    for (const chunk of chunkEmails(uniqueCandidates, VERIFY_CHUNK_SIZE)) {
+      const res = await authedPost<{ results: { email: string; state: string; reason: string; evidence: string; checkedAt: string }[] }>(
+        "/api/workspace/verify-emails",
+        { emails: chunk },
+      );
+      for (const r of res.results) verdicts.set(r.email, r);
+    }
   }
 
   for (const [index, row] of body.entries()) {
@@ -2509,6 +2515,7 @@ export async function loadDashboardBundle(uid: string) {
     replies,
     sendLogs,
     auditLogs,
+    opens,
   });
 
   // The dashboard's send-window note: what the clocks say about the emails that
@@ -2526,8 +2533,13 @@ export async function loadDashboardBundle(uid: string) {
       campaign: lead.campaign_id ? campaignMap.get(lead.campaign_id) ?? null : null,
     }));
   const sendWindow = evaluateSendTiming(windowLeads, userTimeZone);
-  // Only speaks up once the account has real results behind it.
-  const bestTime = bestSendTimeInsight({ replies, opens }, userTimeZone);
+  // Only speaks up once the account has real results behind it. Same
+  // dataset as the figures: real replies + first opens of verified sends,
+  // so the sample can never exceed sends + replies.
+  const bestTime = bestSendTimeInsight(
+    { replies: replies.filter(isNonBounceReply), opens: stats.engagement.firstOpens },
+    userTimeZone,
+  );
   const nextScheduledAt =
     messages
       .filter((m) => m.status === "scheduled" && m.scheduled_for)
@@ -2541,7 +2553,8 @@ export async function loadDashboardBundle(uid: string) {
     ...stats,
     settings,
     knowledgeEmpty,
-    opens,
+    // First opens of verified sends only — chart and figures share one basis.
+    opens: stats.engagement.firstOpens,
     sendWindow,
     nextScheduledAt,
     dueScheduledCount,

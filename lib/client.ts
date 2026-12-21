@@ -194,16 +194,27 @@ export async function authedPost<T>(
       }
 
       const rawError = errorObj.error ?? null;
-      const message = describeError(rawError) ?? `Request failed (HTTP ${res.status}).`;
+      // Surface server/platform detail (e.g. FUNCTION_INVOCATION_TIMEOUT
+      // plain-text bodies) instead of a bare "Request failed".
+      const detail = (data === null ? text : "")
+        .replace(/<[^>]*>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 300);
+      const message =
+        describeError(rawError) ??
+        `Request failed (HTTP ${res.status})${detail ? `: ${detail}` : "."}`;
       const error = new Error(message) as Error & {
         status?: number;
         code?: string;
+        detail?: string;
         canUseOwnKey?: boolean;
         canFallbackToPlatform?: boolean;
         retryable?: boolean;
         providerSummary?: string;
       };
       error.status = res.status;
+      if (detail) error.detail = detail;
       error.code = errorObj.code;
       error.canUseOwnKey = errorObj.canUseOwnKey;
       error.canFallbackToPlatform = errorObj.canFallbackToPlatform;

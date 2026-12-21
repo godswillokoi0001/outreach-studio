@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
 import { verifyRequest } from "@/lib/server-auth";
-import { applyGatekeeperFixes, inspectGatekeeperBatch } from "@/lib/gatekeeper/server";
+import { applyGatekeeperFixes } from "@/lib/gatekeeper/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -33,9 +33,11 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Select at least one held email." }, { status: 400 });
     }
 
-    // Rebuild a fresh suggestion first so a stale or missing report can never
-    // strand the card on "Fix later".
-    await inspectGatekeeperBatch({ ownerId: user.ownerId, messageIds, intent });
+    // One repair pass only. This route used to run a full inspection AND
+    // then apply-fix in the same 60s request; the pair routinely timed out,
+    // the client retried, and attempts never incremented because apply was
+    // never reached. applyGatekeeperFixes generates a verified fix itself
+    // when no stored suggestion passes, and records the attempt first.
     const result = await applyGatekeeperFixes({ ownerId: user.ownerId, messageIds, intent });
     return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {

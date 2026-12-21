@@ -9,6 +9,7 @@ import {
   VERIFY_CHUNK_SIZE,
   chunkEmails,
   countByState,
+  formatVerifyError,
   importRowsFor,
   importableResults,
   parsePastedEmails,
@@ -88,24 +89,44 @@ export function EmailVerificationTool({
     setResults([]);
     setProgress({ done: 0, total: parsed.length });
     const collected: VerificationResultRow[] = [];
+    const chunkErrors: string[] = [];
+    let timedOut = 0;
+    let attempted = 0;
     try {
+      // Small chunks (20) so no single request can blow the server time
+      // limit; a failed chunk no longer loses the whole run — remaining
+      // chunks still verify and the server error detail is surfaced.
       for (const chunk of chunkEmails(parsed, VERIFY_CHUNK_SIZE)) {
-        const res = await authedPost<{ results: VerificationResultRow[] }>(
-          "/api/workspace/verify-emails",
-          { emails: chunk },
-        );
-        collected.push(...res.results);
-        setResults([...collected]);
-        setProgress({ done: collected.length, total: parsed.length });
+        try {
+          const res = await authedPost<{
+            results: VerificationResultRow[];
+            partial?: boolean;
+            timedOutCount?: number;
+          }>("/api/workspace/verify-emails", { emails: chunk });
+          collected.push(...res.results);
+          if (res.partial) timedOut += res.timedOutCount ?? 0;
+          setResults([...collected]);
+        } catch (err) {
+          chunkErrors.push(formatVerifyError(err));
+        }
+        attempted += chunk.length;
+        setProgress({ done: attempted, total: parsed.length });
       }
       const c = countByState(collected);
-      setNotice(
-        `Checked ${collected.length} addresses: ${c.verified} verified, ${c.risky} risky, ${c.unverifiable} unverifiable, ${c.invalid} invalid. No email was sent.`,
-      );
-    } catch (err) {
-      setError(
-        `Verification stopped after ${collected.length} of ${parsed.length}: ${errorMessage(err)}`,
-      );
+      if (collected.length > 0) {
+        setNotice(
+          `Checked ${collected.length} addresses: ${c.verified} verified, ${c.risky} risky, ${c.unverifiable} unverifiable, ${c.invalid} invalid.` +
+            (timedOut > 0
+              ? ` ${timedOut} hit the verification deadline and are marked unverifiable — re-run those to retry.`
+              : "") +
+            " No email was sent.",
+        );
+      }
+      if (chunkErrors.length > 0) {
+        setError(
+          `${chunkErrors.length} verification ${chunkErrors.length === 1 ? "batch" : "batches"} failed (${collected.length} of ${parsed.length} checked). Server error: ${chunkErrors[0]}`,
+        );
+      }
     } finally {
       setBusy(null);
       setProgress(null);

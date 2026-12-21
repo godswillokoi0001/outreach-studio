@@ -12,7 +12,13 @@ export interface VerificationResultRow {
   smtpCode?: number | null;
 }
 
-export const VERIFY_CHUNK_SIZE = 100;
+/**
+ * Addresses per verify-emails request. Small on purpose: SMTP handshakes
+ * time out at ~4s each, so 100/chunk blew the route's 60s maxDuration and
+ * the whole chunk was lost (live 0/420). 20/chunk at server concurrency 10
+ * finishes in ~8s worst case and progress is visible.
+ */
+export const VERIFY_CHUNK_SIZE = 20;
 export const VERIFY_MAX_EMAILS = 2000;
 
 /** Extract emails from pasted text / CSV content: any separator, dedupe
@@ -72,6 +78,30 @@ export function smtpAppearsBlocked(results: VerificationResultRow[]): boolean {
   if (results.length === 0) return false;
   const counts = countByState(results);
   return counts.unverifiable > 0 && counts.verified === 0 && counts.risky === 0;
+}
+
+/**
+ * Human-readable server error detail for the banner: message plus HTTP
+ * status/code and any raw detail the server returned (e.g. a platform
+ * FUNCTION_INVOCATION_TIMEOUT body), so failures are diagnosable instead
+ * of a bare "Request failed".
+ */
+export function formatVerifyError(err: unknown): string {
+  const rec = (err && typeof err === "object" ? err : {}) as Record<string, unknown>;
+  const message =
+    err instanceof Error && err.message.trim()
+      ? err.message.trim()
+      : typeof rec.error === "string" && rec.error.trim()
+        ? rec.error.trim()
+        : "Verification request failed.";
+  const parts = [message];
+  const status = typeof rec.status === "number" ? rec.status : null;
+  if (status && !message.includes(String(status))) parts.push(`HTTP ${status}`);
+  const code = typeof rec.code === "string" && rec.code.trim() ? rec.code.trim() : null;
+  if (code && !message.includes(code)) parts.push(code);
+  const detail = typeof rec.detail === "string" ? rec.detail.trim() : "";
+  if (detail && !message.includes(detail)) parts.push(detail.slice(0, 300));
+  return parts.join(" — ");
 }
 
 function csvCell(value: string): string {

@@ -38,9 +38,12 @@ function sleep(ms: number): Promise<void> {
 
 interface FixResponse {
   ready: string[];
-  held: { id: string; reasons: string[] }[];
+  held: { id: string; reasons: string[]; attempts?: number; maxAttempts?: number }[];
   failed: { id: string; error: string }[];
 }
+
+/** Auto-fix is bounded at 3 attempts per email, client and server alike. */
+const MAX_FIX_ATTEMPTS = 3;
 
 /**
  * The calm Gatekeeper checkpoint: checks every selected email in small chunks,
@@ -73,6 +76,10 @@ export function GatekeeperCheckpoint({
   const [advanced, setAdvanced] = useState(false);
   const [approvedCount, setApprovedCount] = useState<number | null>(null);
   const cancelled = useRef(false);
+  const cancelController = useRef<AbortController | null>(null);
+  const [fixProgress, setFixProgress] = useState<
+    { done: number; total: number; attempt: number } | null
+  >(null);
   const runRef = useRef<GatekeeperRun | null>(null);
   const closeRef = useRef<() => void>(() => {});
   const total = run?.ids.length ?? 0;
@@ -86,6 +93,7 @@ export function GatekeeperCheckpoint({
 
   const inspect = useCallback(async (ids: string[], intent: GatekeeperIntent) => {
     cancelled.current = false;
+    cancelController.current = new AbortController();
     setChecking(true);
     setDone(0);
     setPassed([]);
@@ -106,12 +114,19 @@ export function GatekeeperCheckpoint({
         // 8-attempt budget); Stop ends it at once and passing emails keep moving.
         const result = await runWithAutoRetry({
           label: "Gatekeeper inspection",
+          // Bounded: 3 attempts with a window that fits the server's 60s
+          // budget. The old 8 x 30s pattern aborted requests the server was
+          // still working on and retried them over and over.
+          maxAttempts: MAX_FIX_ATTEMPTS,
+          attemptTimeoutMs: 55_000,
+          signal: cancelController.current?.signal,
           isRetryable: (err) => !cancelled.current && isRetryableProcessError(err),
           onRetry: (event) => setRetry({ ...event, chunkLabel: `${chunk.length} email${chunk.length === 1 ? "" : "s"}` }),
-          execute: () =>
+          execute: ({ signal }) =>
             authedPost<{ passed: GatekeeperInspection[]; held: GatekeeperInspection[]; blocked?: GatekeeperInspection[] }>(
               "/api/gatekeeper/inspect-batch",
               { messageIds: chunk, intent },
+              { signal, retryTransient: false },
             ),
         });
         setRetry(null);
@@ -177,7 +192,14 @@ export function GatekeeperCheckpoint({
 
   const close = () => {
     cancelled.current = true;
+    cancelController.current?.abort();
     onClose();
+  };
+
+  /** Stop fixing without closing: in-flight request aborts, queue halts. */
+  const cancelFix = () => {
+    cancelled.current = true;
+    cancelController.current?.abort();
   };
 
   const proceed = async (ids: string[], closeWhenDone = true, summaryOverride?: GatekeeperRunSummary) => {
@@ -212,6 +234,9 @@ export function GatekeeperCheckpoint({
     if (ids.length === 0) return;
     setBusy(ids.join(","));
     setError(null);
+    cancelled.current = false;
+    cancelController.current = new AbortController();
+    setFixProgress({ done: 0, total: ids.length, attempt: 1 });
     try {
       const result: FixResponse = { ready: [], held: [], failed: [] };
       const stopRef = {
@@ -225,13 +250,32 @@ export function GatekeeperCheckpoint({
       await runBatchUntilDone({
         items: ids,
         stopRef,
-        attemptTimeoutMs: 50_000,
+        // Bounded at the same 3 attempts the server enforces; a held
+        // outcome is terminal, never requeued by the client.
+        maxAttemptsPerItem: MAX_FIX_ATTEMPTS,
+        attemptTimeoutMs: 55_000,
         staggerMs: 200,
-        processItem: async ({ item: id, signal }) => {
+        onProgress: (progress) =>
+          setFixProgress((prev) => ({
+            done: progress.done + progress.failed + progress.held,
+            total: progress.total,
+            attempt: prev?.attempt ?? 1,
+          })),
+        processItem: async ({ item: id, signal, attempt }) => {
+          setFixProgress((prev) => ({
+            done: prev?.done ?? 0,
+            total: ids.length,
+            attempt,
+          }));
+          const cancelSignal = cancelController.current?.signal;
+          const combined =
+            cancelSignal && typeof AbortSignal.any === "function"
+              ? AbortSignal.any([signal, cancelSignal])
+              : signal;
           const single = await authedPost<FixResponse>(
             endpoint,
             { messageIds: [id], intent: run.intent },
-            { retryTransient: false, signal },
+            { retryTransient: false, signal: combined },
           );
           result.ready.push(...(single.ready ?? []));
           result.held.push(...(single.held ?? []));
@@ -256,7 +300,16 @@ export function GatekeeperCheckpoint({
           return stillHeld
             ? {
                 ...entry,
-                report: { ...entry.report, reasons: stillHeld.reasons, passed: false },
+                report: {
+                  ...entry.report,
+                  reasons: stillHeld.reasons,
+                  passed: false,
+                  autoFixAttempts: stillHeld.attempts ?? entry.report.autoFixAttempts,
+                  fixable:
+                    (stillHeld.attempts ?? 0) >= MAX_FIX_ATTEMPTS
+                      ? ("human_only_blocker" as const)
+                      : entry.report.fixable,
+                },
               }
             : entry;
         }),
@@ -300,10 +353,15 @@ export function GatekeeperCheckpoint({
     } finally {
       setRetry(null);
       setBusy(null);
+      setFixProgress(null);
     }
   };
 
-  const fixableHeld = held.filter((entry) => entry.report.fixable !== "human_only_blocker");
+  const fixableHeld = held.filter(
+    (entry) =>
+      entry.report.fixable !== "human_only_blocker" &&
+      (entry.report.autoFixAttempts ?? 0) < MAX_FIX_ATTEMPTS,
+  );
   const title = run.repairOnly
     ? "Fix held emails"
     : run.intent === "approve"
@@ -324,7 +382,7 @@ export function GatekeeperCheckpoint({
           : "Fixing & scheduling…";
 
   return (
-    <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0} closeDisabled={busy !== null}>
+    <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0}>
       <div className="stack" style={{ gap: 14 }}>
         {error && <Banner tone="bad">{error}</Banner>}
 
@@ -466,6 +524,19 @@ export function GatekeeperCheckpoint({
                     : `Fix all & ${intentLabel.toLowerCase()} (${fixableHeld.length})`}
               </button>
             )}
+            {busy !== null && fixProgress && (
+              <div className="row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }} role="status" aria-live="polite">
+                <Loader2 size={14} className="spin" aria-hidden="true" />
+                <span className="tiny muted">
+                  Fixing email {Math.min(fixProgress.done + 1, fixProgress.total)} of {fixProgress.total}
+                  {" — "}attempt {fixProgress.attempt}/{MAX_FIX_ATTEMPTS}. Emails that still
+                  can&apos;t pass after {MAX_FIX_ATTEMPTS} attempts stop and need a person.
+                </span>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={cancelFix}>
+                  Cancel fixing
+                </button>
+              </div>
+            )}
 
             {[...held, ...blocked].map((entry) => {
               const label = gatekeeperCardLabel({
@@ -493,7 +564,14 @@ export function GatekeeperCheckpoint({
                 >
                   <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                     <span className="strong" style={{ fontSize: 13.5 }}>{label}</span>
-                    {isBlocked ? <Badge tone="bad">Blocked</Badge> : <Badge tone="warn">Needs fixes</Badge>}
+                    <span className="row" style={{ gap: 6, alignItems: "center" }}>
+                      {(entry.report.autoFixAttempts ?? 0) > 0 && (
+                        <span className="tiny muted num">
+                          Auto-fix attempt {Math.min(entry.report.autoFixAttempts ?? 0, MAX_FIX_ATTEMPTS)}/{MAX_FIX_ATTEMPTS}
+                        </span>
+                      )}
+                      {isBlocked ? <Badge tone="bad">Blocked</Badge> : <Badge tone="warn">Needs fixes</Badge>}
+                    </span>
                   </div>
                   {reasons.length > 0 && (
                     <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 3 }}>
@@ -545,8 +623,9 @@ export function GatekeeperCheckpoint({
                     </span>
                   ) : humanOnly ? (
                     <span className="tiny muted">
-                      This needs a valid recipient first. Add the address in Leads, then check
-                      again.
+                      {(entry.report.autoFixAttempts ?? 0) >= MAX_FIX_ATTEMPTS
+                        ? `Auto-fix ran ${MAX_FIX_ATTEMPTS} times and this still can't pass, so it won't be retried. Edit the copy or fix the contact in Leads, then check again, or delete it.`
+                        : "This needs a valid recipient first. Add the address in Leads, then check again."}
                     </span>
                   ) : (
                     <span className="tiny muted">
@@ -619,9 +698,8 @@ export function GatekeeperCheckpoint({
                 type="button"
                 className={fixableHeld.length > 1 ? "btn btn-sm" : "btn btn-sm btn-primary"}
                 onClick={close}
-                disabled={busy !== null}
               >
-                Done
+                {busy !== null ? "Cancel and close" : "Done"}
               </button>
             </div>
           </div>

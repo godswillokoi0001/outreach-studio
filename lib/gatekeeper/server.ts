@@ -23,7 +23,7 @@ import {
   type GatekeeperAudit,
 } from "./repair";
 import { auditEmailSemantics } from "./semantic";
-import { MAX_AUTO_FIX_ATTEMPTS } from "../held-diagnosis";
+import { MAX_AUTO_FIX_ATTEMPTS, autoFixAttemptsOf, mergeGatekeeperReportAttempts } from "../held-diagnosis";
 import {
   verifyOrRecoverRealEmail,
   type VerifyLeadLike,
@@ -243,13 +243,40 @@ async function persistReport(
 ): Promise<boolean> {
   if (!storeOverride && !supabaseServer) return false;
   try {
+    // Attempts are monotonic: merge with the stored report so a stale
+    // workspace copy or fresh inspection can never reset the counter and
+    // resurrect an exhausted email as auto-fixable.
+    let mergedReport: GatekeeperReport = report;
+    try {
+      const existing = await gatekeeperStore().loadMessages(ownerId, [messageId]);
+      mergedReport = mergeGatekeeperReportAttempts(
+        existing[0]?.gatekeeper_report,
+        report as unknown as Record<string, unknown>,
+      ) as unknown as GatekeeperReport;
+    } catch {
+      /* keep the caller's report; its own attempt count still applies */
+    }
+    if (
+      status !== "passed" &&
+      (mergedReport.autoFixAttempts ?? 0) >= MAX_AUTO_FIX_ATTEMPTS &&
+      !mergedReport.cantBeFixed
+    ) {
+      mergedReport = {
+        ...mergedReport,
+        fixable: "human_only_blocker",
+        cantBeFixed: true,
+        cantBeFixedReason:
+          mergedReport.cantBeFixedReason ??
+          `Auto-fix ran ${mergedReport.autoFixAttempts} times and this email still cannot pass: ${mergedReport.reasons?.[0] ?? "see Gatekeeper reasons"}`,
+      };
+    }
     const saved = await gatekeeperStore().updateMessage(ownerId, messageId, {
       gatekeeper_status: status,
-      gatekeeper_score: report.score,
-      gatekeeper_report: report,
-      gatekeeper_checked_at: report.checkedAt,
-      ...(status === "passed" && report.verifiedContentHash
-        ? { gatekeeper_verified_hash: report.verifiedContentHash }
+      gatekeeper_score: mergedReport.score,
+      gatekeeper_report: mergedReport,
+      gatekeeper_checked_at: mergedReport.checkedAt,
+      ...(status === "passed" && mergedReport.verifiedContentHash
+        ? { gatekeeper_verified_hash: mergedReport.verifiedContentHash }
         : status !== "passed"
           ? { gatekeeper_verified_hash: null }
           : {}),
@@ -302,6 +329,8 @@ async function checkOne(input: {
   let message = input.message;
   let lead = input.lead;
   const reasons: string[] = [];
+  const priorReport = message.priorReport ?? null;
+  const priorAttempts = autoFixAttemptsOf(priorReport);
 
   if (!lead) {
     const report: GatekeeperReport = {
@@ -320,6 +349,7 @@ async function checkOne(input: {
         },
       ],
       reasons: ["This email has no linked prospect record."],
+      autoFixAttempts: priorAttempts,
     };
     return { messageId: message.id, report, status: "blocked" };
   }
@@ -347,6 +377,7 @@ async function checkOne(input: {
         layer: "deterministic" as const,
       })),
       reasons: criticalBlocks.slice(0, 6),
+      autoFixAttempts: priorAttempts,
     };
     return { messageId: message.id, report, status: "blocked" };
   }
@@ -354,9 +385,6 @@ async function checkOne(input: {
   // Sticky spam block: a receiver spam-filter rejection is needs-a-person
   // forever for automation, whatever later copy checks say. Re-inspection
   // must never wash the category away and flip the row back to auto-fixable.
-  const priorReport = message.priorReport ?? null;
-  const priorAttempts =
-    typeof priorReport?.autoFixAttempts === "number" ? priorReport.autoFixAttempts : 0;
   if (priorReport?.failureCategory === "spam_blocked") {
     const reason =
       priorReport.failureReason ||
@@ -689,7 +717,7 @@ export async function inspectGatekeeperBatch(input: {
   const held: GatekeeperInspection[] = [];
   const blocked: GatekeeperInspection[] = [];
 
-  const blockedReport = (reason: string): GatekeeperInspection => ({
+  const blockedReport = (reason: string, autoFixAttempts = 0): GatekeeperInspection => ({
     messageId: "",
     status: "blocked",
     report: {
@@ -700,6 +728,7 @@ export async function inspectGatekeeperBatch(input: {
       fixable: "human_only_blocker",
       checks: [{ id: "contact_safety", label: "Cannot check", passed: false, reason, layer: "deterministic" }],
       reasons: [reason],
+      autoFixAttempts,
     },
   });
   for (const id of ids) {
@@ -709,13 +738,13 @@ export async function inspectGatekeeperBatch(input: {
       continue;
     }
     if (message.kind === "followup" || message.kind === "reply") {
-      blocked.push({ ...blockedReport("Follow-ups and replies are checked in their own queues, not here."), messageId: id });
+      blocked.push({ ...blockedReport("Follow-ups and replies are checked in their own queues, not here.", autoFixAttemptsOf(message.priorReport)), messageId: id });
       continue;
     }
     if (!["draft", "pending_approval", "approved"].includes(message.status)) {
       // Never mutate a finalized row's copy or verdict.
       blocked.push({
-        ...blockedReport(`This email is ${message.status.replace(/_/g, " ")}, so the Gatekeeper will not change it.`),
+        ...blockedReport(`This email is ${message.status.replace(/_/g, " ")}, so the Gatekeeper will not change it.`, autoFixAttemptsOf(message.priorReport)),
         messageId: id,
       });
       continue;
@@ -839,6 +868,7 @@ export async function verifyTrustedCopy(input: {
         checks: verdict.checks,
         reasons: verdict.reasons,
         fixable: "auto_fixable",
+        autoFixAttempts: autoFixAttemptsOf(storedReport),
       });
       continue;
     }
@@ -853,6 +883,7 @@ export async function verifyTrustedCopy(input: {
       ...(message.body ? { suggestedBody: message.body } : {}),
       verifiedContentHash: currentHash,
       verifiedAt: new Date().toISOString(),
+      autoFixAttempts: autoFixAttemptsOf(storedReport),
     });
     if (!persisted) {
       held.push({ id, reasons: ["The Gatekeeper pass could not be saved to the database, so this email stays held."] });
@@ -869,7 +900,7 @@ export interface ApplyGatekeeperFixesResult {
   ready: string[];
   /** sha256 of the exact saved copy for each ready id. */
   verifiedHashes: Record<string, string>;
-  held: { id: string; reasons: string[] }[];
+  held: { id: string; reasons: string[]; attempts?: number; maxAttempts?: number }[];
   failed: { id: string; error: string }[];
 }
 
@@ -903,7 +934,7 @@ export async function applyGatekeeperFixes(input: {
   const ids = Array.from(new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
   const ready: string[] = [];
   const verifiedHashes: Record<string, string> = {};
-  const held: { id: string; reasons: string[] }[] = [];
+  const held: { id: string; reasons: string[]; attempts?: number; maxAttempts?: number }[] = [];
   const failed: { id: string; error: string }[] = [];
   if (ids.length === 0) return { ready, verifiedHashes, held, failed };
 
@@ -942,8 +973,7 @@ export async function applyGatekeeperFixes(input: {
     }
     const lead = leads.get(message.lead_id) ?? null;
     const report = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
-    const priorAttempts =
-      typeof report?.autoFixAttempts === "number" ? report.autoFixAttempts : 0;
+    const priorAttempts = autoFixAttemptsOf(report);
 
     // Spam-filter blocks are never auto-fixed or retried from the same sender.
     if (report?.failureCategory === "spam_blocked") {
@@ -953,6 +983,8 @@ export async function applyGatekeeperFixes(input: {
           report.failureReason ||
             "Blocked by the receiver's spam filter — do not resend the same email from the same sender.",
         ],
+        attempts: priorAttempts,
+        maxAttempts: MAX_AUTO_FIX_ATTEMPTS,
       });
       continue;
     }
@@ -963,10 +995,29 @@ export async function applyGatekeeperFixes(input: {
         reasons: [
           `Auto-fix already ran ${priorAttempts} times without passing, so it won't be attempted again. Edit the copy or fix the contact in Leads, then check again, or delete it.`,
         ],
+        attempts: priorAttempts,
+        maxAttempts: MAX_AUTO_FIX_ATTEMPTS,
       });
       continue;
     }
 
+    // Record the attempt BEFORE the expensive repair work. If this request
+    // is killed mid-fix (function timeout, provider hang), the attempt still
+    // counts — otherwise every retry started from zero and looped forever.
+    await persistReport(input.ownerId, id, "held", {
+      ...(report ?? {}),
+      checkedAt: new Date().toISOString(),
+      passed: false,
+      score: report?.score ?? 0,
+      checks: report?.checks ?? [],
+      reasons: report?.reasons?.length
+        ? report.reasons
+        : [`Auto-fix attempt ${priorAttempts + 1} of ${MAX_AUTO_FIX_ATTEMPTS} in progress.`],
+      fixable: report?.fixable ?? "auto_fixable",
+      autoFixAttempts: priorAttempts + 1,
+    });
+
+    try {
     // 1. Candidate copy: the user's edit, the stored verified suggestion, or a
     //    freshly generated rewrite. The rejected text is never re-submitted.
     const edit = input.customEdits?.[id];
@@ -1030,6 +1081,8 @@ export async function applyGatekeeperFixes(input: {
             ? "This one needs a valid recipient and live site research before it can pass. Add those in Leads, then check again."
             : reason ?? "We couldn't build a version that passes every check. Edit the copy by hand and try again.",
         ],
+        attempts: priorAttempts + 1,
+        maxAttempts: MAX_AUTO_FIX_ATTEMPTS,
       });
       // Persist the LATEST reasons + attempt count on every failed fix run,
       // so held rows never show stale reasons or stay auto-fixable forever.
@@ -1084,7 +1137,7 @@ export async function applyGatekeeperFixes(input: {
       allowCallAsk,
     });
     if (!finalVerdict.passed) {
-      held.push({ id, reasons: finalVerdict.reasons.slice(0, 4) });
+      held.push({ id, reasons: finalVerdict.reasons.slice(0, 4), attempts: priorAttempts + 1, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });
       await persistReport(input.ownerId, id, "held", {
         checkedAt: new Date().toISOString(),
         passed: false,
@@ -1124,7 +1177,7 @@ export async function applyGatekeeperFixes(input: {
       });
       if (!recipient.ok) {
         const reason = recipient.reason ?? "Recipient email could not be verified.";
-        held.push({ id, reasons: [reason] });
+        held.push({ id, reasons: [reason], attempts: priorAttempts + 1, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });
         await persistReport(input.ownerId, id, "held", {
           checkedAt: new Date().toISOString(),
           passed: false,
@@ -1169,6 +1222,7 @@ export async function applyGatekeeperFixes(input: {
       fixSummary,
       verifiedContentHash: hash,
       verifiedAt: new Date().toISOString(),
+      autoFixAttempts: priorAttempts + 1,
     });
     if (!persisted) {
       failed.push({ id, error: "The repaired copy was saved but its Gatekeeper pass could not be recorded, so it is not ready. Re-run the Gatekeeper." });
@@ -1176,6 +1230,31 @@ export async function applyGatekeeperFixes(input: {
     }
     verifiedHashes[id] = hash;
     ready.push(id);
+    } catch (err) {
+      // A thrown repair (provider/DB failure) still spends the attempt and
+      // lands as a bounded held outcome — never a 500 the client retries
+      // from zero, and never a whole-batch failure for one bad email.
+      const attempts = priorAttempts + 1;
+      const exhausted = attempts >= MAX_AUTO_FIX_ATTEMPTS;
+      const reason = err instanceof Error ? err.message : "Auto-fix could not finish for this email.";
+      held.push({ id, reasons: [reason], attempts, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });
+      await persistReport(input.ownerId, id, "held", {
+        ...(report ?? {}),
+        checkedAt: new Date().toISOString(),
+        passed: false,
+        score: report?.score ?? 0,
+        checks: report?.checks ?? [],
+        reasons: [reason],
+        fixable: exhausted ? "human_only_blocker" : "auto_fixable",
+        autoFixAttempts: attempts,
+        ...(exhausted
+          ? {
+              cantBeFixed: true,
+              cantBeFixedReason: `Auto-fix ran ${attempts} times and this email still cannot pass: ${reason}`,
+            }
+          : {}),
+      });
+    }
   }
 
   return { ready, verifiedHashes, held, failed };

@@ -2770,7 +2770,11 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
   font-variant-numeric: tabular-nums;
 }
 
-.db-chart-axis span { flex: 1 1 0; text-align: center; min-width: 0; }
+.db-chart-axis span { flex: 1 1 0; text-align: center; min-width: 0; white-space: nowrap; }
+.db-chart-axis span[data-edge="start"] { text-align: left; }
+.db-chart-axis span[data-edge="end"] { text-align: right; }
+.db-chart-scale { margin-right: auto; font-variant-numeric: tabular-nums; }
+.db-chart-note { margin: 4px 0 0; font-size: 10.5px; color: var(--muted); }
 
 .db-chart-empty {
   display: flex;
@@ -2792,9 +2796,9 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
 
 .db-camp {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(80px, 0.7fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(64px, 0.55fr) minmax(0, 1.25fr) auto;
   align-items: center;
-  gap: 18px;
+  gap: 14px 18px;
   padding: 13px 0;
   border-top: 1px solid var(--line-soft);
   color: var(--ink);
@@ -2807,13 +2811,12 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
 .db-camp-name {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   min-width: 0;
   font-size: 13px;
   font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .db-status {
@@ -2849,13 +2852,15 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
 
 .db-camp-progress > span { display: block; height: 100%; background: var(--ink-2); border-radius: 999px; }
 
+/* Full labels always: stats wrap to a second line instead of truncating
+   ("80 waiting · 0 re…" hid the reply count). */
 .db-camp-stats {
   font-size: 11.5px;
+  line-height: 1.45;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .db-camp-sep { margin: 0 5px; color: #c9ccd2; }
@@ -3076,8 +3081,8 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
   .db-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 16px; }
   .db-chart-plot { height: 120px; gap: 3px; }
   .db-chart-bar { border-radius: 2px 2px 0 0; }
-  .db-chart-axis { display: none; }
-  .db-chart-legend { justify-content: flex-start; }
+  .db-chart-axis { font-size: 9.5px; }
+  .db-chart-legend { justify-content: flex-start; flex-wrap: wrap; }
   .db-camp {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
