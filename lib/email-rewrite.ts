@@ -836,3 +836,85 @@ export function countRewriteStudioItems(
   }
   return counts;
 }
+
+export interface RewriteJobOutcome {
+  /** Terminal job state derived from the job's own item outcomes. */
+  status: "succeeded" | "completed_with_errors" | "failed";
+  total: number;
+  rewritten: number;
+  accepted: number;
+  skipped: number;
+  needsAttention: number;
+  held: number;
+  failed: number;
+  systemRetry: number;
+  /** Targets never attempted (circuit breaker, missing workspace item...). */
+  notAttempted: number;
+  /** One honest line, safe to show as the job's error/summary message. */
+  summary: string;
+}
+
+/**
+ * Derive a bulk rewrite job's terminal state and counts from ONLY that
+ * job's target items — never the whole workspace, which may hold other
+ * jobs' items. A job where every item failed is `failed`, a mix is
+ * `completed_with_errors`, and `succeeded` requires every target to have
+ * been rewritten/accepted/skipped with nothing left over.
+ */
+export function deriveRewriteJobOutcome(
+  itemsByMessageId: Record<string, { status: RewriteItemStatus } | undefined>,
+  targetIds: readonly string[],
+  opts?: { stoppedReason?: string | null },
+): RewriteJobOutcome {
+  const uniqueTargets = Array.from(new Set(targetIds.filter(Boolean)));
+  const counts = {
+    total: uniqueTargets.length,
+    rewritten: 0,
+    accepted: 0,
+    skipped: 0,
+    needsAttention: 0,
+    held: 0,
+    failed: 0,
+    systemRetry: 0,
+    notAttempted: 0,
+  };
+  for (const id of uniqueTargets) {
+    const status = itemsByMessageId[id]?.status;
+    switch (status) {
+      case "rewritten": counts.rewritten += 1; break;
+      case "accepted": counts.accepted += 1; break;
+      case "skipped": counts.skipped += 1; break;
+      case "needs_attention": counts.needsAttention += 1; break;
+      case "held_by_gatekeeper": counts.held += 1; break;
+      case "failed":
+      case "rejected": counts.failed += 1; break;
+      case "system_retry": counts.systemRetry += 1; break;
+      case "pending":
+      case undefined: counts.notAttempted += 1; break;
+      default: counts.failed += 1; break;
+    }
+  }
+
+  const done = counts.rewritten + counts.accepted;
+  const errors =
+    counts.failed + counts.systemRetry + counts.needsAttention + counts.held + counts.notAttempted;
+  const status: RewriteJobOutcome["status"] =
+    errors === 0
+      ? "succeeded"
+      : done === 0 && counts.failed + counts.systemRetry > 0
+        ? "failed"
+        : "completed_with_errors";
+
+  const parts = [`${done} of ${counts.total} rewritten`];
+  if (counts.skipped > 0) parts.push(`${counts.skipped} skipped`);
+  if (counts.failed > 0) parts.push(`${counts.failed} failed`);
+  if (counts.systemRetry > 0) parts.push(`${counts.systemRetry} need retry`);
+  if (counts.needsAttention > 0) parts.push(`${counts.needsAttention} need attention`);
+  if (counts.held > 0) parts.push(`${counts.held} held`);
+  if (counts.notAttempted > 0) parts.push(`${counts.notAttempted} not attempted`);
+  const summary = opts?.stoppedReason
+    ? `${parts.join(" · ")} — stopped: ${opts.stoppedReason}`
+    : parts.join(" · ");
+
+  return { status, ...counts, summary };
+}

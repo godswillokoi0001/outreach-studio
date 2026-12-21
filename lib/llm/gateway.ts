@@ -1088,7 +1088,13 @@ export const LLMGateway = {
       })();
 
     const webSearch = derivedQuery
-      ? await WebSearchService.search(derivedQuery, { maxResults: 8 }).catch(() => null)
+      ? await WebSearchService.search(derivedQuery, { maxResults: 8 }).catch((searchErr) => {
+          console.warn(
+            "[llm-gateway] web search fallback failed; answering without grounding",
+            searchErr instanceof Error ? searchErr.message : searchErr,
+          );
+          return null;
+        })
       : null;
 
     const searchResults = webSearch?.results ?? [];
@@ -1247,7 +1253,7 @@ export const LLMGateway = {
     if (candidates.length === 0) {
       throw new LLMGatewayError(
         "No speech-capable AI provider (Google Gemini, Groq, or OpenAI) is active for audio transcription.",
-        { status: 400, code: "AUDIO_PROVIDER_UNAVAILABLE" },
+        { status: 400, code: "AUDIO_PROVIDER_UNAVAILABLE", retryable: false },
       );
     }
 
@@ -1299,7 +1305,9 @@ export const LLMGateway = {
             grounded: false,
             latencyMs: Date.now() - startedAt,
             status: "success",
-          }).catch(() => {});
+          }).catch((logErr) => {
+          console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+        });
           return { transcript, provider: "google", model: c.model };
         }
 
@@ -1333,7 +1341,9 @@ export const LLMGateway = {
           grounded: false,
           latencyMs: Date.now() - startedAt,
           status: "success",
-        }).catch(() => {});
+        }).catch((logErr) => {
+          console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+        });
         return { transcript, provider: c.provider, model: c.model };
       } catch (err) {
         lastErr = err instanceof Error ? err : new Error(String(err));

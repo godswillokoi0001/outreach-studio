@@ -16,6 +16,7 @@ import {
   advanceBackgroundJobStep,
   completeBackgroundJob,
   createOrReuseBackgroundJob,
+  deriveBackgroundJobScopeKey,
   failBackgroundJob,
   failStalledBackgroundJob,
   getBackgroundJobForOwner,
@@ -28,6 +29,7 @@ import {
 import { getRegionalComplianceGuidance } from "./compliance/regionalRules";
 import {
   balanceRewritePronouns,
+  deriveRewriteJobOutcome,
   enforceRewriteLength,
   filterReviewableMessageIds,
   rewriteContactBlocker,
@@ -48,6 +50,11 @@ import {
 } from "./email-rewrite";
 import { loadUserContextServer, type LoadedUserContext } from "./global-knowledge/user-context";
 import { LLMGateway, LLMGatewayError } from "./llm/gateway";
+import {
+  classifyProcessFailure,
+  createAiCircuitBreaker,
+  isAiBillingOrAuthFailure,
+} from "./resilience/policy";
 import { assembleRewritePrompt, isSurgicalRewriteInstruction } from "./rewrite-budget";
 import {
   confirmLeadResearchLive,
@@ -182,7 +189,13 @@ async function verifyLeadEmailForRewrite(
     excludedEmails: getLeadBouncedEmails(lead),
     timeoutMs: 6_000,
     ...(offlineTestMode ? { skipDns: true, skipSiteFetch: true, skipWebSearch: true, persist: false } : {}),
-  }).catch(() => null);
+  }).catch((err) => {
+    console.warn(
+      "[email-rewrite] email verification failed; continuing with stored address",
+      err instanceof Error ? err.message : err,
+    );
+    return null;
+  });
   if (res?.ok && res.email) {
     return {
       ...lead,
@@ -342,7 +355,7 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
         structuredKb = JSON.parse(String(row.content ?? "null")) as StructuredKnowledgeBase | null;
       }
     } catch {
-      /* ignore corrupt metadata */
+      console.warn("[email-rewrite] ignoring corrupt onboarding/KB metadata row");
     }
   }
 
@@ -414,12 +427,14 @@ async function loadWorkspaceFromSupabase(ownerId: string): Promise<EmailRewriteW
   const mem = memoryWorkspaceMirror.get(ownerId);
   if (!supabaseServer) return mem ?? null;
 
+  let workspaceError: string | null = null;
   try {
     const { data, error } = await supabaseServer
       .from("email_rewrite_workspaces")
       .select("state_json")
       .eq("owner_id", ownerId)
       .maybeSingle();
+    if (error) workspaceError = error.message;
     if (!error && data) {
       const parsed = (data as { state_json?: EmailRewriteWorkspaceState }).state_json;
       if (parsed && parsed.ownerId === ownerId) {
@@ -427,16 +442,23 @@ async function loadWorkspaceFromSupabase(ownerId: string): Promise<EmailRewriteW
         return parsed;
       }
     }
-  } catch {
-    /* fallback below */
+  } catch (err) {
+    workspaceError = err instanceof Error ? err.message : String(err);
   }
 
-  const { data: kbRow } = await supabaseServer
+  const { data: kbRow, error: kbError } = await supabaseServer
     .from("knowledge")
     .select("content")
     .eq("id", `system_email_rewrites_${ownerId}`)
     .eq("owner_id", ownerId)
     .maybeSingle();
+  if (workspaceError && kbError && !mem) {
+    // Both stores failed: returning null would let a caller overwrite the
+    // real workspace with an empty one and report success.
+    throw new Error(
+      `Could not load the rewrite workspace (${workspaceError}; fallback: ${kbError.message}). Nothing was changed.`,
+    );
+  }
   const raw = (kbRow as { content?: string } | null)?.content;
   if (raw) {
     try {
@@ -446,7 +468,7 @@ async function loadWorkspaceFromSupabase(ownerId: string): Promise<EmailRewriteW
         return parsed;
       }
     } catch {
-      /* ignore */
+      console.warn("[email-rewrite] ignoring corrupt fallback workspace row");
     }
   }
   return mem ?? null;
@@ -457,6 +479,7 @@ async function saveWorkspaceToSupabase(ownerId: string, state: EmailRewriteWorks
   memoryWorkspaceMirror.set(ownerId, next);
   if (!supabaseServer) return;
 
+  let workspaceError: string | null = null;
   try {
     const { error } = await supabaseServer.from("email_rewrite_workspaces").upsert(
       {
@@ -467,11 +490,12 @@ async function saveWorkspaceToSupabase(ownerId: string, state: EmailRewriteWorks
       { onConflict: "owner_id" },
     );
     if (!error) return;
-  } catch {
-    /* fallback below */
+    workspaceError = error.message;
+  } catch (err) {
+    workspaceError = err instanceof Error ? err.message : String(err);
   }
 
-  await supabaseServer.from("knowledge").upsert(
+  const { error: kbError } = await supabaseServer.from("knowledge").upsert(
     {
       id: `system_email_rewrites_${ownerId}`,
       owner_id: ownerId,
@@ -484,6 +508,11 @@ async function saveWorkspaceToSupabase(ownerId: string, state: EmailRewriteWorks
     } as never,
     { onConflict: "id" },
   );
+  if (kbError) {
+    throw new Error(
+      `Could not save the rewrite workspace (${workspaceError ?? "workspace table unavailable"}; fallback: ${kbError.message}).`,
+    );
+  }
 }
 
 async function updateMessageInSupabase(
@@ -1058,7 +1087,11 @@ async function refreshLeadResearchForRewrite(
   if (needsRefresh) {
     try {
       next = await ensureFreshResearchForDraft(ownerId, lead, { forceRefresh: true });
-    } catch {
+    } catch (err) {
+      console.warn(
+        "[email-rewrite] research refresh failed; rewriting from stored research",
+        err instanceof Error ? err.message : err,
+      );
       next = lead;
     }
   }
@@ -1099,8 +1132,12 @@ async function persistRewriteProof(
       .update({ rewrite_proof_receipt: receipt } as never)
       .eq("id", messageId)
       .eq("owner_id", ownerId);
-  } catch {
-    /* the receipt is still saved in the rewrite workspace */
+  } catch (err) {
+    // Best effort by design (older schema may lack the column), but never silent.
+    console.warn(
+      "[email-rewrite] rewrite proof receipt write failed",
+      err instanceof Error ? err.message : err,
+    );
   }
 }
 
@@ -1857,8 +1894,9 @@ export async function synthesizeCrossLeadPatterns(input: {
 // ---------------------------------------------------------------------------
 
 function isQuotaOrRateLimitFailure(err: unknown): boolean {
+  if (isAiBillingOrAuthFailure(err)) return false;
   if (err instanceof LLMGatewayError) {
-    return err.status === 429 || err.status === 503 || /cooldown|quota|limit/i.test(err.message);
+    return err.status === 429 || /cooldown|quota|limit/i.test(err.message);
   }
   const msg = err instanceof Error ? err.message : String(err);
   return /quota|rate limit|cooling down|exhausted|429/i.test(msg);
@@ -1866,7 +1904,9 @@ function isQuotaOrRateLimitFailure(err: unknown): boolean {
 
 /** A single item's hiccup: worth one automatic retry, never worth stopping the batch. */
 function isTransientRewriteFailure(err: unknown): boolean {
+  if (isAiBillingOrAuthFailure(err)) return false;
   if (err instanceof LLMGatewayError) {
+    if (err.retryable === false) return false;
     return [408, 425, 429, 500, 502, 503, 504].includes(err.status ?? 0);
   }
   const msg = err instanceof Error ? err.message : String(err ?? "");
@@ -1995,6 +2035,23 @@ export async function startEmailRewriteJob(input: {
     { key: "cross_patterns", label: "Summarizing cross-lead messaging patterns", status: "pending", weightSec: 2 },
   ];
 
+  const campaignIds = Array.from(
+    new Set(
+      targetIds
+        .map((msgId) => snap.messages.find((m) => m.id === msgId)?.campaign_id)
+        .filter((id): id is string => Boolean(id)),
+    ),
+  );
+  // Dedupe is bound to this exact selection: re-clicking the same batch
+  // reuses its job, a different selection starts its own instead of being
+  // handed the running job's targets.
+  const idempotencyKey = deriveBackgroundJobScopeKey({
+    ownerId: input.ownerId,
+    jobType: "email_review_rewrite",
+    targetIds,
+    campaignIds,
+    instruction: input.instruction ?? "",
+  });
   const { job, reused } = await createOrReuseBackgroundJob({
     ownerId: input.ownerId,
     jobType: "email_review_rewrite",
@@ -2004,8 +2061,10 @@ export async function startEmailRewriteJob(input: {
       retryFailedOnly: Boolean(input.retryFailedOnly),
       targetCount: targetIds.length,
       targetIds,
+      campaignIds,
       instruction: input.instruction ?? "",
     },
+    idempotencyKey,
     staleAfterMs: REWRITE_JOB_STALL_MS,
   });
 
@@ -2050,15 +2109,22 @@ export async function startEmailRewriteJob(input: {
           };
     }
 
+    // Merge onto the freshest workspace so a concurrently running job for a
+    // different selection does not lose its items to this save.
+    const freshWs = (await store.loadWorkspace(input.ownerId)) ?? currentWs;
+    const mergedItems = { ...freshWs.itemsByMessageId };
+    for (const msgId of targetIds) {
+      if (nextItems[msgId]) mergedItems[msgId] = nextItems[msgId];
+    }
     const updatedWs: EmailRewriteWorkspaceState = {
-      ...currentWs,
+      ...freshWs,
       activeJobId: job.id,
       lastScope: input.scope,
       pausedForQuota: false,
       pausedMessage: null,
       kbSectionsUsed: kb.sectionsUsed,
       kbGaps: kb.gaps,
-      itemsByMessageId: nextItems,
+      itemsByMessageId: mergedItems,
       updatedAt: nowIso,
     };
     await store.saveWorkspace(input.ownerId, updatedWs);
@@ -2081,7 +2147,12 @@ export async function runEmailRewriteJobPipeline(input: {
   const startedMs = Date.now();
   const store = getStore();
   const heartbeat = setInterval(() => {
-    void touchBackgroundJob(input.ownerId, input.jobId).catch(() => {});
+    void touchBackgroundJob(input.ownerId, input.jobId).catch((err) => {
+      console.warn(
+        "[email-rewrite] job heartbeat write failed",
+        err instanceof Error ? err.message : err,
+      );
+    });
   }, JOB_HEARTBEAT_MS);
 
   let workspace = (await store.loadWorkspace(input.ownerId)) ?? defaultEmptyWorkspace(input.ownerId);
@@ -2092,7 +2163,34 @@ export async function runEmailRewriteJobPipeline(input: {
     const leadMap = new Map(snap.leads.map((l) => [l.id, l]));
     const msgMap = new Map(snap.messages.map((m) => [m.id, m]));
 
+    // The job's full target set (this call may be one continuation slice of
+    // it) drives step keys and the final counts — never the whole workspace.
+    const jobRecord = await getBackgroundJobForOwner(input.ownerId, input.jobId);
+    const payloadTargetIds = Array.isArray(jobRecord?.payload.targetIds)
+      ? (jobRecord.payload.targetIds as string[]).filter(Boolean)
+      : [];
+    const fullTargetIds = payloadTargetIds.length > 0 ? payloadTargetIds : input.targetIds;
+    const stepIndexById = new Map(fullTargetIds.map((id, i) => [id, i] as const));
+    // Billing/auth circuit breaker: one wall stops the batch instead of
+    // failing every remaining item against a dead provider account.
+    const breaker = createAiCircuitBreaker();
+
+    // Merge each item onto the freshest workspace so a concurrent job for a
+    // different selection cannot lose its items to this job's saves.
+    const saveItem = async (item: EmailRewriteItem): Promise<void> => {
+      const fresh = (await store.loadWorkspace(input.ownerId)) ?? workspace;
+      workspace = {
+        ...fresh,
+        kbSectionsUsed: kb.sectionsUsed,
+        kbGaps: kb.gaps,
+        itemsByMessageId: { ...fresh.itemsByMessageId, [item.messageId]: item },
+        updatedAt: new Date().toISOString(),
+      };
+      await store.saveWorkspace(input.ownerId, workspace);
+    };
+
     for (let idx = 0; idx < input.targetIds.length; idx++) {
+      if (breaker.tripped) break;
       const msgId = input.targetIds[idx];
       const existingStatus = workspace.itemsByMessageId[msgId]?.status;
       // Skip emails already completed in an earlier slice
@@ -2134,28 +2232,42 @@ export async function runEmailRewriteJobPipeline(input: {
             },
           );
           handedOff = continued.ok;
-        } catch {
+          if (!continued.ok) {
+            console.warn(
+              `[email-rewrite] continuation handoff rejected (HTTP ${continued.status}); continuing in this function`,
+            );
+          }
+        } catch (err) {
           handedOff = false;
+          console.warn(
+            "[email-rewrite] continuation handoff failed; continuing in this function",
+            err instanceof Error ? err.message : err,
+          );
         }
         if (handedOff) return workspace;
       }
 
-      const stepKey = `msg_${idx}`;
+      const stepKey = `msg_${stepIndexById.get(msgId) ?? idx}`;
       const msg = msgMap.get(msgId);
       const lead = msg ? leadMap.get(msg.lead_id) : undefined;
 
       if (!msg || !lead) {
         const prev = workspace.itemsByMessageId[msgId];
         if (prev) {
-          workspace.itemsByMessageId[msgId] = {
+          await saveItem({
             ...prev,
             status: "failed",
             statusReason: !msg ? "Original email missing." : "Lead record missing.",
             updatedAt: new Date().toISOString(),
-          };
-          await store.saveWorkspace(input.ownerId, workspace);
+          });
         }
-        await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", "Missing record flagged");
+        await advanceBackgroundJobStep(
+          input.ownerId,
+          input.jobId,
+          stepKey,
+          "failed",
+          !msg ? "Original email missing." : "Lead record missing.",
+        );
         continue;
       }
 
@@ -2168,8 +2280,8 @@ export async function runEmailRewriteJobPipeline(input: {
       );
 
       // One item = one isolated unit of work. Transient/provider failures rotate
-      // to the next healthy provider automatically. There is no circuit breaker:
-      // the batch only ever stops when the user presses Stop.
+      // to the next healthy provider automatically and never stop the batch;
+      // only a billing/auth wall trips the circuit breaker above.
       let itemFailure: unknown = null;
       let itemSucceeded = false;
       for (let attempt = 1; attempt <= MAX_ITEM_ATTEMPTS; attempt += 1) {
@@ -2200,28 +2312,24 @@ export async function runEmailRewriteJobPipeline(input: {
           itemWork.catch(() => {});
           const rewrittenItem = await withSliceDeadline(itemWork, remainingMs);
 
-          // A rewrite never deletes a lead, never holds an email for the
-          // Gatekeeper and never stops the batch. An email with no usable
-          // address is simply skipped with a quiet label.
-          workspace = {
-            ...workspace,
-            kbSectionsUsed: kb.sectionsUsed,
-            kbGaps: kb.gaps,
-            itemsByMessageId: {
-              ...workspace.itemsByMessageId,
-              [msgId]: rewrittenItem,
-            },
-            updatedAt: new Date().toISOString(),
-          };
-          await store.saveWorkspace(input.ownerId, workspace);
+          // A rewrite never deletes a lead and never holds an email for the
+          // Gatekeeper. An email with no usable address is simply skipped
+          // with a quiet label; attention/held outcomes fail their step.
+          await saveItem(rewrittenItem);
+          const itemOk =
+            rewrittenItem.status === "rewritten" ||
+            rewrittenItem.status === "accepted" ||
+            rewrittenItem.status === "skipped";
           await advanceBackgroundJobStep(
             input.ownerId,
             input.jobId,
             stepKey,
-            "done",
+            itemOk ? "done" : "failed",
             rewrittenItem.status === "skipped"
               ? rewrittenItem.statusReason ?? "No email address"
-              : "Rewritten — Ready",
+              : itemOk
+                ? "Rewritten — Ready"
+                : rewrittenItem.statusReason ?? `Rewrite ended as ${rewrittenItem.status}`,
           );
           itemSucceeded = true;
           break;
@@ -2239,31 +2347,34 @@ export async function runEmailRewriteJobPipeline(input: {
 
       if (!itemSucceeded) {
         const reason = oneLineFailure(itemFailure);
+        breaker.recordFailure(itemFailure);
+        // system_retry is reserved for failures an automatic retry could
+        // fix. Billing/auth and other non-retryable verdicts are plain
+        // failures a human must address first.
         const isSys =
           isRewriteSliceDeadlineError(itemFailure) ||
-          isQuotaOrRateLimitFailure(itemFailure) ||
-          isTransientRewriteFailure(itemFailure) ||
-          itemFailure instanceof LLMGatewayError;
+          (!isAiBillingOrAuthFailure(itemFailure) &&
+            classifyProcessFailure(itemFailure).retryable !== false &&
+            (isQuotaOrRateLimitFailure(itemFailure) || isTransientRewriteFailure(itemFailure)));
         const prev = workspace.itemsByMessageId[msgId];
         if (prev) {
-          workspace = {
-            ...workspace,
-            itemsByMessageId: {
-              ...workspace.itemsByMessageId,
-              [msgId]: {
-                ...prev,
-                status: isSys ? "system_retry" : "failed",
-                outcome: isSys ? "system_retry" : undefined,
-                statusReason: reason,
-                updatedAt: new Date().toISOString(),
-              },
-            },
+          await saveItem({
+            ...prev,
+            status: isSys ? "system_retry" : "failed",
+            outcome: isSys ? "system_retry" : undefined,
+            statusReason: reason,
             updatedAt: new Date().toISOString(),
-          };
-          await store.saveWorkspace(input.ownerId, workspace);
+          });
         }
-        // Recorded against this item only — the next Pending email runs now.
-        await advanceBackgroundJobStep(input.ownerId, input.jobId, stepKey, "done", `System retry: ${reason}`);
+        // Recorded against this item only — unless the breaker tripped, the
+        // next Pending email runs now. The step is failed, never done.
+        await advanceBackgroundJobStep(
+          input.ownerId,
+          input.jobId,
+          stepKey,
+          "failed",
+          isSys ? `System retry: ${reason}` : reason,
+        );
       }
     }
 
@@ -2291,38 +2402,78 @@ export async function runEmailRewriteJobPipeline(input: {
           },
         );
         handedOff = continued.ok;
-      } catch {
+        if (!continued.ok) {
+          console.warn(
+            `[email-rewrite] finalize handoff rejected (HTTP ${continued.status}); finalizing in this function`,
+          );
+        }
+      } catch (err) {
         handedOff = false;
+        console.warn(
+          "[email-rewrite] finalize handoff failed; finalizing in this function",
+          err instanceof Error ? err.message : err,
+        );
       }
       if (handedOff) return workspace;
     }
 
+    // Terminal state and counts come from THIS job's target items only.
+    const freshWorkspace = (await store.loadWorkspace(input.ownerId)) ?? workspace;
+    const mergedItems = { ...freshWorkspace.itemsByMessageId };
+    for (const id of fullTargetIds) {
+      if (workspace.itemsByMessageId[id]) mergedItems[id] = workspace.itemsByMessageId[id];
+    }
+    workspace = { ...freshWorkspace, itemsByMessageId: mergedItems };
+    const outcome = deriveRewriteJobOutcome(workspace.itemsByMessageId, fullTargetIds, {
+      stoppedReason: breaker.tripped ? breaker.reason : null,
+    });
+
     await advanceBackgroundJobStep(input.ownerId, input.jobId, "cross_patterns", "in_progress");
     const crossLeadSummary = await synthesizeCrossLeadPatterns({
       ownerId: input.ownerId,
-      items: Object.values(workspace.itemsByMessageId),
+      items: fullTargetIds
+        .map((id) => workspace.itemsByMessageId[id])
+        .filter((item): item is EmailRewriteItem => Boolean(item)),
     });
+    await advanceBackgroundJobStep(
+      input.ownerId,
+      input.jobId,
+      "cross_patterns",
+      outcome.rewritten + outcome.accepted > 0 ? "done" : "failed",
+      outcome.rewritten + outcome.accepted > 0
+        ? "Patterns summarized from this job's rewrites"
+        : "No rewrites in this job to summarize",
+    );
 
+    const ownsActiveSlot = workspace.activeJobId === input.jobId || workspace.activeJobId === null;
     workspace = {
       ...workspace,
-      activeJobId: null,
-      pausedForQuota: false,
-      pausedMessage: null,
+      activeJobId: ownsActiveSlot ? null : workspace.activeJobId,
+      pausedForQuota: ownsActiveSlot ? breaker.tripped : workspace.pausedForQuota,
+      pausedMessage: ownsActiveSlot
+        ? breaker.tripped
+          ? `AI billing/auth stopped this batch: ${breaker.reason ?? "provider blocked"}. Fix the provider account, then retry the remaining emails.`
+          : null
+        : workspace.pausedMessage,
       crossLeadSummary,
       updatedAt: new Date().toISOString(),
     };
     await store.saveWorkspace(input.ownerId, workspace);
 
-    const allItems = Object.values(workspace.itemsByMessageId);
-    await completeBackgroundJob(input.ownerId, input.jobId, {
-      rewritten: allItems.filter((x) => x.status === "rewritten").length,
-      accepted: allItems.filter((x) => x.status === "accepted").length,
-      needsAttention: allItems.filter((x) => x.status === "needs_attention").length,
-      failed: allItems.filter((x) => x.status === "failed").length,
-    });
+    await completeBackgroundJob(
+      input.ownerId,
+      input.jobId,
+      { ...outcome },
+      {
+        status: outcome.status,
+        errorMessage: outcome.status === "succeeded" ? null : outcome.summary,
+        currentStep: outcome.summary,
+      },
+    );
     return workspace;
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Email rewrite job failed.";
+    console.warn("[email-rewrite] rewrite job failed", msg);
     await failBackgroundJob(input.ownerId, input.jobId, msg);
     return workspace;
   } finally {
@@ -2355,10 +2506,19 @@ export async function rewriteEmailsForOperator(input: {
   const messageMap = new Map(snap.messages.map((message) => [message.id, message]));
   let workspace = (await store.loadWorkspace(input.ownerId)) ?? defaultEmptyWorkspace(input.ownerId);
   const items: OperatorRewriteItemResult[] = [];
+  const breaker = createAiCircuitBreaker();
 
   for (const messageId of Array.from(
     new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)),
   )) {
+    if (breaker.tripped) {
+      items.push({
+        messageId,
+        ok: false,
+        error: `Not attempted: AI billing/auth stopped this batch (${breaker.reason ?? "provider blocked"}). Fix the provider account, then retry.`,
+      });
+      continue;
+    }
     const message = messageMap.get(messageId);
     let lead = message ? leadMap.get(message.lead_id) : undefined;
     if (!message || !lead) {
@@ -2390,11 +2550,12 @@ export async function rewriteEmailsForOperator(input: {
         instruction: input.instruction,
       });
 
+      const fresh = (await store.loadWorkspace(input.ownerId)) ?? workspace;
       workspace = {
-        ...workspace,
+        ...fresh,
         kbSectionsUsed: kb.sectionsUsed,
         kbGaps: kb.gaps,
-        itemsByMessageId: { ...workspace.itemsByMessageId, [messageId]: rewrittenItem },
+        itemsByMessageId: { ...fresh.itemsByMessageId, [messageId]: rewrittenItem },
         updatedAt: new Date().toISOString(),
       };
       await store.saveWorkspace(input.ownerId, workspace);
@@ -2405,6 +2566,7 @@ export async function rewriteEmailsForOperator(input: {
         error: rewrittenItem.statusReason,
       });
     } catch (err) {
+      breaker.recordFailure(err);
       items.push({
         messageId,
         ok: false,

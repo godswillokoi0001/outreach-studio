@@ -244,6 +244,25 @@ export function EmailRewriteWorkspace({
     return () => window.clearInterval(t);
   }, [job, loadState]);
 
+  // Announce a server job's terminal state exactly as recorded: a batch
+  // where items failed is never toasted as a clean success.
+  const prevJobStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!job) return;
+    const prev = prevJobStatusRef.current;
+    prevJobStatusRef.current = `${job.id}:${job.status}`;
+    if (!prev || !prev.startsWith(`${job.id}:`)) return;
+    const wasActive = prev.endsWith(":running") || prev.endsWith(":queued");
+    if (!wasActive) return;
+    if (job.status === "succeeded") {
+      toast.success("Rewrite batch finished", job.currentStep || "Every rewrite is ready to approve.");
+    } else if (job.status === "completed_with_errors") {
+      toast.info("Rewrite batch finished with errors", job.errorMessage || job.currentStep);
+    } else if (job.status === "failed") {
+      toast.info("Rewrite batch failed", job.errorMessage || "No emails were rewritten. Retry when ready.");
+    }
+  }, [job, toast]);
+
   const rows: StudioRow[] = useMemo(() => {
     const raw = Object.values(workspace?.itemsByMessageId ?? {});
     raw.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));

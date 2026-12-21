@@ -240,3 +240,129 @@ test("progress counts only finished steps; ETA unknown until a pace exists", () 
   assert.equal(failedJob.progressPct, 47); // finished share, not a fake 100
   assert.equal(failedJob.estimatedSecondsRemaining, 0);
 });
+
+// ---------------------------------------------------------------------------
+// Rewrite job outcome: terminal state from the job's own items only.
+// ---------------------------------------------------------------------------
+
+import { deriveRewriteJobOutcome } from "./email-rewrite";
+
+test("rewrite outcome: all failed is failed, mix is completed_with_errors, clean is succeeded", () => {
+  const allFailed = deriveRewriteJobOutcome(
+    { m1: { status: "failed" }, m2: { status: "system_retry" }, other: { status: "rewritten" } },
+    ["m1", "m2"],
+  );
+  assert.equal(allFailed.status, "failed");
+  assert.equal(allFailed.total, 2); // workspace items outside the job never count
+  assert.equal(allFailed.rewritten, 0);
+  assert.match(allFailed.summary, /0 of 2 rewritten/);
+
+  const mixed = deriveRewriteJobOutcome(
+    { m1: { status: "rewritten" }, m2: { status: "failed" }, m3: { status: "skipped" } },
+    ["m1", "m2", "m3"],
+  );
+  assert.equal(mixed.status, "completed_with_errors");
+  assert.equal(mixed.rewritten, 1);
+  assert.equal(mixed.failed, 1);
+  assert.equal(mixed.skipped, 1);
+
+  const clean = deriveRewriteJobOutcome(
+    { m1: { status: "rewritten" }, m2: { status: "accepted" }, m3: { status: "skipped" } },
+    ["m1", "m2", "m3"],
+  );
+  assert.equal(clean.status, "succeeded");
+
+  const stopped = deriveRewriteJobOutcome(
+    { m1: { status: "failed" }, m2: { status: "pending" } },
+    ["m1", "m2"],
+    { stoppedReason: "Billing restricted" },
+  );
+  assert.equal(stopped.status, "failed");
+  assert.equal(stopped.notAttempted, 1);
+  assert.match(stopped.summary, /1 not attempted/);
+  assert.match(stopped.summary, /stopped: Billing restricted/);
+
+  const missingItem = deriveRewriteJobOutcome({}, ["m1"]);
+  assert.equal(missingItem.notAttempted, 1);
+  assert.equal(missingItem.status, "completed_with_errors");
+});
+
+test("rewrite pipeline: every item failing ends failed with job-scoped counts; different selection gets its own job", async () => {
+  const {
+    __configureEmailRewriteStoreForTests,
+    runEmailRewriteJobPipeline,
+    startEmailRewriteJob,
+  } = await import("./email-rewrite-server");
+  clearBackgroundJobsForTests();
+
+  const ownerId = "pipeline_owner";
+  const now = new Date().toISOString();
+  const message = (id: string, leadId: string, campaignId: string) =>
+    ({
+      id, ownerId, lead_id: leadId, campaign_id: campaignId, step: 1, kind: "initial",
+      subject: "hello", body: "original body", status: "pending_approval",
+      created_at: now, updated_at: now,
+    }) as never;
+  const snapshot = {
+    messages: [message("m1", "missing_lead_1", "c1"), message("m2", "missing_lead_2", "c1"), message("m3", "missing_lead_3", "c2")],
+    leads: [],
+    campaigns: [],
+    replies: [],
+    opens: [],
+    userContext: {
+      ownerId,
+      profile: {},
+      variables: {},
+      masterKnowledge: "",
+      notes: [],
+      sources: [],
+      knowledgeDigest: "",
+      settings: {},
+    },
+    onboarding: null,
+    structuredKb: null,
+    settings: {},
+  } as never;
+
+  let savedWorkspace: unknown = null;
+  __configureEmailRewriteStoreForTests({
+    loadOwnerSnapshot: async () => snapshot,
+    loadWorkspace: async () => savedWorkspace as never,
+    saveWorkspace: async (_ownerId, state) => {
+      savedWorkspace = state;
+    },
+    updateMessageFields: async () => null,
+  });
+
+  try {
+    const first = await startEmailRewriteJob({ ownerId, scope: "selected", selectedIds: ["m1", "m2"] });
+    assert.equal(first.reused, false);
+    assert.deepEqual(first.targetIds, ["m1", "m2"]);
+
+    // Same selection reuses; a different selection is NOT handed this job.
+    const dup = await startEmailRewriteJob({ ownerId, scope: "selected", selectedIds: ["m2", "m1"] });
+    assert.equal(dup.reused, true);
+    assert.equal(dup.job.id, first.job.id);
+    const other = await startEmailRewriteJob({ ownerId, scope: "selected", selectedIds: ["m3"] });
+    assert.equal(other.reused, false);
+    assert.notEqual(other.job.id, first.job.id);
+    assert.deepEqual(other.targetIds, ["m3"]);
+
+    // Both leads are missing, so every item fails: the job must end failed,
+    // with counts from its own two targets (m3 belongs to the other job).
+    await runEmailRewriteJobPipeline({ ownerId, jobId: first.job.id, targetIds: first.targetIds });
+    const finished = await getBackgroundJobForOwner(ownerId, first.job.id);
+    assert.equal(finished?.status, "failed");
+    assert.equal(finished?.result?.total, 2);
+    assert.equal(finished?.result?.rewritten, 0);
+    assert.equal(finished?.result?.failed, 2);
+    assert.match(finished?.errorMessage ?? "", /0 of 2 rewritten · 2 failed/);
+    assert.equal(finished?.steps.find((s) => s.key === "msg_0")?.status, "failed");
+    assert.equal(finished?.steps.find((s) => s.key === "msg_1")?.status, "failed");
+    // The other selection's job is untouched.
+    assert.equal((await getBackgroundJobForOwner(ownerId, other.job.id))?.status, "running");
+  } finally {
+    __configureEmailRewriteStoreForTests(null);
+    clearBackgroundJobsForTests();
+  }
+});
