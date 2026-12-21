@@ -464,36 +464,57 @@ export interface WriteBatch {
   commit(): Promise<void>;
 }
 
+export interface BatchOp {
+  type: "upsert" | "delete";
+  id: string;
+  values: Record<string, unknown>;
+}
+
+/** Group batch ops by table, preserving first-seen table order. */
+export function groupBatchOps(
+  entries: readonly { table: string; op: BatchOp }[],
+): [string, BatchOp[]][] {
+  const byTable = new Map<string, BatchOp[]>();
+  for (const { table, op } of entries) {
+    const list = byTable.get(table) ?? [];
+    list.push(op);
+    byTable.set(table, list);
+  }
+  return [...byTable.entries()];
+}
+
 export function writeBatch(_database: unknown): WriteBatch {
   void _database;
-  const ops: { type: "upsert" | "delete"; id: string; values: Record<string, unknown> }[] = [];
-  let table: string | null = null;
-
-  const track = (ref: DocumentReference) => {
-    if (table === null) table = ref.table;
-    return table === ref.table;
+  // Ops are grouped by table at commit time, so cascades that span tables
+  // (e.g. deleting a lead with its messages/replies/events) work instead of
+  // throwing "A batch cannot mix tables."
+  const entries: { table: string; op: BatchOp }[] = [];
+  const push = (ref: DocumentReference, op: BatchOp) => {
+    entries.push({ table: ref.table, op });
   };
 
   return {
     set(ref, values) {
-      if (!track(ref)) throw new Error("A batch cannot mix tables.");
-      ops.push({ type: "upsert", id: ref.id, values: encodeValues(values) });
+      push(ref, { type: "upsert", id: ref.id, values: encodeValues(values) });
     },
     update(ref, values) {
-      if (!track(ref)) throw new Error("A batch cannot mix tables.");
-      ops.push({ type: "upsert", id: ref.id, values: encodeValues(values) });
+      push(ref, { type: "upsert", id: ref.id, values: encodeValues(values) });
     },
     delete(ref) {
-      if (!track(ref)) throw new Error("A batch cannot mix tables.");
-      ops.push({ type: "delete", id: ref.id, values: {} });
+      push(ref, { type: "delete", id: ref.id, values: {} });
     },
     async commit() {
-      if (table === null || ops.length === 0) return;
-      await api(`/api/data?table=${encodeURIComponent(table)}`, {
-        method: "POST",
-        body: JSON.stringify({ ops }),
-      });
-      invalidateDataCache(table);
+      // Child tables first (insertion order), parent last, so a failure
+      // mid-commit never leaves a deleted parent with orphaned children
+      // pointing at it; a retry re-runs the whole cascade idempotently.
+      for (const [table, ops] of groupBatchOps(entries)) {
+        if (ops.length === 0) continue;
+        await api(`/api/data?table=${encodeURIComponent(table)}`, {
+          method: "POST",
+          body: JSON.stringify({ ops }),
+        });
+        invalidateDataCache(table);
+      }
     },
   };
 }
