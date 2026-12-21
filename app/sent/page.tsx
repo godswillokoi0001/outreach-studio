@@ -13,7 +13,7 @@ import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
-import { isVerifiedSent } from "@/lib/send-counts";
+import { isVerifiedSent, sortNewestFirst } from "@/lib/send-counts";
 import { isFailureUnfixable, readFailureDiagnosisFromMessage } from "@/lib/send-failure";
 import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
 import {
@@ -108,7 +108,7 @@ export default function SentPage() {
     const leadMap = new Map(leads.map((l) => [l.id, l]));
     // Only a Gmail-confirmed send counts as "sent". Failed, bounced, cancelled,
     // and in-flight rows stay visible under their respective tabs.
-    return messages
+    return sortNewestFirst(messages
       .filter(
         (m) =>
           isVerifiedSent(m) ||
@@ -125,7 +125,7 @@ export default function SentPage() {
           lead_email: m.to_email ?? lead?.email ?? null,
         };
       })
-      .sort((a, b) => new Date(b.sent_at ?? b.created_at ?? 0).getTime() - new Date(a.sent_at ?? a.created_at ?? 0).getTime());
+      );
   }, [messages, leads]);
 
   // Reconcile Gmail's bounce notices once per visit, then reload the truth.
@@ -455,7 +455,7 @@ export default function SentPage() {
         eyebrow="Outreach"
         title="Sent emails"
         summary="Emails Gmail confirmed as sent, plus any that failed or were cancelled."
-        more={opens.length === 0 ? [] : [
+        more={loading || opens.length === 0 ? [] : [
           {
             label: `Clear open history (${opens.length})`,
             onSelect: () => void clearOpens(),
@@ -476,10 +476,10 @@ export default function SentPage() {
             setPage(1);
           }}
           options={[
-            { value: "sent", label: "Sent", count: counts.sent },
-            { value: "failed", label: "Failed", count: counts.failed },
-            { value: "cancelled", label: "Cancelled", count: counts.cancelled },
-            { value: "sending", label: "Sending", count: counts.sending },
+            { value: "sent", label: "Sent", count: loading ? null : counts.sent ?? 0 },
+            { value: "failed", label: "Failed", count: loading ? null : counts.failed ?? 0 },
+            { value: "cancelled", label: "Cancelled", count: loading ? null : counts.cancelled ?? 0 },
+            { value: "sending", label: "Sending", count: loading ? null : counts.sending ?? 0 },
           ] as { value: typeof tab; label: string; count?: number }[]}
         />
 

@@ -904,3 +904,113 @@ body .grid.analytics-stats { display: grid; grid-template-columns: repeat(5, min
   body .filter-strip .search-field { flex: 1 1 100% !important; max-width: none; order: 3; }
   body .filter-strip .select { flex: 1 1 auto !important; max-width: none !important; }
 }
+
+/* ==========================================================================
+   Polish round 2 (2026-12-21) — live re-check at 1309x761.
+   Root causes fixed at source in components; these rules only own surfaces
+   where legacy sheets (loaders/design/theme) out-specified round 1.
+   ========================================================================== */
+
+/* Menus: labels wrap instead of truncating; height capped to viewport with
+   a scroll shadow so MANAGE/DANGER/VIEW are discoverable, not hidden. */
+body .action-menu, body .menu-panel {
+  width: min(384px, calc(100vw - 24px));
+  max-height: min(72vh, calc(100vh - 132px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  background:
+    linear-gradient(var(--surface) 30%, transparent) center top,
+    linear-gradient(transparent, var(--surface) 70%) center bottom,
+    radial-gradient(farthest-side at 50% 0, rgba(16,20,24,.18), transparent) center top,
+    radial-gradient(farthest-side at 50% 100%, rgba(16,20,24,.18), transparent) center bottom;
+  background-repeat: no-repeat;
+  background-size: 100% 28px, 100% 28px, 100% 12px, 100% 12px;
+  background-attachment: local, local, scroll, scroll;
+  background-color: var(--surface);
+}
+body .action-menu-item > span:first-of-type, body .menu-item > span:first-of-type {
+  white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere;
+}
+body .action-menu-item:disabled, body .menu-item:disabled {
+  opacity: .38; color: var(--faint); cursor: not-allowed; background: transparent;
+}
+body .action-menu-item:disabled svg, body .action-menu-item:disabled .menu-hint { color: var(--faint); }
+
+/* Operator FAB lane: content never slides under the fixed button. */
+@media (min-width: 1024px) {
+  body .page { padding-right: 84px; }
+}
+body .operator-fab { box-shadow: 0 10px 24px -10px rgba(16,20,24,.45); }
+
+/* Email Review table: fixed layout, actions column truly fits. */
+body .review-table { table-layout: fixed; width: 100%; min-width: 0; }
+body .review-table td, body .review-table th { min-width: 0; }
+body .review-table .actions-cell { overflow: visible; }
+body .review-table .row-actions { flex-wrap: nowrap; justify-content: flex-end; gap: 4px; }
+body .review-table .row-actions .btn { white-space: nowrap; padding: 0 10px; }
+body .review-table .row-actions .btn-icon { padding: 0; width: 32px; flex: 0 0 32px; }
+
+/* Drawer: sticky decision bar fades over content, never covers last line. */
+body .review-drawer { scroll-padding-bottom: 150px; }
+body .review-drawer-actions {
+  margin: 16px -20px -24px; padding: 14px 20px 18px;
+  background: linear-gradient(to bottom, transparent, var(--surface) 22%);
+  border-top: 1px solid var(--line-soft);
+}
+
+/* Follow-ups: columns fit 1309/1037, actions on one line, subject truncates. */
+body .followups-table { table-layout: fixed; width: 100%; min-width: 0 !important; }
+body .followups-table th:nth-child(1), body .followups-table td:nth-child(1) { width: 20%; }
+body .followups-table th:nth-child(2), body .followups-table td:nth-child(2) { width: 13%; }
+body .followups-table th:nth-child(3), body .followups-table td:nth-child(3) { width: 19%; }
+body .followups-table th:nth-child(4), body .followups-table td:nth-child(4) { width: 23%; }
+body .followups-table th:nth-child(5), body .followups-table td:nth-child(5) { width: 25%; }
+body .followups-table td { overflow: hidden; text-overflow: ellipsis; }
+body .followups-table .row-actions { flex-wrap: nowrap; justify-content: flex-end; gap: 4px; }
+body .followups-table .row-actions .btn { white-space: nowrap; padding: 0 9px; font-size: 12.5px; }
+@media (max-width: 1100px) {
+  body .followups-table th:nth-child(4), body .followups-table td:nth-child(4) { width: 18%; }
+  body .followups-table th:nth-child(5), body .followups-table td:nth-child(5) { width: 30%; }
+}
+
+/* Campaigns: loaders.css painted the whole track green for done/active
+   (specificity 0,3,0 beat round 1). Track stays sunken; fill is proportional. */
+body .pipe-step[data-state] .pipe-bar {
+  background: var(--surface-sunken); animation: none; height: 8px;
+  border-radius: 999px; overflow: hidden;
+}
+body .pipe-step[data-state] .pipe-bar > span {
+  display: block; height: 100%; min-width: 0; background: var(--accent); border-radius: inherit;
+}
+body .pipe-step[data-state="idle"] .pipe-bar > span { background: var(--line-strong); }
+body .pipe-note { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.35; }
+body .detail-title, body .camp-row-name {
+  white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere;
+}
+body .pipeline { gap: 12px; }
+
+/* Analytics: five stats one row at 1309 and 1037; no 4+1 orphan.
+   .grid-auto auto-fit was wrapping the fifth card. */
+body .grid.analytics-stats { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+@media (max-width: 860px) { body .grid.analytics-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 560px) { body .grid.analytics-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+body .stat:not(.accent) .stat-value { color: var(--ink); }
+body .stat.accent .stat-value { color: var(--accent-ink); }
+body .db-funnel-fill { min-width: 0; }
+
+/* Integrations: Disconnect reads as a bordered danger button. */
+body .btn-danger {
+  border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--line));
+  background: var(--bad-soft); color: var(--bad);
+}
+body .btn-danger:hover:not(:disabled) { border-color: var(--bad); background: var(--bad-soft); }
+body .row-actions .btn-danger.btn-icon { border-color: transparent; background: transparent; }
+
+/* Loading counts: neutral skeleton pill instead of absent/fake-zero. */
+body .tab-count-skeleton {
+  width: 22px; height: 16px; padding: 0; border-color: transparent;
+  background: var(--line-soft); animation: tab-count-pulse 1.2s ease-in-out infinite;
+}
+@keyframes tab-count-pulse { 0%, 100% { opacity: .45; } 50% { opacity: .9; } }
+@media (prefers-reduced-motion: reduce) { body .tab-count-skeleton { animation: none; } }

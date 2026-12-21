@@ -32,6 +32,11 @@ const FREE_WEBMAIL_HOSTS = new Set([
 /** True only when the text is a real human/business name worth showing. */
 export function isUsableDisplayName(raw?: string | null): boolean {
   const value = (raw ?? "").trim().replace(/[.,;:]+$/, "");
+  // Label-prefixed values ("Verified Google listing — Grace Church",
+  // "N/A · info@…") are source labels, never names, in any position.
+  if (/verified google listing/i.test(value)) return false;
+  if (/^n\/?a\b/i.test(value)) return false;
+  if (/^(pastor|reverend|rev\.?|church office|the church)$/i.test(value)) return false;
   if (value.length < 2) return false;
   if (INVALID_DISPLAY_NAME_RE.test(value)) return false;
   if (/^[a-z0-9]{4,}$/i.test(value) && /\d/.test(value)) return false; // ids such as jbw2xmu5gvr

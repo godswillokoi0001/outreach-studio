@@ -46,7 +46,7 @@ const populated = {
     qualified: 142,
     disqualified: 9,
   },
-  emails: { generated: 194, pending: 6, sent: 151, failed: 3 },
+  emails: { generated: 194, pending: 6, sent: 151, sentInitial: 120, sentFollowups: 31, failed: 3},
   replies: { total: 23, positive: 9, byType: { interested: 9, not_now: 8, not_interested: 6 } },
   followupsDue: 4,
   sends,
@@ -76,7 +76,7 @@ const populated = {
 
 const empty = {
   leads: { total: 0, byStatus: {}, researched: 0, qualified: 0, disqualified: 0 },
-  emails: { generated: 0, pending: 0, sent: 0, failed: 0 },
+  emails: { generated: 0, pending: 0, sent: 0, sentInitial: 0, sentFollowups: 0, failed: 0},
   replies: { total: 0, positive: 0, byType: {} },
   followupsDue: 0,
   sends: [],

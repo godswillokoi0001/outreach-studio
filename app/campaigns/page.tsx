@@ -710,7 +710,7 @@ function CampaignDetail({
       label: "Emails drafted",
       value: c.drafted,
       note: c.toCompose
-        ? `${c.toCompose} qualified prospect${c.toCompose === 1 ? "" : "s"} still need${c.toCompose === 1 ? "s" : ""} an email`
+        ? `${c.toCompose} still need an email`
         : c.pending
           ? `${c.pending} to review`
           : c.drafted
@@ -732,7 +732,7 @@ function CampaignDetail({
     <div className="card detail-card">
       <header className="detail-head">
         <div style={{ minWidth: 0, flex: 1 }}>
-          <div className="detail-title">{c.name}</div>
+          <div className="detail-title" title={c.name}>{c.name}</div>
           <div className="detail-meta">
             Created {fmtDay(c.created_at)}
             {c.sheet_source ? " · linked to a worksheet" : ""}

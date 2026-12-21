@@ -243,11 +243,11 @@ export default function FollowupsPage() {
     action: "cancel" | "stop",
     row: AutoFollowUpActiveRow,
   ) {
-    const label = row.business || row.email || "this prospect";
+    const label = prospectDisplayName({ business: row.business, contactName: row.contactName, email: row.email });
     if (action === "stop" && !window.confirm(`Stop all follow-ups for ${label}? They will not be emailed again.`)) {
       return;
     }
-    if (action === "cancel" && !window.confirm(`Cancel step ${row.nextFollowUpNumber} of ${row.maxFollowUps} for ${label}? Later steps stay scheduled.`)) {
+    if (action === "cancel" && !window.confirm(`Cancel ${row.nextFollowUpNumber} of ${row.maxFollowUps} for ${label}? Later steps stay scheduled.`)) {
       return;
     }
     setBusyLeadId(row.leadId);
@@ -509,18 +509,18 @@ export default function FollowupsPage() {
       <div className="followups-summary">
         <Stat
           label="Scheduled"
-          value={view?.stats.activeCount ?? 0}
+          value={loading && !view ? "—" : view?.stats.activeCount ?? 0}
           note={`Up to ${settings.maxFollowUps} per email`}
           accent
         />
         <Stat
           label="Finished"
-          value={view?.stats.completedCount ?? 0}
+          value={loading && !view ? "—" : view?.stats.completedCount ?? 0}
           note="Sent every step without a reply"
         />
         <Stat
           label="Stopped"
-          value={view?.stats.stoppedCount ?? 0}
+          value={loading && !view ? "—" : view?.stats.stoppedCount ?? 0}
           note="Replied, bounced, opted out, or stopped"
         />
         <div className="followups-pulse">
@@ -543,10 +543,10 @@ export default function FollowupsPage() {
             value={tab}
             onChange={setTab}
             options={[
-              { value: "active", label: "Scheduled", count: view?.stats.activeCount ?? 0 },
-              { value: "completed", label: "Finished", count: view?.stats.completedCount ?? 0 },
-              { value: "stopped", label: "Stopped", count: view?.stats.stoppedCount ?? 0 },
-              { value: "failed", label: "Failed", count: view?.stats.failedCount ?? 0 },
+              { value: "active", label: "Scheduled", count: loading && !view ? null : view?.stats.activeCount ?? 0 },
+              { value: "completed", label: "Finished", count: loading && !view ? null : view?.stats.completedCount ?? 0 },
+              { value: "stopped", label: "Stopped", count: loading && !view ? null : view?.stats.stoppedCount ?? 0 },
+              { value: "failed", label: "Failed", count: loading && !view ? null : view?.stats.failedCount ?? 0 },
             ]}
           />
         </div>
@@ -581,12 +581,13 @@ export default function FollowupsPage() {
                   {activeRows.map((row) => {
                     const isBusy = busyLeadId === row.leadId;
                     const userLocalExact = formatExactDateTime(row.scheduledFor, userTimeZone);
-                    const prospectLocalLabel = row.scheduledFor
-                      ? scheduleLabel(row.scheduledFor, userTimeZone, row.leadTimeZone, row.location)
-                      : null;
+                    const prospectLocalLabel =
+                      row.scheduledFor && row.leadTimeZone && row.leadTimeZone !== userTimeZone
+                        ? scheduleLabel(row.scheduledFor, userTimeZone, row.leadTimeZone, row.location)
+                        : null;
                     return (
                       <tr key={row.leadId}>
-                        <td style={{ minWidth: 200 }}>
+                        <td>
                           <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                             <span>{prospectDisplayName({ business: row.business, contactName: row.contactName, email: row.email })}</span>
                             {row.opened && (
@@ -601,7 +602,7 @@ export default function FollowupsPage() {
                           </div>
                         </td>
 
-                        <td style={{ minWidth: 150 }}>
+                        <td>
                           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                             <span style={{ fontWeight: 600, fontSize: 13 }}>
                               Step {row.nextFollowUpNumber} of {row.maxFollowUps}
@@ -613,7 +614,7 @@ export default function FollowupsPage() {
                           </div>
                         </td>
 
-                        <td style={{ minWidth: 220 }}>
+                        <td>
                           {row.paused ? (
                             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                               <Badge tone="warn">Paused</Badge>
@@ -645,7 +646,7 @@ export default function FollowupsPage() {
                           )}
                         </td>
 
-                        <td style={{ maxWidth: 320 }}>
+                        <td>
                           <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>
                             {row.subject}
                           </div>
@@ -656,7 +657,7 @@ export default function FollowupsPage() {
                               whiteSpace: "nowrap",
                               overflow: "hidden",
                               textOverflow: "ellipsis",
-                              maxWidth: 300,
+                              maxWidth: "100%",
                             }}
                           >
                             {stripTrackingPixels(row.previewLine)}
@@ -667,7 +668,7 @@ export default function FollowupsPage() {
                             style={{ marginTop: 6 }}
                             onClick={() => openPreviewDrawer(row)}
                           >
-                            Preview / Edit
+                            Preview
                           </button>
                         </td>
 
@@ -842,13 +843,13 @@ export default function FollowupsPage() {
                       <td>
                         <Badge tone="bad">Step {row.followupStep} of {row.maxFollowUps}</Badge>
                       </td>
-                      <td style={{ maxWidth: 260 }}>
+                      <td>
                         <div style={{ fontWeight: 600, fontSize: 13 }}>{row.subject}</div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>
                           {row.sendAttempts} attempt{row.sendAttempts === 1 ? "" : "s"}
                         </div>
                       </td>
-                      <td style={{ maxWidth: 340 }}>
+                      <td>
                         <div style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--bad)" }}>
                           <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
                           <span>{row.lastSendError}</span>
@@ -914,7 +915,7 @@ export default function FollowupsPage() {
             >
               <div>
                 <div style={{ fontWeight: 700, fontSize: 16 }}>
-                  {selectedRow.business || selectedRow.contactName || selectedRow.email}
+                  {prospectDisplayName({ business: selectedRow.business, contactName: selectedRow.contactName, email: selectedRow.email })}
                 </div>
                 <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
                   Step {selectedRow.nextFollowUpNumber} of {selectedRow.maxFollowUps} ·{" "}

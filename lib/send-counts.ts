@@ -41,6 +41,29 @@ export function countVerifiedSentSince(
   return total;
 }
 
+/** Newest-first key for the Sent list: actual send time, then last update. */
+export function sentRowTime(row: {
+  sent_at?: string | null;
+  updated_at?: string | null;
+  created_at?: string | null;
+}): number {
+  for (const value of [row.sent_at, row.updated_at, row.created_at]) {
+    if (!value) continue;
+    // Postgres sometimes returns "2026-12-21 09:51:00+00" — normalise so
+    // Date.parse never reads it as local time and shuffles the order.
+    const normalised = (value.includes("T") ? value : value.replace(" ", "T"))
+      .replace(/([+-]\d{2})$/, "$1:00")
+      .replace(/([+-]\d{2}:\d{2}):\d{2}$/, "$1");
+    const ts = Date.parse(normalised);
+    if (Number.isFinite(ts)) return ts;
+  }
+  return 0;
+}
+
+export function sortNewestFirst<T extends { sent_at?: string | null; updated_at?: string | null; created_at?: string | null; id?: string }>(rows: T[]): T[] {
+  return [...rows].sort((a, b) => sentRowTime(b) - sentRowTime(a) || String(b.id ?? "").localeCompare(String(a.id ?? "")));
+}
+
 export function hasVerifiedSend(message: SendCountLike | null | undefined): boolean {
   return isVerifiedSent(message);
 }

@@ -218,7 +218,7 @@ export function DashboardView({
       { label: "Researched", value: data.leads.researched },
       { label: "Qualified", value: data.leads.qualified },
       { label: "Drafted", value: data.emails.generated },
-      { label: "Sent", value: data.emails.sent },
+      { label: "Sent (initial)", value: data.emails.sentInitial },
       { label: "Replied", value: data.replies.total },
     ];
     const funnelMax = Math.max(1, ...funnel.map((stage) => stage.value));
@@ -238,7 +238,7 @@ export function DashboardView({
         ? `${pending} draft${pending === 1 ? " is" : "s are"} waiting for your approval.${data.followupsDue ? ` ${data.followupsDue} follow-up${data.followupsDue === 1 ? " is" : "s are"} due.` : ""}`
         : data.replies.positive > 0
           ? `${data.replies.positive} prospect${data.replies.positive === 1 ? " has" : "s have"} replied with interest.`
-          : `${num.format(data.leads.qualified)} qualified lead${data.leads.qualified === 1 ? "" : "s"} · ${num.format(data.emails.sent)} email${data.emails.sent === 1 ? "" : "s"} sent.`;
+          : `${num.format(data.leads.qualified)} qualified lead${data.leads.qualified === 1 ? "" : "s"} · ${num.format(data.emails.sentInitial)} initial email${data.emails.sentInitial === 1 ? "" : "s"} sent.`;
 
     return {
       pending,
@@ -334,17 +334,19 @@ export function DashboardView({
             <div>
               <span className="db-meta-label">Today</span>
               <strong className="num">
-                {derived.sentToday} sent today · daily limit {data.settings.daily_limit ?? 200}
+                {derived.sentToday} of {data.settings.daily_limit ?? 200} sends used today
               </strong>
               <span className="db-meta-note">
                 {derived.sentToday >= (data.settings.daily_limit ?? 200)
                   ? "Daily limit reached. Sending resumes tomorrow."
-                  : `${Math.max(0, (data.settings.daily_limit ?? 200) - derived.sentToday)} left today.`}
+                  : `${Math.max(0, (data.settings.daily_limit ?? 200) - derived.sentToday)} left today. Counts every Gmail send, follow-ups included.`}
               </span>
             </div>
           </div>
           <div className="db-meta-foot num">
-            <span>{num.format(data.emails.sent)} sent all time</span>
+            <span>{num.format(data.emails.sentInitial)} initial emails sent</span>
+            <span aria-hidden="true">·</span>
+            <span>{num.format(data.emails.sentFollowups)} follow-ups sent</span>
             <span aria-hidden="true">·</span>
             <span>{num.format(data.replies.total)} replies</span>
           </div>
@@ -452,7 +454,7 @@ export function DashboardView({
                   <h2 id="db-perf-title" className="db-panel-title">
                     Outreach
                   </h2>
-                  <p className="db-panel-sub">Sent and opened, last 14 days</p>
+                  <p className="db-panel-sub">All Gmail sends (follow-ups included) and opens, last 14 days</p>
                 </div>
                 <Link className="db-link" href="/analytics">
                   Analytics
@@ -466,7 +468,7 @@ export function DashboardView({
                     <CountUp value={derived.sent14} />
                   </div>
                   <div className="db-perf-caption">
-                    emails sent
+                    Gmail sends, follow-ups included
                     {derived.lastWeek > 0 || derived.thisWeek > 0 ? (
                       <span className="db-trend" data-dir={derived.trend >= 0 ? "up" : "down"}>
                         {derived.trend >= 0 ? "+" : ""}
@@ -479,7 +481,7 @@ export function DashboardView({
                       <dt>Open rate</dt>
                       <dd className="num">{derived.openRate.toFixed(derived.openRate % 1 === 0 ? 0 : 1)}%</dd>
                       <span className="num">
-                        {num.format(derived.openedMessages)} of {num.format(data.emails.sent)} opened
+                        {num.format(derived.openedMessages)} of {num.format(data.emails.sent)} sends opened
                       </span>
                     </div>
                     <div>
@@ -598,7 +600,7 @@ export function DashboardView({
                           <span className="num">
                             {num.format(campaign.sent)}/{num.format(campaign.leads)}
                           </span>{" "}
-                          sent
+                          initial sent
                           <span className="db-camp-sep" aria-hidden="true">·</span>
                           <span className={campaign.pending ? "db-camp-strong" : undefined}>
                             {campaign.pending} waiting
@@ -677,7 +679,7 @@ export function DashboardView({
                       <span
                         className="db-funnel-fill"
                         data-last={index === derived.funnel.length - 1 ? "true" : undefined}
-                        style={{ width: `${stage.value === 0 ? 0 : Math.max(2, (stage.value / derived.funnelMax) * 100)}%` }}
+                        style={{ width: stage.value === 0 ? 0 : `${Math.max(2, (stage.value / derived.funnelMax) * 100)}%` }}
                       />
                     </span>
                     <span className="db-funnel-value num">{num.format(stage.value)}</span>

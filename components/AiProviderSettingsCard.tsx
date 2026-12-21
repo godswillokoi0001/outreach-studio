@@ -82,6 +82,7 @@ export function AiProviderSettingsCard() {
       const res = await fetch("/api/account/ai-provider", {
         headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
         cache: "no-store",
+        signal: AbortSignal.timeout(15_000),
       });
       // A platform crash returns HTML, so never assume the body is JSON.
       const raw = await res.text();
@@ -99,7 +100,11 @@ export function AiProviderSettingsCard() {
       }
       setState(json);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(
+        err instanceof DOMException && err.name === "TimeoutError"
+          ? "Loading AI settings timed out. Reload to try again."
+          : errorMessage(err),
+      );
     } finally {
       setLoading(false);
     }

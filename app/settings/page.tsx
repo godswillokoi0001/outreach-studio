@@ -426,11 +426,17 @@ export default function SettingsPage() {
   // Highlight the section currently in view in the side navigation.
   useEffect(() => {
     const ids = SETTINGS_NAV.flatMap((group) => group.items.map((item) => item.id));
+    const visible = new Set<string>();
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) setActiveSection(entry.target.id);
+          if (entry.isIntersecting) visible.add(entry.target.id);
+          else visible.delete(entry.target.id);
         }
+        // Profile and Sign-in sit side by side: the earliest section in nav
+        // order wins, not whichever entry the observer reported last.
+        const first = ids.find((id) => visible.has(id));
+        if (first) setActiveSection(first);
       },
       { rootMargin: "-80px 0px -70% 0px" },
     );

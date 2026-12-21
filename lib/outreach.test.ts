@@ -360,3 +360,41 @@ test("lead buckets partition every lead exactly once (live count defect 2026-12-
   assert.equal(counts.needsReview, 2);
   assert.equal(counts.researched, 2);
 });
+
+test("polish round 2: sent list sorts newest first across timestamp formats", async () => {
+  const { sortNewestFirst } = await import("./send-counts");
+  const rows = [
+    { id: "a", sent_at: "2026-12-21T09:08:00Z" },
+    { id: "b", sent_at: "2026-12-21 09:51:00+00" },
+    { id: "c", sent_at: "2026-12-21T09:35:00Z" },
+    { id: "d", sent_at: null, updated_at: "2026-12-21T09:48:00Z" },
+  ];
+  assert.deepEqual(sortNewestFirst(rows).map((r) => r.id), ["b", "d", "c", "a"]);
+});
+
+test("polish round 2: label-prefixed names never render as prospect names", async () => {
+  const { prospectDisplayName } = await import("./review-queue");
+  assert.notEqual(
+    prospectDisplayName({ business: "Verified Google listing — Grace Church", email: "office@gracepres.net" }),
+    "Verified Google listing — Grace Church",
+  );
+  assert.equal(
+    prospectDisplayName({ business: "N/A", contactName: "Pastor", email: "office@gracepres.net" }),
+    "office@gracepres.net",
+  );
+});
+
+test("polish round 2: dashboard splits initial vs follow-up sends", () => {
+  const msg = (id: string, kind: string) =>
+    ({
+      id, kind, status: "sent", gmail_id: `g-${id}`, sent_at: "2026-12-21T09:00:00Z",
+      lead_id: "l1", campaign_id: "c1",
+    }) as never;
+  const dash = computeDashboardStats({
+    leads: [], campaigns: [], replies: [], sendLogs: [], auditLogs: [],
+    messages: [msg("1", "initial"), msg("2", "initial"), msg("3", "followup")],
+  } as never);
+  assert.equal(dash.emails.sent, 3);
+  assert.equal(dash.emails.sentInitial, 2);
+  assert.equal(dash.emails.sentFollowups, 1);
+});

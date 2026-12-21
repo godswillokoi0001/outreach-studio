@@ -10,6 +10,18 @@ import {
   missionIsActive,
 } from "@/lib/autopilot/plan";
 
+/** Repeated per-lead hiccup lines collapse into one honest summary line. */
+function collapseFeed(feed: { text: string; tone?: "ok" | "warn" | "bad"; at: string }[]) {
+  const unique = [...new Map(feed.map((e) => [e.text, e])).values()];
+  const hiccups = unique.filter((e) => /hiccuped/i.test(e.text));
+  if (hiccups.length < 2) return unique;
+  const rest = unique.filter((e) => !/hiccuped/i.test(e.text));
+  return [
+    { text: `${hiccups.length} prospects hit a hiccup — retrying automatically.`, tone: "warn" as const, at: hiccups[0].at },
+    ...rest,
+  ];
+}
+
 /**
  * Calm autopilot strip: one line of truth, progress, and a pause/stop control.
  * It never takes over the page — the emails stay the subject.
@@ -131,7 +143,7 @@ export function AutopilotMissionStrip({
 
       {mission.activity_feed.length > 0 && (
         <ul className="autopilot-feed">
-          {[...new Map(mission.activity_feed.map((e) => [e.text, e])).values()].slice(0, 3).map((entry, index) => (
+          {collapseFeed(mission.activity_feed).slice(0, 3).map((entry, index) => (
             <li key={`${entry.at}-${index}`} className={`autopilot-feed-${entry.tone ?? "ok"}`}>
               {entry.text}
             </li>

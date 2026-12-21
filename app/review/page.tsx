@@ -2250,7 +2250,7 @@ export default function ReviewPage() {
                         ? `${selectedApprovableCount} of ${selectedIds.length} ready`
                         : "none selected",
                     onSelect: () => void bulkApprove("selected"),
-                    disabled: selectedIds.length === 0 || busy !== null,
+                    disabled: selectedApprovableCount === 0 || busy !== null,
                   },
                   {
                     label: "Everything in this view",
@@ -2266,7 +2266,7 @@ export default function ReviewPage() {
                     icon: <Check size={14} aria-hidden="true" />,
                     hint: campaign ? `${campaignApprovableCount} ready` : "pick a campaign",
                     onSelect: () => void bulkApprove("campaign"),
-                    disabled: !campaign || busy !== null,
+                    disabled: !campaign || campaignApprovableCount === 0 || busy !== null,
                   },
                 ]}
               />
@@ -2279,7 +2279,7 @@ export default function ReviewPage() {
           }
           more={[
             {
-              label: "Fix and approve everything waiting",
+              label: "Fix & approve all waiting",
               section: "Automate",
               icon: <Sparkles size={14} aria-hidden="true" />,
               hint: "checked first",
@@ -2294,10 +2294,10 @@ export default function ReviewPage() {
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: "Research and rewrite everything waiting",
+              label: "Research & rewrite all waiting",
               section: "Automate",
               icon: <Sparkles size={14} aria-hidden="true" />,
-              hint: "stays in review",
+              hint: "in review",
               onSelect: () => void startAutopilot("research_and_rewrite"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
@@ -2516,7 +2516,7 @@ export default function ReviewPage() {
           options={TABS.map(([value, label]) => ({
             value,
             label,
-            count: tabCount(value),
+            count: loading ? null : tabCount(value),
           }))}
         />
 
@@ -3126,7 +3126,7 @@ export default function ReviewPage() {
                           disabled={busy !== null}
                           onClick={() => void scheduleAll([message.id])}
                         >
-                          Auto-fix &amp; schedule
+                          Fix &amp; schedule
                         </button>
                         <button
                           type="button"
@@ -3147,7 +3147,7 @@ export default function ReviewPage() {
               <table className="review-table">
                 <thead>
                   <tr>
-                    <th style={{ width: 32 }}>
+                    <th style={{ width: 36 }}>
                       <input
                         type="checkbox"
                         aria-label="Select page emails"
@@ -3161,10 +3161,10 @@ export default function ReviewPage() {
                         }
                       />
                     </th>
-                    <th style={{ width: "25%" }}>Prospect</th>
-                    <th style={{ width: "37%" }}>Subject</th>
-                    <th style={{ width: "16%" }}>Status</th>
-                    <th className="actions-head" style={{ width: "22%" }}>
+                    <th style={{ width: "22%" }}>Prospect</th>
+                    <th style={{ width: "34%" }}>Subject</th>
+                    <th style={{ width: "15%" }}>Status</th>
+                    <th className="actions-head" style={{ width: "26%" }}>
                       <span className="sr-only">Actions</span>
                     </th>
                   </tr>
@@ -3366,7 +3366,7 @@ export default function ReviewPage() {
                               disabled={busy !== null}
                               onClick={() => void scheduleAll([message.id])}
                             >
-                              Auto-fix &amp; schedule
+                              Fix &amp; schedule
                             </button>
                             <button
                               type="button"
@@ -3550,7 +3550,8 @@ export default function ReviewPage() {
               background: "var(--surface)",
               borderLeft: "1px solid var(--line)",
               boxShadow: "var(--shadow-lg)",
-              padding: "16px 20px 40px",
+              padding: "16px 20px 24px",
+              scrollPaddingBottom: 140,
             }}
           >
             <div

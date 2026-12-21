@@ -488,10 +488,14 @@ export function computeDashboardStats(input: {
   const qualified = buckets.qualified;
   const disqualified = byStatus.disqualified ?? 0;
 
+  const verifiedSent = input.messages.filter((m) => isVerifiedSent(m));
   const emails = {
     generated: input.messages.length,
     pending: input.messages.filter((m) => m.status === "pending_approval").length,
-    sent: input.messages.filter((m) => isVerifiedSent(m)).length,
+    // sent = every Gmail send (initial + follow-ups): the daily-cap basis.
+    sent: verifiedSent.length,
+    sentInitial: verifiedSent.filter((m) => m.kind !== "followup").length,
+    sentFollowups: verifiedSent.filter((m) => m.kind === "followup").length,
     failed: input.messages.filter((m) => m.status === "failed").length,
   };
 
@@ -536,7 +540,7 @@ export function computeDashboardStats(input: {
       name: c.name,
       status: c.status,
       leads: campLeads.length,
-      sent: campMsgs.filter((m) => isVerifiedSent(m)).length,
+      sent: campMsgs.filter((m) => isVerifiedSent(m) && m.kind !== "followup").length,
       pending: campMsgs.filter((m) => m.status === "pending_approval").length,
       replies: campReplies.length,
     };
@@ -593,6 +597,8 @@ export function computeAnalyticsMetrics(input: {
 
   const delivery = {
     sent: input.messages.filter((m) => isVerifiedSent(m)).length,
+    sentInitial: input.messages.filter((m) => isVerifiedSent(m) && m.kind !== "followup").length,
+    sentFollowups: input.messages.filter((m) => isVerifiedSent(m) && m.kind === "followup").length,
     failed: input.messages.filter((m) => m.status === "failed").length,
     pending: input.messages.filter((m) => m.status === "pending_approval").length,
   };
@@ -615,7 +621,7 @@ export function computeAnalyticsMetrics(input: {
   const campaigns = input.campaigns.map((c) => {
     const campLeads = input.leads.filter((l) => l.campaign_id === c.id);
     const campLeadIds = new Set(campLeads.map((l) => l.id));
-    const campMsgs = input.messages.filter((m) => m.campaign_id === c.id && isVerifiedSent(m));
+    const campMsgs = input.messages.filter((m) => m.campaign_id === c.id && isVerifiedSent(m) && m.kind !== "followup");
     const campReplies = realReplies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
     return {
       id: c.id,

@@ -14,7 +14,7 @@
 export interface MobileSafeTab<T extends string> {
   value: T;
   label: string;
-  count?: number;
+  count?: number | null;
 }
 
 export function MobileSafeTabs<T extends string>({
@@ -54,6 +54,8 @@ export function MobileSafeTabs<T extends string>({
             <span className="mobile-safe-tab-label">{option.label}</span>
             {typeof option.count === "number" && option.count >= 0 ? (
               <span className="mobile-safe-tab-count">{option.count}</span>
+            ) : option.count === null ? (
+              <span className="mobile-safe-tab-count tab-count-skeleton" aria-hidden="true" />
             ) : null}
           </button>
         );

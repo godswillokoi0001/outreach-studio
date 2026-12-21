@@ -86,7 +86,7 @@ export default function AnalyticsPage() {
   const funnelValue = (key: string): number => {
     if (!data) return 0;
     if (key === "total") return data.totals.leads;
-    if (key === "contacted") return data.delivery.sent;
+    if (key === "contacted") return data.delivery.sentInitial;
     if (key === "replied") return data.totals.replies;
     return data.funnel[key] ?? 0;
   };
@@ -139,7 +139,7 @@ export default function AnalyticsPage() {
 
             <div className="grid grid-auto analytics-stats">
               <Stat label="Leads" value={data.totals.leads} note={`${data.totals.campaigns} campaign${data.totals.campaigns === 1 ? "" : "s"}`} />
-              <Stat label="Emails sent" value={data.delivery.sent} note={`${data.delivery.failed} failed`} />
+              <Stat label="Gmail sends" value={data.delivery.sent} note={`${data.delivery.sentInitial} initial · ${data.delivery.sentFollowups} follow-ups · ${data.delivery.failed} failed`} />
               <Stat label="Replies" value={data.totals.replies} note={`${data.totals.replyRate}% of sends`} accent={data.totals.replies > 0} />
               <Stat label="Positive replies" value={data.totals.positive} note="Interested or asking for details" />
               <Stat label="Awaiting approval" value={data.delivery.pending} note="Drafts in Email Review" />
@@ -162,7 +162,7 @@ export default function AnalyticsPage() {
                         >
                           <div
                             style={{
-                              width: `${value === 0 ? 0 : Math.max(2, (value / maxFunnel) * 100)}%`,
+                              width: value === 0 ? 0 : `${Math.max(2, (value / maxFunnel) * 100)}%`,
                               height: "100%",
                               background: "var(--accent)",
                               borderRadius: 6,
