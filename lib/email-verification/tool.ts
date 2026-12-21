@@ -1,0 +1,114 @@
+/** Pure helpers for the Email Verification tool UI (paste -> verify -> import). */
+
+export type VerificationState = "verified" | "risky" | "unverifiable" | "invalid";
+
+export interface VerificationResultRow {
+  email: string;
+  state: VerificationState;
+  reason: string;
+  evidence?: string;
+  checkedAt?: string;
+  mxRecords?: string[];
+  smtpCode?: number | null;
+}
+
+export const VERIFY_CHUNK_SIZE = 100;
+export const VERIFY_MAX_EMAILS = 2000;
+
+/** Extract emails from pasted text / CSV content: any separator, dedupe
+ * case-insensitively, preserve first-seen order. Non-email tokens ignored. */
+export function parsePastedEmails(text: string): string[] {
+  const found = String(text ?? "").match(/[^\s,;<>"]+@[^\s,;<>"]+/g) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of found) {
+    const email = raw.trim().replace(/^[([{]+|[)\]}.]+$/g, "").toLowerCase();
+    if (!email || seen.has(email)) continue;
+    seen.add(email);
+    out.push(email);
+    if (out.length >= VERIFY_MAX_EMAILS) break;
+  }
+  return out;
+}
+
+export function chunkEmails(emails: string[], size = VERIFY_CHUNK_SIZE): string[][] {
+  const chunkSize = Math.max(1, Math.floor(size) || VERIFY_CHUNK_SIZE);
+  const chunks: string[][] = [];
+  for (let i = 0; i < emails.length; i += chunkSize) {
+    chunks.push(emails.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+export function countByState(results: VerificationResultRow[]): Record<VerificationState, number> {
+  const counts: Record<VerificationState, number> = {
+    verified: 0,
+    risky: 0,
+    unverifiable: 0,
+    invalid: 0,
+  };
+  for (const r of results) {
+    if (r.state in counts) counts[r.state] += 1;
+  }
+  return counts;
+}
+
+/** Rows eligible for campaign import: verified always; risky only when the
+ * user explicitly opts in (they land as needs_contact via importSheetRows).
+ * Unverifiable/invalid are never importable. */
+export function importableResults(
+  results: VerificationResultRow[],
+  includeRisky: boolean,
+): VerificationResultRow[] {
+  return results.filter(
+    (r) => r.state === "verified" || (includeRisky && r.state === "risky"),
+  );
+}
+
+/** True when SMTP appears blocked server-side: everything with MX came back
+ * unverifiable and nothing verified/risky — a provider is needed, and the
+ * UI must say so instead of implying the addresses are bad. */
+export function smtpAppearsBlocked(results: VerificationResultRow[]): boolean {
+  if (results.length === 0) return false;
+  const counts = countByState(results);
+  return counts.unverifiable > 0 && counts.verified === 0 && counts.risky === 0;
+}
+
+function csvCell(value: string): string {
+  return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+export function resultsToCsv(results: VerificationResultRow[]): string {
+  const header = "email,state,reason,mx,smtp_code,checked_at";
+  const lines = results.map((r) =>
+    [
+      r.email,
+      r.state,
+      r.reason ?? "",
+      (r.mxRecords ?? []).join(" "),
+      r.smtpCode == null ? "" : String(r.smtpCode),
+      r.checkedAt ?? "",
+    ]
+      .map(csvCell)
+      .join(","),
+  );
+  return [header, ...lines].join("\n") + "\n";
+}
+
+export function verifiedCsv(results: VerificationResultRow[]): string {
+  return resultsToCsv(results.filter((r) => r.state === "verified"));
+}
+
+/** Rows for importSheetRows: header + one row per importable email. Business
+ * name is derived from the domain only as a placeholder label; research
+ * replaces it with the real church name. */
+export function importRowsFor(
+  results: VerificationResultRow[],
+  includeRisky: boolean,
+): string[][] {
+  const rows = importableResults(results, includeRisky).map((r) => {
+    const domain = r.email.split("@")[1] ?? "";
+    return [domain, r.email];
+  });
+  return [["Church Name", "Email"], ...rows];
+}

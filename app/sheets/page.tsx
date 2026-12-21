@@ -7,6 +7,7 @@ import { Banner, Card, Empty, Field } from "@/components/ui";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { BrandLoader } from "@/components/BrandLoader";
+import { EmailVerificationTool } from "@/components/EmailVerificationTool";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { LEAD_FIELDS } from "@/lib/columns";
@@ -350,6 +351,8 @@ export default function SheetsPage() {
             )}
           </Card>
         )}
+
+        <EmailVerificationTool uid={user.uid} campaigns={campaigns} onImported={loadCampaigns} />
 
         <Card
           title="Write statuses back"
