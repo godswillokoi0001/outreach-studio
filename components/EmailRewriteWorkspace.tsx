@@ -157,7 +157,7 @@ export function EmailRewriteWorkspace({
   const [selectedQueueIds, setSelectedQueueIds] = useState<string[]>([]);
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
   const [compareOriginal, setCompareOriginal] = useState(false);
-  const [insightsOpen, setInsightsOpen] = useState(false);
+  const [noticesOpen, setNoticesOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editSubject, setEditSubject] = useState("");
   const [editBody, setEditBody] = useState("");
@@ -1215,88 +1215,101 @@ export function EmailRewriteWorkspace({
               </div>
             )}
 
-            {(workspace?.autoDeleted?.length ?? 0) > 0 && (
-              <Banner tone="warn">
-                <div className="stack" style={{ gap: 4 }}>
-                  <strong>Auto-Deleted ({workspace?.autoDeleted?.length ?? 0})</strong>
-                  {workspace?.autoDeleted?.slice(-5).reverse().map((entry) => (
-                    <span key={`${entry.messageId}:${entry.deletedAt}`} className="tiny">
-                      {entry.prospect}: {entry.reason}
-                    </span>
-                  ))}
-                </div>
-              </Banner>
-            )}
-
-            {workspace?.crossLeadSummary && (
-              <div style={{ marginBottom: 10 }}>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  style={{ height: 28, fontSize: 12, padding: "0 8px" }}
-                  onClick={() => setInsightsOpen((v) => !v)}
-                  aria-expanded={insightsOpen}
+            {(() => {
+              const autoDeleted = workspace?.autoDeleted ?? [];
+              const kbGaps = workspace?.kbGaps ?? [];
+              const summary = workspace?.crossLeadSummary ?? null;
+              const noticeCount =
+                (autoDeleted.length > 0 ? 1 : 0) + (kbGaps.length > 0 ? 1 : 0) + (summary ? 1 : 0);
+              if (noticeCount === 0) return null;
+              const parts = [
+                autoDeleted.length > 0
+                  ? `${autoDeleted.length} removed automatically`
+                  : null,
+                kbGaps.length > 0 ? `${kbGaps.length} Knowledge Base gap${kbGaps.length === 1 ? "" : "s"}` : null,
+                summary ? "patterns across prospects" : null,
+              ].filter(Boolean);
+              return (
+                <div
+                  style={{
+                    marginBottom: 12,
+                    border: "1px solid var(--line)",
+                    borderRadius: 10,
+                    background: "var(--surface-2)",
+                  }}
                 >
-                  Insights
-                  <ChevronDown
-                    size={12}
-                    aria-hidden="true"
-                    style={{
-                      marginLeft: 4,
-                      transform: insightsOpen ? "rotate(180deg)" : "none",
-                      transition: "transform 0.15s ease",
-                    }}
-                  />
-                </button>
-                {insightsOpen && (
-                  <div
-                    style={{
-                      marginTop: 8,
-                      padding: 12,
-                      borderRadius: 10,
-                      background: "var(--surface-2)",
-                      border: "1px solid var(--line)",
-                    }}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ width: "100%", justifyContent: "space-between", minHeight: 40, padding: "0 12px" }}
+                    onClick={() => setNoticesOpen((v) => !v)}
+                    aria-expanded={noticesOpen}
+                    aria-controls="rewrite-studio-notices"
                   >
-                    <div className="tiny muted" style={{ marginBottom: 8 }}>
-                      {workspace.crossLeadSummary.label}
+                    <span className="tiny">
+                      <strong>Notices</strong> · {parts.join(" · ")}
+                    </span>
+                    <ChevronDown
+                      size={13}
+                      aria-hidden="true"
+                      style={{
+                        transform: noticesOpen ? "rotate(180deg)" : "none",
+                        transition: "transform 0.15s ease",
+                        flexShrink: 0,
+                      }}
+                    />
+                  </button>
+                  {noticesOpen && (
+                    <div id="rewrite-studio-notices" className="stack" style={{ gap: 12, padding: "0 12px 12px" }}>
+                      {autoDeleted.length > 0 && (
+                        <div className="stack" style={{ gap: 4 }}>
+                          <strong className="tiny">Removed automatically ({autoDeleted.length})</strong>
+                          {autoDeleted.slice(-5).reverse().map((entry) => (
+                            <span key={`${entry.messageId}:${entry.deletedAt}`} className="tiny muted">
+                              {entry.prospect}: {entry.reason}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {kbGaps.length > 0 && (
+                        <div>
+                          <div className="row" style={{ justifyContent: "space-between", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
+                            <span className="strong tiny">Knowledge Base gaps ({kbGaps.length})</span>
+                            <Link href="/knowledge" className="tiny" style={{ textDecoration: "underline" }}>
+                              Fix in Knowledge Base
+                            </Link>
+                          </div>
+                          <ul className="tiny" style={{ paddingLeft: 16, margin: 0 }}>
+                            {kbGaps.slice(0, 3).map((g) => (
+                              <li key={g.key} style={{ marginBottom: 4 }}>
+                                <strong>{g.label}:</strong> <span className="muted">{g.promptToFill}</span>
+                              </li>
+                            ))}
+                          </ul>
+                          {kbGaps.length > 3 && (
+                            <p className="tiny muted" style={{ margin: "6px 0 0" }}>
+                              And {kbGaps.length - 3} more in the Knowledge Base.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {summary && (
+                        <div>
+                          <div className="strong tiny" style={{ marginBottom: 6 }}>Insights</div>
+                          <div className="tiny muted" style={{ marginBottom: 8 }}>{summary.label}</div>
+                          {summary.patterns.map((pattern, idx) => (
+                            <div key={idx} className="tiny" style={{ marginBottom: 6 }}>
+                              <strong>{pattern.segment}:</strong> {pattern.pattern} —{" "}
+                              <span className="muted">{pattern.explanation}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    {workspace.crossLeadSummary.patterns.map((p, idx) => (
-                      <div key={idx} className="tiny" style={{ marginBottom: 6 }}>
-                        <strong>{p.segment}:</strong> {p.pattern} —{" "}
-                        <span className="muted">{p.explanation}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {(workspace?.kbGaps.length ?? 0) > 0 && (
-              <div
-                style={{
-                  marginBottom: 12,
-                  padding: 12,
-                  borderRadius: 10,
-                  background: "var(--surface-2)",
-                  border: "1px solid var(--line)",
-                }}
-              >
-                <div className="row" style={{ justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
-                  <span className="strong tiny">Knowledge Base gaps ({workspace!.kbGaps.length})</span>
-                  <Link href="/knowledge" className="tiny" style={{ textDecoration: "underline" }}>
-                    Fix in Knowledge Base
-                  </Link>
+                  )}
                 </div>
-                <ul className="tiny" style={{ paddingLeft: 16, margin: 0 }}>
-                  {workspace!.kbGaps.slice(0, 3).map((g) => (
-                    <li key={g.key} style={{ marginBottom: 4 }}>
-                      <strong>{g.label}:</strong> <span className="muted">{g.promptToFill}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
+              );
+            })()}
 
             {rows.length === 0 ? (
               <div
