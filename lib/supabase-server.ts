@@ -146,13 +146,18 @@ export async function getSupabaseSettingsServer(ownerId: string): Promise<Settin
         row.email_footer === undefined ||
         row.email_footer === null ||
         row.email_template === undefined ||
-        row.email_template === null
+        row.email_template === null ||
+        row.include_opt_out_footer === undefined ||
+        row.include_opt_out_footer === null
       ) {
         const mirror = await getMirrorSettings(ownerId);
         return {
           ...row,
           ...(mirror?.email_footer ? { email_footer: mirror.email_footer } : {}),
           ...(mirror?.email_template ? { email_template: mirror.email_template } : {}),
+          ...(typeof mirror?.include_opt_out_footer === "boolean"
+            ? { include_opt_out_footer: mirror.include_opt_out_footer }
+            : {}),
         };
       }
       return row;

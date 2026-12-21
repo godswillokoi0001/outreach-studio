@@ -7,6 +7,7 @@ type PushDeviceRegistration = { uid: string; token: string; platform: string; cr
 
 const STRING_FIELDS = ["sender_name","sender_role","sender_company","sender_email","signature","email_footer","email_template","unsubscribe_email","physical_address","send_days","model","ai_provider","ai_api_key","ai_base_url","ai_verified_at","ai_key_hint","ai_providers","ui_prefs"] as const satisfies readonly (keyof Settings)[];
 const NUMBER_FIELDS = ["daily_limit","campaign_limit","interval_seconds","send_window_start","send_window_end","timezone_offset","followup_days","min_score"] as const satisfies readonly (keyof Settings)[];
+const BOOLEAN_FIELDS = ["include_opt_out_footer"] as const satisfies readonly (keyof Settings)[];
 
 /**
  * Result of a settings read/write.
@@ -84,8 +85,9 @@ export async function fetchSettingsDocument(): Promise<SettingsResult> {
   return request("GET");
 }
 
-/** Saves the settings document to the database through the authenticated API. */
-export async function saveSettingsDocument(partial: Partial<Settings>): Promise<SettingsResult> {
+/** Allowlisted settings payload sent to /api/settings. Exported for tests:
+ * every Settings field must survive this mapping or it silently reverts. */
+export function buildSettingsPayload(partial: Partial<Settings>): Record<string, unknown> {
   const payload: Record<string, unknown> = {};
 
   for (const key of STRING_FIELDS) {
@@ -96,7 +98,17 @@ export async function saveSettingsDocument(partial: Partial<Settings>): Promise<
     const value = partial[key];
     if (typeof value === "number" && Number.isFinite(value)) payload[key] = value;
   }
+  for (const key of BOOLEAN_FIELDS) {
+    const value = partial[key];
+    if (typeof value === "boolean") payload[key] = value;
+  }
 
+  return payload;
+}
+
+/** Saves the settings document to the database through the authenticated API. */
+export async function saveSettingsDocument(partial: Partial<Settings>): Promise<SettingsResult> {
+  const payload = buildSettingsPayload(partial);
   if (Object.keys(payload).length === 0) return { ok: true, settings: null };
   return request("PUT", payload);
 }

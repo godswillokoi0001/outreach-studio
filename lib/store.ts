@@ -180,7 +180,7 @@ function normalizeCampaignConfig(raw: Partial<CampaignConfig> | undefined, setti
   };
 }
 
-function normalizeSettingsPayload(uid: string, input: Partial<Settings>, base: Settings = DEFAULT_SETTINGS) {
+export function normalizeSettingsPayload(uid: string, input: Partial<Settings>, base: Settings = DEFAULT_SETTINGS) {
   const s = { ...base, ...input };
   return {
     ownerId: uid,
@@ -210,6 +210,7 @@ function normalizeSettingsPayload(uid: string, input: Partial<Settings>, base: S
     ai_key_hint: clampStr(s.ai_key_hint, 40) ?? "",
     ai_providers: clampStr(s.ai_providers, 20_000) ?? "",
     ui_prefs: clampStr(s.ui_prefs, 500) ?? "",
+    include_opt_out_footer: s.include_opt_out_footer === true,
   };
 }
 
@@ -218,7 +219,7 @@ function normalizeSettingsPayload(uid: string, input: Partial<Settings>, base: S
 // Settings
 // ---------------------------------------------------------------------------
 
-function toSettings(data: Record<string, unknown>): Settings {
+export function toSettings(data: Record<string, unknown>): Settings {
   return {
       sender_name: String(data.sender_name ?? ""),
       sender_role: String(data.sender_role ?? ""),
@@ -246,6 +247,7 @@ function toSettings(data: Record<string, unknown>): Settings {
       ai_key_hint: String(data.ai_key_hint ?? ""),
       ai_providers: String(data.ai_providers ?? ""),
       ui_prefs: String(data.ui_prefs ?? ""),
+      include_opt_out_footer: data.include_opt_out_footer === true,
     };
 }
 
@@ -269,9 +271,37 @@ export async function saveSettings(uid: string, patch: Partial<Settings>): Promi
   const { saveSettingsDocument } = await import("./supabase");
   const remote = await saveSettingsDocument(payload);
   if (!remote.ok) throw new Error(remote.message);
-  return remote.settings
-    ? toSettings(remote.settings as unknown as Record<string, unknown>)
-    : toSettings(payload as unknown as Record<string, unknown>);
+  if (!remote.settings) {
+    throw new Error("Settings were not saved: the server returned no stored settings to confirm.");
+  }
+  const saved = toSettings(remote.settings as unknown as Record<string, unknown>);
+  // Honest success: never report "saved" when a stored value differs from
+  // what was requested (the opt-out toggle silently reverted this way).
+  // Secret fields are excluded: the API masks/blanks them by design.
+  const mismatched = settingsSaveMismatches(payload, saved);
+  if (mismatched.length > 0) {
+    throw new Error(
+      `Settings were not saved: ${mismatched.join(", ")} did not persist. Please try again.`,
+    );
+  }
+  return saved;
+}
+
+/** Fields whose stored value differs from the requested payload. */
+export function settingsSaveMismatches(
+  requested: Record<string, unknown>,
+  saved: Settings,
+): string[] {
+  const secretFields = new Set(["ai_api_key", "ai_providers", "ai_key_hint"]);
+  return Object.entries(requested)
+    .filter(([key, value]) => {
+      if (key === "ownerId" || secretFields.has(key)) return false;
+      // Empty ai_verified_at means "leave untouched" at the API boundary.
+      if (key === "ai_verified_at" && value === "") return false;
+      const stored = (saved as unknown as Record<string, unknown>)[key];
+      return stored !== value;
+    })
+    .map(([key]) => key);
 }
 
 // ---------------------------------------------------------------------------
