@@ -1037,3 +1037,42 @@ body .sent-email {
   display: block; max-width: 230px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+
+/* Dashboard padding (2026-12-21): main panels were editorial sections with
+   padding 24px 0; redesign card border made content flush to card edges and
+   cards touch. Consistent card padding + gaps; grid cannot overflow. */
+body .db { width: 100%; min-width: 0; }
+body .db-grid, body .db-fresh {
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 320px);
+  gap: 20px; width: 100%; min-width: 0;
+}
+body .db-main { gap: 16px; min-width: 0; }
+body .db-main > .db-panel,
+body .db-main > .db-panel:first-child {
+  padding: 22px; border-top: 1px solid var(--line); min-width: 0;
+}
+body .db-rail > .db-panel { padding: 20px; min-width: 0; }
+body .db-panel { min-width: 0; }
+body .db-camp-stats { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 1180px) {
+  body .db-grid, body .db-fresh { grid-template-columns: minmax(0, 1fr) 280px; gap: 20px; }
+}
+@media (max-width: 980px) {
+  body .db-grid, body .db-fresh { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+}
+@media (max-width: 760px) {
+  body .db-main > .db-panel,
+  body .db-main > .db-panel:first-child { padding: 18px 16px; }
+  body .db-rail > .db-panel { padding: 18px 16px; }
+}
+@media (max-width: 1180px) {
+  body .db-camp {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "name state" "progress progress" "stats stats";
+    gap: 8px 12px;
+  }
+  body .db-camp-name { grid-area: name; }
+  body .db-camp-state { grid-area: state; }
+  body .db-camp-progress { grid-area: progress; }
+  body .db-camp-stats { grid-area: stats; }
+}
