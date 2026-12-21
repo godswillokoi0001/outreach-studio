@@ -41,6 +41,8 @@ export interface ApprovalLeadContext {
 export interface ApprovalSkip {
   id: string;
   reason: string;
+  /** What the user should do next — a refusal is never a dead end. */
+  nextAction?: string;
   category: "held" | "blocked" | "unchecked" | "ineligible" | "already_approved" | "not_found" | "failed";
   /** Who this item is, so held dialogs never show only a generic label. */
   prospectName?: string | null;
@@ -72,6 +74,7 @@ function withIdentity(
   return {
     ...skip,
     reason: dedupeReasonText(skip.reason),
+    nextAction: skip.nextAction ?? approvalSkipNextAction(skip),
     prospectName: row.prospectName ?? lead?.prospectName ?? null,
     prospectEmail: row.prospectEmail ?? lead?.prospectEmail ?? null,
   };
@@ -178,6 +181,53 @@ function approvalSkipReason(
   if (lead.guardrailReason) return { id, category: "ineligible", reason: lead.guardrailReason };
   if (lead.protocolReason) return { id, category: "ineligible", reason: lead.protocolReason };
   return null;
+}
+
+
+/** Plain next step for every approval refusal, shown with the reason. */
+export function approvalSkipNextAction(skip: Pick<ApprovalSkip, "category" | "reason">): string {
+  const reason = skip.reason.toLowerCase();
+  if (/research is incomplete|identity|entity|different organisation|different organization|insufficient public/.test(reason)) {
+    return "Next: re-research this prospect in Leads (fix the identity/website if it matched the wrong organisation), then check and approve again.";
+  }
+  if (skip.category === "held") return "Next: use Fix held, or edit the email and approve again — only a Gatekeeper pass goes through.";
+  if (skip.category === "blocked") return "Next: fix the contact in Leads; blocked emails cannot be approved.";
+  if (skip.category === "unchecked") return "Next: run Check & approve so Gatekeeper checks it first.";
+  if (/protocol normalisation|normalization/.test(reason)) return "Next: open the email, apply the fix so the copy is normalised, then approve.";
+  if (/changed while approval/.test(reason)) return "Next: refresh the list and approve again.";
+  if (skip.category === "already_approved") return "Next: schedule it from the Approved tab.";
+  return "Next: open the email to see the detail, fix the issue, then approve again.";
+}
+
+/**
+ * Feedback for a single-email approve attempt. Always non-empty: a skip is
+ * reported with its reason and next action, never silently swallowed.
+ */
+export function singleApproveFeedback(result: BulkApprovalResult): { ok: boolean; title: string; body: string } {
+  if (result.counts.approved > 0) {
+    return { ok: true, title: "Approved", body: "It passed Gatekeeper and is ready to schedule. Nothing was sent." };
+  }
+  const skip = result.skipped[0];
+  const reason = skip?.reason ?? "This email could not be approved.";
+  const next = skip?.nextAction ?? approvalSkipNextAction(skip ?? { category: "ineligible", reason });
+  return { ok: false, title: "Not approved", body: `${reason} ${next}` };
+}
+
+/**
+ * Client preview of "ready to approve": Gatekeeper pass alone is not enough —
+ * research must also be complete (research_ok is derived from evidence
+ * server-side), otherwise the row must not claim ready.
+ */
+export function isReadyToApprovePreview(input: {
+  status?: string | null;
+  gatekeeper_status?: string | null;
+  research_ok?: boolean | null;
+  lead_status?: string | null;
+}): boolean {
+  if (input.status !== "pending_approval" || input.gatekeeper_status !== "passed") return false;
+  if (input.research_ok !== true) return false;
+  if (input.lead_status === "needs_research" || input.lead_status === "needs_contact" || input.lead_status === "not_qualified" || input.lead_status === "disqualified") return false;
+  return true;
 }
 
 /** Partition candidates into eligible ids and explained skips. */

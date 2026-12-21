@@ -80,6 +80,8 @@ import {
   bulkApprovalSummaryText,
   checkAndApproveSummaryText,
   partitionCheckAndApprove,
+  isReadyToApprovePreview,
+  singleApproveFeedback,
   type BulkApproveScope,
 } from "@/lib/approval";
 import { isVerifiedSent } from "@/lib/send-counts";
@@ -132,6 +134,8 @@ interface MessageRow extends Message {
   lead_timezone: string | null;
   place: string | null;
   displayName: string;
+  lead_status: string | null;
+  research_ok: boolean;
 }
 
 const TABS = [
@@ -152,7 +156,11 @@ const TABS = [
  */
 function plainStatus(message: MessageRow): { text: string; tone: "ok" | "warn" | "bad" | "info" | "neutral" } {
   if (message.status === "pending_approval") {
-    if (message.gatekeeper_status === "passed") return { text: "Ready to approve", tone: "ok" };
+    if (message.gatekeeper_status === "passed") {
+      return isReadyToApprovePreview(message)
+        ? { text: "Ready to approve", tone: "ok" }
+        : { text: "Needs research — not ready", tone: "warn" };
+    }
     if (message.gatekeeper_status === "held") return { text: "Needs fixes", tone: "warn" };
     if (message.gatekeeper_status === "blocked") return { text: "Blocked", tone: "bad" };
     return { text: "Not checked yet", tone: "neutral" };
@@ -229,6 +237,12 @@ function drawerDecision(
     };
   }
   if (message.gatekeeper_status === "passed") {
+    if (!isReadyToApprovePreview(message)) {
+      return {
+        primary: null,
+        hint: "Passed Gatekeeper, but research is incomplete or the identity does not match, so it cannot be approved yet. Next: re-research this prospect in Leads, then check and approve again.",
+      };
+    }
     return {
       primary: "approve",
       hint: "Passed Gatekeeper. Approving saves your edits — nothing sends yet.",
@@ -595,6 +609,8 @@ export default function ReviewPage() {
               )
             : null,
           place: lead?.location?.split(",")[0]?.trim() ?? null,
+          lead_status: lead?.status ?? null,
+          research_ok: Boolean(lead?.research_ok),
           displayName: prospectDisplayName({
             business: lead?.business,
             contactName: lead?.contact_name,
@@ -801,7 +817,7 @@ export default function ReviewPage() {
   // awaiting-approval emails can be approved. The server re-checks research,
   // guardrails and protocol and reports every skip with a reason.
   const isApprovablePreview = (m: MessageRow) =>
-    m.status === "pending_approval" && m.gatekeeper_status === "passed" && hasSendableEmail(m.lead_email);
+    isReadyToApprovePreview(m) && hasSendableEmail(m.lead_email);
   const selectedApprovableCount = selectedIds.filter((id) => {
     const row = rows.find((m) => m.id === id);
     return row ? isApprovablePreview(row) : false;
@@ -958,21 +974,27 @@ export default function ReviewPage() {
     const edited = subject !== (message.subject ?? "") || body !== (message.body ?? "");
     const approvePassed = async (ids: string[]) => {
       const result = await approveMessages(user.uid, { scope: "selected", ids });
-      if (result.counts.approved > 0) {
-        toast.success("Approved", "It passed Gatekeeper and is ready to schedule. Nothing was sent.");
+      const feedback = singleApproveFeedback(result);
+      if (feedback.ok) {
+        toast.success(feedback.title, feedback.body);
         closeDrawer();
+        await reload();
       } else {
-        setError(result.skipped[0]?.reason ?? "This email could not be approved.");
+        // Never silent: toast now, banner after reload (reload clears error).
+        toast.info(feedback.title, feedback.body);
+        await reload();
+        setError(feedback.body);
       }
-      await reload();
     };
     if (!edited && message.gatekeeper_status === "passed" && message.status === "pending_approval") {
       setBusy(`approve:${message.id}`);
       try {
         await approvePassed([message.id]);
       } catch (err) {
-        setError(errorMessage(err));
+        const messageText = errorMessage(err);
+        toast.info("Not approved", messageText);
         await reload();
+        setError(messageText);
       } finally {
         setBusy(null);
       }
@@ -1760,17 +1782,23 @@ export default function ReviewPage() {
     setNotice(null);
     try {
       const result = await approveMessages(user.uid, { scope: "selected", ids: [message.id] });
-      if (result.counts.approved > 0) {
+      const feedback = singleApproveFeedback(result);
+      if (feedback.ok) {
         toast.success("Approved", `${message.displayName} is ready to schedule. Nothing was sent.`);
         setSelectedIds((prev) => prev.filter((id) => id !== message.id));
+        await reload();
       } else {
-        setError(result.skipped[0]?.reason ?? "This email could not be approved.");
+        toast.info(feedback.title, feedback.body);
+        await reload();
+        setError(feedback.body);
       }
     } catch (err) {
-      setError(err instanceof BulkApproveError ? err.message : errorMessage(err));
+      const messageText = err instanceof BulkApproveError ? err.message : errorMessage(err);
+      toast.info("Not approved", messageText);
+      await reload();
+      setError(messageText);
     } finally {
       setBusy(null);
-      await reload();
     }
   };
 
@@ -3901,7 +3929,17 @@ export default function ReviewPage() {
                     className={decision?.primary === "approve" ? "btn btn-sm btn-primary" : "btn btn-sm"}
                     style={{ order: decision?.primary === "approve" ? 1 : 2 }}
                     onClick={() => void approveMessage(review)}
-                    disabled={busy !== null || !hasSendableEmail(review.lead_email)}
+                    disabled={
+                      busy !== null ||
+                      !hasSendableEmail(review.lead_email) ||
+                      (review.gatekeeper_status === "passed" && !isReadyToApprovePreview(review)) ||
+                      review.gatekeeper_status === "blocked"
+                    }
+                    title={
+                      review.gatekeeper_status === "passed" && !isReadyToApprovePreview(review)
+                        ? "Research is incomplete or identity does not match — re-research in Leads first"
+                        : undefined
+                    }
                     type="button"
                   >
                     {busy === `approve:${review.id}` ? (
