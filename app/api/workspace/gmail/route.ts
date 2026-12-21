@@ -11,6 +11,7 @@ import { verifyRequest } from "@/lib/server-auth";
 import {
   buildOpenPixelUrl,
   buildRawEmail,
+  createRfcMessageId,
   encodeBase64Url,
   resolveProductionAppUrl,
   type RawEmailInput,
@@ -39,6 +40,12 @@ import {
   normalizeEmailTemplate,
 } from "@/lib/email-template";
 import type { Campaign, Lead } from "@/lib/types";
+import {
+  BLOCKED_AUTH_REASON,
+  classifyGmailHttpFailure,
+  classifyGmailThrownError,
+  SEND_UNKNOWN_REASON,
+} from "@/lib/send-safety";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
 
@@ -103,6 +110,7 @@ async function persistGmailSendFailure(input: {
 
 async function gmailFetch<T>(token: string, path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${GMAIL_API}${path}`, {
+    signal: AbortSignal.timeout(20_000),
     ...init,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -136,17 +144,23 @@ async function gmailFetch<T>(token: string, path: string, init?: RequestInit): P
       } catch {
         /* best-effort: the token cache is in-process only */
       }
-      throw new Error(
-        "Gmail cannot send because this Google connection was granted without send permission. Reconnect Gmail and Sheets from Settings → Integrations to re-grant the send scope.",
+      throw Object.assign(
+        new Error(
+          "Gmail cannot send because this Google connection was granted without send permission. Reconnect Gmail and Sheets from Settings → Integrations to re-grant the send scope.",
+        ),
+        { status: res.status, gmailDetail: rawErrMsg },
       );
     }
 
     if (res.status === 401 || /invalid_grant|invalid credentials|unauthenticated/i.test(rawErrMsg)) {
-      throw new Error(
-        "The Gmail connection expired or was revoked. Reconnect Gmail and Sheets from Settings \u2192 Integrations, then retry — nothing was sent.",
+      throw Object.assign(
+        new Error(
+          "The Gmail connection expired or was revoked. Reconnect Gmail and Sheets from Settings \u2192 Integrations, then retry — nothing was sent.",
+        ),
+        { status: res.status, gmailDetail: rawErrMsg },
       );
     }
-    throw new Error(rawErrMsg);
+    throw Object.assign(new Error(rawErrMsg), { status: res.status, gmailDetail: rawErrMsg });
   }
   return json as T;
 }
@@ -242,6 +256,7 @@ export async function POST(req: NextRequest) {
       let linkedMessageAlreadySent = false;
       let linkedMessageFound = false;
       let linkedMessageStatus: string | null = null;
+      let linkedMessageRfcId: string | null = null;
       let linkedMessageSubject: string | null = null;
       let linkedMessageBody: string | null = null;
       if (supabaseServer && (tracking?.leadId || tracking?.messageId)) {
@@ -252,7 +267,7 @@ export async function POST(req: NextRequest) {
         if (tracking.messageId) {
           const { data: msgData } = await supabaseServer
             .from("messages")
-            .select("lead_id, campaign_id, kind, subject, body, to_email, gatekeeper_report, tracking_id, gatekeeper_status, gmail_id, sent_at, status")
+            .select("lead_id, campaign_id, kind, subject, body, to_email, gatekeeper_report, tracking_id, gatekeeper_status, gmail_id, sent_at, status, rfc_message_id, processing_started_at")
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId)
             .maybeSingle();
@@ -272,6 +287,7 @@ export async function POST(req: NextRequest) {
           } | null;
           linkedMessageFound = Boolean(msgObj);
           linkedMessageStatus = msgObj?.status ? String(msgObj.status) : null;
+          linkedMessageRfcId = (msgObj as { rfc_message_id?: string | null } | null)?.rfc_message_id ?? null;
           linkedMessageSubject = msgObj?.subject ?? null;
           linkedMessageBody = msgObj?.body ?? null;
           if (msgObj?.kind) msgKind = msgObj.kind;
@@ -414,7 +430,7 @@ export async function POST(req: NextRequest) {
           );
         }
         if (linkedKind !== "reply") {
-          if (!["approved", "scheduled", "sending"].includes(linkedMessageStatus ?? "")) {
+          if (!["approved", "scheduled", "sending", "blocked_auth"].includes(linkedMessageStatus ?? "")) {
             return NextResponse.json(
               {
                 error: `This email is ${String(linkedMessageStatus ?? "not approved").replace(/_/g, " ")}, so it cannot be sent. Approve it first.`,
@@ -634,10 +650,89 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Deterministic RFC Message-ID: the stored one if present, else
+      // derived from the message id — identical across retries so an
+      // ambiguous outcome can be reconciled via rfc822msgid search.
+      const rfcMessageId =
+        tracking?.messageId && linkedKind !== "reply"
+          ? linkedMessageRfcId?.trim() || createRfcMessageId(tracking.messageId, resolvedFrom || body.email.from || "")
+          : body.email.rfcMessageId;
+
+      // Atomic claim before dispatch. The browser may already have marked
+      // the row `sending` (without a processing lease); the first server
+      // claim stamps processing_started_at and wins. A concurrent send
+      // (double-click, second tab, cron) matches zero rows and gets 409 —
+      // it can never dispatch a duplicate. Gatekeeper-passed is re-asserted
+      // in the claim itself.
+      let claimed = false;
+      if (tracking?.messageId && linkedKind !== "reply") {
+        if (!supabaseServer) {
+          return NextResponse.json(
+            { error: "Server database unavailable; nothing was sent.", code: "DB_UNAVAILABLE" },
+            { status: 503 },
+          );
+        }
+        const claimPatch = {
+          status: "sending",
+          processing_started_at: new Date().toISOString(),
+          rfc_message_id: rfcMessageId,
+          ...(trackingId ? { tracking_id: trackingId } : {}),
+          updated_at: new Date().toISOString(),
+        };
+        const claimBase = () =>
+          supabaseServer!
+            .from("messages")
+            .update(claimPatch as never)
+            .eq("owner_id", user.ownerId)
+            .eq("id", tracking.messageId!)
+            .eq("gatekeeper_status", "passed")
+            .is("gmail_id", null);
+        const { data: claimRows, error: claimError } = await claimBase()
+          .in("status", ["approved", "scheduled", "blocked_auth"])
+          .select("id");
+        if (claimError) throw new Error(claimError.message);
+        claimed = Array.isArray(claimRows) && claimRows.length > 0;
+        if (!claimed && linkedMessageStatus === "sending") {
+          const { data: leaseRows, error: leaseError } = await claimBase()
+            .eq("status", "sending")
+            .is("processing_started_at", null)
+            .select("id");
+          if (leaseError) throw new Error(leaseError.message);
+          claimed = Array.isArray(leaseRows) && leaseRows.length > 0;
+        }
+        if (!claimed) {
+          return NextResponse.json(
+            {
+              error:
+                "This email is already being sent or has changed state, so this send was blocked to prevent a duplicate.",
+              code: "ALREADY_SENDING",
+            },
+            { status: 409 },
+          );
+        }
+      }
+
+      const releaseClaim = async (nextStatus: string, errorText: string) => {
+        if (!claimed || !tracking?.messageId || !supabaseServer) return;
+        await supabaseServer
+          .from("messages")
+          .update({
+            status: nextStatus,
+            processing_started_at: null,
+            last_send_error: errorText,
+            error: errorText,
+            updated_at: new Date().toISOString(),
+          } as never)
+          .eq("owner_id", user.ownerId)
+          .eq("id", tracking.messageId)
+          .eq("status", "sending");
+      };
+
       const raw = buildRawEmail({
         ...body.email,
         to: recipient,
         body: finalBody,
+        rfcMessageId: rfcMessageId ?? body.email.rfcMessageId,
         htmlBody: buildOutgoingEmailHtml(templateInput),
         plainBody: buildOutgoingEmailText(templateInput),
         openPixelUrl: pixelUrl,
@@ -653,7 +748,26 @@ export async function POST(req: NextRequest) {
           }),
         });
       } catch (err) {
-        if (isColdTouch && tracking?.messageId) {
+        const status = (err as { status?: number })?.status;
+        const detail = (err as { gmailDetail?: string })?.gmailDetail ?? (err instanceof Error ? err.message : String(err));
+        const cls =
+          typeof status === "number" ? classifyGmailHttpFailure(status, detail) : classifyGmailThrownError(err);
+        if (cls.parkForReconnect) {
+          await releaseClaim("blocked_auth", BLOCKED_AUTH_REASON);
+        } else if (cls.needsReconciliation) {
+          // Timeout/network drop: Gmail may have accepted it. Park as
+          // send_unknown — never release for an automatic duplicate retry.
+          await releaseClaim("send_unknown", SEND_UNKNOWN_REASON);
+          return NextResponse.json(
+            { error: SEND_UNKNOWN_REASON, code: "SEND_UNKNOWN", rfcMessageId },
+            { status: 502 },
+          );
+        } else if (cls.retryable) {
+          await releaseClaim(
+            linkedMessageStatus === "scheduled" ? "scheduled" : "approved",
+            detail,
+          );
+        } else if (isColdTouch && tracking?.messageId) {
           const diagnosis = classifySendFailure(err, { email: recipient });
           await persistGmailSendFailure({
             ownerId: user.ownerId,
@@ -665,23 +779,60 @@ export async function POST(req: NextRequest) {
         throw err;
       }
 
-      // Ensure tracking_id + sender_ip_hash remain persisted post-send.
+      if (!sent?.id) {
+        await releaseClaim("send_unknown", SEND_UNKNOWN_REASON);
+        return NextResponse.json(
+          { error: SEND_UNKNOWN_REASON, code: "SEND_UNKNOWN", rfcMessageId },
+          { status: 502 },
+        );
+      }
+
+      // Persist the confirmed send server-side (the browser also records
+      // it, but a closed tab must not leave a sent email looking unsent).
+      // If this fails, park as send_unknown WITH the Gmail id and still
+      // report the Gmail id — never invite a duplicate requeue.
+      let persistWarning: string | null = null;
       if (tracking?.messageId && supabaseServer) {
-        try {
+        const nowIso = new Date().toISOString();
+        const { data: sentRows, error: sentError } = await supabaseServer
+          .from("messages")
+          .update({
+            status: "sent",
+            gmail_id: sent.id,
+            thread_id: sent.threadId || body.email.threadId || null,
+            rfc_message_id: rfcMessageId,
+            sent_at: nowIso,
+            processing_started_at: null,
+            last_send_error: null,
+            error: null,
+            sender_ip_hash: hashSenderIp(clientIpFromHeaders(req.headers)),
+            ...(trackingId ? { tracking_id: trackingId } : {}),
+            updated_at: nowIso,
+          } as never)
+          .eq("owner_id", user.ownerId)
+          .eq("id", tracking.messageId)
+          .select("id");
+        if (sentError || !Array.isArray(sentRows) || sentRows.length === 0) {
+          persistWarning = `Gmail sent the email (id ${sent.id}) but saving that fact failed; the row is parked for reconciliation and must not be resent.`;
           await supabaseServer
             .from("messages")
             .update({
-              sender_ip_hash: hashSenderIp(clientIpFromHeaders(req.headers)),
-              ...(trackingId ? { tracking_id: trackingId } : {}),
+              status: "send_unknown",
+              gmail_id: sent.id,
+              thread_id: sent.threadId || body.email.threadId || null,
+              rfc_message_id: rfcMessageId,
+              processing_started_at: null,
+              last_send_error: persistWarning,
+              updated_at: nowIso,
             } as never)
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.messageId);
-        } catch {
-          /* non-blocking */
         }
       }
       return NextResponse.json({
         ...sent,
+        rfcMessageId,
+        ...(persistWarning ? { persistWarning, code: "SEND_PERSIST_WARNING" } : {}),
         sendingTier,
         plainTextOnly: enforcePlainText,
         deliverabilityWarnings: delivCheck.warnings,

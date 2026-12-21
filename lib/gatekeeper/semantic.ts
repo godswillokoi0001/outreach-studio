@@ -13,6 +13,37 @@ import { LLMGateway } from "../llm/gateway";
 
 export const GATEKEEPER_PROMPT_TOKEN_BUDGET = 2_200;
 
+/** Body characters reviewed per semantic call. Longer bodies are chunked. */
+export const SEMANTIC_BODY_CHUNK_CHARS = 1_700;
+/** Hard ceiling: copy beyond this is held, never passed with an unchecked tail. */
+export const SEMANTIC_MAX_CHUNKS = 8;
+
+/**
+ * Split a body into review chunks on paragraph/sentence boundaries where
+ * possible. Every character lands in exactly one chunk, so the semantic
+ * layer sees the whole email instead of silently truncating at ~1,700 chars.
+ */
+export function chunkSemanticBody(body: string, maxChars = SEMANTIC_BODY_CHUNK_CHARS): string[] {
+  const text = String(body ?? "");
+  if (text.length <= maxChars) return [text];
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > maxChars) {
+    const window = rest.slice(0, maxChars);
+    const breakAt = Math.max(
+      window.lastIndexOf("\n\n"),
+      window.lastIndexOf(". "),
+      window.lastIndexOf("\n"),
+      window.lastIndexOf(" "),
+    );
+    const cut = breakAt > maxChars * 0.4 ? breakAt + 1 : maxChars;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest.length > 0) chunks.push(rest);
+  return chunks;
+}
+
 export interface GatekeeperSemanticInput {
   subject: string;
   body: string;
@@ -24,6 +55,8 @@ export interface GatekeeperSemanticInput {
   samples?: string;
   /** Exact failures from a previous attempt, fed back for the retry. */
   feedback?: string[];
+  /** Set when this call reviews one chunk of a longer body. */
+  chunkLabel?: string;
 }
 
 const SEMANTIC_SCHEMA = {
@@ -79,7 +112,7 @@ export function buildGatekeeperSemanticPrompt(input: GatekeeperSemanticInput): {
     `MASTER KNOWLEDGE: ${clip(input.masterKnowledge, 650) || "(not provided - judge voice from the samples)"}`,
     `SAVED SAMPLES: ${clip(input.samples, 350) || "(none)"}`,
     `EMAIL SUBJECT: ${clip(input.subject, 140)}`,
-    `EMAIL BODY:\n${clip(input.body, 1_700)}`,
+    `EMAIL BODY${input.chunkLabel ? ` (${input.chunkLabel}; judge this part in context of the whole email)` : ""}:\n${clip(input.body, SEMANTIC_BODY_CHUNK_CHARS)}`,
     input.feedback && input.feedback.length > 0
       ? `PREVIOUS ATTEMPT FAILED THESE CHECKS - fix every one:\n${input.feedback
           .slice(0, 3)
@@ -104,7 +137,7 @@ export interface GatekeeperSemanticResult {
   estimatedTokens: number;
 }
 
-export async function auditEmailSemantics(input: {
+async function auditSemanticChunk(input: {
   ownerId: string;
   email: GatekeeperSemanticInput;
 }): Promise<GatekeeperSemanticResult> {
@@ -160,4 +193,51 @@ export async function auditEmailSemantics(input: {
       estimatedTokens: prompt.estimatedTokens,
     };
   }
+}
+
+/**
+ * Semantic audit over the WHOLE body: long copy is reviewed chunk by chunk
+ * and must pass every chunk. Copy beyond the chunk ceiling is held with a
+ * clear reason rather than passed with an unchecked tail.
+ */
+export async function auditEmailSemantics(input: {
+  ownerId: string;
+  email: GatekeeperSemanticInput;
+}): Promise<GatekeeperSemanticResult> {
+  const chunks = chunkSemanticBody(input.email.body);
+  if (chunks.length > SEMANTIC_MAX_CHUNKS) {
+    return {
+      passed: false,
+      reasons: [
+        `This email is too long for a full Gatekeeper review (${input.email.body.length} characters; the checked limit is ${SEMANTIC_BODY_CHUNK_CHARS * SEMANTIC_MAX_CHUNKS}). Shorten it so every part can be checked before sending.`,
+      ],
+      estimatedTokens: 0,
+    };
+  }
+  if (chunks.length === 1) {
+    return auditSemanticChunk(input);
+  }
+  let estimatedTokens = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    const result = await auditSemanticChunk({
+      ownerId: input.ownerId,
+      email: {
+        ...input.email,
+        body: chunks[i],
+        chunkLabel: `part ${i + 1} of ${chunks.length}`,
+        // A rewrite suggestion is only meaningful for the opening chunk.
+        feedback: i === 0 ? input.email.feedback : undefined,
+      },
+    });
+    estimatedTokens += result.estimatedTokens;
+    if (!result.passed) {
+      return {
+        passed: false,
+        reasons: result.reasons.map((reason) => `(part ${i + 1} of ${chunks.length}) ${reason}`),
+        suggested: i === 0 ? result.suggested : undefined,
+        estimatedTokens,
+      };
+    }
+  }
+  return { passed: true, reasons: [], estimatedTokens };
 }
