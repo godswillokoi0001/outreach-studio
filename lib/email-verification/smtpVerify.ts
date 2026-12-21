@@ -26,6 +26,15 @@ export interface SmtpVerification {
   smtpCode: number | null;
 }
 
+/** Provider seam: when SMTP egress (port 25) is blocked by the host, a
+ * verification provider can implement SmtpTransport / replace this module's
+ * transport without changing callers or states. Until then, blocked SMTP
+ * honestly reports "unverifiable" — never faked as verified. */
+export function smtpTransportFromEnv(): SmtpTransport | null {
+  // Reserved: EMAIL_VERIFICATION_PROVIDER_URL/API key wiring lands here.
+  return null;
+}
+
 /** Transport seam for tests: returns SMTP reply codes for RCPT probes. */
 export interface SmtpTransport {
   rcpt(host: string, email: string, timeoutMs: number): Promise<{ code: number; line: string }>;

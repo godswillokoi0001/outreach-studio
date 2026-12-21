@@ -73,3 +73,20 @@ export function countEmailGate(leads: Array<Partial<EmailGateLead>>) {
   }
   return { verifiedEmail, needsContact };
 }
+
+/** Verification diagnostics for Research/Settings: honest state counts.
+ * "unverifiable" here means not yet proven (incl. SMTP timeout/port-25
+ * blocked) — never presented as verified. */
+export function verificationDiagnostics(leads: Array<Partial<EmailGateLead> & { email_verified_at?: string | null }>) {
+  let verified = 0, needsContact = 0, noEmail = 0, placeholder = 0;
+  let lastCheckedAt: string | null = null;
+  for (const lead of leads) {
+    const a = assessEmailGate(lead);
+    if (a.verified) verified += 1;
+    else if (!a.email) noEmail += 1;
+    else if (/placeholder|disposable/.test(a.reason)) placeholder += 1;
+    else if (needsContactStatusApplies(lead)) needsContact += 1;
+    if (lead.email_verified_at && (!lastCheckedAt || lead.email_verified_at > lastCheckedAt)) lastCheckedAt = lead.email_verified_at;
+  }
+  return { verified, needsContact, noEmail, placeholder, lastCheckedAt, total: leads.length };
+}

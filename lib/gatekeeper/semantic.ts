@@ -88,7 +88,7 @@ PASS EXAMPLE (judge this shape generously):
 Why it passes: real reaction first, smooth human bridge into one confirmed issue, brief natural sender context, calm free-mockup CTA, one sign-off.
 
 HARD RULES
-1. Reject: reciting the prospect's About/homepage copy (including a We→You rewrite of it), a neutral Wikipedia-style summary, an abrupt jump into a flaw, brochure jargon, invented facts, a greeting with a name or organisation that is not verified, a stacked/duplicate sign-off, or any templated feel.
+1. Reject: reciting the prospect's About/homepage copy (including a We→You rewrite of it), a neutral Wikipedia-style summary, an abrupt jump into a flaw, brochure jargon, invented facts, a greeting with a PERSON name that is not verified (a team greeting like "Hello <Organisation> team," or "Hi there," is always acceptable when no verified name exists — never reject it for lacking a specific person's name; personalization is judged on sentence 1, not the greeting), a stacked/duplicate sign-off, or any templated feel.
 2. DO NOT reject a free mockup, free homepage preview or concept offer as a "premature CTA" — that IS the approved Touch 1 CTA. DO NOT demand verbatim quotes of visitor slogans ("join us for Sunday Worship"); paraphrase is correct.
 3. DO reject asking for a call, a meeting, "15 minutes" or a calendar slot on a first touch, unless the master knowledge explicitly allows it.
 4. Names, quotes and issues must match the verified facts. Major issues outrank minor ones. Never invent.
@@ -106,7 +106,7 @@ export function buildGatekeeperSemanticPrompt(input: GatekeeperSemanticInput): {
     .map((issue) => `[${issue.severity ?? "major"}] ${clip(issue.issue, 110)} (proof: ${clip(issue.proof, 110)})`);
   const user = [
     `BUSINESS: ${clip(input.business, 110)}`,
-    `CONTACT: ${clip(input.contactName, 70) || '(no verified name - use "Hi there,")'}`,
+    `CONTACT: ${clip(input.contactName, 70) || '(no verified name - team greeting "Hello <Organisation> team," or "Hi there," is correct; do not demand a name)'}`,
     `VERIFIED APPRECIATION HOOKS: ${hooks.join(" | ") || "(none)"}`,
     `VERIFIED SITE ISSUES: ${issues.join(" | ") || "(none)"}`,
     `MASTER KNOWLEDGE: ${clip(input.masterKnowledge, 650) || "(not provided - judge voice from the samples)"}`,
@@ -128,6 +128,13 @@ export function buildGatekeeperSemanticPrompt(input: GatekeeperSemanticInput): {
     user,
     estimatedTokens: estimateTokens(SYSTEM) + estimateTokens(user),
   };
+}
+
+/** Drop semantic reasons that demand a person's name when none is verified:
+ * team greetings pass the greeting check by design (2026-12-21 alignment). */
+export function filterGreetingNameDemands(reasons: string[], hasVerifiedName: boolean): string[] {
+  if (hasVerifiedName) return reasons;
+  return reasons.filter((r) => !/greeting[^.]*\b(generic|team|organisation|organization|church name)\b|instead of a specific|specific person|named person|no (named|specific) (person|name)|address (them|the recipient) by name/i.test(r));
 }
 
 export interface GatekeeperSemanticResult {
@@ -169,10 +176,13 @@ async function auditSemanticChunk(input: {
       },
     );
 
-    const passed = String(data.verdict ?? "").toLowerCase() === "pass";
-    const reasons = Array.isArray(data.reasons)
+    const rawReasons = Array.isArray(data.reasons)
       ? data.reasons.map((reason) => clip(String(reason ?? ""), 180)).filter(Boolean).slice(0, 3)
       : [];
+    const reasons = filterGreetingNameDemands(rawReasons, Boolean(input.email.contactName?.trim()));
+    // If the only objections were greeting-name demands with no verified
+    // name, the email passes: never demand a name that does not exist.
+    const passed = String(data.verdict ?? "").toLowerCase() === "pass" || (rawReasons.length > 0 && reasons.length === 0);
     const suggestedSubject = String(data.suggestedSubject ?? "").trim();
     const suggestedBody = String(data.suggestedBody ?? "").trim();
     return {

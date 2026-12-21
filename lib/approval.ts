@@ -157,6 +157,7 @@ function approvalSkipReason(
     gatekeeperStatus: row.gatekeeper_status ?? null,
     subject: row.subject,
     body: row.body,
+    recipientEmail: (row as { to_email?: string | null }).to_email ?? lead?.prospectEmail ?? null,
   });
   if (gate) return { id, category: gateCategory(row.gatekeeper_status), reason: gate };
   if (!lead) {

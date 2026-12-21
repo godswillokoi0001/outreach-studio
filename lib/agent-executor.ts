@@ -1413,6 +1413,7 @@ export async function executeAgentTool(
           gatekeeperStatus: msg.gatekeeper_status,
           subject: msg.subject,
           body: msg.body,
+          recipientEmail: (msg as { to_email?: string | null }).to_email ?? null,
         });
         if (chatGateRefusal) {
           return {

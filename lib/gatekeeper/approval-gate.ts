@@ -13,6 +13,18 @@ export interface ApprovalGateInput {
   gatekeeperStatus?: string | null;
   subject?: string | null;
   body?: string | null;
+  recipientEmail?: string | null;
+}
+
+/** Seed/test/placeholder recipients must never schedule or send in production. */
+export function isSeedOrTestRecipient(email?: string | null): boolean {
+  const value = String(email ?? "").trim().toLowerCase();
+  if (!value) return false;
+  const domain = value.split("@")[1] ?? "";
+  if (["example.com","example.org","example.net","test.com","invalid","localhost"].includes(domain)) return true;
+  if (/(^|\.)(test|demo|sample|seed|placeholder|fake)(\.|$)/.test(domain)) return true;
+  if (/^(test|demo|sample|seed|placeholder|fake|noreply|no-reply|donotreply)@/.test(value)) return true;
+  return false;
 }
 
 /** Returns a plain-English refusal reason, or null when approval may proceed. */
@@ -34,6 +46,9 @@ export function approvalGateRefusal(input: ApprovalGateInput): string | null {
   }
   if (!String(input.body ?? "").trim()) {
     return "This email has an empty body, so it cannot be approved.";
+  }
+  if (isSeedOrTestRecipient(input.recipientEmail)) {
+    return "This recipient looks like seed/test data, so it cannot be approved, scheduled, or sent in production.";
   }
   return null;
 }

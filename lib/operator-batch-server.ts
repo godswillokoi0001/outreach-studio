@@ -110,6 +110,7 @@ export async function setOperatorMessageStatuses(input: {
         gatekeeperStatus: row.gatekeeper_status,
         subject: row.subject,
         body: row.body,
+        recipientEmail: email,
       });
       if (gateRefusal) {
         failed.push({ id, error: gateRefusal });

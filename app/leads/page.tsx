@@ -487,7 +487,7 @@ export default function LeadsPage() {
             <>
               <strong>{allLeads.length}</strong> prospects
               <br />
-              {bucketCounts.qualified} qualified · {bucketCounts.needsReview} need review
+              {bucketCounts.qualified} qualified (all campaigns) · {bucketCounts.needsReview} need review
             </>
           )
         }

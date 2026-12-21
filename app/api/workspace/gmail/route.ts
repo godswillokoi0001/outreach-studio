@@ -535,6 +535,7 @@ export async function POST(req: NextRequest) {
             gatekeeperStatus: linkedMessageGatekeeperStatus,
             subject: body.email.subject,
             body: body.email.body,
+            recipientEmail: body.email.to ?? null,
           });
           if (gateRefusal) {
             return NextResponse.json(

@@ -852,9 +852,9 @@ export default function ResearchPage() {
                 {[
                   ["Prospects", activeCounts.leads],
                   ["Researched", activeCounts.researched],
-                  ["Verified email", activeCounts.verifiedEmail],
-                  ["Needs contact", activeCounts.needsContact],
-                  ["Qualified", activeCounts.qualified],
+                  ["Verified email (this campaign)", activeCounts.verifiedEmail],
+                  ["Needs contact (this campaign)", activeCounts.needsContact],
+                  ["Qualified (this campaign)", activeCounts.qualified],
                   ["Minimum score", active?.config.min_score ?? "—"],
                 ].map(([statLabel, value]) => (
                   <div key={String(statLabel)}>
