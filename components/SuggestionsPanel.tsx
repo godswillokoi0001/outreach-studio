@@ -34,7 +34,7 @@ export function SuggestionsPanel({
     researching,
     error,
     runResearch,
-  } = useGrowthAdvisor(uid, { analyticsInsight: insight, autoResearch: true });
+  } = useGrowthAdvisor(uid, { analyticsInsight: insight, autoResearch: false });
 
   const [executeRec, setExecuteRec] = useState<GrowthRecommendation | null>(null);
   const [executeOpen, setExecuteOpen] = useState(false);
@@ -62,10 +62,10 @@ export function SuggestionsPanel({
               className="btn btn-sm btn-ghost"
               onClick={() => void runResearch({ force: true })}
               disabled={researching || !completeness.complete}
-              title="Refresh live web research"
+              title="Runs live web research with AI; can use your AI allowance"
             >
               <RefreshCw size={12} className={researching ? "spin" : ""} />
-              {researching ? "Researching…" : "Refresh"}
+              {researching ? "Researching…" : report ? "Run again" : "Start research"}
             </button>
             <Link href="/growth-advisor" className="btn btn-sm">
               Full Growth Advisor

@@ -52,7 +52,7 @@ function GrowthAdvisorContent() {
     error,
     runResearch,
     clearReport,
-  } = useGrowthAdvisor(user.uid, { autoResearch: true });
+  } = useGrowthAdvisor(user.uid, { autoResearch: false });
 
   const [categoryFilter, setCategoryFilter] = usePersistedPageState<"all" | RecommendationCategory>(
     "growth:category",
@@ -72,8 +72,8 @@ function GrowthAdvisorContent() {
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await updateProfile(profile, true);
-      toast.success("Business profile saved", "Growth Advisor started a background internet research run.");
+      await updateProfile(profile, false);
+      toast.success("Business profile saved", "Start research when you are ready — nothing runs until you press it.");
       setProfileExpanded(false);
     } catch {
       // error already exposed via hook
@@ -118,7 +118,7 @@ function GrowthAdvisorContent() {
             disabled={researching || !completeness.complete}
           >
             <RefreshCw size={13} className={researching ? "spin" : ""} />
-            {researching ? "Researching web…" : "Refresh research"}
+            {researching ? "Researching web…" : report ? "Run research again" : "Start research"}
           </button>
         }
         more={
@@ -130,7 +130,7 @@ function GrowthAdvisorContent() {
                     setExecuteOpen(false);
                     setSelectedPlayId(null);
                     void clearReport();
-                    toast.success("Ready for a fresh analysis", "Run research again when you want a new thesis.");
+                    toast.success("Ready for a fresh analysis", "Press Start research when you want a new thesis. Nothing runs until then.");
                   },
                 },
               ]
@@ -570,8 +570,14 @@ function GrowthAdvisorContent() {
 
         {/* Recommendations List */}
         {completeness.complete && !researching && (!report || report.recommendations.length === 0) && !error && (
-          <Empty title="Nothing yet">
-            Hit <strong>Refresh research</strong> and we&apos;ll read the market for you.
+          <Empty title="No research yet">
+            <p style={{ margin: "0 0 10px" }}>
+              Research reads live market sources with AI and can use your AI allowance. It only runs
+              when you press the button — opening this page never starts it.
+            </p>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => void runResearch({ force: true })}>
+              Start research
+            </button>
           </Empty>
         )}
 

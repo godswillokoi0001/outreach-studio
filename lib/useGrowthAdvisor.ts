@@ -38,7 +38,7 @@ export function useGrowthAdvisor(
   },
 ) {
   const analyticsInsight = options?.analyticsInsight ?? null;
-  const autoResearch = options?.autoResearch ?? true;
+  const autoResearch = options?.autoResearch ?? false;
 
   const [profile, setProfile] = useState<GrowthProfile>(EMPTY_GROWTH_PROFILE);
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
