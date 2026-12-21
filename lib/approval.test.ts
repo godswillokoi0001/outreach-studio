@@ -8,6 +8,8 @@ import {
   isGatekeeperUnchecked,
   partitionApprovalCandidates,
   partitionCheckAndApprove,
+  isReadyToApprovePreview,
+  singleApproveFeedback,
   summarizeBulkApproval,
   type ApprovalCandidate,
 } from "./approval";
@@ -249,4 +251,36 @@ test("rewrite contact blocker mirrors promote: disqualified is never ready", () 
   );
   assert.equal(mixed.ready, 1);
   assert.equal(mixed.blocked, 2);
+});
+
+test("approve feedback is never silent: research-incomplete skip explains reason + next action", () => {
+  const { eligibleIds, skipped } = partitionApprovalCandidates([candidate({})], () => ({
+    research: {
+      summary: "Thin",
+      website_status: "reachable",
+      insufficient_data: true,
+      checked_at: "2026-12-20T10:00:00.000Z",
+      entity_mismatch: true,
+      entity_mismatch_reason: "Verified Google listing identity mismatch — may belong to a different organisation",
+    },
+    research_at: "2026-12-20T10:00:00.000Z",
+    research_ok: false,
+  }));
+  const result = summarizeBulkApproval({
+    scope: "selected", requestedIds: ["m1"], eligibleIds, approvedIds: [], skipped,
+  });
+  const feedback = singleApproveFeedback(result);
+  assert.equal(feedback.ok, false);
+  assert.match(feedback.body, /Research is incomplete/);
+  assert.match(feedback.body, /different organisation/);
+  assert.match(feedback.body, /Next: re-research/);
+  assert.ok(skipped[0].nextAction);
+});
+
+test("ready-to-approve preview requires complete research, not just Gatekeeper pass", () => {
+  const base = { status: "pending_approval", gatekeeper_status: "passed" };
+  assert.equal(isReadyToApprovePreview({ ...base, research_ok: true, lead_status: "qualified" }), true);
+  assert.equal(isReadyToApprovePreview({ ...base, research_ok: false, lead_status: "qualified" }), false);
+  assert.equal(isReadyToApprovePreview({ ...base, research_ok: true, lead_status: "needs_research" }), false);
+  assert.equal(isReadyToApprovePreview({ ...base, gatekeeper_status: "held", research_ok: true }), false);
 });
