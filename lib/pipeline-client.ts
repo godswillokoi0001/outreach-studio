@@ -41,6 +41,7 @@ import { selectComposeQueue } from "./compose-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
+import { assessResearchCompleteness } from "./research-completeness";
 
 export interface BatchResult {
   processed: number;
@@ -220,11 +221,21 @@ export async function runResearchBatch(
         model: settings.model,
       });
       const insufficient = Boolean(research.insufficient_data);
+      // research_ok means complete + sourced evidence, not merely
+      // "the AI call returned something".
+      const complete = assessResearchCompleteness({
+        research,
+        researchAt: research.checked_at ?? null,
+      }).complete;
       await updateLeadFields(uid, lead.id, {
         research,
         research_at: research.checked_at ?? new Date().toISOString(),
-        research_ok: !insufficient,
-        status: insufficient ? "needs_research" : "researched",
+        research_ok: complete,
+        status: research.kill_switch_triggered
+          ? "disqualified"
+          : complete
+            ? "researched"
+            : "needs_research",
       });
       await writeLeadEvent(uid, lead.id, "researched", {
         confidence: research.confidence,
