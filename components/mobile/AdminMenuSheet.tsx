@@ -100,7 +100,7 @@ export function AdminMenuSheet({
           </div>
 
           <div className="m-menu-group">
-            <div className="m-menu-group-label">Console</div>
+            <div className="m-menu-group-label">Manage</div>
             <div className="m-menu-list">
               {items
                 .filter((item) => !item.hidden)

@@ -36,7 +36,7 @@ export function AdminTabBar({
             <button
               key={tab.id}
               type="button"
-              className="m-tab"
+              className={`m-tab${isActive ? " active" : ""}`}
               data-active={isActive ? "true" : "false"}
               aria-current={isActive ? "page" : undefined}
               onClick={() => onSelect(tab.id)}
@@ -50,7 +50,7 @@ export function AdminTabBar({
         })}
       <button
         type="button"
-        className="m-tab"
+        className={`m-tab${menuOpen ? " active" : ""}`}
         data-active={menuOpen ? "true" : "false"}
         onClick={onMenu}
         aria-expanded={menuOpen}

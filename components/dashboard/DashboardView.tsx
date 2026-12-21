@@ -9,7 +9,6 @@ import {
   Check,
   Clock,
   PlugZap,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui";
@@ -166,7 +165,7 @@ export function DashboardView({
       attention.push({
         href: "/integrations",
         title: "Connect Google",
-        detail: "Sending and Sheets stay off until Gmail is linked.",
+        detail: "Connect Gmail to send email and sync replies.",
         count: 0,
         tone: "warn",
         icon: "integration",
@@ -176,7 +175,7 @@ export function DashboardView({
       attention.push({
         href: "/review",
         title: "Drafts to approve",
-        detail: "Nothing sends until you review these.",
+        detail: "Approve them before anything is sent.",
         count: pending,
         tone: "warn",
         icon: "review",
@@ -184,9 +183,9 @@ export function DashboardView({
     }
     if (data.followupsDue > 0) {
       attention.push({
-        href: "/followups",
+        href: "/follow-ups",
         title: "Follow-ups due",
-        detail: "No reply yet — the next touch is ready.",
+        detail: "Ready to send to prospects who have not replied.",
         count: data.followupsDue,
         tone: "warn",
         icon: "followup",
@@ -196,7 +195,7 @@ export function DashboardView({
       attention.push({
         href: "/conversations",
         title: "Interested replies",
-        detail: "Answer while the conversation is warm.",
+        detail: "Prospects who replied with interest.",
         count: data.replies.positive,
         tone: "info",
         icon: "reply",
@@ -206,7 +205,7 @@ export function DashboardView({
       attention.push({
         href: "/research",
         title: "Waiting for research",
-        detail: "We check each prospect's live site first.",
+        detail: "Queued to be checked before drafting.",
         count: queued,
         tone: "info",
         icon: "research",
@@ -215,7 +214,7 @@ export function DashboardView({
 
     // ---- Pipeline -------------------------------------------------------------
     const funnel = [
-      { label: "Prospects", value: data.leads.total },
+      { label: "Leads", value: data.leads.total },
       { label: "Researched", value: data.leads.researched },
       { label: "Qualified", value: data.leads.qualified },
       { label: "Drafted", value: data.emails.generated },
@@ -226,20 +225,20 @@ export function DashboardView({
 
     // ---- Setup ----------------------------------------------------------------
     const setup = [
-      { href: "/knowledge", title: "Business knowledge", hint: data.knowledgeEmpty ? "Tell us who you are" : "In place", done: !data.knowledgeEmpty },
-      { href: "/sheets", title: "Prospects", hint: data.leads.total ? `${data.leads.total} imported` : "Import a sheet", done: data.leads.total > 0 },
-      { href: "/campaigns", title: "First campaign", hint: data.campaigns.length ? `${data.campaigns.length} created` : "Plan your outreach", done: data.campaigns.length > 0 },
-      { href: "/integrations", title: "Google connection", hint: workspaceToken ? "Gmail linked" : "Grant send access", done: Boolean(workspaceToken) },
+      { href: "/knowledge", title: "Business knowledge", hint: data.knowledgeEmpty ? "Add your business details" : "Added", done: !data.knowledgeEmpty },
+      { href: "/sheets", title: "Leads", hint: data.leads.total ? `${data.leads.total} imported` : "Import a sheet", done: data.leads.total > 0 },
+      { href: "/campaigns", title: "First campaign", hint: data.campaigns.length ? `${data.campaigns.length} created` : "Create your first campaign", done: data.campaigns.length > 0 },
+      { href: "/integrations", title: "Google connection", hint: workspaceToken ? "Gmail connected" : "Connect Gmail to send", done: Boolean(workspaceToken) },
     ];
     const setupDone = setup.filter((step) => step.done).length;
 
     const summary = freshAccount
-      ? "Your workspace is ready. Add your business knowledge, then bring in your first prospects."
+      ? "Add your business details, then import your first leads."
       : pending > 0
-        ? `${pending} draft${pending === 1 ? " is" : "s are"} waiting for your approval.${data.followupsDue ? ` ${data.followupsDue} follow-up${data.followupsDue === 1 ? "" : "s"} due too.` : ""}`
+        ? `${pending} draft${pending === 1 ? " is" : "s are"} waiting for your approval.${data.followupsDue ? ` ${data.followupsDue} follow-up${data.followupsDue === 1 ? " is" : "s are"} due.` : ""}`
         : data.replies.positive > 0
-          ? `${data.replies.positive} prospect${data.replies.positive === 1 ? "" : "s"} showed interest. The rest of the pipeline keeps moving on its own.`
-          : `${num.format(data.leads.qualified)} qualified prospect${data.leads.qualified === 1 ? "" : "s"} in play · ${num.format(data.emails.sent)} email${data.emails.sent === 1 ? "" : "s"} sent.`;
+          ? `${data.replies.positive} prospect${data.replies.positive === 1 ? " has" : "s have"} replied with interest.`
+          : `${num.format(data.leads.qualified)} qualified lead${data.leads.qualified === 1 ? "" : "s"} · ${num.format(data.emails.sent)} email${data.emails.sent === 1 ? "" : "s"} sent.`;
 
     return {
       pending,
@@ -273,9 +272,9 @@ export function DashboardView({
     : !workspaceToken
       ? null
       : data.leads.total === 0
-        ? { href: "/sheets", label: "Import prospects" }
+        ? { href: "/sheets", label: "Import leads" }
         : data.followupsDue > 0
-          ? { href: "/followups", label: `Prepare ${data.followupsDue} follow-up${data.followupsDue === 1 ? "" : "s"}` }
+          ? { href: "/follow-ups", label: `Prepare ${data.followupsDue} follow-up${data.followupsDue === 1 ? "" : "s"}` }
           : { href: "/campaigns", label: "Plan a campaign" };
 
   return (
@@ -300,9 +299,6 @@ export function DashboardView({
                 <ArrowRight size={14} aria-hidden="true" />
               </Link>
             ) : null}
-            <Link className="btn" href="/campaigns">
-              New campaign
-            </Link>
           </div>
         </div>
 
@@ -313,17 +309,17 @@ export function DashboardView({
               <span className="db-meta-label">Next send</span>
               <strong>
                 {data.nextScheduledAt
-                  ? `${formatInTimeZone(data.nextScheduledAt, data.userTimeZone)} (${data.userTimeZone})`
+                  ? formatInTimeZone(data.nextScheduledAt, data.userTimeZone)
                   : data.sendWindow.leadCount > 0
                     ? data.sendWindow.headline
                     : "Nothing queued"}
               </strong>
               <span className="db-meta-note">
                 {data.nextScheduledAt
-                  ? `Shown in your time zone (${data.userTimeZone}); lands in each prospect's local morning.`
+                  ? "In your time zone. Each email lands in the prospect's morning."
                   : data.sendWindow.leadCount > 0
                     ? data.sendWindow.detail || "Approved emails wait for the send window."
-                    : "Approve a draft and it appears here."}
+                    : "Approved emails will appear here."}
               </span>
             </div>
           </div>
@@ -337,18 +333,18 @@ export function DashboardView({
             <Clock size={14} aria-hidden="true" />
             <div>
               <span className="db-meta-label">Today</span>
-              <strong>
+              <strong className="num">
                 {derived.sentToday} of {data.settings.daily_limit ?? 200} sends used
               </strong>
               <span className="db-meta-note">
                 {derived.sentToday >= (data.settings.daily_limit ?? 200)
-                  ? "Daily cap reached. More sends wait for tomorrow."
-                  : `${Math.max(0, (data.settings.daily_limit ?? 200) - derived.sentToday)} left in today's cap.`}
+                  ? "Daily limit reached. Sending resumes tomorrow."
+                  : `${Math.max(0, (data.settings.daily_limit ?? 200) - derived.sentToday)} left today.`}
               </span>
             </div>
           </div>
-          <div className="db-meta-foot">
-            <span>{num.format(data.emails.sent)} sent all time</span>
+          <div className="db-meta-foot num">
+            <span>{num.format(data.emails.sent)} sent in total</span>
             <span aria-hidden="true">·</span>
             <span>{num.format(data.replies.total)} replies</span>
           </div>
@@ -362,11 +358,11 @@ export function DashboardView({
             <div className="db-clear">
               <span className="db-clear-dot" aria-hidden="true" />
               <div>
-                <strong>Nothing is waiting on you.</strong>
-                <span>Approvals, follow-ups and replies are all handled.</span>
+                <strong>Nothing needs your attention.</strong>
+                <span>Approvals, follow-ups and replies are up to date.</span>
               </div>
               <Link className="btn btn-sm" href="/campaigns">
-                Plan the next campaign
+                Plan a campaign
               </Link>
             </div>
           ) : (
@@ -374,7 +370,9 @@ export function DashboardView({
               {derived.attention.map((item) => (
                 <li key={item.href + item.title}>
                   <Link className="db-attn" href={item.href} data-tone={item.tone}>
-                    <span className="db-attn-count num">{item.count > 0 ? num.format(item.count) : "!"}</span>
+                    <span className="db-attn-count num">
+                      {item.count > 0 ? num.format(item.count) : <PlugZap size={18} aria-hidden="true" />}
+                    </span>
                     <span className="db-attn-copy">
                       <span className="db-attn-title">{item.title}</span>
                       <span className="db-attn-detail">{item.detail}</span>
@@ -394,11 +392,10 @@ export function DashboardView({
             <div className="db-panel-head">
               <div>
                 <h2 id="db-setup-title" className="db-panel-title">
-                  Four steps to your first send
+                  Get set up
                 </h2>
                 <p className="db-panel-sub">
-                  Your workspace is empty. Do these once — then every prospect moves through research, review and sending by
-                  itself.
+                  Four steps, done once. After that, leads move through research, review and sending in order.
                 </p>
               </div>
               <span className="db-setup-count num">
@@ -427,7 +424,7 @@ export function DashboardView({
             </ol>
             {!profile.isEssentialsComplete && (
               <p className="db-setup-warning">
-                {profile.missingEssentials.length} essential profile detail
+                {profile.missingEssentials.length} profile detail
                 {profile.missingEssentials.length === 1 ? " is" : "s are"} missing: {profile.missingEssentials.join(", ")}.{" "}
                 <Link href="/onboarding">Add them</Link>
               </p>
@@ -435,31 +432,13 @@ export function DashboardView({
           </section>
           <aside className="db-rail">
             <section className="db-panel">
-              <h2 className="db-panel-title">What happens next</h2>
+              <h2 className="db-panel-title">How it works</h2>
               <ul className="db-next">
-                <li>We read each prospect&rsquo;s live website for real, checkable details.</li>
-                <li>A short draft is written from your business knowledge.</li>
-                <li>You approve it. Gmail sends it inside your daily cap.</li>
-                <li>Replies are tracked, and follow-ups stop when someone answers.</li>
+                <li>Each lead&rsquo;s website is checked before anything is written.</li>
+                <li>A draft is written from your business knowledge.</li>
+                <li>You approve it, and Gmail sends it within your daily limit.</li>
+                <li>Replies are tracked. Follow-ups stop when someone replies.</li>
               </ul>
-            </section>
-            <section className="db-panel">
-              <h2 className="db-panel-title">Quick actions</h2>
-              <div className="db-actions">
-                <Link className="db-action" href="/knowledge">
-                  <Sparkles size={15} aria-hidden="true" />
-                  Add business knowledge
-                  <ArrowRight size={13} className="db-action-arrow" aria-hidden="true" />
-                </Link>
-                <Link className="db-action" href="/sheets">
-                  <ArrowRight size={15} aria-hidden="true" />
-                  Import prospects
-                </Link>
-                <Link className="db-action" href="/growth-advisor">
-                  <ArrowRight size={15} aria-hidden="true" />
-                  Ask the growth advisor
-                </Link>
-              </div>
             </section>
           </aside>
         </div>
@@ -473,10 +452,10 @@ export function DashboardView({
                   <h2 id="db-perf-title" className="db-panel-title">
                     Outreach
                   </h2>
-                  <p className="db-panel-sub">Last 14 days, confirmed by Gmail</p>
+                  <p className="db-panel-sub">Sent and opened, last 14 days</p>
                 </div>
                 <Link className="db-link" href="/analytics">
-                  Full analytics
+                  Analytics
                   <ArrowUpRight size={13} aria-hidden="true" />
                 </Link>
               </div>
@@ -499,21 +478,21 @@ export function DashboardView({
                     <div>
                       <dt>Open rate</dt>
                       <dd className="num">{derived.openRate.toFixed(derived.openRate % 1 === 0 ? 0 : 1)}%</dd>
-                      <span>
-                        {derived.openedMessages} of {num.format(data.emails.sent)} opened
+                      <span className="num">
+                        {num.format(derived.openedMessages)} of {num.format(data.emails.sent)} opened
                       </span>
                     </div>
                     <div>
                       <dt>Reply rate</dt>
                       <dd className="num">{derived.replyRate.toFixed(derived.replyRate % 1 === 0 ? 0 : 1)}%</dd>
-                      <span>
-                        {data.replies.positive} positive of {data.replies.total}
+                      <span className="num">
+                        {num.format(data.replies.positive)} positive of {num.format(data.replies.total)}
                       </span>
                     </div>
                     <div>
                       <dt>Active campaigns</dt>
                       <dd className="num">{derived.activeCampaigns}</dd>
-                      <span>{data.campaigns.length} total</span>
+                      <span className="num">{num.format(data.campaigns.length)} total</span>
                     </div>
                   </dl>
                 </div>
@@ -538,7 +517,7 @@ export function DashboardView({
                           <div
                             className="db-chart-col"
                             key={day.key}
-                            title={`${day.key}: ${day.sent} sent, ${day.opened} opened`}
+                            title={`${new Date(`${day.key}T00:00:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}: ${day.sent} sent, ${day.opened} opened`}
                           >
                             <span
                               className="db-chart-bar"
@@ -560,10 +539,10 @@ export function DashboardView({
                     </>
                   ) : (
                     <div className="db-chart-empty">
-                      <strong>No confirmed sends in the last 14 days.</strong>
-                      <span>Approve a draft in review and the first Gmail send appears here.</span>
+                      <strong>No emails sent in the last 14 days.</strong>
+                      <span>Approve a draft and the first send will appear here.</span>
                       <Link className="btn btn-sm" href="/review">
-                        Open review
+                        Open Email Review
                       </Link>
                     </div>
                   )}
@@ -582,11 +561,11 @@ export function DashboardView({
                   <p className="db-panel-sub">
                     {data.campaigns.length
                       ? `${derived.activeCampaigns} running · ${data.campaigns.length} total`
-                      : "One group of prospects with one goal"}
+                      : "Groups of leads with a shared goal"}
                   </p>
                 </div>
                 <Link className="db-link" href="/campaigns">
-                  Manage
+                  All campaigns
                   <ArrowRight size={13} aria-hidden="true" />
                 </Link>
               </div>
@@ -596,11 +575,11 @@ export function DashboardView({
                   title="No campaigns yet"
                   actions={
                     <Link className="btn btn-sm" href="/campaigns">
-                      Plan a campaign
+                      Create a campaign
                     </Link>
                   }
                 >
-                  Nothing is running. Plan the first campaign and its progress shows up here.
+                  Create a campaign to group leads and track progress here.
                 </EmptyState>
               ) : (
                 <ul className="db-camps">
@@ -610,14 +589,14 @@ export function DashboardView({
                         <span className="db-camp-name">
                           <span className="db-status" data-tone={statusTone(campaign.status)} aria-hidden="true" />
                           {campaign.name}
-                          {campaign.needsAttention && <span className="db-camp-flag">needs you</span>}
+                          {campaign.needsAttention && <span className="db-camp-flag">Needs attention</span>}
                         </span>
                         <span className="db-camp-progress" aria-hidden="true">
                           <span style={{ width: `${campaign.progress}%` }} />
                         </span>
                         <span className="db-camp-stats">
                           <span className="num">
-                            {campaign.sent}/{campaign.leads}
+                            {num.format(campaign.sent)}/{num.format(campaign.leads)}
                           </span>{" "}
                           sent
                           <span className="db-camp-sep" aria-hidden="true">·</span>
@@ -642,23 +621,23 @@ export function DashboardView({
                   <h2 id="db-activity-title" className="db-panel-title">
                     Recent activity
                   </h2>
-                  <p className="db-panel-sub">Imports, research, approvals, sends and replies</p>
+                  <p className="db-panel-sub">Latest imports, research, approvals, sends and replies</p>
                 </div>
                 <button type="button" className="btn btn-sm btn-ghost" onClick={onClearActivity}>
                   <Trash2 size={12} aria-hidden="true" />
-                  Clear
+                  Clear history
                 </button>
               </div>
               {data.activity.length === 0 ? (
                 <EmptyState
-                  title="Nothing logged yet"
+                  title="No activity yet"
                   actions={
                     <Link className="btn btn-sm" href="/sheets">
-                      Import prospects
+                      Import leads
                     </Link>
                   }
                 >
-                  Events appear here as you work, so this fills itself in.
+                  Imports, approvals, sends and replies will appear here.
                 </EmptyState>
               ) : (
                 <ol className="db-feed">
@@ -687,7 +666,7 @@ export function DashboardView({
                   <h2 id="db-pipeline-title" className="db-panel-title">
                     Pipeline
                   </h2>
-                  <p className="db-panel-sub">Where everyone stands</p>
+                  <p className="db-panel-sub">Leads at each stage</p>
                 </div>
               </div>
               <ul className="db-funnel">
@@ -706,7 +685,7 @@ export function DashboardView({
                 ))}
               </ul>
               <Link className="db-link db-panel-foot" href="/leads">
-                All leads
+                View leads
                 <ArrowRight size={13} aria-hidden="true" />
               </Link>
             </section>
@@ -752,34 +731,6 @@ export function DashboardView({
               </section>
             )}
 
-            <section className="db-panel" aria-labelledby="db-jump-title">
-              <h2 id="db-jump-title" className="db-panel-title">
-                Quick actions
-              </h2>
-              <div className="db-actions">
-                <Link className="db-action" href="/review">
-                  Review queue
-                  <span className="db-action-count num">{derived.pending}</span>
-                </Link>
-                <Link className="db-action" href="/sheets">
-                  Import prospects
-                </Link>
-                <Link className="db-action" href="/conversations">
-                  Conversations
-                  <span className="db-action-count num">{data.replies.total}</span>
-                </Link>
-                <Link className="db-action" href="/campaigns">
-                  New campaign
-                </Link>
-                {!workspaceToken && (
-                  <Link className="db-action" href="/integrations" data-warn="true">
-                    <PlugZap size={14} aria-hidden="true" />
-                    Connect Google
-                    <ArrowRight size={13} className="db-action-arrow" aria-hidden="true" />
-                  </Link>
-                )}
-              </div>
-            </section>
           </aside>
         </div>
       )}

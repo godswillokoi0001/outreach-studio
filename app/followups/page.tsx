@@ -5,7 +5,6 @@ import Link from "next/link";
 import {
   AlertTriangle,
   CheckCircle2,
-  Clock,
   Eye,
   RotateCcw,
   Send,
@@ -15,8 +14,9 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Empty, ErrorBanner, LoadingState, Modal, Stat } from "@/components/ui";
+import { Badge, Banner, EmptyState, ErrorBanner, LoadingState, Modal, Stat } from "@/components/ui";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
+import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
 import { useDialogFocus } from "@/components/ui/useDialogFocus";
 import { toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
@@ -88,19 +88,20 @@ function formatStopReasonLabel(reason: AutoFollowUpStoppedRow["reason"]): { labe
     case "Bounced":
       return { label: "Bounced", tone: "bad" };
     case "Opted out":
-      return { label: "Opted Out", tone: "warn" };
+      return { label: "Opted out", tone: "warn" };
     case "Do not contact":
-      return { label: "Do Not Contact", tone: "warn" };
+      return { label: "Do not contact", tone: "warn" };
     default:
-      return { label: reason === "Cancelled" ? "Cancelled" : "Stopped Manually", tone: "muted" };
+      return { label: reason === "Cancelled" ? "Cancelled" : "Stopped by you", tone: "muted" };
   }
 }
 
 function StepDots({ sent, total }: { sent: number; total: number }) {
   return (
     <span
-      className="inline-flex items-center gap-1"
-      title={`${sent} of ${total} automatic follow-ups sent`}
+      role="img"
+      aria-label={`${sent} of ${total} follow-ups sent`}
+      title={`${sent} of ${total} follow-ups sent`}
       style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
     >
       {Array.from({ length: total }).map((_, idx) => {
@@ -115,12 +116,8 @@ function StepDots({ sent, total }: { sent: number; total: number }) {
               height: 9,
               borderRadius: "999px",
               display: "inline-block",
-              background: isDone
-                ? "var(--ok, #16a34a)"
-                : isNext
-                  ? "var(--brand, #2563eb)"
-                  : "var(--border, #d4d4d8)",
-              boxShadow: isNext ? "0 0 0 2px rgba(37, 99, 235, 0.2)" : undefined,
+              background: isDone ? "var(--ok)" : isNext ? "var(--accent)" : "var(--line-strong)",
+              boxShadow: isNext ? "0 0 0 2px var(--accent-soft)" : undefined,
             }}
           />
         );
@@ -155,7 +152,7 @@ export default function FollowupsPage() {
   const [draftSettings, setDraftSettings] = useState<AutoFollowUpSettings>(DEFAULT_LOCAL_SETTINGS);
   const [savingSettings, setSavingSettings] = useState(false);
 
-  // Preview / Edit slide-over drawer state
+  // Preview slide-over drawer state
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const [editSubject, setEditSubject] = useState("");
   const [editBody, setEditBody] = useState("");
@@ -183,7 +180,7 @@ export default function FollowupsPage() {
       setView(data);
       setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
     } catch (err) {
-      setError(err instanceof DOMException && err.name === "AbortError" ? "Follow-up schedule timed out. Please retry." : errorMessage(err));
+      setError(err instanceof DOMException && err.name === "AbortError" ? "Loading follow-ups timed out. Try again." : errorMessage(err));
     } finally {
       window.clearTimeout(timeout);
       if (!quiet) setLoading(false);
@@ -204,7 +201,7 @@ export default function FollowupsPage() {
       })
       .catch((err) => {
         if (!active) return;
-        setError(err instanceof DOMException && err.name === "AbortError" ? "Follow-up schedule timed out. Please retry." : errorMessage(err));
+        setError(err instanceof DOMException && err.name === "AbortError" ? "Loading follow-ups timed out. Try again." : errorMessage(err));
       })
       .finally(() => {
         window.clearTimeout(timeout);
@@ -246,10 +243,10 @@ export default function FollowupsPage() {
     row: AutoFollowUpActiveRow,
   ) {
     const label = row.business || row.email || "this prospect";
-    if (action === "stop" && !window.confirm(`Stop automatic follow-ups permanently for ${label}?`)) {
+    if (action === "stop" && !window.confirm(`Stop all follow-ups for ${label}? They will not be emailed again.`)) {
       return;
     }
-    if (action === "cancel" && !window.confirm(`Cancel Follow-Up Step ${row.nextFollowUpNumber} of ${row.maxFollowUps} for ${label}?`)) {
+    if (action === "cancel" && !window.confirm(`Cancel step ${row.nextFollowUpNumber} of ${row.maxFollowUps} for ${label}? Later steps stay scheduled.`)) {
       return;
     }
     setBusyLeadId(row.leadId);
@@ -266,7 +263,7 @@ export default function FollowupsPage() {
       }
       toast({
         tone: "ok",
-        title: action === "cancel" ? "Follow-up cancelled." : "Automatic follow-ups stopped for this prospect.",
+        title: action === "cancel" ? "Step cancelled" : "Follow-ups stopped for this prospect",
       });
     } catch (err) {
       toast({ tone: "bad", title: "Could not update follow-up", message: errorMessage(err) });
@@ -283,7 +280,7 @@ export default function FollowupsPage() {
         followUpId: row.followUpId,
       });
       setView(next);
-      toast({ tone: "ok", title: "Follow-up re-queued", message: "Moved back to Scheduled Follow-Ups." });
+      toast({ tone: "ok", title: "Follow-up rescheduled", message: "It is back in the Scheduled tab." });
     } catch (err) {
       toast({ tone: "bad", title: "Could not retry follow-up", message: errorMessage(err) });
     } finally {
@@ -293,7 +290,7 @@ export default function FollowupsPage() {
 
   async function handleSaveMessageEdit() {
     if (!selectedRow || !editBody.trim()) {
-      toast({ tone: "bad", title: "Message body cannot be empty." });
+      toast({ tone: "bad", title: "Write a message before saving." });
       return;
     }
     setSavingEdit(true);
@@ -306,7 +303,7 @@ export default function FollowupsPage() {
         body: editBody.trim(),
       });
       setView(next);
-      toast({ tone: "ok", title: "Follow-up saved cleanly (will send verbatim)." });
+      toast({ tone: "ok", title: "Follow-up saved", message: "It will send exactly as written." });
     } catch (err) {
       toast({ tone: "bad", title: "Could not save message", message: errorMessage(err) });
     } finally {
@@ -353,7 +350,7 @@ export default function FollowupsPage() {
         { attachWorkspace: true },
       );
       if (!res.ok) throw new Error(res.blockedReason || res.error || "Gmail did not confirm the send.");
-      toast({ tone: "ok", title: "Follow-up sent", message: "The next follow-up was queued automatically." });
+      toast({ tone: "ok", title: "Follow-up sent", message: "The next step has been scheduled." });
       await loadView(true);
     } catch (err) {
       const message = errorMessage(err);
@@ -374,7 +371,7 @@ export default function FollowupsPage() {
       if (res.view) setView(res.view);
       setDraftSettings(res.settings ?? draftSettings);
       setSettingsOpen(false);
-      toast({ tone: "ok", title: "Automatic follow-up settings saved." });
+      toast({ tone: "ok", title: "Follow-up settings saved" });
     } catch (err) {
       toast({ tone: "bad", title: "Could not save settings", message: errorMessage(err) });
     } finally {
@@ -425,12 +422,12 @@ export default function FollowupsPage() {
       <WorkspaceHeader
         eyebrow="Outreach"
         title="Follow-ups"
-        summary="Follow-ups run automatically after every sent email, unless a prospect replies, bounces, or reaches the limit."
+        summary="Automatic follow-ups after each sent email. They stop when a prospect replies, bounces or opts out."
         primary={
           dueRows.length > 0 ? (
             <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleSendDueNow()}>
               <Send size={14} aria-hidden="true" />
-              Send due now ({dueRows.length})
+              Send {dueRows.length} due now
             </button>
           ) : undefined
         }
@@ -444,7 +441,7 @@ export default function FollowupsPage() {
             }}
           >
             <SlidersHorizontal size={14} aria-hidden="true" />
-            Sequence settings
+            Follow-up settings
           </button>
         }
         more={[
@@ -459,7 +456,7 @@ export default function FollowupsPage() {
         <Banner tone="warn">
           <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10 }}>
             <span>{dueError}</span>
-            <button type="button" className="btn btn-sm" onClick={() => void handleSendDueNow()}>Retry Due Now</button>
+            <button type="button" className="btn btn-sm" onClick={() => void handleSendDueNow()}>Retry</button>
           </div>
         </Banner>
       )}
@@ -481,7 +478,7 @@ export default function FollowupsPage() {
               {automation.reason && automation.reason.includes(" ")
                 ? automation.reason
                 : automation.state === "paused_disabled"
-                  ? "New sent emails won't queue follow-ups until you turn them back on in Sequence settings."
+                  ? "New sent emails won't queue follow-ups until you turn them back on in Follow-up settings."
                   : "Scheduled follow-ups stay queued and nothing goes out until this is fixed."}
             </span>
             {(automation.state === "blocked_gmail_scope" ||
@@ -504,7 +501,7 @@ export default function FollowupsPage() {
         </Banner>
       ) : !settings.autoFollowUpEnabled ? (
         <Banner tone="warn">
-          <strong>Automatic follow-ups are turned off.</strong> New sent emails won&apos;t queue follow-ups until you turn automatic follow-ups back on in Sequence settings.
+          <strong>Automatic follow-ups are turned off.</strong> New sent emails won&apos;t queue follow-ups until you turn automatic follow-ups back on in Follow-up settings.
         </Banner>
       ) : null}
 
@@ -512,13 +509,13 @@ export default function FollowupsPage() {
         <Stat
           label="Scheduled"
           value={view?.stats.activeCount ?? 0}
-          note={`Up to ${settings.maxFollowUps} automatic follow-ups per email`}
+          note={`Up to ${settings.maxFollowUps} per email`}
           accent
         />
         <Stat
-          label="Finished all steps"
+          label="Finished"
           value={view?.stats.completedCount ?? 0}
-          note={`Reached ${settings.maxFollowUps} / ${settings.maxFollowUps} and stopped automatically`}
+          note="Sent every step without a reply"
         />
         <Stat
           label="Stopped"
@@ -528,82 +525,45 @@ export default function FollowupsPage() {
         <div className="followups-pulse">
           <div className="followups-pulse-heading">
             <span className={`followups-status-dot${automationLive ? " is-live" : ""}`} />
-            <span>{automationLive ? "Automation is live" : automation?.state?.startsWith("blocked") ? "Automation is blocked" : "Automation is paused"}</span>
+            <span>{automationLive ? "Automatic follow-ups are on" : automation?.state?.startsWith("blocked") ? "Automatic follow-ups cannot send" : "Automatic follow-ups are off"}</span>
           </div>
           <div className="followups-pulse-copy">
             {dueRows.length > 0
-              ? `${dueRows.length} follow-up${dueRows.length === 1 ? " is" : "s are"} ready to send now.`
-              : `Next messages follow a ${settings.cadenceDays.slice(0, settings.maxFollowUps).join(" · ")} day cadence.`}
-          </div>
-          <div className="followups-pulse-meta">
-            <span>{activeRows.length} active sequence{activeRows.length === 1 ? "" : "s"}</span>
-            <span>{settings.maxFollowUps} max follow-ups</span>
+              ? `${dueRows.length} follow-up${dueRows.length === 1 ? " is" : "s are"} due now.`
+              : `Steps send ${settings.cadenceDays.slice(0, settings.maxFollowUps).join(", ")} days after the first email.`}
           </div>
         </div>
       </div>
 
-      {/* Tabs + schedule legend */}
       <div className="card followups-workspace">
         <div className="followups-workspace-head">
-          <div className="segmented" role="tablist" aria-label="Follow-up status">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "active"}
-              className={tab === "active" ? "btn btn-sm segmented-on" : "btn btn-sm"}
-              onClick={() => setTab("active")}
-            >
-              Scheduled ({view?.stats.activeCount ?? 0})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "completed"}
-              className={tab === "completed" ? "btn btn-sm segmented-on" : "btn btn-sm"}
-              onClick={() => setTab("completed")}
-            >
-              Sent / finished ({view?.stats.completedCount ?? 0})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "stopped"}
-              className={tab === "stopped" ? "btn btn-sm segmented-on" : "btn btn-sm"}
-              onClick={() => setTab("stopped")}
-            >
-              Stopped ({view?.stats.stoppedCount ?? 0})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "failed"}
-              className={tab === "failed" ? "btn btn-sm segmented-on" : "btn btn-sm"}
-              onClick={() => setTab("failed")}
-            >
-              Failed ({view?.stats.failedCount ?? 0})
-            </button>
-          </div>
-
-          <div className="followups-cadence-chip">
-            <Clock size={13} />
-            <span>
-              Timing: {settings.cadenceDays.slice(0, settings.maxFollowUps).map((d, i) => `step ${i + 1} after ${d} day${d === 1 ? "" : "s"}`).join(" · ")}
-            </span>
-          </div>
+          <UnderlineTabs
+            ariaLabel="Follow-up status"
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: "active", label: "Scheduled", count: view?.stats.activeCount ?? 0 },
+              { value: "completed", label: "Finished", count: view?.stats.completedCount ?? 0 },
+              { value: "stopped", label: "Stopped", count: view?.stats.stoppedCount ?? 0 },
+              { value: "failed", label: "Failed", count: view?.stats.failedCount ?? 0 },
+            ]}
+          />
         </div>
 
         {loading && !view ? (
-          <LoadingState label="Loading automatic follow-up schedule…" lines={3} />
+          <LoadingState label="Loading follow-ups…" lines={3} />
         ) : tab === "active" ? (
           activeRows.length === 0 ? (
-            <Empty title="No active automatic follow-ups">
-              <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
-                Once an initial email is sent, Follow-Up 1 through {settings.maxFollowUps} are scheduled automatically here with exact dates and previews.
-              </p>
-              <Link href="/sent" className="btn btn-sm" style={{ marginTop: 10 }}>
-                Open Sent Emails
-              </Link>
-            </Empty>
+            <EmptyState
+              title="No follow-ups scheduled"
+              actions={
+                <Link href="/sent" className="btn btn-sm">
+                  View sent emails
+                </Link>
+              }
+            >
+              After an email is sent, up to {settings.maxFollowUps} follow-ups are scheduled here automatically.
+            </EmptyState>
           ) : (
             <div className="table-wrap">
               <table className="table followups-table">
@@ -611,8 +571,8 @@ export default function FollowupsPage() {
                   <tr>
                     <th>Prospect</th>
                     <th>Progress</th>
-                    <th>Next Auto-Send Date &amp; Time</th>
-                    <th>Next follow-up message</th>
+                    <th>Next send</th>
+                    <th>Message</th>
                     <th style={{ textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
@@ -645,8 +605,8 @@ export default function FollowupsPage() {
                             <span style={{ fontWeight: 600, fontSize: 13 }}>
                               Step {row.nextFollowUpNumber} of {row.maxFollowUps}
                             </span>
-                            <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                              {row.followUpsSent} of {row.maxFollowUps} sent
+                            <span className="num" style={{ fontSize: 12, color: "var(--muted)" }}>
+                              {row.followUpsSent} sent so far
                             </span>
                             <StepDots sent={row.followUpsSent} total={row.maxFollowUps} />
                           </div>
@@ -655,9 +615,9 @@ export default function FollowupsPage() {
                         <td style={{ minWidth: 220 }}>
                           {row.paused ? (
                             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                              <Badge tone="warn">Paused by user</Badge>
+                              <Badge tone="warn">Paused</Badge>
                               <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                                Follow-Up #{row.nextFollowUpNumber} won&apos;t send until resumed
+                                Step {row.nextFollowUpNumber} will not send until resumed
                               </span>
                             </div>
                           ) : (
@@ -672,7 +632,7 @@ export default function FollowupsPage() {
                               </span>
                               {prospectLocalLabel && (
                                 <span style={{ fontSize: 12, color: "var(--muted)" }}>
-                                  {prospectLocalLabel} · Sends automatically
+                                  {prospectLocalLabel}
                                 </span>
                               )}
                               {row.delayAnchorLabel && (
@@ -718,8 +678,8 @@ export default function FollowupsPage() {
                               disabled={isBusy}
                               onClick={() => void handleSendNow(row)}
                             >
-                              <Send size={12} />
-                              Send Now
+                              <Send size={12} aria-hidden="true" />
+                              Send now
                             </button>
                             <button
                               type="button"
@@ -727,18 +687,18 @@ export default function FollowupsPage() {
                               disabled={isBusy}
                               onClick={() => void handleAction("cancel", row)}
                             >
-                              <X size={12} />
-                              Cancel
+                              <X size={12} aria-hidden="true" />
+                              Cancel step
                             </button>
                             <button
                               type="button"
                               className="btn btn-sm"
                               disabled={isBusy}
                               onClick={() => void handleAction("stop", row)}
-                              title="Stop all future follow-ups for this prospect"
+                              title="Stop all follow-ups for this prospect"
                             >
-                              <Square size={12} />
-                              Stop Prospect
+                              <Square size={12} aria-hidden="true" />
+                              Stop
                             </button>
                           </div>
                         </td>
@@ -751,11 +711,9 @@ export default function FollowupsPage() {
           )
         ) : tab === "completed" ? (
           completedRows.length === 0 ? (
-            <Empty title="No sent or completed follow-ups yet">
-              <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
-                Follow-ups sent from your queue and prospects reaching all {settings.maxFollowUps} of {settings.maxFollowUps} steps appear here.
-              </p>
-            </Empty>
+            <EmptyState title="No finished follow-ups yet">
+              Prospects who receive every step without replying will appear here.
+            </EmptyState>
           ) : (
             <div className="table-wrap">
               <table className="table followups-table">
@@ -763,7 +721,7 @@ export default function FollowupsPage() {
                   <tr>
                     <th>Prospect</th>
                     <th>Progress</th>
-                    <th>Sent Follow-Up Timestamps</th>
+                    <th>Sent</th>
                     <th>Status</th>
                   </tr>
                 </thead>
@@ -780,7 +738,7 @@ export default function FollowupsPage() {
                       <td>
                         <span style={{ fontWeight: 600 }}>
                           {row.completedAll
-                            ? `${row.maxFollowUps} of ${row.maxFollowUps} completed`
+                            ? "All steps sent"
                             : `${row.followUpsSent} of ${row.maxFollowUps} sent`}
                         </span>
                       </td>
@@ -802,10 +760,10 @@ export default function FollowupsPage() {
                         {row.completedAll ? (
                           <Badge tone="ok">
                             <CheckCircle2 size={12} style={{ marginRight: 4 }} />
-                            {row.maxFollowUps} of {row.maxFollowUps} completed
+                            Finished
                           </Badge>
                         ) : (
-                          <Badge tone="muted">In Progress</Badge>
+                          <Badge tone="muted">In progress</Badge>
                         )}
                       </td>
                     </tr>
@@ -816,20 +774,18 @@ export default function FollowupsPage() {
           )
         ) : tab === "stopped" ? (
           stoppedRows.length === 0 ? (
-            <Empty title="No stopped sequences">
-              <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
-                Prospects who reply, bounce, opt out, or are cancelled appear here.
-              </p>
-            </Empty>
+            <EmptyState title="No stopped follow-ups">
+              Prospects who reply, bounce or opt out will appear here.
+            </EmptyState>
           ) : (
             <div className="table-wrap">
               <table className="table followups-table">
                 <thead>
                   <tr>
                     <th>Prospect</th>
-                    <th>Follow-Ups Sent</th>
-                    <th>Stop Reason</th>
-                    <th>Stopped At</th>
+                    <th>Sent</th>
+                    <th>Reason</th>
+                    <th>Stopped</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -856,11 +812,9 @@ export default function FollowupsPage() {
             </div>
           )
         ) : failedRows.length === 0 ? (
-          <Empty title="No failed follow-ups">
-            <p style={{ marginTop: 6, color: "var(--muted)", fontSize: 13 }}>
-              Any follow-up that fails to send appears here with its exact error and a Retry button.
-            </p>
-          </Empty>
+          <EmptyState title="No failed follow-ups">
+            If a follow-up fails to send, it will appear here with the reason and a retry option.
+          </EmptyState>
         ) : (
           <div className="table-wrap">
             <table className="table followups-table">
@@ -888,11 +842,11 @@ export default function FollowupsPage() {
                       <td style={{ maxWidth: 260 }}>
                         <div style={{ fontWeight: 600, fontSize: 13 }}>{row.subject}</div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                          Attempts: {row.sendAttempts}
+                          {row.sendAttempts} attempt{row.sendAttempts === 1 ? "" : "s"}
                         </div>
                       </td>
                       <td style={{ maxWidth: 340 }}>
-                        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--bad, #b91c1c)" }}>
+                        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, color: "var(--bad)" }}>
                           <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
                           <span>{row.lastSendError}</span>
                         </div>
@@ -923,11 +877,11 @@ export default function FollowupsPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Preview and edit next follow-up"
+          className="modal-backdrop"
           style={{
             position: "fixed",
             inset: 0,
             zIndex: 80,
-            background: "rgba(15, 23, 42, 0.45)",
             display: "flex",
             justifyContent: "flex-end",
           }}
@@ -936,21 +890,19 @@ export default function FollowupsPage() {
           <div
             ref={drawerRef}
             tabIndex={-1}
+            className="drawer"
             style={{
               width: "min(560px, 100vw)",
               height: "100%",
-              background: "var(--card, #ffffff)",
-              borderLeft: "1px solid var(--border)",
               display: "flex",
               flexDirection: "column",
-              boxShadow: "-12px 0 32px rgba(0, 0, 0, 0.14)",
             }}
             onClick={(e) => e.stopPropagation()}
           >
             <div
               style={{
                 padding: "18px 20px",
-                borderBottom: "1px solid var(--border)",
+                borderBottom: "1px solid var(--line)",
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "center",
@@ -962,7 +914,7 @@ export default function FollowupsPage() {
                   {selectedRow.business || selectedRow.contactName || selectedRow.email}
                 </div>
                 <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-                  Follow-Up #{selectedRow.nextFollowUpNumber} of {selectedRow.maxFollowUps} ·{" "}
+                  Step {selectedRow.nextFollowUpNumber} of {selectedRow.maxFollowUps} ·{" "}
                   {selectedRow.paused
                     ? "Paused"
                     : `Scheduled ${formatExactDateTime(selectedRow.scheduledFor, userTimeZone)}`}
@@ -981,7 +933,7 @@ export default function FollowupsPage() {
             <div style={{ flex: 1, overflowY: "auto", padding: 20, display: "flex", flexDirection: "column", gap: 16 }}>
               <div>
                 <label className="label" htmlFor="fu-edit-subject">
-                  Subject (same thread)
+                  Subject
                 </label>
                 <input
                   id="fu-edit-subject"
@@ -993,7 +945,7 @@ export default function FollowupsPage() {
 
               <div>
                 <label className="label" htmlFor="fu-edit-body">
-                  Next follow-up message
+                  Message
                 </label>
                 <textarea
                   id="fu-edit-body"
@@ -1011,7 +963,7 @@ export default function FollowupsPage() {
                   disabled={savingEdit || sendingNow}
                   onClick={() => void handleSaveMessageEdit()}
                 >
-                  {savingEdit ? "Saving…" : "Save Edit"}
+                  {savingEdit ? "Saving…" : "Save changes"}
                 </button>
                 <button
                   type="button"
@@ -1020,29 +972,29 @@ export default function FollowupsPage() {
                   onClick={() => void handleSendNowFromDrawer()}
                 >
                   <Send size={13} />
-                  {sendingNow ? "Sending…" : "Send Now"}
+                  {sendingNow ? "Sending…" : "Send now"}
                 </button>
               </div>
 
               {/* Past thread history */}
-              <div style={{ marginTop: 8, borderTop: "1px solid var(--border)", paddingTop: 14 }}>
+              <div style={{ marginTop: 8, borderTop: "1px solid var(--line)", paddingTop: 14 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>
-                  Already Sent in This Thread ({selectedRow.threadHistory.length})
+                  Earlier in this thread ({selectedRow.threadHistory.length})
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   {selectedRow.threadHistory.map((item) => (
                     <div
                       key={item.id}
                       style={{
-                        border: "1px solid var(--border)",
-                        borderRadius: 10,
+                        border: "1px solid var(--line)",
+                        borderRadius: "var(--radius)",
                         padding: 12,
-                        background: "var(--bg-soft, rgba(148, 163, 184, 0.08))",
+                        background: "var(--surface-2)",
                       }}
                     >
                       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }}>
                         <strong>
-                          {item.kind === "initial" ? "Initial Email" : `Follow-Up #${Math.max(1, item.step - 1)}`}
+                          {item.kind === "initial" ? "First email" : `Follow-up ${Math.max(1, item.step - 1)}`}
                         </strong>
                         <span style={{ color: "var(--muted)" }}>
                           {formatExactDateTime(item.sentAt, userTimeZone)}
@@ -1065,7 +1017,7 @@ export default function FollowupsPage() {
       <Modal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        title="Automatic follow-up settings"
+        title="Follow-up settings"
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div
@@ -1075,16 +1027,16 @@ export default function FollowupsPage() {
               justifyContent: "space-between",
               padding: "12px 14px",
               borderRadius: 10,
-              border: "1px solid var(--border)",
+              border: "1px solid var(--line)",
             }}
           >
             <div>
               <div style={{ fontWeight: 600, fontSize: 14, display: "flex", alignItems: "center", gap: 6 }}>
-                <Settings2 size={15} />
-                Auto Follow-Ups
+                <Settings2 size={15} aria-hidden="true" />
+                Automatic follow-ups
               </div>
               <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-                Automatically queue and send same-thread follow-ups after every initial send.
+                Queue and send follow-ups in the same thread after each first email.
               </div>
             </div>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
@@ -1099,18 +1051,18 @@ export default function FollowupsPage() {
                 }
               />
               <span style={{ fontWeight: 600, fontSize: 13 }}>
-                {draftSettings.autoFollowUpEnabled ? "ON" : "OFF"}
+                {draftSettings.autoFollowUpEnabled ? "On" : "Off"}
               </span>
             </label>
           </div>
 
           <div>
             <label className="label" htmlFor="max-followups-select">
-              Most follow-ups per email (1–5)
+              Follow-ups per email
             </label>
             <select
               id="max-followups-select"
-              className="input"
+              className="select"
               value={draftSettings.maxFollowUps}
               onChange={(e) =>
                 setDraftSettings((prev) => ({
@@ -1121,15 +1073,15 @@ export default function FollowupsPage() {
             >
               {[1, 2, 3, 4, 5].map((n) => (
                 <option key={n} value={n}>
-                  {n} automatic follow-up{n > 1 ? "s" : ""}{n === 5 ? " (Default)" : ""}
+                  {n} follow-up{n > 1 ? "s" : ""}{n === 5 ? " (default)" : ""}
                 </option>
               ))}
             </select>
           </div>
 
           <div>
-            <div className="label">Days after the first email, per step</div>
-            <p className="hint" style={{ margin: "0 0 8px" }}>Each step is then moved into the prospect&apos;s best sending hours.</p>
+            <div className="label">Timing</div>
+            <p className="hint" style={{ margin: "0 0 8px" }}>Days after the first email. Each send is moved into the prospect&apos;s morning.</p>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: 10 }}>
               {Array.from({ length: draftSettings.maxFollowUps }).map((_, idx) => (
                 <div key={idx}>
@@ -1173,7 +1125,7 @@ export default function FollowupsPage() {
               disabled={savingSettings}
               onClick={() => void handleSaveSettings()}
             >
-              {savingSettings ? "Saving…" : "Save Settings"}
+              {savingSettings ? "Saving…" : "Save settings"}
             </button>
           </div>
         </div>

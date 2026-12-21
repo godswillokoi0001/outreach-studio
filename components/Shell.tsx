@@ -53,8 +53,7 @@ import { useAuth } from "./AuthProvider";
 import type { ClientAnnouncement } from "@/lib/auth";
 import { BrandLoader } from "./BrandLoader";
 import { BrandLockup, BrandMark } from "./BrandMark";
-import { Menu, MenuItem, MenuSeparator } from "./Menu";
-import { Badge } from "./ui";
+import { Menu, MenuItem, MenuSection, MenuSeparator } from "./Menu";
 import { ThemeToggle } from "./ThemeToggle";
 import { UserAvatar } from "./UserAvatar";
 import { DashboardChat } from "./DashboardChat";
@@ -71,18 +70,18 @@ import { MobileMenuSheet } from "./mobile/MobileMenuSheet";
 const NAV_STATE_KEY = "os:nav:collapsed";
 
 /** Core outreach (the daily work) reads one step stronger than supporting pages. */
-const CORE_GROUPS = new Set(["CORE", "OUTREACH"]);
+const CORE_GROUPS = new Set(["Work", "Outreach"]);
 
 const NAV = [
   {
-    group: "CORE",
+    group: "Work",
     items: [
       { href: "/", label: "Dashboard", icon: LayoutGrid },
       { href: "/leads", label: "Leads", icon: Users },
     ],
   },
   {
-    group: "OUTREACH",
+    group: "Outreach",
     items: [
       { href: "/review", label: "Email Review", icon: CheckSquare },
       { href: "/sent", label: "Sent emails", icon: Send },
@@ -91,7 +90,7 @@ const NAV = [
     ],
   },
   {
-    group: "STRATEGY",
+    group: "Plan",
     items: [
       { href: "/research", label: "Prospect research", icon: Search },
       { href: "/campaigns", label: "Campaigns", icon: Flag },
@@ -101,7 +100,7 @@ const NAV = [
     ],
   },
   {
-    group: "SETUP",
+    group: "Setup",
     items: [
       { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
       { href: "/integrations", label: "Integrations", icon: Plug },
@@ -124,11 +123,11 @@ function relativeTimeLabel(iso: string): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 60) return "just now";
   const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m ago`;
+  if (mins < 60) return `${mins} min ago`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
+  if (hrs < 24) return `${hrs} hr ago`;
   const days = Math.floor(hrs / 24);
-  return `${days}d ago`;
+  return days === 1 ? "1 day ago" : `${days} days ago`;
 }
 
 export function Shell({ children }: { children: ReactNode }) {
@@ -168,7 +167,6 @@ function ShellInner({ children }: { children: ReactNode }) {
   const [refreshKey, setRefreshKey] = useState(0);
   const [counts, setCounts] = useState({ review: 0, replies: 0, followups: 0 });
   const [syncing, setSyncing] = useState(false);
-  const [syncNote, setSyncNote] = useState<string | null>(null);
   const [signals, setSignals] = useState<SignalToast[]>([]);
   const [alertsFeed, setAlertsFeed] = useState<AlertsFeedPayload | null>(null);
   const alertsBaselineReadyRef = useRef(false);
@@ -323,7 +321,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           announce(
             "open",
             item.timestamp,
-            `${item.prospectName} just opened your email`,
+            `${item.prospectName} opened your email`,
             `"${item.subject}"${item.openCount > 1 ? ` · ${item.openCount}×` : ""}`,
             item.href,
           );
@@ -483,16 +481,14 @@ function ShellInner({ children }: { children: ReactNode }) {
       if (!ok) return;
     }
     setSyncing(true);
-    setSyncNote(null);
     const task = dock.start({
       title: "Syncing replies",
-      detail: "Reading your inbox and classifying new replies…",
+      detail: "Checking your inbox for new replies…",
       estimatedMs: 14_000,
     });
     try {
       const result = await runSyncBatch(user.uid, 15);
-      const message = result.info || `Synced (${result.processed} new).`;
-      setSyncNote(result.errors.length ? result.errors[0] : message);
+      const message = result.info || (result.processed ? `${result.processed} new repl${result.processed === 1 ? "y" : "ies"} synced.` : "Inbox is up to date.");
       if (result.errors.length && !result.processed) {
         toast.error("Sync failed", result.errors[0]);
       } else {
@@ -505,7 +501,6 @@ function ShellInner({ children }: { children: ReactNode }) {
       }
     } catch (err) {
       const message = errorMessage(err);
-      setSyncNote(message);
       toast.error("Sync failed", message);
       task.finish("error", message);
     } finally {
@@ -544,7 +539,6 @@ function ShellInner({ children }: { children: ReactNode }) {
         const send = await runSendBatch(user.uid, undefined, 2);
         if (cancelled) return;
         if (send.processed > 0) {
-          setSyncNote(send.info ?? `Auto-sent ${send.processed} approved email(s).`);
           setRefreshKey((k) => k + 1);
           window.dispatchEvent(new Event("os:data-refreshed"));
         }
@@ -638,7 +632,7 @@ function ShellInner({ children }: { children: ReactNode }) {
           {collapsed ? (
             <BrandMark tone="dark" size={22} className="brand-collapsed-mark" />
           ) : (
-            <BrandLockup tone="dark" size={24} subtitle="Knowledge-powered outreach" />
+            <BrandLockup tone="dark" size={24} />
           )}
           <button
             className="sidebar-close"
@@ -673,7 +667,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         </div>
         <nav className="nav" aria-label="Workspace">
           {NAV.map((group) => (
-            <div key={group.group} role="group" aria-label={group.group.toLowerCase()}>
+            <div key={group.group} role="group" aria-label={group.group}>
               <div className="nav-group-label">{group.group}</div>
               {group.items.map((item) => {
                 const active =
@@ -697,7 +691,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                     )}
                     <ItemIcon className="nav-icon" size={16} strokeWidth={1.7} aria-hidden="true" />
                     <span className="nav-text">{item.label}</span>
-                    {count ? <span className="nav-count">{count}</span> : null}
+                    {count ? <span className="nav-count nav-badge">{count > 99 ? "99+" : count}</span> : null}
                   </Link>
                 );
               })}
@@ -722,12 +716,12 @@ function ShellInner({ children }: { children: ReactNode }) {
               <Link
                 href="/integrations"
                 className="gmail-status"
-                aria-label={`${workspaceCanSend ? "Gmail and Sheets connected" : "Google connected"}${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Manage connection in Integrations`}
+                aria-label={`${workspaceCanSend ? "Gmail connected" : "Google connected"}${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Manage connection in Integrations`}
                 data-connected="true"
                 title="Manage the Google connection in Integrations"
               >
                 <span className="dot" aria-hidden="true" />
-                <span>{workspaceCanSend ? "Gmail & Sheets connected" : "Google connected"}</span>
+                <span>{workspaceCanSend ? "Gmail connected" : "Google connected"}</span>
               </Link>
             ) : (
               <button
@@ -809,19 +803,8 @@ function ShellInner({ children }: { children: ReactNode }) {
           >
             <MenuIcon size={17} />
           </button>
-          <div className="topbar-crumb">
-            <span className="topbar-crumb-muted">Knowrevo</span>
-            <span className="topbar-crumb-sep">/</span>
-            <span className="topbar-title">{currentSection?.label ?? "Dashboard"}</span>
-          </div>
           <div className="topbar-spacer" />
           <div className="topbar-actions">
-            {syncNote ? (
-              <span className="topbar-note" title={syncNote}>
-                {syncNote}
-              </span>
-            ) : null}
-
             <div className="topbar-group" aria-label="Workspace actions">
             {!workspaceReady ? null : workspaceCanSend === false ? (
               <button
@@ -894,7 +877,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                     <MenuSeparator />
                     {(alertsFeed?.alerts.length ?? 0) === 0 ? (
                       <div className="tiny muted" style={{ padding: "10px 10px" }}>
-                        No opens or replies in the last 7 days yet.
+                        No opens or replies in the last 7 days.
                       </div>
                     ) : (
                       alertsFeed!.alerts.slice(0, 12).map((alert) => (
@@ -919,9 +902,6 @@ function ShellInner({ children }: { children: ReactNode }) {
                           </span>
                           <span style={{ minWidth: 0 }}>
                             <span className="notif-row-title" style={{ display: "block" }}>
-                              <Badge tone={alert.type === "email_replied" ? "ok" : "info"}>
-                                {alert.type === "email_opened" ? "Opened" : "Replied"}
-                              </Badge>{" "}
                               {alert.type === "email_opened" ? (
                                 <>
                                   <strong>{alert.prospectName}</strong> opened &lsquo;{alert.subject}&rsquo;
@@ -941,13 +921,12 @@ function ShellInner({ children }: { children: ReactNode }) {
                         </button>
                       ))
                     )}
-                    <MenuSeparator />
-                    <div className="menu-heading">Quick counts</div>
+                    <MenuSection label="Waiting on you" />
                     <MenuItem href="/review" onClick={close} hint={counts.review ? String(counts.review) : "—"}>
-                      <CheckSquare size={14} aria-hidden="true" /> Emails to review
+                      <CheckSquare size={14} aria-hidden="true" /> Drafts to review
                     </MenuItem>
-                    <MenuItem href="/followups" onClick={close} hint={counts.followups ? String(counts.followups) : "—"}>
-                      <Clock size={14} aria-hidden="true" /> Follow-ups
+                    <MenuItem href="/follow-ups" onClick={close} hint={counts.followups ? String(counts.followups) : "—"}>
+                      <Clock size={14} aria-hidden="true" /> Follow-ups due
                     </MenuItem>
                   </>
                 )}
@@ -983,6 +962,13 @@ function ShellInner({ children }: { children: ReactNode }) {
                         </div>
                       </div>
                     </div>
+                    <MenuSection label="Workspace" />
+                    <MenuItem href="/settings" onClick={close}>
+                      <Settings size={14} aria-hidden="true" /> Settings
+                    </MenuItem>
+                    <MenuItem href="/integrations" onClick={close}>
+                      <Plug size={14} aria-hidden="true" /> Integrations
+                    </MenuItem>
                     <MenuSeparator />
                     <MenuItem
                       tone="danger"
@@ -1037,9 +1023,9 @@ function ShellInner({ children }: { children: ReactNode }) {
         className="operator-fab"
         data-open={chatOpen ? "true" : "false"}
         onClick={() => setChatOpen((value) => !value)}
-        aria-label={chatOpen ? "Close the operator" : "Open the operator"}
+        aria-label={chatOpen ? "Close assistant" : "Open assistant"}
         aria-expanded={chatOpen}
-        title={chatOpen ? "Close the operator" : "Operator"}
+        title={chatOpen ? "Close assistant" : "Assistant"}
       >
         {chatOpen ? <X size={20} aria-hidden="true" /> : <Bot size={22} aria-hidden="true" />}
         {!chatOpen && <span className="operator-fab-dot" aria-hidden="true" />}

@@ -202,7 +202,7 @@ export default function DashboardPage() {
       {!loading && !data && (
         <div className="stack" style={{ marginTop: 18 }}>
           <EmptyState
-            title="This screen could not load"
+            title="Dashboard could not load"
             actions={
               <>
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => void loadData()}>
@@ -210,12 +210,12 @@ export default function DashboardPage() {
                   Try again
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => window.location.reload()}>
-                  Reload the page
+                  Reload page
                 </button>
               </>
             }
           >
-            The workspace data did not arrive. Nothing was changed, so retrying is safe.
+            Your data did not load. Nothing was changed, so it is safe to try again.
           </EmptyState>
         </div>
       )}
