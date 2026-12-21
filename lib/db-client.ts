@@ -187,6 +187,9 @@ function describeApiError(parsed: unknown): string | null {
   return null;
 }
 
+/** Last ETag + body per GET path, for conditional (304) re-reads. */
+const etagCache = new Map<string, { etag: string; parsed: unknown }>();
+
 async function api<T>(
   path: string,
   init?: RequestInit & { timeoutMs?: number | null },
@@ -202,6 +205,8 @@ async function api<T>(
     explicitTimeout,
     callerSignal ?? undefined,
   );
+  const isGet = !requestInit.method || requestInit.method === "GET";
+  const conditional = isGet ? etagCache.get(path) : undefined;
   let res: Response;
   try {
     res = await fetch(path, {
@@ -209,6 +214,7 @@ async function api<T>(
       headers: {
         Accept: "application/json",
         "Content-Type": "application/json",
+        ...(conditional ? { "If-None-Match": conditional.etag } : {}),
         Authorization: `Bearer ${token}`,
         ...(requestInit.headers ?? {}),
       },
@@ -223,12 +229,26 @@ async function api<T>(
     throw err;
   }
 
+  if (res.status === 304 && conditional) return conditional.parsed as T;
   const text = await res.text().catch(() => "");
   let parsed: unknown = null;
   try {
     parsed = text ? JSON.parse(text) : null;
   } catch {
     parsed = null;
+  }
+  if (isGet && res.ok) {
+    const etag = res.headers.get("etag");
+    if (etag) etagCache.set(path, { etag, parsed });
+  }
+  if (!isGet) {
+    // A write invalidates conditional reads for its table.
+    const table = new URLSearchParams(path.split("?")[1] ?? "").get("table");
+    if (table) {
+      for (const key of Array.from(etagCache.keys())) {
+        if (key.includes(`table=${table}`)) etagCache.delete(key);
+      }
+    }
   }
 
   if (!res.ok) {

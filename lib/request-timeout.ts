@@ -3,13 +3,15 @@
  *
  * Every authed request used to be able to hang forever: a dead socket left
  * spinners running with no error and no way out but a reload. Ordinary API
- * calls now get 20s; AI routes (generation, rewriting, research) get 90s.
+ * calls now get 20s; AI routes get 55s, inside their 60s maxDuration so the client
+ * deadline fires before Vercel kills the function (a kill is a timeout
+ * invocation that still bills full CPU).
  * A caller that owns a longer budget (Gatekeeper chunks, agent turns,
  * promotion attempts) passes an explicit `timeoutMs` and always wins.
  */
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
-export const AI_REQUEST_TIMEOUT_MS = 90_000;
+export const AI_REQUEST_TIMEOUT_MS = 55_000;
 
 /** Routes that run a model or a research crawl server-side. */
 export function isAiRequestPath(path: string): boolean {

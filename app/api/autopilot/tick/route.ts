@@ -38,12 +38,18 @@ export async function POST(req: NextRequest) {
     const maxItems = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 3) : 2;
     const result = await processAutopilotTick({ ownerId: user.ownerId, missionId, maxItems });
 
-    if (missionId && result.ok) {
-      // Streak reset: one clean tick means the crash is gone.
-      const mission = await getAutopilotMission(user.ownerId, missionId).catch(() => null);
-      if (mission) await clearAutopilotFailures(user.ownerId, mission).catch(() => undefined);
+    let mission = null;
+    if (missionId) {
+      mission = await getAutopilotMission(user.ownerId, missionId).catch(() => null);
+      if (result.ok && mission) {
+        // Streak reset: one clean tick means the crash is gone.
+        await clearAutopilotFailures(user.ownerId, mission).catch(() => undefined);
+      }
     }
-    return NextResponse.json(result, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json(
+      { ...result, mission },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch (err) {
     if (missionId && isFatalTickError(err)) {
       const message = extractErrorMessage(err);

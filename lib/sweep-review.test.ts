@@ -25,7 +25,7 @@ test("default request timeout: 20s ordinary, 90s AI, explicit wins, null opts ou
   assert.equal(resolveRequestTimeoutMs("/api/data?table=messages"), DEFAULT_REQUEST_TIMEOUT_MS);
   assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 20_000);
   assert.equal(resolveRequestTimeoutMs("/api/ai/review-rewrite/action"), AI_REQUEST_TIMEOUT_MS);
-  assert.equal(AI_REQUEST_TIMEOUT_MS, 90_000);
+  assert.equal(AI_REQUEST_TIMEOUT_MS, 55_000);
   assert.equal(resolveRequestTimeoutMs("/api/gatekeeper/inspect-batch", 60_000), 60_000);
   assert.equal(resolveRequestTimeoutMs("/api/ai/chat", 75_000), 75_000);
   assert.equal(resolveRequestTimeoutMs("/api/data", null), null);

@@ -75,7 +75,7 @@ export function BackgroundJobsBar({ uid }: { uid: string }) {
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       void pollOnce();
-    }, 5000);
+    }, 10_000);
     return () => window.clearInterval(timer);
   }, [isActive, pollOnce]);
 

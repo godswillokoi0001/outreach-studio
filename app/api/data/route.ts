@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
 import { assessResearchCompleteness } from "@/lib/research-completeness";
@@ -193,6 +194,41 @@ export async function GET(req: NextRequest) {
     if (!supabaseServer) throw new AuthError("Supabase is not configured on this deployment.", 503);
 
     const params = req.nextUrl.searchParams;
+
+    // Sidebar badges in ONE invocation. This used to be four parallel
+    // /api/data calls (3 counts + latest reply) on every poll, page change
+    // and data-refreshed event — 4x middleware + 4x function + 4x auth.
+    if (params.get("badges") === "1") {
+      const sb = supabaseServer;
+      const head = (table: string) =>
+        sb
+          .from(table as never)
+          .select("id", { count: "exact", head: true })
+          .eq("owner_id", user.ownerId);
+      const [review, replies, followups, latest] = await Promise.all([
+        head("messages").eq("status", "pending_approval"),
+        head("replies").eq("handled", false),
+        head("messages").eq("status", "scheduled").eq("kind", "followup"),
+        sb
+          .from("replies" as never)
+          .select("received_at")
+          .eq("owner_id", user.ownerId)
+          .order("received_at", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
+      const latestRow = latest.data as { received_at?: string } | null;
+      return NextResponse.json(
+        {
+          review: review.count ?? 0,
+          replies: replies.count ?? 0,
+          followups: followups.count ?? 0,
+          latestReplyAt: latestRow?.received_at ?? "",
+        },
+        { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+      );
+    }
+
     const table = resolveTable(params.get("table"));
     const id = params.get("id");
     // A list/poll gets the slim projection; one row (`?id=…`) keeps the full
@@ -313,8 +349,17 @@ export async function GET(req: NextRequest) {
       `/api/data?table=${table}${id ? "&id" : "&list"}`,
       utf8ByteLength(body),
     );
+    // Conditional read: unchanged polls answer 304 with no body, so repeat
+    // list reads cost an invocation but ~zero Fast Origin Transfer.
+    const etag = `W/"${createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 32)}"`;
+    if (req.headers.get("if-none-match") === etag) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: { ETag: etag, "Cache-Control": "private, no-store, max-age=0" },
+      });
+    }
     return NextResponse.json(body, {
-      headers: { "Cache-Control": "private, no-store, max-age=0" },
+      headers: { "Cache-Control": "private, no-store, max-age=0", ETag: etag },
     });
   } catch (err) {
     return handleApiError(err);

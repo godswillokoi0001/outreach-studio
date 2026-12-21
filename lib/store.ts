@@ -2,7 +2,6 @@
 
 import {
   collection,
-  countDocs,
   deleteDoc,
   doc,
   getDoc,
@@ -41,7 +40,7 @@ import {
   listColumns,
 } from "./data-write";
 import { classifySendFailure, mergeDiagnosisIntoGatekeeperReport } from "./send-failure";
-import { authedPost } from "./client";
+import { authedGet, authedPost } from "./client";
 import { VERIFY_CHUNK_SIZE, chunkEmails, importGateDecision } from "./email-verification/tool";
 import {
   EMPTY_GROWTH_PROFILE,
@@ -2660,18 +2659,12 @@ export function subscribeBadgeCounts(
     if (!active) return;
     if (typeof document !== "undefined" && document.hidden) { schedule(); return; }
     try {
-      // Server HEAD counts only — previously 500 message + 500 reply rows
-      // every 3 minutes just to render three badge numbers.
-      const [review, replies, followups, latest] = await Promise.all([
-        countDocs(collection(db, `users/${uid}/messages`), { status: "pending_approval" }),
-        countDocs(collection(db, `users/${uid}/replies`), { handled: false }),
-        countDocs(collection(db, `users/${uid}/messages`), { status: "scheduled", kind: "followup" }),
-        getDocs(query(collection(db, `users/${uid}/replies`), where("ownerId", "==", uid)), {
-          columns: ["id", "received_at"], order: "received_at.desc", limit: 1, force: true,
-        }).catch(() => null),
-      ]);
+      // One bundled badges invocation (was four parallel /api/data calls).
+      const bundle = await authedGet<{
+        review: number; replies: number; followups: number; latestReplyAt: string;
+      }>("/api/data?badges=1");
+      const { review, replies, followups, latestReplyAt } = bundle;
       failures = 0;
-      const latestReplyAt = latest?.docs[0] ? String(latest.docs[0].data().received_at ?? "") : "";
       const key = `${review}|${replies}|${followups}|${latestReplyAt}`;
       if (active && key !== lastKey) { lastKey = key; onChange({ review, replies, followups, latestReplyAt }); }
     } catch { failures += 1; }

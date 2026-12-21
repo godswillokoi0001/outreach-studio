@@ -203,15 +203,12 @@ export async function authedPost<T>(
         typeof errorObj.code === "string" &&
         (errorObj.code.startsWith("PLATFORM_") || errorObj.code.startsWith("PERSONAL_KEY_"));
 
+      // Only retry failures that return quickly. A 408/500/502/503/504 from
+      // an AI route means the server already spent its CPU budget; retrying
+      // doubles the Fluid CPU of exactly the most expensive invocations
+      // (2,956 timeouts in the usage spike). 429/425 are cheap rejections.
       const isTransientStatus =
-        !isPolicyStop &&
-        (res.status === 408 ||
-          res.status === 425 ||
-          res.status === 429 ||
-          res.status === 500 ||
-          res.status === 502 ||
-          res.status === 503 ||
-          res.status === 504);
+        !isPolicyStop && (res.status === 425 || res.status === 429);
 
       if (isTransientStatus && attempt < maxAttempts - 1) {
         const retryAfter = Number(res.headers.get("retry-after"));
@@ -333,7 +330,7 @@ export async function authedGet<T>(
         data && typeof data === "object" && "error" in data ? (data as { error: unknown }).error : null,
       ) ?? `Request failed (HTTP ${res.status}).`;
     const transient =
-      res.status === 502 || res.status === 503 || res.status === 504 || isDeployRolloutMessage(message) || isDeployRolloutMessage(text);
+      res.status === 502 || res.status === 503 || isDeployRolloutMessage(message) || isDeployRolloutMessage(text);
     if (transient && attempt === 0 && !options?.signal?.aborted) {
       await sleep(1_500);
       continue;

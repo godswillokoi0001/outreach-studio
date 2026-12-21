@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { NextRequest } from "next/server";
 import { getOpenTrackingTestCookieResolver, persistActiveSenderIpHash } from "./open-tracking";
 import { supabaseServer } from "./supabase-server";
@@ -35,6 +36,33 @@ const OWNER_TTL_MS = 5 * 60 * 1000;
 export function clearOwnerCache(supabaseUserId?: string): void {
   if (supabaseUserId) ownerCache.delete(supabaseUserId);
   else ownerCache.clear();
+  authCache.clear();
+}
+
+/**
+ * Verified-session cache (45s). Every API invocation used to pay a Supabase
+ * auth.getUser network call plus a suspension-row query — at ~97k middleware
+ * hits that is the single largest repeatable CPU/IO cost. The cache key is a
+ * SHA-256 of the bearer token (never the token itself), entries die at the
+ * token's own exp, and a suspended account is never cached, so suspension
+ * takes effect within one cache window at worst.
+ */
+const AUTH_CACHE_TTL_MS = 45_000;
+const authCache = new Map<string, { user: AuthUser; expires: number }>();
+
+export function authCacheKey(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+export function tokenExpiryMs(token: string): number | null {
+  try {
+    const payload = token.split(".")[1];
+    if (!payload) return null;
+    const json = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { exp?: unknown };
+    return typeof json.exp === "number" ? json.exp * 1000 : null;
+  } catch {
+    return null;
+  }
 }
 
 type AccountLinkRow = { email?: string; legacy_owner_id?: string; supabase_user_id?: string | null };
@@ -58,6 +86,13 @@ export async function verifyRequest(req: NextRequest): Promise<AuthUser> {
   if (!token) {
     throw new AuthError("Authentication required. Sign in with Google to continue.", 401);
   }
+
+  const cacheKey = authCacheKey(token);
+  const cachedAuth = authCache.get(cacheKey);
+  if (cachedAuth && cachedAuth.expires > Date.now()) {
+    return cachedAuth.user;
+  }
+  if (cachedAuth) authCache.delete(cacheKey);
 
   const { data, error } = await supabaseServer.auth.getUser(token);
   if (error || !data.user) {
@@ -107,7 +142,14 @@ export async function verifyRequest(req: NextRequest): Promise<AuthUser> {
     if (err instanceof AuthError) throw err;
   }
 
-  return { id: data.user.id, ownerId, email, name, avatarUrl };
+  const authUser: AuthUser = { id: data.user.id, ownerId, email, name, avatarUrl };
+  const expMs = tokenExpiryMs(token);
+  const expires = Math.min(Date.now() + AUTH_CACHE_TTL_MS, expMs ?? Number.POSITIVE_INFINITY);
+  if (expires > Date.now()) {
+    if (authCache.size > 500) authCache.clear();
+    authCache.set(cacheKey, { user: authUser, expires });
+  }
+  return authUser;
 }
 
 export async function resolveOwnerId(supabaseUserId: string, email: string): Promise<string> {

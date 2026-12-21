@@ -309,7 +309,7 @@ function ShellInner({ children }: { children: ReactNode }) {
       setCounts({ review: next.review, replies: next.replies, followups: next.followups });
     });
     return () => unsub();
-  }, [user?.uid, badgeRefreshKey, pathname]);
+  }, [user?.uid, badgeRefreshKey]);
 
   const fetchAlerts = useCallback(async () => {
     if (!uid) return;
@@ -360,7 +360,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     }
   }, [uid, announce]);
 
-  // Poll alerts every 90s only when visible (egress diet; was 30s).
+  // Poll alerts every 180s only when visible (Vercel diet; was 90s).
   useEffect(() => {
     if (!uid) return;
     alertsBaselineReadyRef.current = false;
@@ -371,7 +371,7 @@ function ShellInner({ children }: { children: ReactNode }) {
       void fetchAlerts();
     };
     tick();
-    const timer = window.setInterval(tick, 90_000);
+    const timer = window.setInterval(tick, 180_000);
     // Rapid tab switching resumes at most once every 5 seconds.
     let lastResumeAt = 0;
     const onVisible = () => {
@@ -390,7 +390,9 @@ function ShellInner({ children }: { children: ReactNode }) {
     };
   }, [uid, fetchAlerts]);
 
-  // Throttled (>= 90s) visible-tab Gmail reply sync so genuine prospect replies
+  // Throttled (5 min) visible-tab Gmail reply sync — each sync is a
+  // Gmail API sweep inside a billed function; replies still surface on
+  // the 180s alerts poll and instantly on manual refresh. so genuine prospect replies
   // appear reliably without requiring manual clicks.
   useEffect(() => {
     if (!uid) return;
@@ -412,7 +414,7 @@ function ShellInner({ children }: { children: ReactNode }) {
       }
     };
     const initialTimer = window.setTimeout(() => void syncReplies(), 4_000);
-    const interval = window.setInterval(() => void syncReplies(), 90_000);
+    const interval = window.setInterval(() => void syncReplies(), 300_000);
     let lastResumeAt = 0;
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;

@@ -509,7 +509,7 @@ export default function ReviewPage() {
       const result = await authedPost<ReResearchResponse>(
         `/api/leads/${lead.id}/re-research`,
         { lead, messageId, campaign, settings, knowledge },
-        { timeoutMs: 90_000 },
+        { timeoutMs: 55_000 },
       );
       if (messageId && result.subject && result.body) {
         setSubject(result.subject);
@@ -2141,9 +2141,9 @@ export default function ReviewPage() {
       autopilotTick.current = true;
       try {
         // Watchdog: one hung tick must never block the driver forever.
-        const result = await authedPost<{ ok?: boolean; error?: string; paused?: boolean }>(
+        const result = await authedPost<{ ok?: boolean; error?: string; paused?: boolean; mission?: AutopilotMission | null }>(
           "/api/autopilot/tick",
-          { missionId, maxItems: 1 },
+          { missionId, maxItems: 2 },
           { silent: true, timeoutMs: MISSION_TICK_TIMEOUT_MS },
         );
         if (cancelled) return;
@@ -2153,8 +2153,17 @@ export default function ReviewPage() {
         } else {
           autopilotFatalCount.current = 0;
         }
-        const refreshed = await refreshAutopilot();
-        if (refreshed?.status === "paused" && refreshed.last_error) setAutopilotError(refreshed.last_error);
+        // The tick response carries the mission: a second GET after every
+        // tick doubled mission invocations (tick + refresh every 8s).
+        if (result?.mission) {
+          setAutopilotMission(result.mission);
+          if (result.mission.status === "paused" && result.mission.last_error) {
+            setAutopilotError(result.mission.last_error);
+          }
+        } else {
+          const refreshed = await refreshAutopilot();
+          if (refreshed?.status === "paused" && refreshed.last_error) setAutopilotError(refreshed.last_error);
+        }
       } catch (err) {
         if (cancelled) return;
         // Inline only — a polling tick never opens a toast.

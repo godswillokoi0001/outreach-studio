@@ -1067,7 +1067,7 @@ export function DashboardChat({
       // No background chatter: a hidden tab stops reading the live summary.
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void look();
-    }, 12_000);
+    }, 30_000);
     return () => {
       cancelled = true;
       window.clearInterval(id);

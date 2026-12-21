@@ -96,4 +96,6 @@ export interface AutopilotTickResult {
   paused?: boolean;
   /** True when the migrations have not been applied yet. */
   migrationMissing?: boolean;
+  /** Fresh mission row so the browser driver needs no follow-up GET. */
+  mission?: AutopilotMission | null;
 }
