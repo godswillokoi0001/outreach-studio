@@ -196,9 +196,9 @@ export function AdminAssistantDrawer({
             style={{
               width: 30,
               height: 30,
-              borderRadius: 9,
+              borderRadius: "var(--radius-sm)",
               background: "var(--accent)",
-              color: "#fff",
+              color: "var(--bg)",
               display: "grid",
               placeItems: "center",
             }}
@@ -207,7 +207,7 @@ export function AdminAssistantDrawer({
           </div>
           <div>
             <div className="strong" style={{ fontSize: 13.5 }}>
-              Admin AI Debug Assistant
+              Admin assistant
             </div>
             <div className="tiny muted">Admin-only · Platform routing · Audit-logged</div>
           </div>
@@ -278,7 +278,7 @@ export function AdminAssistantDrawer({
                   style={{
                     textAlign: "left",
                     padding: 10,
-                    borderRadius: 8,
+                    borderRadius: "var(--radius-sm)",
                     border: `1px solid ${c.id === activeId ? "var(--teal-deep)" : "var(--line)"}`,
                     background: "var(--surface-2)",
                     cursor: "pointer",
@@ -333,12 +333,12 @@ export function AdminAssistantDrawer({
                   <div
                     style={{
                       padding: "9px 12px",
-                      borderRadius: 10,
+                      borderRadius: "var(--radius)",
                       fontSize: 12.8,
                       lineHeight: 1.5,
                       whiteSpace: "pre-wrap",
                       background: msg.role === "user" ? "var(--accent)" : "var(--surface-2)",
-                      color: msg.role === "user" ? "#f4fbf8" : "var(--ink)",
+                      color: msg.role === "user" ? "var(--bg)" : "var(--ink)",
                       border: msg.role === "assistant" ? "1px solid var(--line)" : "none",
                     }}
                   >
@@ -351,7 +351,7 @@ export function AdminAssistantDrawer({
                             className="tiny"
                             style={{
                               padding: "4px 8px",
-                              borderRadius: 6,
+                              borderRadius: "var(--radius-sm)",
                               background: "var(--surface)",
                               border: "1px solid var(--line-soft)",
                               display: "flex",
@@ -376,7 +376,7 @@ export function AdminAssistantDrawer({
                             gap: 4,
                             marginTop: 8,
                             padding: 8,
-                            borderRadius: 8,
+                            borderRadius: "var(--radius-sm)",
                             background: "var(--surface)",
                             border: "1px solid var(--line)",
                           }}
@@ -392,7 +392,7 @@ export function AdminAssistantDrawer({
                             style={{
                               margin: 0,
                               padding: 6,
-                              borderRadius: 6,
+                              borderRadius: "var(--radius-sm)",
                               background: "var(--surface-2)",
                               fontSize: 11,
                               overflowX: "auto",
@@ -416,14 +416,14 @@ export function AdminAssistantDrawer({
               <div
                 style={{
                   padding: 12,
-                  borderRadius: 10,
-                  border: "1.5px solid var(--warn, #d97706)",
+                  borderRadius: "var(--radius)",
+                  border: "1px solid var(--warn)",
                   background: "var(--surface-2)",
                 }}
                 className="stack"
               >
                 <div className="row tiny strong" style={{ gap: 6 }}>
-                  <ShieldAlert size={14} style={{ color: "var(--warn, #d97706)" }} />
+                  <ShieldAlert size={14} style={{ color: "var(--warn)" }} />
                   <span>Apply this fix? Confirmation required</span>
                 </div>
                 <div className="tiny muted">

@@ -34,7 +34,7 @@ export function AdminDbHealthSummaryCard() {
 
   return (
     <Card
-      title="Database & Memory"
+      title="Database and memory"
       sub="Live Supabase storage, buffer cache, connections and app-server heap."
       actions={
         <Badge tone={error ? "bad" : data?.database?.warning ? "warn" : "ok"}>

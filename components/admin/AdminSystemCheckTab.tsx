@@ -281,7 +281,7 @@ export function AdminSystemCheckTab({
       {error && <Banner tone="bad">{error}</Banner>}
 
       <Card
-        title="Validate Modules & System Diagnostics"
+        title="System checks"
         sub="End-to-end validation across every core module (Onboarding, Knowledge Base, Growth Advisor, Analyse, Campaigns, Leads, Email Rewrite, Ask AI, Narrator, Providers, Auth, Jobs, Storage, DB) with single-module re-runs."
         actions={
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -298,7 +298,7 @@ export function AdminSystemCheckTab({
                   Auto-run every
                 </label>
                 <select
-                  className="input"
+                  className="select"
                   style={{ width: "auto" }}
                   value={schedule.intervalMinutes}
                   onChange={(e) =>
@@ -317,7 +317,7 @@ export function AdminSystemCheckTab({
                   onClick={() => void runNow("manual")}
                 >
                   {running ? <Loader2 size={13} className="spin" /> : <Play size={13} />}
-                  {running ? "Validating Modules…" : "Validate All Modules"}
+                  {running ? "Validating Modules…" : "Run all checks"}
                 </button>
               </>
             )}
@@ -336,8 +336,8 @@ export function AdminSystemCheckTab({
         )}
 
         {!activeRun ? (
-          <Empty title="No Validation Runs Recorded Yet">
-            Click <strong>Validate All Modules</strong> to test every core workflow, database table,
+          <Empty title="No checks run yet">
+            Click <strong>Run all checks</strong> to test every core workflow, database table,
             and AI routing component.
           </Empty>
         ) : (
@@ -483,12 +483,12 @@ export function AdminSystemCheckTab({
 
       {/* Paginated Run History */}
       <Card
-        title="Check & Diagnostics History"
+        title="Check history"
         sub="Browse, filter, sort, or clear past validation runs"
         actions={
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <select
-              className="input"
+              className="select"
               aria-label="Filter check history"
               value={historyFilter}
               onChange={(e) => {
@@ -505,7 +505,7 @@ export function AdminSystemCheckTab({
               <option value="scheduled">Scheduled runs</option>
             </select>
             <select
-              className="input"
+              className="select"
               aria-label="Sort check history"
               value={historySort}
               onChange={(e) => {
@@ -534,7 +534,7 @@ export function AdminSystemCheckTab({
         }
       >
         {history.length === 0 ? (
-          <Empty title="No matching check history runs" />
+          <Empty title="No matching check runs" />
         ) : (
           <>
             <div className="stack" style={{ gap: 6 }}>
@@ -548,7 +548,7 @@ export function AdminSystemCheckTab({
                     style={{
                       textAlign: "left",
                       padding: "8px 12px",
-                      borderRadius: 8,
+                      borderRadius: "var(--radius-sm)",
                       border: `1px solid ${isSelected ? "var(--teal-deep)" : "var(--line)"}`,
                       background: isSelected ? "var(--surface-2)" : "var(--surface)",
                       display: "flex",
@@ -593,8 +593,8 @@ export function AdminSystemCheckTab({
       {canRun && (
         <AdminClearConfirmModal
           open={clearModalOpen}
-          title="Clear Check & Diagnostics History"
-          description="Removes archived system validation run logs for the chosen range. Does not alter live user data or Admin Audit Logs."
+          title="Clear Check history"
+          description="Removes archived system validation run logs for the chosen range. Does not alter live user data or Audit logs."
           range={clearRange}
           previewCount={clearPreviewCount}
           loadingPreview={loadingPreview}

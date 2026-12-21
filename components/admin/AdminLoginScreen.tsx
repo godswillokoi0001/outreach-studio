@@ -123,12 +123,12 @@ export function AdminLoginScreen({
     >
       <div style={{ width: "100%", maxWidth: 440 }} className="stack">
         <div style={{ display: "flex", justifyContent: "center", marginBottom: 4 }}>
-          <BrandLockup subtitle="Restricted Operations Console" />
+          <BrandLockup subtitle="Admin" />
         </div>
 
         <Card
-          title="Administrator Sign In"
-          sub="Sign in with your dedicated administrator email and password, then verify 2FA."
+          title="Admin sign in"
+          sub="Use your admin email and password, then confirm with your authenticator code."
         >
           {error && (
             <div style={{ marginBottom: 14 }}>
@@ -137,7 +137,7 @@ export function AdminLoginScreen({
           )}
 
           <form onSubmit={submitCredentials} className="stack" style={{ gap: 14 }}>
-            <Field label="Administrator Email">
+            <Field label="Email">
               <input
                 className="input"
                 type="email"
@@ -163,7 +163,7 @@ export function AdminLoginScreen({
 
             <button type="submit" className="btn btn-primary btn-block" disabled={busy}>
               {busy ? <BrandLoader size={16} /> : <Lock size={14} />}
-              {busy ? "Verifying…" : "Continue to 2FA Verification"}
+              {busy ? "Checking…" : "Continue"}
             </button>
           </form>
         </Card>

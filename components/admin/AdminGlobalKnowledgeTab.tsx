@@ -152,7 +152,7 @@ export function AdminGlobalKnowledgeTab({
 
   if (loading && !data) {
     return (
-      <Card title="Global AI Knowledge Brain" sub="Loading shared intelligence modules…">
+      <Card title="Global knowledge" sub="Loading shared intelligence modules…">
         <BrandLoader />
       </Card>
     );
@@ -164,7 +164,7 @@ export function AdminGlobalKnowledgeTab({
       {notice && <Banner tone="ok">{notice}</Banner>}
 
       <Card
-        title="Global Brain Architecture & Cache Telemetry"
+        title="Modules and cache"
         sub="Shared once globally across all workspaces (server-only IP; 20-minute RAM cache with instant invalidation)"
         actions={
           <button type="button" className="btn btn-sm" onClick={() => void load()} disabled={loading}>
@@ -258,7 +258,7 @@ export function AdminGlobalKnowledgeTab({
       </Card>
 
       <Card
-        title="Immutable Version History & Instant Rollback"
+        title="Version history"
         sub="Publishing always preserves previous versions for instant one-click rollback"
       >
         {versionsForSelected.length === 0 ? (
@@ -271,7 +271,7 @@ export function AdminGlobalKnowledgeTab({
                 className="row-between"
                 style={{
                   padding: "10px 12px",
-                  borderRadius: 8,
+                  borderRadius: "var(--radius-sm)",
                   border: "1px solid var(--border)",
                   background: ver.is_active ? "var(--surface-2)" : "transparent",
                 }}

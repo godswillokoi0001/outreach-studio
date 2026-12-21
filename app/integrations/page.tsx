@@ -30,6 +30,8 @@ export default function IntegrationsPage() {
   const [note, setNote] = useState<{ tone: "ok" | "bad" | "info"; text: string } | null>(null);
   const [status, setStatus] = useState<WorkspaceStatus | null>(null);
   const [aiGatewayState, setAiGatewayState] = useState<{ settings: UserAiSettings; keys: UserAiKeyPublic[] } | null>(null);
+  // Until the AI settings load finishes, the card must not claim a mode.
+  const [aiChecked, setAiChecked] = useState(false);
 
   // Read the OAuth result from the URL on render instead of mirroring it into
   // state from an effect.
@@ -68,6 +70,8 @@ export default function IntegrationsPage() {
         }
       } catch {
         if (active) setAiGatewayState(null);
+      } finally {
+        if (active) setAiChecked(true);
       }
     })();
     workspaceStatus().then(
@@ -152,7 +156,7 @@ export default function IntegrationsPage() {
       <WorkspaceHeader
         eyebrow="Setup"
         title="Integrations"
-        summary="Three connections run the workspace: your database, Google Workspace and your model provider."
+        summary="What is connected, what each connection can do, and how to fix it when something breaks."
       />
 
       <div className="stack">
@@ -161,28 +165,28 @@ export default function IntegrationsPage() {
         )}
 
         <Card
-          title="Supabase — accounts and workspace data"
-          sub="Every campaign, lead, research finding, draft, reply and knowledge note is stored in your workspace."
+          title="Workspace data"
+          sub="Campaigns, leads, research, drafts, replies and your knowledge base."
           actions={<Badge tone="ok">Connected</Badge>}
         >
-          <div className="row" style={{ gap: 12, marginBottom: 10 }}>
-            <Database size={18} style={{ color: "var(--accent)" }} />
-            <div>
+          <div className="row" style={{ gap: 12, alignItems: "center" }}>
+            <Database size={18} style={{ color: "var(--accent)", flex: "0 0 auto" }} aria-hidden="true" />
+            <div style={{ minWidth: 0 }}>
               <div className="strong">{user.displayName || user.email}</div>
-              <div className="tiny">{user.email} · verified Google account</div>
+              <div className="tiny muted">
+                {user.email} · signed in with Google. Only you can read or change your workspace.
+              </div>
             </div>
           </div>
-          <p className="tiny" style={{ margin: 0 }}>
-            Access is enforced on the server: every request is authenticated, and a signed-in user can only read
-            and write their own rows.
-          </p>
         </Card>
 
         <Card
-          title="Google Workspace — Gmail and Sheets"
-          sub="Send approved outreach from your own inbox, read replies, import spreadsheets and write statuses back."
+          title="Google — Gmail and Sheets"
+          sub="Send approved email from your own inbox, read replies, and import or update spreadsheets."
           actions={
-            !connected ? (
+            status === null && !workspaceToken ? (
+              <Badge tone="info">Checking…</Badge>
+            ) : !connected ? (
               <Badge tone="warn">Not connected</Badge>
             ) : canSend === false ? (
               <Badge tone="bad">Connected · Gmail cannot send</Badge>
@@ -193,19 +197,54 @@ export default function IntegrationsPage() {
             )
           }
         >
-          <div className="stack" style={{ gap: 10, marginBottom: 14 }}>
-            <div className="row" style={{ gap: 10 }}>
-              <FileSpreadsheet size={16} style={{ color: "var(--accent)" }} />
-              <span style={{ fontSize: 13 }}>
-                <strong>Google Sheets</strong> — read prospect spreadsheets and write campaign statuses back.
-              </span>
-            </div>
-            <div className="row" style={{ gap: 10 }}>
-              <Mail size={16} style={{ color: "var(--accent)" }} />
-              <span style={{ fontSize: 13 }}>
-                <strong>Gmail</strong> — send approved emails and sync prospect replies and bounces.
-              </span>
-            </div>
+          <div style={{ marginBottom: 14 }}>
+            {[
+              {
+                icon: Mail,
+                name: "Gmail",
+                body: "Send approved emails; sync replies and bounces.",
+                badge: !connected ? (
+                  <Badge tone="warn">Not connected</Badge>
+                ) : canSend === false ? (
+                  <Badge tone="bad">Cannot send</Badge>
+                ) : canSend === true ? (
+                  <Badge tone="ok">Can send</Badge>
+                ) : (
+                  <Badge tone="warn">Send permission not verified</Badge>
+                ),
+              },
+              {
+                icon: FileSpreadsheet,
+                name: "Google Sheets",
+                body: "Import prospects from spreadsheets; write campaign statuses back.",
+                badge: connected ? (
+                  <Badge tone="ok">Connected</Badge>
+                ) : (
+                  <Badge tone="warn">Not connected</Badge>
+                ),
+              },
+            ].map((service, index) => {
+              const Icon = service.icon;
+              return (
+                <div
+                  key={service.name}
+                  className="row"
+                  style={{
+                    gap: 12,
+                    alignItems: "center",
+                    padding: "12px 0",
+                    borderTop: index === 0 ? "none" : "1px solid var(--line-soft)",
+                  }}
+                >
+                  <Icon size={17} style={{ color: "var(--accent)", flex: "0 0 auto" }} aria-hidden="true" />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="strong" style={{ fontSize: 13.5 }}>{service.name}</div>
+                    <div className="tiny muted">{service.body}</div>
+                  </div>
+                  {service.badge}
+                </div>
+              );
+            })}
           </div>
 
           {connected && canSend === false && (
@@ -261,30 +300,33 @@ export default function IntegrationsPage() {
 
           {status && !status.configured && (
             <p className="tiny muted" style={{ marginTop: 12 }}>
-              A permanent connection is not available on this deployment yet, so Google may ask you to
-              reconnect from time to time. Your data is not affected.
+              Google may occasionally ask you to reconnect. Your data is not affected.
             </p>
           )}
         </Card>
 
         <Card
           title="AI engine"
-          sub="Powers research, lead scoring, email writing, reply sorting, the operator and growth analysis."
+          sub="Research, lead scoring, email writing, reply sorting, the operator and growth analysis."
           actions={
-            aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider ? (
+            !aiChecked ? (
+              <Badge tone="info">Checking…</Badge>
+            ) : aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider ? (
               <Badge tone="ok">
                 Your own key · {getProviderMeta(aiGatewayState.settings.activeProvider).label}
               </Badge>
             ) : (
-              <Badge tone="info">Built-in AI (automatic)</Badge>
+              <Badge tone="info">Built-in AI</Badge>
             )
           }
         >
           <div className="row" style={{ gap: 10, marginBottom: 12 }}>
             <span style={{ fontSize: 13 }}>
-              {aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider
-                ? `Your own key is active: every AI call uses ${getProviderMeta(aiGatewayState.settings.activeProvider).label} · ${aiGatewayState.settings.activeModel || "default model"}.`
-                : "Built-in AI is active and picks a working provider automatically. You can switch to your own key in Settings."}
+              {!aiChecked
+                ? "Checking which AI is active…"
+                : aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider
+                  ? `Your own key is active: every AI call uses ${getProviderMeta(aiGatewayState.settings.activeProvider).label} · ${aiGatewayState.settings.activeModel || "default model"}.`
+                  : "Built-in AI is active and picks a working provider automatically. You can switch to your own key in Settings."}
             </span>
           </div>
           <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
@@ -293,7 +335,7 @@ export default function IntegrationsPage() {
               <span>{busy === "test" ? "Testing AI…" : "Test connection"}</span>
             </button>
             <Link className="btn btn-sm" href="/settings#ai-engine">
-              Manage keys &amp; models
+              Manage keys and models
             </Link>
             <span className="tiny">
               Keys are stored encrypted in your private account record and sent only to the provider you pick.
@@ -301,11 +343,11 @@ export default function IntegrationsPage() {
           </div>
         </Card>
 
-        <Card title="Security guarantees" sub="How the pieces protect you">
+        <Card title="How your data is protected">
           <ul className="stack" style={{ listStyle: "none", padding: 0, margin: 0, gap: 8, fontSize: 13 }}>
             <li className="row" style={{ gap: 8 }}>
               <ShieldCheck size={15} style={{ color: "var(--accent)" }} />
-              <span>Every API route verifies your signed-in session before it runs any AI or Google action.</span>
+              <span>Every AI and Google action checks your signed-in session first.</span>
             </li>
             <li className="row" style={{ gap: 8 }}>
               <CheckCircle2 size={15} style={{ color: "var(--accent)" }} />

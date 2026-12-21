@@ -163,7 +163,7 @@ export function AdminClearConfirmModal({
         <div className="field" style={{ marginBottom: 0 }}>
           <label className="label">Range to clear</label>
           <select
-            className="input"
+            className="select"
             value={range}
             onChange={(e) => onRangeChange(e.target.value as ClearRangeOption)}
             disabled={clearing}
@@ -179,7 +179,7 @@ export function AdminClearConfirmModal({
         <div
           style={{
             padding: 10,
-            borderRadius: 8,
+            borderRadius: "var(--radius-sm)",
             border: "1px solid var(--line)",
             background: "var(--surface-2)",
           }}

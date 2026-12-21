@@ -104,7 +104,7 @@ export function AdminAuthPolicyCard({ isSuperAdmin }: { isSuperAdmin: boolean })
 
   if (loading) {
     return (
-      <Card title="Authentication Policy" sub="Loading current policy…">
+      <Card title="Sign-in policy" sub="Loading current policy…">
         <div className="row tiny muted" style={{ gap: 8 }}>
           <Loader2 size={14} className="spin" /> Reading policy…
         </div>
@@ -117,7 +117,7 @@ export function AdminAuthPolicyCard({ isSuperAdmin }: { isSuperAdmin: boolean })
 
   return (
     <Card
-      title="Authentication Policy"
+      title="Sign-in policy"
       sub="Control how often admins are challenged for 2FA and which sign-in methods the workspace allows."
       actions={
         <Badge tone={policy?.adminTwoFactor === "off" ? "warn" : "ok"}>
@@ -174,7 +174,7 @@ export function AdminAuthPolicyCard({ isSuperAdmin }: { isSuperAdmin: boolean })
         </div>
 
         <div className="stack" style={{ gap: 6 }}>
-          <div className="strong tiny">Allowed Login Methods</div>
+          <div className="strong tiny">Allowed sign-in methods</div>
           {LOGIN_METHOD_OPTIONS.map((option) => (
             <label key={option.value} className="row" style={{ gap: 8, alignItems: "flex-start" }}>
               <input

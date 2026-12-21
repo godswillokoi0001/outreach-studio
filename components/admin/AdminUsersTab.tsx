@@ -302,7 +302,7 @@ export function AdminUsersTab({
             </div>
 
             <select
-              className="input"
+              className="select"
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value);
@@ -315,7 +315,7 @@ export function AdminUsersTab({
             </select>
 
             <select
-              className="input"
+              className="select"
               value={roleFilter}
               onChange={(e) => {
                 setRoleFilter(e.target.value);
@@ -332,7 +332,7 @@ export function AdminUsersTab({
 
           <div className="grid grid-3" style={{ gap: 10 }}>
             <select
-              className="input"
+              className="select"
               value={onboardingFilter}
               onChange={(e) => {
                 setOnboardingFilter(e.target.value);
@@ -345,7 +345,7 @@ export function AdminUsersTab({
             </select>
 
             <select
-              className="input"
+              className="select"
               value={keySourceFilter}
               onChange={(e) => {
                 setKeySourceFilter(e.target.value);
@@ -358,7 +358,7 @@ export function AdminUsersTab({
             </select>
 
             <div className="row" style={{ gap: 6 }}>
-              <select className="input" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+              <select className="select" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
                 <option value="createdAt">Sort: Sign-up date</option>
                 <option value="lastActiveAt">Sort: Last active</option>
                 <option value="aiRequestsMonth">Sort: AI usage</option>
@@ -384,7 +384,7 @@ export function AdminUsersTab({
                 flexWrap: "wrap",
                 gap: 8,
                 padding: "8px 12px",
-                borderRadius: 8,
+                borderRadius: "var(--radius-sm)",
                 background: "var(--surface-2)",
                 border: "1px solid var(--teal-deep)",
               }}
@@ -432,7 +432,7 @@ export function AdminUsersTab({
               ))}
             </div>
             <div className="table-wrap desktop-only">
-              <table>
+              <table className="table">
                 <thead>
                   <tr>
                     {!isSupport && (
@@ -536,7 +536,7 @@ export function AdminUsersTab({
         ) : (
           <div className="stack" style={{ gap: 14 }}>
             <div className="grid grid-3" style={{ gap: 10 }}>
-              <div style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface-2)" }}>
+              <div style={{ padding: 10, borderRadius: "var(--radius-sm)", border: "1px solid var(--line)", background: "var(--surface-2)" }}>
                 <div className="tiny muted">Account</div>
                 <div className="strong">{detail.user.email}</div>
                 <div className="tiny" style={{ marginTop: 4 }}>
@@ -544,14 +544,14 @@ export function AdminUsersTab({
                   <Badge>{detail.user.role.replace("_", " ")}</Badge>
                 </div>
               </div>
-              <div style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface-2)" }}>
+              <div style={{ padding: 10, borderRadius: "var(--radius-sm)", border: "1px solid var(--line)", background: "var(--surface-2)" }}>
                 <div className="tiny muted">Pipeline Records</div>
                 <div className="strong">
                   {detail.user.campaignsCount} campaigns · {detail.user.leadsCount} leads
                 </div>
                 <div className="tiny muted">{detail.user.analysesCount} analyses run</div>
               </div>
-              <div style={{ padding: 10, borderRadius: 8, border: "1px solid var(--line)", background: "var(--surface-2)" }}>
+              <div style={{ padding: 10, borderRadius: "var(--radius-sm)", border: "1px solid var(--line)", background: "var(--surface-2)" }}>
                 <div className="tiny muted">AI Key Source &amp; Usage</div>
                 <div className="strong">{detail.keySourceSummary.label}</div>
                 {!isSupport && (
@@ -566,7 +566,7 @@ export function AdminUsersTab({
               <div
                 style={{
                   padding: 12,
-                  borderRadius: 10,
+                  borderRadius: "var(--radius)",
                   border: "1px solid var(--line)",
                   background: "var(--surface)",
                 }}
@@ -609,7 +609,7 @@ export function AdminUsersTab({
                   {role === "super_admin" && (
                     <>
                       <select
-                        className="input"
+                        className="select"
                         style={{ width: "auto" }}
                         value={detail.user.role}
                         onChange={(e) =>

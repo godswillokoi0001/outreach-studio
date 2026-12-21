@@ -186,24 +186,24 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
 
       <div className="grid grid-3" style={{ gap: 12 }}>
         <div className="stat">
-          <div className="stat-label">API Error Rate (24h)</div>
+          <div className="stat-label">Error rate (24h)</div>
           <div className="stat-value">{data?.errorRatePct ?? 0}%</div>
           <div className="stat-note">Failed AI requests relative to total traffic</div>
         </div>
         <div className="stat">
-          <div className="stat-label">Avg AI Latency</div>
+          <div className="stat-label">Average AI response time</div>
           <div className="stat-value">{data?.avgLatencyMs ?? 0}ms</div>
           <div className="stat-note">Mean model round-trip time</div>
         </div>
         <div className="stat">
-          <div className="stat-label">Recent Failed Requests</div>
+          <div className="stat-label">Recent failed requests</div>
           <div className="stat-value">{data?.failedJobsCount ?? 0}</div>
           <div className="stat-note">Provider / timeout / fallback events</div>
         </div>
       </div>
 
       <Card
-        title="Database & Cache Telemetry"
+        title="Database and cache"
         sub="Live Postgres storage, buffer-cache hit ratio, connections and app-server memory."
         actions={
           <div className="row" style={{ gap: 8 }}>
@@ -279,7 +279,7 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
 
         <div className="grid grid-3" style={{ gap: 12 }}>
           <div className="stat">
-            <div className="stat-label">Host VM RAM</div>
+            <div className="stat-label">Server memory</div>
             <div className="stat-value">{db?.vm.ramPct != null ? `${db.vm.ramPct}%` : "—"}</div>
             <div className="stat-note">Supabase host memory utilisation</div>
           </div>
@@ -434,7 +434,7 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
       </Card>
 
       <Card
-        title="Provider Health Status"
+        title="Provider health"
         sub="Live connectivity and recent failure rate across configured platform AI providers."
         actions={
           <button type="button" className="btn btn-sm" onClick={() => void loadHealth()} disabled={loading}>
@@ -496,7 +496,7 @@ export function AdminHealthTab({ role }: { role: AdminRole }) {
         />
       </Card>
 
-      <Card title="Recent Failures & Alerts" sub="Threshold spikes, lockouts, and provider degradations">
+      <Card title="Recent failures and alerts" sub="Threshold spikes, lockouts, and provider degradations">
         {!data?.alerts || data.alerts.length === 0 ? (
           <div className="row tiny muted" style={{ gap: 8 }}>
             <CheckCircle2 size={15} style={{ color: "var(--ok)" }} />

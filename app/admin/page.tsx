@@ -227,12 +227,12 @@ export default function AdminPage() {
     { id: "overview", label: "Overview", icon: BarChart3 },
     { id: "notifications", label: "Notifications", icon: Bell, count: unreadCount || undefined },
     { id: "users", label: "Users", icon: Users },
-    ...(canManageOps ? [{ id: "providers" as const, label: "Providers & Models", icon: Cpu }] : []),
-    { id: "health", label: "Check & Diagnostics", icon: HeartPulse },
-    ...(canManageOps ? [{ id: "cleanup" as const, label: "Cleanup Tool", icon: Database }] : []),
+    ...(canManageOps ? [{ id: "providers" as const, label: "Providers and models", icon: Cpu }] : []),
+    { id: "health", label: "Diagnostics", icon: HeartPulse },
+    ...(canManageOps ? [{ id: "cleanup" as const, label: "Cleanup", icon: Database }] : []),
     { id: "announcements", label: "Announcements", icon: Megaphone },
-    { id: "audit", label: "Audit Log", icon: Activity },
-    ...(canManageOps ? [{ id: "brain" as const, label: "Global Brain", icon: Brain }] : []),
+    { id: "audit", label: "Audit log", icon: Activity },
+    ...(canManageOps ? [{ id: "brain" as const, label: "Global knowledge", icon: Brain }] : []),
   ];
 
   const securityItems: {
@@ -248,7 +248,7 @@ export default function AdminPage() {
     <div className="app" data-collapsed={collapsed ? "true" : "false"}>
       <aside className={`sidebar ${mobileNavOpen ? "open" : ""}`}>
         <div className="brand" style={{ justifyContent: "space-between" }}>
-          {collapsed ? <BrandMark size={24} tone="dark" /> : <BrandLockup tone="dark" subtitle="Admin Console" />}
+          {collapsed ? <BrandMark size={24} tone="dark" /> : <BrandLockup tone="dark" subtitle="Admin" />}
           <button
             type="button"
             className="sidebar-toggle"
@@ -406,23 +406,19 @@ export default function AdminPage() {
             </button>
             {bellOpen && (
               <div
+                className="menu-panel"
                 style={{
                   position: "absolute",
                   top: "calc(100% + 6px)",
                   right: 0,
                   width: 320,
-                  maxWidth: "90vw",
-                  padding: 12,
-                  borderRadius: 12,
-                  border: "1px solid var(--line)",
-                  background: "var(--surface)",
-                  boxShadow: "var(--shadow-card, 0 12px 30px rgba(0,0,0,0.16))",
                   zIndex: 55,
                 }}
-                className="stack"
+                role="menu"
+                aria-label="Unread notifications"
               >
                 <div className="row" style={{ justifyContent: "space-between" }}>
-                  <strong className="tiny">Notifications ({unreadCount} unread)</strong>
+                  <strong style={{ fontSize: 13 }}>Notifications ({unreadCount} unread)</strong>
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
@@ -445,16 +441,10 @@ export default function AdminPage() {
                         setBellOpen(false);
                         setSection((n.targetTab as AdminSection) || "notifications");
                       }}
-                      style={{
-                        textAlign: "left",
-                        padding: 8,
-                        borderRadius: 8,
-                        border: "1px solid var(--line-soft)",
-                        background: "var(--surface-2)",
-                        cursor: "pointer",
-                      }}
+                      className="menu-item"
+                      style={{ alignItems: "flex-start", flexDirection: "column", gap: 2 }}
                     >
-                      <div className="tiny strong">{n.title}</div>
+                      <div className="strong" style={{ fontSize: 13 }}>{n.title}</div>
                       <div className="tiny muted">{n.message.slice(0, 90)}</div>
                     </button>
                   ))
@@ -494,7 +484,7 @@ export default function AdminPage() {
             title={activeLabel}
             meta={
               <>
-                <strong>Operations console</strong>
+                <strong>Admin</strong>
                 Every change here is recorded in the audit log.
               </>
             }
@@ -535,30 +525,20 @@ export default function AdminPage() {
           {section === "health" && (
             <div className="stack" style={{ gap: 20 }}>
               <Card
-                title="Scheduled sends"
-                sub="The 10-minute worker that drains the scheduled queue"
+                title="Scheduled sending"
+                sub="Approved emails in the queue are sent by a worker that runs every 10 minutes."
               >
                 <div className="stack" style={{ gap: 8 }}>
-                  <p className="tiny muted" style={{ margin: 0 }}>
-                    Vercel Hobby rejects sub-daily crons at deploy time, so the queue is drained by an
-                    external trigger. Add these two repository secrets on GitHub and the included
-                    workflow runs it every 10 minutes for free:
+                  <p className="tiny muted" style={{ margin: 0, lineHeight: 1.6 }}>
+                    The worker is triggered externally. It needs two repository secrets on GitHub:{" "}
+                    <code>APP_URL</code> (this deployment&apos;s address) and <code>CRON_SECRET</code>{" "}
+                    (the same value set on the deployment). The included workflow then runs it every
+                    10 minutes.
                   </p>
-                  <ul className="tiny" style={{ margin: 0, paddingLeft: 18 }}>
-                    <li>
-                      <code>APP_URL</code> — your deployment origin, e.g. https://outreach.example.com
-                    </li>
-                    <li>
-                      <code>CRON_SECRET</code> — the same random value set on the deployment
-                    </li>
-                  </ul>
-                  <p className="tiny muted" style={{ margin: 0 }}>
-                    Prefer every 2 minutes at $0? Create a free cron-job.org job that sends
-                    <code> POST /api/cron/process-scheduled</code> with the header
-                    <code> Authorization: Bearer &lt;CRON_SECRET&gt;</code>. GET is accepted too. The
-                    endpoint returns 401 without the secret. Dashboard and Review also flush one small
-                    batch as a fallback. A daily 14:00 UTC Vercel sweep is configured in vercel.json
-                    as a safety net.
+                  <p className="tiny muted" style={{ margin: 0, lineHeight: 1.6 }}>
+                    A daily sweep also runs as a safety net, and opening the dashboard or Email
+                    Review flushes one small batch. If scheduled emails stop going out, check this
+                    trigger first.
                   </p>
                 </div>
               </Card>

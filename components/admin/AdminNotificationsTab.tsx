@@ -173,13 +173,13 @@ export function AdminNotificationsTab({
       {error && <Banner tone="bad">{error}</Banner>}
 
       <Card
-        title="Platform Alert Feed & Notifications"
+        title="Notifications"
         sub="Grouped operational alerts across failed system checks, provider key failures, background jobs, security events, and cleanup runs."
         actions={
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <Badge tone={unreadCount > 0 ? "bad" : "ok"}>{unreadCount} Unread</Badge>
             <select
-              className="input"
+              className="select"
               aria-label="Filter notifications by status"
               value={readFilter}
               onChange={(e) => {
@@ -193,7 +193,7 @@ export function AdminNotificationsTab({
               <option value="read">Read only</option>
             </select>
             <select
-              className="input"
+              className="select"
               aria-label="Filter notifications by type"
               value={typeFilter}
               onChange={(e) => {
@@ -236,7 +236,7 @@ export function AdminNotificationsTab({
         }
       >
         {notifications.length === 0 ? (
-          <Empty title="No matching admin notifications">
+          <Empty title="No matching notifications">
             All real-time checks, background jobs, and provider keys are operating cleanly.
           </Empty>
         ) : (
@@ -247,7 +247,7 @@ export function AdminNotificationsTab({
                   key={n.id}
                   style={{
                     padding: 12,
-                    borderRadius: 10,
+                    borderRadius: "var(--radius)",
                     border: `1px solid ${!n.readAt ? "var(--teal-deep)" : "var(--line)"}`,
                     background: !n.readAt ? "var(--surface)" : "var(--surface-2)",
                   }}
@@ -318,7 +318,7 @@ export function AdminNotificationsTab({
 
       {canManage && (
         <Card
-          title="Critical Alert Email Preference"
+          title="Critical alert emails"
           sub="Optionally forward high/critical platform alerts (outages, lockouts, failed system checks) to an admin inbox."
         >
           <div className="row" style={{ gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}>

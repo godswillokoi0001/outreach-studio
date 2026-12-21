@@ -586,9 +586,9 @@ export function AdminProvidersTab({
         </Banner>
       )}
 
-      {/* API Command Center summary */}
+      {/* Providers and models summary */}
       <Card
-        title="API Command Center"
+        title="Providers and models"
         sub="Every key in its functional category. Add reserve keys, keep 2–3 active, and pause the rest in one click."
         actions={
           <div className="row" style={{ gap: 6 }}>
@@ -625,7 +625,7 @@ export function AdminProvidersTab({
       {/* Routing (AI category only) */}
       {(activeCategory === "all" || activeCategory === "ai_llm") && (
         <Card
-          title="Unified LLM Gateway & Auto Routing"
+          title="Routing"
           sub="Control how free-tier & pooled keys execute across all features. Healthy keys are steered at 85% RPM/RPD before 429s hit."
           actions={
             <div className="row" style={{ gap: 6 }}>
@@ -655,8 +655,8 @@ export function AdminProvidersTab({
               style={{
                 textAlign: "left",
                 padding: 14,
-                borderRadius: 10,
-                border: `1.5px solid ${masterModeDraft === "auto" ? "var(--teal-deep, #0f766e)" : "var(--line)"}`,
+                borderRadius: "var(--radius)",
+                border: `1px solid ${masterModeDraft === "auto" ? "var(--accent)" : "var(--line)"}`,
                 background: masterModeDraft === "auto" ? "var(--accent-soft, rgba(15,118,110,0.08))" : "var(--surface)",
                 cursor: isSuper ? "pointer" : "default",
               }}
@@ -678,15 +678,15 @@ export function AdminProvidersTab({
               style={{
                 textAlign: "left",
                 padding: 14,
-                borderRadius: 10,
-                border: `1.5px solid ${masterModeDraft === "manual" ? "var(--teal-deep, #0f766e)" : "var(--line)"}`,
+                borderRadius: "var(--radius)",
+                border: `1px solid ${masterModeDraft === "manual" ? "var(--accent)" : "var(--line)"}`,
                 background: masterModeDraft === "manual" ? "var(--accent-soft, rgba(15,118,110,0.08))" : "var(--surface)",
                 cursor: isSuper ? "pointer" : "default",
               }}
             >
               <div className="row" style={{ gap: 8, marginBottom: 4 }}>
                 <Sliders size={15} />
-                <span className="strong">Manual Fallback Order</span>
+                <span className="strong">Fallback order</span>
                 {masterModeDraft === "manual" && <Badge tone="info">Selected</Badge>}
               </div>
               <div className="tiny muted">
@@ -896,7 +896,7 @@ export function AdminProvidersTab({
               </div>
 
               {isLlm && keys.length === 0 && missingLlmProviders.length === 0 && (
-                <Empty title="No pooled keys configured yet">
+                <Empty title="No keys added yet">
                   <p className="tiny muted">Add at least one provider key above so the unified gateway can serve users automatically.</p>
                 </Empty>
               )}
@@ -908,7 +908,7 @@ export function AdminProvidersTab({
       {/* Live Execution Receipts Log */}
       {(activeCategory === "all" || activeCategory === "ai_llm") && (
         <Card
-          title="Live AI Execution Receipts"
+          title="Recent AI activity"
           sub="Every server-side LLM request logs requested mode, actual provider & model served, fallback hops, and latency. Click a row for full detail."
           actions={
             <span className="tiny muted row" style={{ gap: 5 }}>
@@ -918,7 +918,7 @@ export function AdminProvidersTab({
           }
         >
           {executionLogs.length === 0 ? (
-            <Empty title="No execution receipts recorded yet">
+            <Empty title="No AI activity recorded yet">
               <p className="tiny muted">Run any AI action or test probe to see live execution proof here.</p>
             </Empty>
           ) : (
@@ -1282,7 +1282,7 @@ export function AdminProvidersTab({
               <div className="strong tiny" style={{ marginBottom: 6 }}>
                 Enabled Models &amp; Task Seats ({editModels.filter((m) => m.enabled).length} / {editModels.length} active)
               </div>
-              <div style={{ maxHeight: 320, overflowY: "auto", border: "1px solid var(--line)", borderRadius: 8, padding: 8 }} className="stack">
+              <div style={{ maxHeight: 320, overflowY: "auto", border: "1px solid var(--line)", borderRadius: "var(--radius-sm)", padding: 8 }} className="stack">
                 {editModels.map((m) => (
                   <div
                     key={m.id}
@@ -1290,7 +1290,7 @@ export function AdminProvidersTab({
                     style={{
                       justifyContent: "space-between",
                       padding: "6px 8px",
-                      borderRadius: 6,
+                      borderRadius: "var(--radius-sm)",
                       borderBottom: "1px solid var(--line)",
                       gap: 8,
                     }}

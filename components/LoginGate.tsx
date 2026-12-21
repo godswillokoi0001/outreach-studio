@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  FileSpreadsheet,
   KeyRound,
   Lock,
   MailCheck,
@@ -153,14 +152,10 @@ export function LoginGate({
         <aside className="auth-aside">
           <div className="auth-aside-top">
             <span className="auth-eyebrow">Knowrevo workspace</span>
-            <h2>
-              Your knowledge.
-              <br />
-              Your next customer.
-            </h2>
+            <h2>Outreach written from what you know.</h2>
             <p>
-              Research, personal writing, approved sending and live open and reply signals — in one private
-              workspace.
+              Research, personal writing, approved sending, and open and reply signals — in one
+              private workspace.
             </p>
           </div>
 
@@ -179,8 +174,7 @@ export function LoginGate({
           </ul>
 
           <div className="auth-aside-foot">
-            <span className="auth-live-dot" />
-            <span>Opens &amp; replies surface in your dashboard in real time</span>
+            <span>Nothing is sent until you approve it.</span>
           </div>
         </aside>
 
@@ -216,11 +210,11 @@ export function LoginGate({
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.18, ease: "easeOut" }}
             >
-              <h1>{isSignup ? "Start your workspace" : "Welcome back"}</h1>
+              <h1>{isSignup ? "Create your workspace" : "Welcome back"}</h1>
               <p>
                 {isSignup
-                  ? "One Google account creates a private workspace. Gmail and Google Sheets connect in a single extra click, whenever you are ready."
-                  : "Sign in with the Google account you use for outreach. Everything returns exactly as you left it."}
+                  ? "One Google account creates a private workspace. Gmail and Sheets connect later, when you are ready."
+                  : "Sign in with the account you use for outreach."}
               </p>
             </motion.div>
           </AnimatePresence>
@@ -228,34 +222,9 @@ export function LoginGate({
           {effectiveError && (
             <div className="banner auth-error" data-tone="bad" role="alert">
               <div>
-                {effectiveError}
-                {domainIssue && (
-                  <>
-                    <ol className="setup-steps">
-                      <li>
-                        Open{" "}
-                        <a href="https://supabase.com/dashboard" target="_blank" rel="noreferrer">
-                          Supabase → Authentication → URL Configuration
-                        </a>
-                        .
-                      </li>
-                      <li>
-                        Set <strong>Site URL</strong> to this app&apos;s address and add the callback
-                        URL{" "}
-                        <code>
-                          {typeof window !== "undefined"
-                            ? `${window.location.origin}/auth/callback`
-                            : "http://localhost:3100/auth/callback"}
-                        </code>{" "}
-                        to the redirect allow list.
-                      </li>
-                      <li>Reload this page completely, then press Continue with Google again.</li>
-                    </ol>
-                    <span className="tiny" style={{ display: "block", marginTop: 8 }}>
-                      This is a one-time step per Supabase project. It does not affect your data.
-                    </span>
-                  </>
-                )}
+                {domainIssue
+                  ? "Sign-in is not available at this address. Open Knowrevo from its usual address and try again. If it keeps happening, contact support."
+                  : effectiveError}
               </div>
             </div>
           )}
@@ -320,21 +289,27 @@ export function LoginGate({
             >
               {forgotMode ? (
                 <form onSubmit={(e) => void handleForgotSubmit(e)} className="stack" style={{ gap: 10 }}>
-                  <div className="strong tiny">Reset your password</div>
+                  <div className="strong" style={{ fontSize: 13.5 }}>Reset your password</div>
+                  <p className="tiny muted" style={{ margin: 0 }}>
+                    We will email you a link to choose a new password.
+                  </p>
                   {resetSentMsg && (
                     <div className="banner" data-tone="ok">
                       <span className="tiny">{resetSentMsg}</span>
                     </div>
                   )}
-                  <input
-                    className="input"
-                    type="email"
-                    required
-                    value={emailInput}
-                    onChange={(e) => setEmailInput(e.target.value)}
-                    placeholder="you@gmail.com"
-                    aria-label="Reset account email"
-                  />
+                  <label className="field">
+                    <span className="label">Email</span>
+                    <input
+                      className="input"
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder="you@gmail.com"
+                    />
+                  </label>
                   <div className="row" style={{ gap: 8, justifyContent: "space-between" }}>
                     <button
                       type="button"
@@ -353,20 +328,30 @@ export function LoginGate({
                   </div>
                 </form>
               ) : (
-                <form onSubmit={(e) => void handleEmailSignIn(e)} className="stack" style={{ gap: 9 }}>
-                  <div className="tiny muted strong" style={{ textTransform: "uppercase", letterSpacing: "0.06em" }}>
-                    Or sign in with email &amp; password
+                <form onSubmit={(e) => void handleEmailSignIn(e)} className="stack" style={{ gap: 10 }}>
+                  <div
+                    className="row"
+                    style={{ gap: 12, alignItems: "center", color: "var(--muted)", fontSize: 12 }}
+                    aria-hidden="true"
+                  >
+                    <span style={{ flex: 1, height: 1, background: "var(--line)" }} />
+                    <span>or with email and password</span>
+                    <span style={{ flex: 1, height: 1, background: "var(--line)" }} />
                   </div>
-                  <input
-                    className="input"
-                    type="email"
-                    autoComplete="email"
-                    value={emailInput}
-                    onChange={(e) => setEmailInput(e.target.value)}
-                    placeholder="you@gmail.com"
-                    aria-label="Email address"
-                  />
-                  <div style={{ position: "relative" }}>
+                  <label className="field">
+                    <span className="label">Email</span>
+                    <input
+                      className="input"
+                      type="email"
+                      autoComplete="email"
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder="you@gmail.com"
+                    />
+                  </label>
+                  <label className="field">
+                    <span className="label">Password</span>
+                    <div style={{ position: "relative" }}>
                     <input
                       className="input"
                       type={showPw ? "text" : "password"}
@@ -374,7 +359,6 @@ export function LoginGate({
                       value={passwordInput}
                       onChange={(e) => setPasswordInput(e.target.value)}
                       placeholder="Password"
-                      aria-label="Password"
                       style={{ paddingRight: 40 }}
                     />
                     <button
@@ -393,7 +377,8 @@ export function LoginGate({
                     >
                       {showPw ? <EyeOff size={14} /> : <Eye size={14} />}
                     </button>
-                  </div>
+                    </div>
+                  </label>
                   <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                     <button
                       type="button"
@@ -424,10 +409,6 @@ export function LoginGate({
             ))}
           </ul>
 
-          <div className="auth-panel-foot">
-            <FileSpreadsheet size={13} />
-            <span>Gmail + Google Sheets connect on demand from Integrations.</span>
-          </div>
         </section>
       </motion.div>
     </main>
