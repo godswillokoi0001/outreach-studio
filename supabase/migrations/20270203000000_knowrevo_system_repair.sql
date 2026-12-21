@@ -17,12 +17,18 @@ alter table if exists public.messages
 alter table if exists public.messages
   alter column gatekeeper_status set default 'not_checked';
 
-update public.messages
-set gatekeeper_status = 'not_checked'
-where gatekeeper_status is null;
-
+-- Drop the old constraint FIRST: it does not allow 'not_checked', so
+-- backfilling before dropping it violates the old check (confirmed in
+-- production 2026-12-21). Unknown legacy values are normalised to
+-- 'not_checked' too: unknown must never be treated as passed.
 alter table if exists public.messages
   drop constraint if exists messages_gatekeeper_status_check;
+
+update public.messages
+set gatekeeper_status = 'not_checked'
+where gatekeeper_status is null
+   or gatekeeper_status not in ('not_checked', 'pending', 'passed', 'held', 'blocked');
+
 alter table if exists public.messages
   add constraint messages_gatekeeper_status_check
   check (gatekeeper_status in ('not_checked', 'pending', 'passed', 'held', 'blocked'));

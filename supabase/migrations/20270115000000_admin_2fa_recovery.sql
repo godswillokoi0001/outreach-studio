@@ -3,10 +3,17 @@
 -- This migration adds the status column, populates backup_codes_hashes from knowledge,
 -- and provides a safe recovery procedure for locked-out administrators.
 
--- 1. Add status column to admin_accounts (default active, check constraint)
+-- 1. Add status column to admin_accounts (default active, check constraint).
+-- Also ensure the columns this migration depends on exist: production was
+-- missing backup_codes_hashes (20261201000000 only partially applied,
+-- confirmed 2026-12-21), which aborted this migration.
 ALTER TABLE IF EXISTS public.admin_accounts
   ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active'
-  CHECK (status in ('active', 'suspended'));
+  CHECK (status in ('active', 'suspended')),
+  ADD COLUMN IF NOT EXISTS backup_codes_hashes jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS totp_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS totp_secret_encrypted text,
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
 -- 2. Ensure existing rows get the default status value
 UPDATE public.admin_accounts
@@ -23,11 +30,14 @@ BEGIN
   FOR acct IN SELECT id, email, backup_codes_hashes FROM public.admin_accounts LOOP
     -- Check if backup_codes_hashes is still default (empty jsonb)
     IF acct.backup_codes_hashes IS NULL OR acct.backup_codes_hashes = '[]'::jsonb THEN
-      -- Try to read from knowledge table fallback
-      SELECT content INTO kb_content
-      FROM public.knowledge
-      WHERE id = 'system_admin_accounts'
-      AND owner_id = '__platform_admin__';
+      -- Try to read from knowledge table fallback (if it exists)
+      kb_content := NULL;
+      IF to_regclass('public.knowledge') IS NOT NULL THEN
+        SELECT content INTO kb_content
+        FROM public.knowledge
+        WHERE id = 'system_admin_accounts'
+        AND owner_id = '__platform_admin__';
+      END IF;
 
       IF kb_content IS NOT NULL AND jsonb_typeof(kb_content::jsonb) = 'array' THEN
         -- Copy backup_codes_hashes for the matching email, if present
