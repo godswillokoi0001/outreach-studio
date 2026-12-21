@@ -263,18 +263,75 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "leadId is required." }, { status: 400 });
       }
 
+      // Duplicate prospect records for the same inbox (one row per role) each
+      // carry their own sequence. Stopping only the clicked row left the
+      // siblings sending to the very inbox the user just stopped, so stop
+      // every lead row that shares the normalized recipient email.
+      const { data: targetLead, error: targetErr } = await supabaseServer
+        .from("leads")
+        .select("id, email, email_norm")
+        .eq("owner_id", user.ownerId)
+        .eq("id", leadId)
+        .maybeSingle();
+      if (targetErr) throw new Error(targetErr.message);
+      if (!targetLead) {
+        return NextResponse.json({ error: "Lead not found." }, { status: 404 });
+      }
+      const targetEmail = String(
+        (targetLead as { email_norm?: string | null; email?: string | null }).email_norm ??
+          (targetLead as { email?: string | null }).email ??
+          "",
+      )
+        .trim()
+        .toLowerCase();
+
+      let siblingIds = [leadId];
+      if (targetEmail) {
+        const [byNorm, byEmail] = await Promise.all([
+          supabaseServer
+            .from("leads")
+            .select("id, email, email_norm")
+            .eq("owner_id", user.ownerId)
+            .eq("email_norm", targetEmail)
+            .limit(200),
+          supabaseServer
+            .from("leads")
+            .select("id, email, email_norm")
+            .eq("owner_id", user.ownerId)
+            .eq("email", targetEmail)
+            .limit(200),
+        ]);
+        if (byNorm.error) throw new Error(byNorm.error.message);
+        if (byEmail.error) throw new Error(byEmail.error.message);
+        const siblings = [...(byNorm.data ?? []), ...(byEmail.data ?? [])];
+        siblingIds = Array.from(
+          new Set([
+            leadId,
+            ...(siblings as { id: string; email?: string | null; email_norm?: string | null }[])
+              .filter(
+                (row) =>
+                  String(row.email_norm ?? row.email ?? "").trim().toLowerCase() === targetEmail,
+              )
+              .map((row) => row.id),
+          ]),
+        );
+      }
+
       const { data: leadRows, error: leadErr } = await supabaseServer
         .from("leads")
         .update({ status: "suppressed", updated_at: nowIso } as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", leadId)
+        .in("id", siblingIds)
         .select("id");
       if (leadErr) throw new Error(leadErr.message);
       if (!Array.isArray(leadRows) || leadRows.length === 0) {
         return NextResponse.json({ error: "Lead not found." }, { status: 404 });
       }
 
-      const { error: fuStopErr } = await supabaseServer
+      // Cancelled rows are never claimed by the scheduler
+      // (claim_scheduled_followups only takes status = 'scheduled'), so a
+      // stopped sequence cannot send afterwards.
+      const { data: cancelledRows, error: fuStopErr } = await supabaseServer
         .from("scheduled_followups")
         .update({
           status: "cancelled",
@@ -284,12 +341,18 @@ export async function POST(req: NextRequest) {
           updated_at: nowIso,
         } as never)
         .eq("owner_id", user.ownerId)
-        .eq("lead_id", leadId)
-        .in("status", ["scheduled", "failed", "held", "blocked_auth"]);
+        .in("lead_id", siblingIds)
+        .in("status", ["scheduled", "failed", "held", "blocked_auth"])
+        .select("id");
       if (fuStopErr) throw new Error(fuStopErr.message);
 
       const view = await buildAutoFollowUpsView(user.ownerId);
-      return NextResponse.json({ ok: true, ...view });
+      return NextResponse.json({
+        ok: true,
+        ...view,
+        stoppedLeadCount: siblingIds.length,
+        cancelledFollowUpCount: Array.isArray(cancelledRows) ? cancelledRows.length : 0,
+      });
     }
 
     return NextResponse.json({ error: "Unsupported follow-up action." }, { status: 400 });

@@ -1273,10 +1273,11 @@ function applyDeterministicRewriteRepairs(input: {
     lead.contact_name,
     lead.role,
     lead.contact_name_verified,
+    lead.business,
   );
   const greetingMatch = body.match(/^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\s+([^,\n!]{1,40})[,!]/i);
   const greetingName = greetingMatch?.[1]?.trim() ?? "";
-  const isGenericGreeting = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName);
+  const isGenericGreeting = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName) || /\bteam$/i.test(greetingName);
   const ownDomainVerified =
     lead.contact_name_verified === true &&
     evidenceIsOnOwnDomain(lead as unknown as ProtocolLead);

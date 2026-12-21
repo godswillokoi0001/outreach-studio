@@ -465,16 +465,27 @@ export async function fixAndRerunFailedMessages(input: {
       continue;
     }
 
-    if (leadStatus === "disqualified") {
-      const reason = "Contact is disqualified / not qualified.";
-      const diagnosis: SendFailureDiagnosis = {
-        failureCategory: "not_qualified",
-        failureReason: reason,
-        recommendedAction:
-          "Can't be fixed automatically — review the lead in Leads (re-qualify it only if the evidence changed) or delete this email.",
-        cantBeFixed: true,
-        cantBeFixedReason: reason,
-      };
+    // Human-only dead ends: disqualified contact, or spam-filter block where
+    // the sender is the problem. Never auto-retry either — a rewrite cannot
+    // qualify a disqualified lead, and resending deepens a spam block.
+    if (leadStatus === "disqualified" || existingDiagnosis.failureCategory === "spam_blocked") {
+      const diagnosis: SendFailureDiagnosis =
+        existingDiagnosis.failureCategory === "spam_blocked"
+          ? {
+              ...existingDiagnosis,
+              cantBeFixed: true,
+              cantBeFixedReason:
+                existingDiagnosis.cantBeFixedReason ??
+                "Spam-filter blocked: suppressed from auto-retry so the same sender/content is never resent.",
+            }
+          : {
+              failureCategory: "not_qualified",
+              failureReason: "Contact is disqualified / not qualified.",
+              recommendedAction:
+                "Can't be fixed automatically — review the lead in Leads (re-qualify it only if the evidence changed) or delete this email.",
+              cantBeFixed: true,
+              cantBeFixedReason: "Contact is disqualified / not qualified.",
+            };
       await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
       cantBeFixedIds.push(message.id);
       stillFailedItems.push({
@@ -483,7 +494,7 @@ export async function fixAndRerunFailedMessages(input: {
         failureReason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
         cantBeFixed: true,
-        cantBeFixedReason: reason,
+        cantBeFixedReason: diagnosis.cantBeFixedReason,
       });
       receipts.push({
         id: message.id,
@@ -493,7 +504,7 @@ export async function fixAndRerunFailedMessages(input: {
         recipientEmail: message.to_email ?? lead.email ?? null,
         fixesApplied: [],
         cantBeFixed: true,
-        reason,
+        reason: diagnosis.failureReason,
         recommendedAction: diagnosis.recommendedAction,
       });
       continue;

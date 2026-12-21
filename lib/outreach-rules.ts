@@ -14,6 +14,7 @@ import {
   stripDuplicateSignOff,
   type SenderIdentity,
 } from "./signoff";
+import { isRoleOnlyGreetingName, isTeamGreetingName } from "./contact-name";
 
 export type OutreachRuleCode =
   | "parroted_opener"
@@ -331,6 +332,16 @@ export function salutationProblem(
 ): OutreachRuleViolation | null {
   const name = greetingNameOf(body);
   if (!name) return null;
+  // "Hello <Church> team," greets the organisation — org words are expected.
+  if (isTeamGreetingName(name)) return null;
+  if (isRoleOnlyGreetingName(name)) {
+    return {
+      code: "salutation_hygiene",
+      label: "Role placeholder greeting",
+      reason: `The greeting "${name}" is a job title, not a verified person's name. Use the verified first name, "Hello <organisation> team," or "Hi there,".`,
+      autoFixable: true,
+    };
+  }
   const words = name
     .toLowerCase()
     .split(/[\s,/|-]+/)

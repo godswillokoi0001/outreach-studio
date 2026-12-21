@@ -10,6 +10,7 @@
 import type { Lead, Message, ResearchResult } from "./types";
 
 export type FailureCategory =
+  | "spam_blocked"
   | "invalid_email"
   | "missing_email"
   | "unverifiable_recipient"
@@ -112,6 +113,20 @@ const SEARCH_EXHAUSTED_RE =
 const PERMANENT_UNFIXABLE_RE =
   /no valid replacement(?: email)?(?: exists| was found)|already replied or opted out|opted out or (?:was )?marked do not contact|missing prospect record|no linked prospect/i;
 
+/**
+ * Receiver spam/policy rejection (550 5.7.1, "message blocked", content
+ * filter, blocklist, sender-authentication failure). This is about the
+ * SENDER's reputation/authentication, not the recipient address: resending
+ * the same content from the same sender makes it worse, so these rows are
+ * suppressed from every auto-retry path.
+ */
+export const SPAM_BLOCKED_RE =
+  /\b(?:spam|junk mail|content filter|message (?:was )?(?:blocked|rejected)|blocked (?:by|due to|for)|policy (?:rejection|violation)|blocklist|blacklist|denylist|sender (?:reputation|authentication)|authentication (?:failed|failure)|spf (?:fail|failed)|dkim (?:fail|failed)|dmarc (?:fail|failed|policy)|550[\s-]?5\.7\.\d|5\.7\.1|unsolicited|bulk mail)\b/i;
+
+export function isSpamBlockedFailure(error: unknown): boolean {
+  return SPAM_BLOCKED_RE.test(cleanLine(error));
+}
+
 function unwrapTransientInterruptWrapper(text: string): string {
   const m = text.match(/^Temporary Gmail delivery interruption \((.+)\)\.?$/i);
   return m?.[1]?.trim() || text;
@@ -135,6 +150,7 @@ export function isFailureUnfixable(
       : null;
   if (report?.cantBeFixed === true) return true;
   if (report?.failureCategory === "suppressed_or_replied") return true;
+  if (report?.failureCategory === "spam_blocked") return true;
   const combined = [
     typeof report?.cantBeFixedReason === "string" ? report.cantBeFixedReason : "",
     typeof report?.failureReason === "string" ? report.failureReason : "",
@@ -148,7 +164,11 @@ export function isFailureUnfixable(
     email: message.to_email || leadEmail,
     isBounce: message.status === "bounced",
   });
-  return diag.cantBeFixed === true;
+  return (
+    diag.cantBeFixed === true ||
+    diag.failureCategory === "suppressed_or_replied" ||
+    diag.failureCategory === "spam_blocked"
+  );
 }
 
 /**
@@ -198,7 +218,25 @@ export function classifySendFailure(
     };
   }
 
-  // 2. Not yet qualified (unscored / infrastructure failure). Research and
+  // 1b. Spam-filter / policy block at the receiver. Checked before the
+  // invalid-address branch: a 550 spam rejection also says "rejected", but
+  // the address may be perfectly valid — the sender is the problem.
+  if (SPAM_BLOCKED_RE.test(rawDetail)) {
+    return {
+      failureCategory: "spam_blocked",
+      failureReason:
+        "Blocked by the receiver's spam filter — this is a sender reputation/authentication problem, not a bad address. Do not resend the same email from the same sender.",
+      recommendedAction:
+        "Do not retry. Check SPF, DKIM and DMARC for the sending domain and the sender's reputation, fix authentication first, and only then write a fresh email.",
+      cantBeFixed: true,
+      cantBeFixedReason:
+        "Spam-filter blocked: suppressed from auto-retry so the same sender/content is never resent.",
+      ...(bouncedEmail ? { bouncedEmail } : {}),
+      ...(bouncedEmails.length ? { bouncedEmails } : {}),
+    };
+  }
+
+  // 3. Not yet qualified (unscored / infrastructure failure). Research and
   // re-qualification can fix this; copy repair cannot. Checked before the
   // disqualified branch — its wording contains "not disqualified".
   if (UNSCORED_RE.test(haystack)) {
@@ -212,7 +250,7 @@ export function classifySendFailure(
     };
   }
 
-  // 3. Disqualified / not qualified / below the campaign minimum. Human-only:
+  // 4. Disqualified / not qualified / below the campaign minimum. Human-only:
   // no rewrite, address hunt or retry can make this contact eligible.
   if (NOT_QUALIFIED_RE.test(haystack)) {
     const detail =
@@ -229,7 +267,7 @@ export function classifySendFailure(
     };
   }
 
-  // 4. Gmail auth / token expired / insufficient scopes
+  // 5. Gmail auth / token expired / insufficient scopes
   if (
     /\b(?:invalid_grant|unauthorized|unauthenticated|insufficient authentication scopes|expired|revoked|not connected|connect google|reconnect google|reconnect gmail)\b|\b40[13]\b/i.test(
       rawDetail,
@@ -243,7 +281,7 @@ export function classifySendFailure(
     };
   }
 
-  // 5. Missing email address — distinct from a wrong one. A hunt/research may
+  // 6. Missing email address — distinct from a wrong one. A hunt/research may
   // still find an address; once that search has run dry it is human-only.
   if (!context.isBounce && MISSING_EMAIL_RE.test(haystack)) {
     const reason = searchExhausted
@@ -260,7 +298,7 @@ export function classifySendFailure(
     };
   }
 
-  // 6. Unverifiable recipient — an address exists but cannot be confirmed as
+  // 7. Unverifiable recipient — an address exists but cannot be confirmed as
   // real. Fixable by finding a verified address, until the hunt is exhausted.
   if (!context.isBounce && UNVERIFIABLE_RECIPIENT_RE.test(haystack)) {
     const labelEmail = email || "unknown address";
@@ -280,7 +318,7 @@ export function classifySendFailure(
     };
   }
 
-  // 7. Invalid / bounced email address. A bare "placeholder" is copy, not an
+  // 8. Invalid / bounced email address. A bare "placeholder" is copy, not an
   // address problem, so only placeholder/synthetic/guessed ADDRESSES land here.
   if (
     context.isBounce ||
@@ -315,7 +353,7 @@ export function classifySendFailure(
     };
   }
 
-  // 8. Protocol / Gatekeeper / copy / research
+  // 9. Protocol / Gatekeeper / copy / research
   if (
     (context.gatekeeperReasons && context.gatekeeperReasons.length > 0) ||
     COPY_OR_PROTOCOL_ERROR_RE.test(rawDetail)
@@ -332,7 +370,7 @@ export function classifySendFailure(
     };
   }
 
-  // 9. Transient Gmail / network / rate limit / daily cap
+  // 10. Transient Gmail / network / rate limit / daily cap
   const detail = rawDetail || "unexpected delivery error";
   return {
     failureCategory: "transient_send",
@@ -415,7 +453,9 @@ export function readFailureDiagnosisFromMessage(
   const inferredUnfixable =
     report?.cantBeFixed === true ||
     category === "suppressed_or_replied" ||
+    category === "spam_blocked" ||
     reclassified.cantBeFixed === true ||
+    SPAM_BLOCKED_RE.test([message.last_send_error ?? "", message.error ?? ""].join(" ")) ||
     PERMANENT_UNFIXABLE_RE.test(combinedText);
   const cantBeFixed = inferredUnfixable;
   const cantBeFixedReason =
@@ -429,6 +469,7 @@ export function readFailureDiagnosisFromMessage(
     : undefined;
 
   const knownCategory =
+    category === "spam_blocked" ||
     category === "invalid_email" ||
     category === "missing_email" ||
     category === "unverifiable_recipient" ||
@@ -438,13 +479,15 @@ export function readFailureDiagnosisFromMessage(
     category === "transient_send" ||
     category === "suppressed_or_replied";
 
-  // Self-heal legacy mislabels: a human-only blocker, or a missing/unverifiable
+  // Self-heal legacy mislabels: a human-only blocker (incl. spam blocks
+  // stored before they had their own category), or a missing/unverifiable
   // address filed under invalid_email, wins over the stored category.
   const reclassifiedWins =
     reclassified.failureCategory !== category &&
     ((reclassified.cantBeFixed === true &&
       (reclassified.failureCategory === "not_qualified" ||
-        reclassified.failureCategory === "suppressed_or_replied")) ||
+        reclassified.failureCategory === "suppressed_or_replied" ||
+        reclassified.failureCategory === "spam_blocked")) ||
       (category === "invalid_email" &&
         (reclassified.failureCategory === "missing_email" ||
           reclassified.failureCategory === "unverifiable_recipient")));
@@ -490,6 +533,7 @@ export function readFailureDiagnosisFromMessage(
     reason &&
     (reclassified.failureCategory === "not_qualified" ||
       reclassified.failureCategory === "suppressed_or_replied" ||
+      reclassified.failureCategory === "spam_blocked" ||
       reclassified.failureCategory === "missing_email" ||
       reclassified.failureCategory === "unverifiable_recipient")
       ? reclassified

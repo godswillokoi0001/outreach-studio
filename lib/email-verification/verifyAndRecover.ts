@@ -668,6 +668,7 @@ async function persistRecoveredEmail(input: {
           input.lead.contact_name ?? null,
           input.lead.role ?? null,
           input.lead.contact_name_verified === true,
+          input.lead.business ?? null,
         );
         if (repaired !== row.body) {
           patch.body = repaired;

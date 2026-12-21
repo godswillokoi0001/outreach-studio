@@ -397,7 +397,7 @@ export function inspectEmailDeterministically(
   /* 2. Decision-maker name and title --------------------------------- */
   const greeting = greetingOf(body);
   const greetingName = greeting?.name ?? null;
-  const genericGreeting = !greetingName || /^(there|team|all|friends)$/i.test(greetingName);
+  const genericGreeting = !greetingName || /^(there|team|all|friends)$/i.test(greetingName) || /\bteam$/i.test(greetingName);
   const evidence = lead?.contact_name_evidence ?? null;
   const evidenceUrl = evidence?.sourceUrl ?? "";
   const leadDomain = hostOf(lead?.website);
@@ -759,10 +759,10 @@ export function buildDeterministicFix(
       greetingVerdict.suggested,
     );
     changes.push(`replaced the polluted greeting with “${greetingVerdict.suggested}”`);
-  } else if (greeting?.name && !/^(there|team|all|friends)$/i.test(greeting.name) && !evidenceOk) {
+  } else if (greeting?.name && !/^(there|team|all|friends)$/i.test(greeting.name) && !/\bteam$/i.test(greeting.name) && !evidenceOk) {
     body = body.replace(
       /^\s*(hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,
-      (_match, salutation: string) => `${salutation} there,`,
+      greetingVerdict.suggested,
     );
     if (!changes.some((note) => /greeting/i.test(note))) {
       changes.push(`swapped the unverified greeting for a safe “${greeting.greeting} there,”`);

@@ -917,7 +917,11 @@ export async function createLead(
   // Duplicate detection must see rows added since the last cached read.
   const existingLeads = await listLeads(uid, { force: true });
   if (email) {
-    const dup = existingLeads.find((l) => l.email_norm === email);
+    // Legacy rows may carry email without email_norm; comparing only
+    // email_norm let a second row for the same inbox be created.
+    const dup = existingLeads.find(
+      (l) => (l.email_norm || normalizeEmail(l.email ?? "")) === email,
+    );
     if (dup) {
       // "Add to campaign" on an existing prospect must still link it, or the
       // button reports success while the campaign stays empty.
@@ -996,7 +1000,8 @@ export async function importSheetRows(
   const existingLeads = await listLeads(uid, { force: true });
   const existingByEmail = new Map<string, Lead>();
   for (const l of existingLeads) {
-    if (l.email_norm) existingByEmail.set(l.email_norm, l);
+    const key = l.email_norm || normalizeEmail(l.email ?? "");
+    if (key) existingByEmail.set(key, l);
   }
 
   let created = 0;

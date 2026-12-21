@@ -1,6 +1,6 @@
 import { b64url } from "./crypto";
 import { formatOutboundEmailMime } from "./email-mime";
-import { evaluateGreetingName, safeGreeting, sanitizeContactName } from "./contact-name";
+import { evaluateGreetingName, isRoleOnlyGreetingName, isTeamGreetingName, safeGreeting, sanitizeContactName } from "./contact-name";
 import { isVerifiedSent } from "./send-counts";
 import { countLeadBuckets } from "./lead-counts";
 import type {
@@ -43,13 +43,14 @@ export function stripUnresolvedPlaceholders(text: string): string {
 }
 
 const INVALID_CONTACT_NAME_RE =
-  /^(?:n\/?a|na|none|null|unknown|info(?:rmation)?|church office|(?:the )?office|pastor\s*\/?\s*church office|admin|support|sales|contact|contact person|customer service|front desk|no contact name|not provided|not verified)$/i;
+  /^(?:n\/?a|na|none|null|unknown|info(?:rmation)?|church office|(?:the )?office|pastor\s*\/?\s*church office|(?:senior |associate |lead |assistant |executive )?pastor|admin|support|sales|contact|contact person|customer service|front desk|no contact name|not provided|not verified)$/i;
 
 /** True only when a contact name is a real human name we may greet by name. */
 export function isUsableContactName(raw?: string | null): boolean {
   const value = (raw ?? "").trim().replace(/[.,;:]+$/, "");
   if (value.length < 2 || value.length > 60) return false;
   if (INVALID_CONTACT_NAME_RE.test(value)) return false;
+  if (isRoleOnlyGreetingName(value)) return false;
   if (/[<>{}\[\]@/\\|]/.test(value)) return false;
   if (/\d{3,}/.test(value)) return false;
   // Random identifiers such as "jbw2xmu5GVR" are never a person's name.
@@ -85,6 +86,7 @@ export function normalizeEmailGreeting(
   contactName?: string | null,
   role?: string | null,
   contact_name_verified?: boolean,
+  companyName?: string | null,
 ): string {
   if (!body.trim()) return body;
   const lines = body.split("\n");
@@ -99,8 +101,8 @@ export function normalizeEmailGreeting(
   const namePart = (commaAt >= 0 ? restTrimmed.slice(0, commaAt) : restTrimmed).trim();
   const trailing = commaAt >= 0 ? restTrimmed.slice(commaAt + 1).trim() : "";
 
-  // "Hi there," / "Hello again," style greetings are already clean.
-  if (/^(?:there|again|all)$/i.test(namePart)) return body;
+  // "Hi there," / "Hello again," / "Hello <Church> team," are already clean.
+  if (/^(?:there|again|all)$/i.test(namePart) || isTeamGreetingName(namePart)) return body;
   if (!namePart && !restTrimmed) return body;
   if (!namePart && /\.$/.test(restTrimmed)) return body;
 
@@ -110,17 +112,25 @@ export function normalizeEmailGreeting(
   const verdict = evaluateGreetingName({
     greetingName: namePart,
     contactName,
+    companyName,
     role,
     verified: contact_name_verified,
   });
   // A short, clean, human name already in the greeting is left alone (the
   // Gatekeeper still checks whether it was verified). Pollution always wins.
-  if (namePart && verdict.ok && isUsableContactName(namePart) && contactFirstName(namePart)) {
+  if (
+    namePart &&
+    verdict.ok &&
+    isUsableContactName(namePart) &&
+    contactFirstName(namePart) &&
+    contact_name_verified === true
+  ) {
     return body;
   }
 
   const greeting = safeGreeting({
     contactName,
+    companyName,
     role,
     verified: contact_name_verified === true,
   }).replace(/,$/, "");
