@@ -2073,7 +2073,9 @@ export default function ReviewPage() {
                     disabled: counts.approved === 0,
                   },
                   {
-                    label: `Schedule selected (${selectedApprovedIds.length})`,
+                    label: "Schedule selected",
+                    section: "Selected",
+                    hint: String(selectedApprovedIds.length),
                     onSelect: () => openScheduleBatch("selected"),
                     disabled: selectedApprovedIds.length === 0,
                   },
@@ -2155,53 +2157,68 @@ export default function ReviewPage() {
           }
           more={[
             {
-              label: "Auto-fix & approve everything waiting",
+              label: "Fix and approve all waiting",
+              section: "Automate",
+              hint: "Gatekeeper-checked",
               onSelect: () => void startAutopilot("full_to_approved"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: "Auto-fix & schedule everything waiting",
+              label: "Fix, approve and schedule all",
+              section: "Automate",
               onSelect: () => void startAutopilot("full_to_scheduled"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: "Rewrite everything waiting (keep in review)",
+              label: "Research and rewrite all waiting",
+              section: "Automate",
+              hint: "Stays in review",
               onSelect: () => void startAutopilot("research_and_rewrite"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: `Research next ${RESEARCH_BATCH_NEXT}`,
+              label: `Research next ${RESEARCH_BATCH_NEXT} prospects`,
+              section: "Research",
               onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
               disabled: researchBatch !== null,
             },
             {
-              label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
+              label: `Research next ${RESEARCH_BATCH_NEXT_LARGE} prospects`,
+              section: "Research",
               onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT_LARGE),
               disabled: researchBatch !== null,
             },
             ...(selectedLeadIds.length > 0
               ? [
                   {
-                    label: `Research selected (${selectedLeadIds.length})`,
+                    label: "Research selected prospects",
+                    section: "Research",
+                    hint: String(selectedLeadIds.length),
                     onSelect: () => void startBatchResearch("selected"),
                     disabled: researchBatch !== null,
                   },
                 ]
               : []),
             {
-              label: `Research all in campaign (${researchPool.length})`,
+              label: "Research whole campaign",
+              section: "Research",
+              hint: String(researchPool.length),
               onSelect: () => void startBatchResearch("campaign"),
               disabled: researchBatch !== null,
             },
             {
-              label: `Rewrite selected (${Math.min(selectedIds.length, MAX_REWRITE_BATCH)})`,
+              label: "Rewrite selected",
+              section: "Rewrite",
+              hint: String(Math.min(selectedIds.length, MAX_REWRITE_BATCH)),
               onSelect: () => launchRewrite(selectedIds),
               disabled: selectedIds.length === 0 || busy !== null,
             },
             ...(campaign
               ? [
                   {
-                    label: `Rewrite all in campaign (${campaignAllRewriteIds.length})`,
+                    label: "Rewrite whole campaign",
+                    section: "Rewrite",
+                    hint: String(campaignAllRewriteIds.length),
                     onSelect: () => launchRewrite(campaignAllRewriteIds, { campaignBatch: true }),
                     disabled: campaignAllRewriteIds.length === 0 || busy !== null,
                   },
@@ -2210,7 +2227,9 @@ export default function ReviewPage() {
             ...(selectedApprovedIds.length > 0
               ? [
                   {
-                    label: `Send selected now (${selectedApprovedIds.length})`,
+                    label: "Send selected now",
+                    section: "Selected",
+                    hint: String(selectedApprovedIds.length),
                     onSelect: () =>
                       gate(selectedApprovedIds, "send", (passing) =>
                         performPrimarySend({ sendIds: passing, scheduleIds: [], scheduleAll: false }, passing),
@@ -2223,7 +2242,9 @@ export default function ReviewPage() {
                     disabled: busy !== null,
                   },
                   {
-                    label: `Move selected back to review (${selectedApprovedIds.length})`,
+                    label: "Move selected back to review",
+                    section: "Selected",
+                    hint: String(selectedApprovedIds.length),
                     onSelect: () =>
                       void revertToReview({ scope: "selected", ids: selectedApprovedIds }),
                     disabled: busy !== null,
@@ -2233,26 +2254,33 @@ export default function ReviewPage() {
             ...(selectedScheduledIds.length > 0
               ? [
                   {
-                    label: `Cancel selected schedules (${selectedScheduledIds.length})`,
+                    label: "Cancel selected schedules",
+                    section: "Selected",
+                    hint: String(selectedScheduledIds.length),
                     onSelect: () => void cancelSchedulesBulk(selectedScheduledIds, { mode: "cancel" }),
                     disabled: busy !== null,
                   },
                 ]
               : []),
             {
-              label: `Move approved back to review (${counts.approved})`,
+              label: "Move approved back to review",
+              section: "Manage",
+              hint: String(counts.approved),
               onSelect: () => void revertToReview({ scope: "all" }),
               disabled: counts.approved === 0 || busy !== null,
             },
             {
-              label: "Auto-fix failed emails",
+              label: "Fix failed emails",
+              section: "Manage",
               onSelect: () => void autoFixFailed(),
               disabled: busy !== null,
             },
             ...(counts.rejected > 0
               ? [
                   {
-                    label: `Delete rejected (${counts.rejected})`,
+                    label: "Delete rejected emails",
+                    section: "Danger zone",
+                    hint: String(counts.rejected),
                     onSelect: () => void removeRejected(),
                     disabled: busy !== null,
                     tone: "danger" as const,
@@ -2261,6 +2289,7 @@ export default function ReviewPage() {
               : []),
             {
               label: "Reset filters",
+              section: "View",
               onSelect: () => {
                 resetTab();
                 resetCampaign();

@@ -13,6 +13,8 @@ import "./responsive.css";
 import "./mobile.css";
 // The design system loads last so its tokens and primitives own every surface.
 import "./design.css";
+// Professional redesign layer (2026-12-21) owns the final visual language.
+import "./redesign.css";
 import { THEME_SCRIPT } from "@/lib/theme";
 import { AuthProvider } from "@/components/AuthProvider";
 import { FeedbackProvider } from "@/components/Feedback";

@@ -131,3 +131,12 @@ export function MenuItem({
 export function MenuSeparator() {
   return <div className="menu-sep" role="separator" />;
 }
+
+export function MenuSection({ label }: { label: string }) {
+  return (
+    <>
+      <div className="action-menu-sep" role="separator" />
+      <div className="menu-section-label" role="presentation">{label}</div>
+    </>
+  );
+}

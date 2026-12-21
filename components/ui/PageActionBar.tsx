@@ -15,6 +15,46 @@ export interface ActionMenuItem {
   disabled?: boolean;
   title?: string;
   tone?: "danger";
+  /** Section heading rendered above the first item of each group. */
+  section?: string;
+  /** Quiet right-aligned context, e.g. a count. */
+  hint?: string;
+  icon?: ReactNode;
+}
+
+function MenuItems({ items, close }: { items: ActionMenuItem[]; close: () => void }) {
+  let lastSection: string | undefined;
+  return (
+    <>
+      {items.map((item, index) => {
+        const heading = item.section && item.section !== lastSection ? item.section : null;
+        lastSection = item.section ?? lastSection;
+        return (
+          <div key={`${item.label}-${index}`}>
+            {heading ? (
+              <>
+                {index > 0 ? <div className="action-menu-sep" role="separator" /> : null}
+                <div className="menu-section-label" role="presentation">{heading}</div>
+              </>
+            ) : null}
+            <button
+              type="button"
+              role="menuitem"
+              className="action-menu-item"
+              data-tone={item.tone}
+              disabled={item.disabled}
+              title={item.title}
+              onClick={() => { close(); item.onSelect(); }}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+              {item.hint ? <span className="menu-hint">{item.hint}</span> : null}
+            </button>
+          </div>
+        );
+      })}
+    </>
+  );
 }
 
 function useDismiss(open: boolean, close: () => void) {
@@ -94,23 +134,7 @@ export function ActionSplitButton({
           </button>
           {open && (
             <div className="action-menu" role="menu" id={menuId}>
-              {usableOptions.map((option) => (
-                <button
-                  key={option.label}
-                  type="button"
-                  role="menuitem"
-                  className="action-menu-item"
-                  data-tone={option.tone}
-                  disabled={option.disabled}
-                  title={option.title}
-                  onClick={() => {
-                    setOpen(false);
-                    option.onSelect();
-                  }}
-                >
-                  {option.label}
-                </button>
-              ))}
+              <MenuItems items={usableOptions} close={() => setOpen(false)} />
             </div>
           )}
         </>
@@ -148,23 +172,7 @@ export function MoreActionsMenu({
       </button>
       {open && (
         <div className="action-menu" role="menu" id={menuId}>
-          {usable.map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              role="menuitem"
-              className="action-menu-item"
-              data-tone={item.tone}
-              disabled={item.disabled}
-              title={item.title}
-              onClick={() => {
-                setOpen(false);
-                item.onSelect();
-              }}
-            >
-              {item.label}
-            </button>
-          ))}
+          <MenuItems items={usable} close={() => setOpen(false)} />
         </div>
       )}
     </div>
