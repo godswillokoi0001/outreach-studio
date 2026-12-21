@@ -12,6 +12,7 @@ import {
   deleteConfirmationMessage,
   drawerActionGate,
   isHeldReviewRow,
+  researchBlocksSend,
 } from "./review-queue";
 import {
   countRewriteStudioItems,
@@ -166,4 +167,32 @@ test("agent never auto-retries mutating or unknown tools", () => {
   assert.equal(shouldRetryAgentTool("approve_all_messages"), false);
   assert.equal(shouldRetryAgentTool("bulk_update_email_status"), false);
   assert.equal(shouldRetryAgentTool("some_future_tool"), false);
+});
+
+test("research-incomplete rows cannot send or schedule, same as approve", () => {
+  const approvedIncomplete = drawerActionGate({
+    status: "approved", gatekeeper_status: "passed", research_ok: false, lead_status: "qualified",
+  });
+  assert.equal(approvedIncomplete.canSend, false);
+  assert.equal(approvedIncomplete.canSchedule, false);
+  assert.equal(approvedIncomplete.canEdit, true); // still fixable, not read-only
+
+  const scheduledIncomplete = drawerActionGate({
+    status: "scheduled", gatekeeper_status: "passed", research_ok: true, lead_status: "needs_research",
+  });
+  assert.equal(scheduledIncomplete.canSendScheduledNow, false);
+  assert.equal(scheduledIncomplete.canCancelSchedule, true);
+
+  const pendingIncomplete = drawerActionGate({
+    status: "pending_approval", gatekeeper_status: "passed", research_ok: false,
+  });
+  assert.equal(pendingIncomplete.canApprove, false);
+  assert.equal(pendingIncomplete.canSend, false);
+
+  const ready = drawerActionGate({
+    status: "approved", gatekeeper_status: "passed", research_ok: true, lead_status: "qualified",
+  });
+  assert.equal(ready.canSend, true);
+  assert.equal(researchBlocksSend({ research_ok: true, lead_status: "qualified" }), false);
+  assert.equal(researchBlocksSend({ lead_status: "disqualified" }), true);
 });

@@ -57,11 +57,11 @@ let enabledSnapshot: string | null = null;
 function readEnabled(): boolean {
   if (enabledSnapshot === null) {
     try {
-      // Off by default: a floating cursor over a normal chat is visual noise.
-      // It only appears when the user explicitly turns it on.
-      enabledSnapshot = window.localStorage.getItem(ENABLED_KEY) ?? "false";
+      // On by default in the Operator: the cursor is how the user sees the
+      // agent working. Only an explicit toggle-off (stored "false") hides it.
+      enabledSnapshot = window.localStorage.getItem(ENABLED_KEY) ?? "true";
     } catch {
-      enabledSnapshot = "false";
+      enabledSnapshot = "true";
     }
   }
   return enabledSnapshot === "true";
@@ -100,7 +100,7 @@ interface Point {
 }
 
 export function AgentPresenceProvider({ children }: { children: ReactNode }) {
-  const enabled = useSyncExternalStore(subscribeEnabled, readEnabled, () => false);
+  const enabled = useSyncExternalStore(subscribeEnabled, readEnabled, () => true);
   const [busy, setBusy] = useState(false);
   const [pos, setPos] = useState<Point>({ x: 0, y: 0 });
   const [trail, setTrail] = useState<Point[]>([]);
@@ -111,7 +111,7 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
   const [placed, setPlaced] = useState(false);
 
   const mounted = useRef(true);
-  const enabledRef = useRef(false);
+  const enabledRef = useRef(true);
   const posRef = useRef<Point>({ x: 0, y: 0 });
   const rafRef = useRef<number | null>(null);
   const settleRef = useRef<(() => void) | null>(null);

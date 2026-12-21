@@ -76,10 +76,13 @@ import {
   AGENT_BATCH_CHUNK_TIMEOUT_MS,
   AGENT_HEARTBEAT_MS,
   AGENT_SUMMARY_TIMEOUT_MS,
+  AGENT_STOPPED_MESSAGE,
   AGENT_TOOL_TIMEOUT_MS,
   checkpointIsInterrupted,
   heartbeatLabel,
   isStuck,
+  isUserStop,
+  resolveShowCursor,
   parseCheckpoint,
   stuckLabel,
   withDeadline,
@@ -553,6 +556,7 @@ export function DashboardChat({
                 liveMonitoring?: boolean;
                 confirmRiskyActions?: boolean;
                 showCursor?: boolean;
+                showCursorV2?: boolean;
               })
             : null;
           if (prefs?.dockMode === "docked" || prefs?.dockMode === "floating") setDockMode(prefs.dockMode);
@@ -574,7 +578,9 @@ export function DashboardChat({
             confirmRiskyRef.current = prefs.confirmRiskyActions;
             setConfirmRisky(prefs.confirmRiskyActions);
           }
-          if (typeof prefs?.showCursor === "boolean") setCursorEnabled(prefs.showCursor);
+          // On by default; legacy showCursor=false was auto-persisted by
+          // the old default-off build and is not an explicit choice.
+          setCursorEnabled(resolveShowCursor(prefs));
         } catch {
           /* a corrupt preference falls back to the defaults */
         }
@@ -596,6 +602,7 @@ export function DashboardChat({
       liveMonitoring: live,
       confirmRiskyActions: confirmRisky,
       showCursor: cursorEnabled,
+      showCursorV2: cursorEnabled,
       ...(dockPos ? { x: dockPos.x, y: dockPos.y } : {}),
     };
     void saveSettings(user.uid, { ui_prefs: JSON.stringify(prefs) }).catch(() =>
@@ -1330,7 +1337,7 @@ export function DashboardChat({
       if (cancelledRef.current) {
         updateAssistantMessage(assistantMsgId, (m) => ({
           ...m,
-          text: m.text || "Stopped before completing remaining steps.",
+          text: [m.text, AGENT_STOPPED_MESSAGE].filter(Boolean).join("\n\n"),
         }));
         return;
       }
@@ -1492,9 +1499,15 @@ export function DashboardChat({
         res = await driveBatchPlan(assistantMsgId, stepId, toolName, res, env);
         if (isStaleRun()) return;
         const check = await verifyAction(toolName, res, routeArg);
+        const stepStopped =
+          cancelledRef.current && /signal is aborted|operation was aborted/i.test(res.summary ?? "");
         patchStep(assistantMsgId, stepId, {
-          status: res.ok ? "done" : "error",
-          summary: check.verified ? `${res.summary} · verified` : `${res.summary} · ${check.note}`,
+          status: stepStopped ? "cancelled" : res.ok ? "done" : "error",
+          summary: stepStopped
+            ? "Stopped by you"
+            : check.verified
+              ? `${res.summary} · verified`
+              : `${res.summary} · ${check.note}`,
           needsWorkspace: res.needsWorkspace,
           navigatedTo: res.navigatedTo,
           verified: check.verified,
@@ -1515,7 +1528,7 @@ export function DashboardChat({
       if (cancelledRef.current) {
         updateAssistantMessage(assistantMsgId, (m) => ({
           ...m,
-          text: m.text || "Stopped by operator.",
+          text: [m.text, AGENT_STOPPED_MESSAGE].filter(Boolean).join("\n\n"),
         }));
         return;
       }
@@ -1918,12 +1931,22 @@ export function DashboardChat({
       if (historyRef.current === prevHistory) {
         historyRef.current = prevHistory;
       }
+      const stopped = isUserStop(err, cancelledRef.current);
       const msg = errorMessage(err);
       updateAssistantMessage(assistantId, (m) => ({
         ...m,
-        error: cancelledRef.current ? undefined : msg,
-        retryPrompt: cancelledRef.current ? undefined : clean,
-        text: m.text || (cancelledRef.current ? "Stopped." : "I ran into an error while handling that request."),
+        error: stopped ? undefined : msg,
+        retryPrompt: stopped ? undefined : clean,
+        steps: stopped
+          ? (m.steps ?? []).map((step) =>
+              step.status === "running"
+                ? { ...step, status: "cancelled" as const, summary: "Stopped by you" }
+                : step,
+            )
+          : m.steps,
+        text: stopped
+          ? [m.text, AGENT_STOPPED_MESSAGE].filter(Boolean).join("\n\n")
+          : m.text || "I ran into an error while handling that request.",
       }));
     } finally {
       if (runGenerationRef.current === generation) {
@@ -2002,9 +2025,10 @@ export function DashboardChat({
           });
           gatedResponses.push({ id: fc.id, name: toolName, response: res.data });
         } catch (err) {
-          const msg = errorMessage(err);
+          const stopped = isUserStop(err, cancelledRef.current);
+          const msg = stopped ? "Stopped by you" : errorMessage(err);
           patchStep(pending.assistantMsgId, stepId, {
-            status: "error",
+            status: stopped ? "cancelled" : "error",
             summary: msg,
           });
           gatedResponses.push({
@@ -2040,11 +2064,22 @@ export function DashboardChat({
       );
     } catch (err) {
       if (runGenerationRef.current !== generation) return;
+      const stopped = isUserStop(err, cancelledRef.current);
       const msg = errorMessage(err);
       updateAssistantMessage(pending.assistantMsgId, (m) => ({
         ...m,
-        error: cancelledRef.current ? undefined : msg,
-        text: m.text || (cancelledRef.current ? "Stopped." : "I ran into an error while finishing that action."),
+        error: stopped ? undefined : msg,
+        retryPrompt: stopped ? undefined : m.retryPrompt,
+        steps: stopped
+          ? (m.steps ?? []).map((step) =>
+              step.status === "running"
+                ? { ...step, status: "cancelled" as const, summary: "Stopped by you" }
+                : step,
+            )
+          : m.steps,
+        text: stopped
+          ? [m.text, AGENT_STOPPED_MESSAGE].filter(Boolean).join("\n\n")
+          : m.text || "I ran into an error while finishing that action.",
       }));
     } finally {
       resolvingConfirmRef.current = false;
