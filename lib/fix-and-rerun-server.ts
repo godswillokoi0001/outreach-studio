@@ -316,7 +316,9 @@ function formatSummary(res: {
     const label =
       first?.failureCategory === "gmail_auth"
         ? "needs Google reconnect"
-        : first?.failureCategory === "invalid_email"
+        : first?.failureCategory === "invalid_email" ||
+            first?.failureCategory === "missing_email" ||
+            first?.failureCategory === "unverifiable_recipient"
           ? "needs manual email"
           : "still needs attention";
     parts.push(`${otherFailed.length} ${label}`);
@@ -463,11 +465,46 @@ export async function fixAndRerunFailedMessages(input: {
       continue;
     }
 
+    if (leadStatus === "disqualified") {
+      const reason = "Contact is disqualified / not qualified.";
+      const diagnosis: SendFailureDiagnosis = {
+        failureCategory: "not_qualified",
+        failureReason: reason,
+        recommendedAction:
+          "Can't be fixed automatically — review the lead in Leads (re-qualify it only if the evidence changed) or delete this email.",
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+      };
+      await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
+      cantBeFixedIds.push(message.id);
+      stillFailedItems.push({
+        id: message.id,
+        failureCategory: diagnosis.failureCategory,
+        failureReason: diagnosis.failureReason,
+        recommendedAction: diagnosis.recommendedAction,
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+      });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "cant_be_fixed",
+        recipientEmail: message.to_email ?? lead.email ?? null,
+        fixesApplied: [],
+        cantBeFixed: true,
+        reason,
+        recommendedAction: diagnosis.recommendedAction,
+      });
+      continue;
+    }
+
     // 1. Collect ALL known bounced/dead emails so we NEVER try them again.
     const currentEmail = (message.to_email || lead.email || "").trim().toLowerCase();
     const looksLikeBouncedCurrent =
       Boolean(currentEmail) &&
       (existingDiagnosis.failureCategory === "invalid_email" ||
+        existingDiagnosis.failureCategory === "unverifiable_recipient" ||
         message.status === "bounced" ||
         leadStatus === "bounced" ||
         /bounced|address not found|550|does not exist|user unknown|rejected/i.test(
@@ -496,7 +533,8 @@ export async function fixAndRerunFailedMessages(input: {
         excludedEmails,
         forceReverify:
           Boolean(currentEmail && excludedEmails.includes(currentEmail)) ||
-          existingDiagnosis.failureCategory === "invalid_email",
+          existingDiagnosis.failureCategory === "invalid_email" ||
+          existingDiagnosis.failureCategory === "unverifiable_recipient",
         deepHunt: true,
         timeoutMs: 18_000,
       })
