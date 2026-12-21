@@ -82,7 +82,12 @@ export function BulkVerifyContacts({
       }
       const unlocked = verified + recovered;
       const summary = `${unlocked} verified${recovered ? ` (${recovered} recovered)` : ""} · ${unverifiable} unverifiable · ${risky} risky · ${invalid} invalid`;
-      if (stopRef.current) {
+      if (done === 0 && total > 0 && !stopRef.current) {
+        toast.error(
+          "Verification checked nobody",
+          `${total} contacts are waiting but the server returned an empty batch. Nothing was verified — please retry; if it repeats, this is a bug, not a result.`,
+        );
+      } else if (stopRef.current) {
         toast.info("Verification stopped", `${done} of ${total} checked. ${summary}. Progress is saved.`);
       } else if (unlocked > 0) {
         toast.success("Contacts verified — Qualify is unlocked", summary);

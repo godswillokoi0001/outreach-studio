@@ -62,6 +62,45 @@ export function selectComposeQueue(input: ComposeQueueInput): Lead[] {
   return queue.slice(0, Math.max(0, input.limit));
 }
 
+export interface ComposeQueueDiagnostics {
+  qualifiedStatus: number;
+  verifiedQualified: number;
+  alreadyDraftedOrDuplicateInbox: number;
+  queue: number;
+  summary: string;
+}
+
+/**
+ * Why Write may legitimately produce 0 drafts despite a large "Qualified"
+ * bucket: that bucket includes progressed leads (email_generated / sent /
+ * scheduled) who already have emails, plus shared-inbox duplicates. The
+ * batch must say so instead of toasting "Emails written".
+ */
+export function composeQueueDiagnostics(input: ComposeQueueInput): ComposeQueueDiagnostics {
+  const scoped = input.campaignId
+    ? input.leads.filter((lead) => lead.campaign_id === input.campaignId)
+    : input.leads;
+  const qualified = scoped.filter((lead) => lead.status === "qualified");
+  const verifiedQualified = qualified.filter((lead) => hasVerifiedEmail(lead));
+  const queue = selectComposeQueue({ ...input, limit: Number.MAX_SAFE_INTEGER });
+  const alreadyDraftedOrDuplicateInbox = Math.max(0, verifiedQualified.length - queue.length);
+  const summary =
+    queue.length > 0
+      ? `${queue.length} qualified prospect${queue.length === 1 ? "" : "s"} still need${queue.length === 1 ? "s" : ""} a first email.`
+      : verifiedQualified.length === 0
+        ? qualified.length === 0
+          ? "No prospects are in Qualified status without an email yet — the Qualified count includes prospects who already progressed to drafting/sending."
+          : `${qualified.length} qualified prospect${qualified.length === 1 ? "" : "s"} ha${qualified.length === 1 ? "s" : "ve"} no verified email, so none can be written to yet. Verify contacts first.`
+        : `All ${verifiedQualified.length} verified qualified prospect${verifiedQualified.length === 1 ? "" : "s"} already ha${verifiedQualified.length === 1 ? "s" : "ve"} a live first email (or share an inbox with one), so there is nothing new to write.`;
+  return {
+    qualifiedStatus: qualified.length,
+    verifiedQualified: verifiedQualified.length,
+    alreadyDraftedOrDuplicateInbox,
+    queue: queue.length,
+    summary,
+  };
+}
+
 /** Human-readable duplicate-draft skips for the batch report. */
 export function composeDuplicateSkips(input: {
   leads: Lead[];

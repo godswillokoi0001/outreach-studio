@@ -38,7 +38,7 @@ import {
 import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData, sanitizeId } from "./outreach-utils";
 import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import type { ComposedEmail } from "./compose";
-import { composeDuplicateSkips, selectComposeQueue } from "./compose-batch";
+import { composeDuplicateSkips, composeQueueDiagnostics, selectComposeQueue } from "./compose-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
@@ -377,9 +377,8 @@ export async function runComposeBatch(
   ]);
   const campaignMap = new Map<string, Campaign>(campaigns.map((c) => [c.id, c]));
   const suppressedSet = new Set(suppressions.map((s) => s.email.toLowerCase()));
-  const scoped = scopeLeadsByCampaign(allLeads, campaignId);
-  const batch = selectComposeQueue({ leads: allLeads, messages, campaignId, limit });
   const queue = selectComposeQueue({ leads: allLeads, messages, campaignId, limit: Number.MAX_SAFE_INTEGER });
+  const diagnostics = composeQueueDiagnostics({ leads: allLeads, messages, campaignId, limit });
   const details: string[] = [];
   const errors: string[] = [];
   let processed = 0;
@@ -396,7 +395,10 @@ export async function runComposeBatch(
   }
 
   const runnable: { lead: Lead; campaign: Campaign }[] = [];
-  for (const queued of batch) {
+  let examined = 0;
+  for (const queued of queue) {
+    if (runnable.length >= limit) break;
+    examined += 1;
     // List reads intentionally omit the heavy research payload. Load the full
     // lead row on demand so drafting sees verified research (or lets the compose
     // route run micro-research when none is stored) instead of a false dead end.
@@ -508,12 +510,15 @@ export async function runComposeBatch(
     await writeAuditLog(uid, "compose_batch", "campaign", campaignId ?? "all", { processed });
   }
 
-  return {
-    processed,
-    remaining: Math.max(0, queue.length - batch.length),
-    details,
-    errors,
-  };
+  const remaining = Math.max(0, queue.length - examined);
+  const info =
+    processed > 0
+      ? `Wrote ${processed} new draft${processed === 1 ? "" : "s"}${remaining ? ` · ${remaining} still queued` : ""}.`
+      : errors.length > 0
+        ? `No new drafts written. ${errors[0]}`
+        : `No new drafts written. ${diagnostics.summary}`;
+  if (processed === 0 && errors.length === 0) details.push(diagnostics.summary);
+  return { processed, remaining, details, errors, info };
 }
 
 export async function runFollowupsBatch(

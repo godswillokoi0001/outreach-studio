@@ -56,12 +56,20 @@ export function hasVerifiedEmail(lead: Partial<EmailGateLead> | null | undefined
 }
 
 /** Statuses that already progressed past drafting; never demote these. */
-const PROGRESSED_STATUSES = new Set(["email_generated", "approved", "sent", "replied", "converted", "followup_pending"]);
-const STOPPED_STATUSES = new Set(["disqualified", "unsubscribed", "suppressed", "bounced", "converted"]);
+export const VERIFY_CONTACT_INELIGIBLE_STATUSES = [
+  "email_generated", "approved", "sent", "replied", "converted", "followup_pending",
+  "disqualified", "unsubscribed", "suppressed", "bounced",
+] as const;
+const INELIGIBLE_STATUSES = new Set<string>(VERIFY_CONTACT_INELIGIBLE_STATUSES);
 
 export function needsContactStatusApplies(lead: Partial<EmailGateLead> | null | undefined): boolean {
   const status = String(lead?.status ?? "").toLowerCase();
-  return !PROGRESSED_STATUSES.has(status) && !STOPPED_STATUSES.has(status);
+  return !INELIGIBLE_STATUSES.has(status);
+}
+
+/** Single eligibility definition for bulk/single Verify contacts and counts. */
+export function isVerifyContactEligible(lead: Partial<EmailGateLead> | null | undefined): boolean {
+  return !assessEmailGate(lead).verified && needsContactStatusApplies(lead);
 }
 
 export function countEmailGate(leads: Array<Partial<EmailGateLead>>) {
@@ -69,7 +77,7 @@ export function countEmailGate(leads: Array<Partial<EmailGateLead>>) {
   let needsContact = 0;
   for (const lead of leads) {
     if (hasVerifiedEmail(lead)) verifiedEmail += 1;
-    else if (needsContactStatusApplies(lead)) needsContact += 1;
+    else if (isVerifyContactEligible(lead)) needsContact += 1;
   }
   return { verifiedEmail, needsContact };
 }
@@ -85,7 +93,7 @@ export function verificationDiagnostics(leads: Array<Partial<EmailGateLead> & { 
     if (a.verified) verified += 1;
     else if (!a.email) noEmail += 1;
     else if (/placeholder|disposable/.test(a.reason)) placeholder += 1;
-    else if (needsContactStatusApplies(lead)) needsContact += 1;
+    else if (isVerifyContactEligible(lead)) needsContact += 1;
     if (lead.email_verified_at && (!lastCheckedAt || lead.email_verified_at > lastCheckedAt)) lastCheckedAt = lead.email_verified_at;
   }
   return { verified, needsContact, noEmail, placeholder, lastCheckedAt, total: leads.length };

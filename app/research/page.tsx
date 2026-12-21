@@ -890,7 +890,9 @@ export default function ResearchPage() {
     try {
       const result = await runComposeBatch(user.uid, campaignId, 2);
       await reload(true);
-      toast.success("Emails written", result.info);
+      if (result.processed > 0) toast.success("Emails written", result.info);
+      else if (result.errors.length > 0) toast.error("No emails written", result.info ?? result.errors[0]);
+      else toast.info("No new emails to write", result.info ?? result.details[0]);
     } catch (err) {
       const message = errorMessage(err);
       setError(message);

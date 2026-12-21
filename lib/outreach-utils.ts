@@ -3,6 +3,7 @@ import { formatOutboundEmailMime } from "./email-mime";
 import { evaluateGreetingName, isRoleOnlyGreetingName, isTeamGreetingName, safeGreeting, sanitizeContactName } from "./contact-name";
 import { isVerifiedSent } from "./send-counts";
 import { countLeadBuckets } from "./lead-counts";
+import { countEmailGate } from "./email-gate";
 import { cappedRate, summarizeOpens } from "./dashboard-metrics";
 import { isInitialOutreachMessage } from "./types";
 import type {
@@ -592,7 +593,9 @@ export function computeDashboardStats(input: {
       researched,
       qualified,
       disqualified,
-      needsContact: byStatus.needs_contact ?? 0,
+      // Same gate definition as Research/Leads (unverified + eligible
+      // status), not status alone — dashboard said 284 vs Research 304.
+      needsContact: countEmailGate(input.leads).needsContact,
     },
     emails,
     replies: {

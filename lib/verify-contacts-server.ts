@@ -1,5 +1,10 @@
 import { supabaseServer } from "./supabase-server";
-import { assessEmailGate, needsContactStatusApplies } from "./email-gate";
+import {
+  assessEmailGate,
+  isVerifyContactEligible,
+  needsContactStatusApplies,
+  VERIFY_CONTACT_INELIGIBLE_STATUSES,
+} from "./email-gate";
 import { verifyEmailSmtp } from "./email-verification/smtpVerify";
 import { verifyOrRecoverRealEmail, type VerifyLeadLike } from "./email-verification/verifyAndRecover";
 import { normalizeEmail } from "./columns";
@@ -155,20 +160,35 @@ export async function verifyContactsChunk(input: {
   limit?: number;
 }): Promise<VerifyContactsChunk> {
   const limit = Math.max(1, Math.min(10, input.limit ?? 5));
-  let query = db()
-    .from("leads")
-    .select(LEAD_COLUMNS)
-    .eq("owner_id", input.ownerId)
-    .or("email_verified.is.null,email_verified.eq.false,status.eq.needs_contact")
-    .order("email_verified_at", { ascending: true, nullsFirst: true })
-    .limit(limit);
-  if (input.campaignId) query = query.eq("campaign_id", input.campaignId);
-  if (input.leadIds && input.leadIds.length > 0) query = query.in("id", input.leadIds.slice(0, 50));
-  const { data, error } = await query;
-  if (error) throw new Error(`Could not load prospects to verify: ${error.message}`);
-  const leads = ((data ?? []) as unknown as Record<string, unknown>[]).filter(
-    (lead) => !assessEmailGate(lead as never).verified && needsContactStatusApplies(lead as never),
-  );
+  // Live bug: the old query took the first `limit` unverified rows overall
+  // (null email_verified_at sorts first), then filtered in JS. Progressed /
+  // stopped leads (sent, disqualified, …) filled that window, so a 304-lead
+  // bulk run instantly processed 0 while single-lead verify worked. Exclude
+  // ineligible statuses in SQL and keep scanning pages until the chunk is
+  // full of genuinely eligible leads or the scope is exhausted.
+  const leads: Record<string, unknown>[] = [];
+  const pageSize = Math.max(limit, 50);
+  for (let offset = 0; leads.length < limit; offset += pageSize) {
+    let query = db()
+      .from("leads")
+      .select(LEAD_COLUMNS)
+      .eq("owner_id", input.ownerId)
+      .not("status", "in", `(${VERIFY_CONTACT_INELIGIBLE_STATUSES.join(",")})`)
+      .or("email_verified.is.null,email_verified.eq.false,do_not_contact.eq.true,email.is.null")
+      .order("email_verified_at", { ascending: true, nullsFirst: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (input.campaignId) query = query.eq("campaign_id", input.campaignId);
+    if (input.leadIds && input.leadIds.length > 0) query = query.in("id", input.leadIds.slice(0, 50));
+    const { data, error } = await query;
+    if (error) throw new Error(`Could not load prospects to verify: ${error.message}`);
+    const rows = (data ?? []) as unknown as Record<string, unknown>[];
+    for (const lead of rows) {
+      if (isVerifyContactEligible(lead as never)) leads.push(lead);
+      if (leads.length >= limit) break;
+    }
+    if (rows.length < pageSize) break;
+  }
 
   const results: VerifyContactResult[] = [];
   // Bounded concurrency: deep hunts are network-heavy; 3 at a time keeps
@@ -192,12 +212,17 @@ export async function verifyContactsChunk(input: {
   }
   await Promise.all(Array.from({ length: Math.min(3, leads.length) }, worker));
 
+  // Remaining uses the same eligibility scope as selection (not just
+  // status=needs_contact, which undercounted unverified researched /
+  // qualified-status leads and disagreed with Research's 304).
   let remainingQuery = db()
     .from("leads")
     .select("id", { count: "exact", head: true })
     .eq("owner_id", input.ownerId)
-    .eq("status", "needs_contact");
+    .not("status", "in", `(${VERIFY_CONTACT_INELIGIBLE_STATUSES.join(",")})`)
+    .or("email_verified.is.null,email_verified.eq.false,do_not_contact.eq.true,email.is.null");
   if (input.campaignId) remainingQuery = remainingQuery.eq("campaign_id", input.campaignId);
+  if (input.leadIds && input.leadIds.length > 0) remainingQuery = remainingQuery.in("id", input.leadIds.slice(0, 50));
   const { count } = await remainingQuery;
 
   const tally = (state: VerifyContactState) => results.filter((r) => r.state === state).length;
