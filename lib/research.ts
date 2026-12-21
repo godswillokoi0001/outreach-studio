@@ -14,6 +14,10 @@ import {
   isStaleResearch,
 } from "./micro-research";
 import {
+  isHardDisqualifierReason,
+  isInfrastructureFailureReason,
+} from "./qualification";
+import {
   assessEntityMatch,
   inferLeadWebsite,
   isVerifiedEvidence,
@@ -1579,7 +1583,7 @@ const RESEARCH_TASK = `Analyze this prospect strictly using Module 1 (Signal-Bas
 Mandatory Output Rules:
 - Never invent facts, emails, names, social links, stats, or technical/DOM defects not verified in the supplied raw website snapshot or owner notes.
 - If no website HTML was supplied, website_status must be "no_site_known" or "not_checked".
-- Evaluate ALL Hard Kill-Switches (KILL-1 scope/exclusion trap, KILL-2 inactive/abandoned, KILL-3 invalid/opted-out channel, KILL-4 zero verifiable facts). If ANY triggers, set kill_switch_triggered=true, score=0, tier="DISQUALIFIED", and explain in disqualification_reason.
+- Evaluate Hard Kill-Switches (KILL-1 scope/exclusion trap, KILL-2 inactive/abandoned with evidence, KILL-3 invalid/opted-out channel). If ANY triggers, set kill_switch_triggered=true, score=0, tier="DISQUALIFIED", and explain in disqualification_reason. Zero verifiable facts, an unreachable site or infrastructure failure is NOT a kill-switch: list it in missing_data instead.
 - Score honestly 0-100 across Fit (0-25), WTP/Budget Proof (0-30), Trigger Timing (0-25), Reachability/Depth (0-20), mapping tier to A (80-100), B (65-79), C (50-64), or DISQUALIFIED (<50).
 - List verified facts separately from missing_data (what is still unknown) and inferences.
 - verified_site_issues must be structured {category, issue, fix, evidence_type, proof} objects. Every issue needs a concrete proof grounded in the supplied HTML, HTTP status, Lighthouse metrics, or a screenshot observation.
@@ -1679,8 +1683,17 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
     maxTokens: 1800,
   });
 
-  const killSwitch = Boolean(result.kill_switch_triggered);
-  const clampedScore = killSwitch ? 0 : Math.max(0, Math.min(100, Number(result.score ?? result.confidence ?? 0)));
+  const killReason = result.disqualification_reason || "";
+  // A model kill-switch based on infrastructure failure / no facts is not
+  // evidence about the lead and must not disqualify it.
+  const killSwitch = Boolean(
+    result.kill_switch_triggered &&
+      !isInfrastructureFailureReason(killReason) &&
+      (isHardDisqualifierReason(killReason) || deep.research.research_status === "verified"),
+  );
+  const clampedScore = killSwitch
+    ? 0
+    : Math.max(0, Math.min(100, Number(result.score ?? result.confidence ?? 0)));
   // The model adds scoring and narrative; verified proof always comes from
   // the deterministic pipeline. A model-only issue has no checked source
   // page behind it, so it is kept visible as needs-check, never verified.
@@ -1708,10 +1721,20 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
     audit_evidence: deep.research.audit_evidence,
     mobile_screenshot_url: deep.mobileScreenshotUrl,
     desktop_screenshot_url: deep.desktopScreenshotUrl,
-    score: clampedScore,
+    score: killSwitch ? clampedScore : deep.research.research_status === "verified" ? clampedScore : (lead.score ?? undefined),
     kill_switch_triggered: killSwitch,
     disqualification_reason: killSwitch ? result.disqualification_reason || "Hard kill-switch triggered." : null,
-    tier: killSwitch ? "DISQUALIFIED" : clampedScore >= 80 ? "A" : clampedScore >= 65 ? "B" : clampedScore >= 50 ? "C" : "DISQUALIFIED",
+    tier: killSwitch
+      ? "DISQUALIFIED"
+      : deep.research.research_status === "verified"
+        ? clampedScore >= 80
+          ? "A"
+          : clampedScore >= 65
+            ? "B"
+            : clampedScore >= 50
+              ? "C"
+              : "DISQUALIFIED"
+        : undefined,
     checked_at: new Date().toISOString(),
     technical_signals: deep.research.technical_signals,
   };

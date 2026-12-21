@@ -18,7 +18,6 @@ import {
   classifyResearchError,
   computeResearchJobProgress,
   isAttemptRefundReason,
-  isResearchJobTerminal,
   normalizeResearchLeadIds,
   researchJobResumeAction,
   type ResearchJobFailure,

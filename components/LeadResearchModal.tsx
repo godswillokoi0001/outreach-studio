@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import type { Lead, ReResearchResponse, ResearchResult, VerifiedSiteIssue } from "@/lib/types";
 import { errorMessage } from "@/lib/client";
+import { prospectDisplayName } from "@/lib/review-queue";
 
 /**
  * "View Research & Contact" panel.
@@ -238,7 +239,12 @@ export function LeadResearchModal({
         <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
           <div>
             <div className="strong" style={{ fontSize: 17 }}>
-              {lead.business || lead.contact_name || lead.email || "Prospect"}
+              {prospectDisplayName({
+                business: lead.business,
+                contactName: lead.contact_name,
+                email: lead.email,
+                website: lead.website,
+              })}
             </div>
             <div className="tiny">
               {[lead.contact_name, lead.role, lead.industry, lead.location].filter(Boolean).join(" · ") ||

@@ -4,6 +4,11 @@ import { getActiveOwnerAiContext } from "./ai/context";
 import { LLMGateway } from "./llm/gateway";
 import { verifyEmailDeliverability } from "./search/emailVerify";
 import type { CampaignConfig, Lead, QualificationResult, ResearchResult } from "./types";
+import {
+  needsResearchQualification,
+  normalizeQualification,
+  researchCannotQualify,
+} from "./qualification";
 
 const SCHEMA: Schema = {
   type: Type.OBJECT,
@@ -50,7 +55,8 @@ const SCHEMA: Schema = {
 const QUALIFY_TASK = `Run Workflow A (research_and_qualify) using Module 1's Quantitative 100-Point Lead Qualification & Disqualification Engine and Hard Kill-Switches.
 
 Evaluation Rules:
-- Check ALL Hard Kill-Switches (KILL-1 scope/exclusion trap matching USER_EXCLUSIONS or outside USER_OFFER; KILL-2 closed/abandoned/inactive; KILL-3 invalid/unverified high-risk contact or opted-out; KILL-4 zero verifiable facts). If ANY is true -> kill_switch_triggered=true, score=0, tier="DISQUALIFIED", category="not_qualified", and populate disqualification_reason.
+- Check Hard Kill-Switches (KILL-1 scope/exclusion trap matching USER_EXCLUSIONS or outside USER_OFFER; KILL-2 closed/abandoned/inactive with evidence; KILL-3 invalid contact or opted-out). If ANY is true -> kill_switch_triggered=true, score=0, tier="DISQUALIFIED", category="not_qualified", and populate disqualification_reason.
+- Missing research, an unreachable website, zero verifiable facts or any infrastructure/provider failure is NOT a kill-switch and never disqualifies: return category="needs_research", kill_switch_triggered=false, and list what is missing in missing_data.
 - Score 0-100 using exact Module 1 weights:
   * Problem-Offer Fit & Scope Safety (0-25)
   * Willingness & Ability to Pay / WTP Proof (0-30)
@@ -71,6 +77,19 @@ export async function qualifyLeadServer(
   model?: string,
   options?: { ownerId?: string },
 ): Promise<QualificationResult> {
+  // Infrastructure/research failure must never disqualify: when research
+  // cannot support a verdict, say needs_research without calling the model
+  // (and without inventing a score).
+  const researchGate = researchCannotQualify(research);
+  const hardStatus = ["unsubscribed", "suppressed", "bounced"].includes(String(lead.status ?? ""));
+  if (researchGate.cannot && !hardStatus) {
+    return needsResearchQualification({
+      reason: researchGate.reason,
+      previousScore: lead.score ?? null,
+      missingData: research?.missing_data,
+    });
+  }
+
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "research_and_qualify",
     ownerId: options?.ownerId ?? lead.ownerId ?? null,
@@ -126,28 +145,9 @@ The campaign minimum score is ${minScore}. Always return an honest score; never 
     maxTokens: 1500,
   });
 
-  const killSwitch = Boolean(raw.kill_switch_triggered || raw.category === "not_qualified");
-  const score = killSwitch ? 0 : Math.max(0, Math.min(100, Math.round(Number(raw.score ?? 0))));
-  const tier: QualificationResult["tier"] = killSwitch
-    ? "DISQUALIFIED"
-    : score >= 80
-      ? "A"
-      : score >= 65
-        ? "B"
-        : score >= 50
-          ? "C"
-          : "DISQUALIFIED";
-  const disqReason = killSwitch
-    ? raw.disqualification_reason || raw.disqualify_reason || "Disqualified by Module 1 kill-switch."
-    : raw.disqualification_reason || raw.disqualify_reason || null;
-
-  return {
-    ...raw,
-    score,
-    tier,
-    kill_switch_triggered: killSwitch,
-    disqualification_reason: disqReason,
-    disqualify_reason: disqReason ?? undefined,
-    category: killSwitch ? "not_qualified" : raw.category,
-  };
+  return normalizeQualification(raw, {
+    research,
+    previousScore: lead.score ?? null,
+    leadStatus: lead.status,
+  });
 }

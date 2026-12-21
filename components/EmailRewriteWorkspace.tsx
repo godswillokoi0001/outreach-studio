@@ -2084,7 +2084,11 @@ function ProofBadge({ proof }: { proof: RewriteProofReceipt }) {
   return (
     <details className="proof-badge">
       <summary title={`${liveCopy} · ${new Date(proof.verifiedAt).toLocaleString()}`}>
-        ✓ Research Verified
+        {proof.researchStatus === "verified"
+          ? "✓ Research Verified"
+          : proof.researchStatus === "not_checked"
+            ? "Research not checked"
+            : "Research limited — needs check"}
       </summary>
       <div className="proof-badge-body tiny">
         <div>
@@ -2102,7 +2106,10 @@ function ProofBadge({ proof }: { proof: RewriteProofReceipt }) {
         </div>
         <div>
           <strong>Appreciation hook:</strong>{" "}
-          {proof.confirmedHook ?? "none — opening written from verified facts"}
+          {proof.confirmedHook ??
+            (proof.researchStatus === "verified"
+              ? "none — opening written from verified facts"
+              : "none verified")}
         </div>
         <div>
           <strong>Site proof{proof.issueSeverity ? ` (${proof.issueSeverity})` : ""}:</strong>{" "}

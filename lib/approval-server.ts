@@ -12,6 +12,7 @@
  * approved email is a no-op skip, so retries never duplicate approvals.
  */
 import { supabaseServer } from "./supabase-server";
+import { prospectDisplayName } from "./review-queue";
 import { getSupabaseSettingsServer } from "./supabase-server";
 import { evaluateLeadSendEligibility } from "./guardrails";
 import { runProtocol, receiptReasons, type ProtocolLead } from "./protocol/pipeline";
@@ -119,9 +120,20 @@ export async function approveMessagesServer(
   const suppressed = new Set(((suppressionRows ?? []) as Row[]).map((r) => String(r.email ?? "").toLowerCase()));
   const settings = await getSupabaseSettingsServer(ownerId);
 
-  const candidates: ApprovalCandidate[] = messageRows.map((r) => ({
+  const candidates: ApprovalCandidate[] = messageRows.map((r) => {
+    const lead = r.lead_id ? leads.get(String(r.lead_id)) : undefined;
+    return {
     id: String(r.id),
     lead_id: r.lead_id ? String(r.lead_id) : null,
+    prospectName: lead
+      ? prospectDisplayName({
+          business: lead.business ? String(lead.business) : null,
+          contactName: lead.contact_name ? String(lead.contact_name) : null,
+          email: lead.email ? String(lead.email) : null,
+          website: lead.website ? String(lead.website) : null,
+        })
+      : null,
+    prospectEmail: lead?.email ? String(lead.email) : null,
     campaign_id: r.campaign_id ? String(r.campaign_id) : null,
     kind: r.kind ? String(r.kind) : null,
     step: r.step === null || r.step === undefined ? null : Number(r.step),
@@ -129,7 +141,8 @@ export async function approveMessagesServer(
     subject: r.subject ? String(r.subject) : null,
     body: r.body ? String(r.body) : null,
     gatekeeper_status: r.gatekeeper_status ? String(r.gatekeeper_status) : null,
-  }));
+    };
+  });
 
   const { eligibleIds, skipped: eligibilitySkips } = partitionApprovalCandidates(
     candidates,
@@ -156,6 +169,13 @@ export async function approveMessagesServer(
         if (!protocol.passed) protocolReason = receiptReasons(protocol)[0] ?? "Failed the outreach protocol.";
       }
       return {
+        prospectName: prospectDisplayName({
+          business: lead.business ? String(lead.business) : null,
+          contactName: lead.contact_name ? String(lead.contact_name) : null,
+          email: lead.email ? String(lead.email) : null,
+          website: lead.website ? String(lead.website) : null,
+        }),
+        prospectEmail: lead.email ? String(lead.email) : null,
         research: (lead.research as never) ?? null,
         research_at: lead.research_at ? String(lead.research_at) : null,
         research_ok: Boolean(lead.research_ok),
@@ -185,7 +205,13 @@ export async function approveMessagesServer(
     query = row.body === null ? query.is("body", null) : query.eq("body", row.body as never);
     const { data, error } = await query.select("id, status, gatekeeper_status");
     if (error) {
-      skipped.push({ id, category: "failed", reason: `Approval failed and was not saved: ${error.message}` });
+      skipped.push({
+        id,
+        category: "failed",
+        reason: `Approval failed and was not saved: ${error.message}`,
+        prospectName: row.prospectName ?? null,
+        prospectEmail: row.prospectEmail ?? null,
+      });
       continue;
     }
     const updated = (data ?? []) as Row[];
@@ -196,6 +222,8 @@ export async function approveMessagesServer(
         id,
         category: "failed",
         reason: "This email changed while approval was running (edited, held, sent or already approved), so it was left as-is. Refresh and try again.",
+        prospectName: row.prospectName ?? null,
+        prospectEmail: row.prospectEmail ?? null,
       });
     }
   }

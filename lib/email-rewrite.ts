@@ -131,6 +131,12 @@ export interface RewriteVersionEntry {
  */
 export interface RewriteProofReceipt {
   verifiedAt: string;
+  /**
+   * Honest research state behind the badge. "verified" only when research
+   * completeness (summary, timestamp, website check, sourced evidence, no
+   * entity mismatch) actually holds; otherwise limited/not checked.
+   */
+  researchStatus?: "verified" | "limited_public_info" | "not_checked";
   /** Live page the proof was confirmed on. */
   sourceUrl: string;
   /** The live check that ran immediately before drafting. */

@@ -142,7 +142,8 @@ export interface ResearchResult {
 }
 
 export interface QualificationResult {
-  score: number;
+  /** Null when qualification could not run (needs research); never faked as 0. */
+  score: number | null;
   category: Priority;
   reasons: string[];
   opportunity: string;
@@ -153,6 +154,8 @@ export interface QualificationResult {
   tier?: "A" | "B" | "C" | "DISQUALIFIED";
   kill_switch_triggered?: boolean;
   disqualification_reason?: string | null;
+  /** Why qualification itself failed (infrastructure/research), when it did. */
+  qualification_failure_reason?: string | null;
   verified_facts?: string[];
   missing_data?: string[];
   awareness_level?: string;

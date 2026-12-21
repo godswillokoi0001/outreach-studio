@@ -63,6 +63,7 @@ import {
   strongestVerifiedIssue,
   type LiveResearchConfirmation,
 } from "./research";
+import { assessResearchCompleteness } from "./research-completeness";
 import { validateEmailQuality } from "./compose";
 import { inspectGatekeeperBatch, verifyTrustedCopy } from "./gatekeeper/server";
 import { scheduleEmailsForBestWindows } from "./scheduler-server";
@@ -1134,8 +1135,18 @@ export function buildRewriteProofReceipt(
   live: LiveResearchConfirmation,
 ): RewriteProofReceipt {
   const issue = strongestVerifiedIssue(lead.research?.verified_site_issues);
+  const completeness = assessResearchCompleteness({
+    research: lead.research ?? null,
+    researchAt: lead.research_at ?? null,
+    researchOk: lead.research_ok ?? null,
+  });
   return {
     verifiedAt: live.checkedAt,
+    researchStatus: !lead.research
+      ? "not_checked"
+      : completeness.complete
+        ? "verified"
+        : "limited_public_info",
     sourceUrl: live.sourceUrl ?? lead.website ?? "",
     liveCheck: live.status,
     confirmedHook: lead.research?.appreciation_hooks?.[0] ?? null,

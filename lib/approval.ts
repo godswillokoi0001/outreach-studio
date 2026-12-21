@@ -14,6 +14,9 @@ export type BulkApproveScope = "selected" | "view" | "campaign";
 export interface ApprovalCandidate {
   id: string;
   lead_id?: string | null;
+  /** Prospect identity for held/skip dialogs: real name + email, never a label. */
+  prospectName?: string | null;
+  prospectEmail?: string | null;
   campaign_id?: string | null;
   kind?: string | null;
   step?: number | null;
@@ -24,6 +27,8 @@ export interface ApprovalCandidate {
 }
 
 export interface ApprovalLeadContext {
+  prospectName?: string | null;
+  prospectEmail?: string | null;
   research?: ResearchLike | null;
   research_at?: string | null;
   research_ok?: boolean | null;
@@ -37,6 +42,39 @@ export interface ApprovalSkip {
   id: string;
   reason: string;
   category: "held" | "blocked" | "unchecked" | "ineligible" | "already_approved" | "not_found" | "failed";
+  /** Who this item is, so held dialogs never show only a generic label. */
+  prospectName?: string | null;
+  prospectEmail?: string | null;
+}
+
+/** Collapse a reason that repeats itself ("X. X.") into one statement. */
+export function dedupeReasonText(reason: string): string {
+  const parts = String(reason ?? "")
+    .split(/(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const part of parts) {
+    const key = part.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    kept.push(part);
+  }
+  return kept.join(" ") || String(reason ?? "").trim();
+}
+
+function withIdentity(
+  skip: ApprovalSkip,
+  row: ApprovalCandidate,
+  lead?: ApprovalLeadContext | null,
+): ApprovalSkip {
+  return {
+    ...skip,
+    reason: dedupeReasonText(skip.reason),
+    prospectName: row.prospectName ?? lead?.prospectName ?? null,
+    prospectEmail: row.prospectEmail ?? lead?.prospectEmail ?? null,
+  };
 }
 
 export interface BulkApprovalResult {
@@ -82,6 +120,15 @@ function gateCategory(status: string | null | undefined): ApprovalSkip["category
  * campaign; omit it to approve across campaigns (selected/view scopes).
  */
 export function approvalSkipFor(
+  row: ApprovalCandidate,
+  lead: ApprovalLeadContext | null | undefined,
+  options: { campaignId?: string | null } = {},
+): ApprovalSkip | null {
+  const skip = approvalSkipReason(row, lead, options);
+  return skip ? withIdentity(skip, row, lead) : null;
+}
+
+function approvalSkipReason(
   row: ApprovalCandidate,
   lead: ApprovalLeadContext | null | undefined,
   options: { campaignId?: string | null } = {},
@@ -226,31 +273,32 @@ export function partitionCheckAndApprove(
   const skipped: ApprovalSkip[] = [];
   for (const row of rows) {
     const id = row.id;
+    const skip = (category: ApprovalSkip["category"], reason: string) =>
+      skipped.push(withIdentity({ id, category, reason }, row));
     if (row.kind === "followup" || row.kind === "reply" || (row.step != null && Number(row.step) > 1)) {
-      skipped.push({ id, category: "ineligible", reason: "Follow-ups and replies are approved in their own queues, not Email Review." });
+      skip("ineligible", "Follow-ups and replies are approved in their own queues, not Email Review.");
       continue;
     }
     if (row.status === "approved" || row.status === "scheduled") {
-      skipped.push({ id, category: "already_approved", reason: "Already approved — nothing to do." });
+      skip("already_approved", "Already approved — nothing to do.");
       continue;
     }
     if (row.status !== "pending_approval") {
-      skipped.push({
-        id,
-        category: "ineligible",
-        reason: `This email is ${String(row.status ?? "in an unknown state").replace(/_/g, " ")}, so it cannot be checked or approved here.`,
-      });
+      skip(
+        "ineligible",
+        `This email is ${String(row.status ?? "in an unknown state").replace(/_/g, " ")}, so it cannot be checked or approved here.`,
+      );
       continue;
     }
     if (row.sendable === false) {
-      skipped.push({ id, category: "ineligible", reason: "No usable recipient email address, so this email cannot be approved." });
+      skip("ineligible", "No usable recipient email address, so this email cannot be approved.");
       continue;
     }
     if (row.gatekeeper_status === "passed") passedIds.push(id);
     else if (row.gatekeeper_status === "held") {
-      skipped.push({ id, category: "held", reason: "Held by the Gatekeeper — fix it in the Held tab, then approve." });
+      skip("held", "Held by the Gatekeeper — fix it in the Held tab, then approve.");
     } else if (row.gatekeeper_status === "blocked") {
-      skipped.push({ id, category: "blocked", reason: "Blocked by the Gatekeeper — it cannot be approved." });
+      skip("blocked", "Blocked by the Gatekeeper — it cannot be approved.");
     } else if (isGatekeeperUnchecked(row.gatekeeper_status)) {
       checkIds.push(id);
     }

@@ -24,9 +24,11 @@ export type { BulkApprovalResult, BulkApproveScope } from "./approval";
 
 import {
   extractEmailsFromRow,
+  isNameLabel,
   mapHeaders,
   normalizeEmail,
   normalizeWebsite,
+  pickBusinessName,
   type LeadField,
 } from "./columns";
 import { randomId } from "./crypto";
@@ -978,7 +980,10 @@ export async function importSheetRows(
       const col = mapping[field];
       return col === undefined || col < 0 ? "" : String(row[col] ?? "").trim();
     };
-    const business = get("business") || get("contact_name");
+    // "Verified Google listing" is a verification label, never a name:
+    // prefer the real church/business name from the same row.
+    const business = pickBusinessName(get("business"), get("contact_name"), header, row);
+    const contactName = isNameLabel(get("contact_name")) ? "" : get("contact_name");
     const email = normalizeEmail(get("email")) ?? extractEmailsFromRow(row);
     if (!business && !email) {
       skipped += 1;
@@ -988,12 +993,19 @@ export async function importSheetRows(
     if (email && existingByEmail.has(email)) {
       duplicates += 1;
       const existing = existingByEmail.get(email)!;
-      if (input.campaignId && !existing.campaign_id) {
+      const repairName =
+        business && (!existing.business || isNameLabel(existing.business)) ? business : null;
+      if ((input.campaignId && !existing.campaign_id) || repairName) {
         const path = `users/${uid}/leads/${existing.id}`;
         try {
           await updateDoc(doc(db, "users", uid, "leads", existing.id), {
-            campaign_id: input.campaignId,
-            status: existing.status === "new" ? "queued_research" : existing.status,
+            ...(input.campaignId && !existing.campaign_id
+              ? {
+                  campaign_id: input.campaignId,
+                  status: existing.status === "new" ? "queued_research" : existing.status,
+                }
+              : {}),
+            ...(repairName ? { business: clampStr(repairName, 240) } : {}),
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
@@ -1018,7 +1030,7 @@ export async function importSheetRows(
         ownerId: uid,
         campaign_id: input.campaignId ?? null,
         business: clampStr(business, 240),
-        contact_name: clampStr(get("contact_name"), 160),
+        contact_name: clampStr(contactName, 160),
         role: clampStr(get("role"), 160),
         email,
         email_norm: email,

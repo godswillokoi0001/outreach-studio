@@ -32,6 +32,11 @@ const SYNONYMS: Record<LeadField, string[]> = {
     "org",
     "brand",
     "church",
+    "churchname",
+    "nameofchurch",
+    "ministryname",
+    "organizationname",
+    "organisationname",
     "ministry",
     "institution",
     "company/organisation",
@@ -81,6 +86,15 @@ export function mapHeaders(headers: string[]): Record<LeadField, number> {
   for (const field of LEAD_FIELDS) {
     normalized.forEach((header, index) => {
       if (!header) return;
+      // Verification/source/status columns ("Verified Google listing",
+      // "Source", "Listing status") describe provenance, never a name:
+      // they must not map onto business/contact_name.
+      if (
+        (field === "business" || field === "contact_name") &&
+        /verif|listing|source|status|confidence|checked/.test(header)
+      ) {
+        return;
+      }
       const synonyms = SYNONYMS[field];
       if (synonyms.includes(header)) {
         candidates.push({ field, index, score: 100 });
@@ -108,6 +122,38 @@ export function mapHeaders(headers: string[]): Record<LeadField, number> {
     result.contact_name = -1;
   }
   return result;
+}
+
+const NAME_LABEL_RE =
+  /^(?:verified google listing|google listing|verified listing|google business profile|business listing|verified|unverified|not verified|n\/?a|none|unknown|unnamed prospect)$/i;
+
+/** True when a cell value is a verification label, not a real name. */
+export function isNameLabel(value: string | null | undefined): boolean {
+  return NAME_LABEL_RE.test(String(value ?? "").trim());
+}
+
+/**
+ * Pick the real organisation name from imported cells: the mapped business
+ * value unless it is a verification label, in which case a church/business
+ * column in the same row wins. A label is never returned as a name.
+ */
+export function pickBusinessName(
+  mappedBusiness: string,
+  mappedContact: string,
+  header: string[],
+  row: string[],
+): string {
+  const business = String(mappedBusiness ?? "").trim();
+  if (business && !isNameLabel(business)) return business;
+  for (let i = 0; i < header.length; i += 1) {
+    const h = norm(String(header[i] ?? ""));
+    if (!/church|business|company|organisation|organization|ministry/.test(h)) continue;
+    if (/verif|listing|source|status/.test(h)) continue;
+    const value = String(row[i] ?? "").trim();
+    if (value && !isNameLabel(value)) return value;
+  }
+  const contact = String(mappedContact ?? "").trim();
+  return contact && !isNameLabel(contact) ? contact : "";
 }
 
 export function normalizeEmail(value: string): string | null {

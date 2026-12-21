@@ -40,6 +40,7 @@ import type { ComposedEmail } from "./compose";
 import { selectComposeQueue } from "./compose-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
+import { statusAfterQualification } from "./qualification";
 
 export interface BatchResult {
   processed: number;
@@ -302,21 +303,13 @@ export async function runQualifyBatch(
           model: settings.model,
         },
       );
-      const killSwitchHit =
-        Boolean(qualification.kill_switch_triggered) ||
-        qualification.tier === "DISQUALIFIED" ||
-        qualification.category === "not_qualified";
-      const nextStatus =
-        killSwitchHit
-          ? "disqualified"
-          : qualification.category === "needs_research"
-            ? "needs_research"
-            : qualification.score >= minScore
-              ? "qualified"
-              : "disqualified";
+      // Infrastructure/research failure => needs_research with the previous
+      // score kept; below the campaign minimum is researched, not
+      // disqualified. Only evidence-based not_qualified disqualifies.
+      const nextStatus = statusAfterQualification(qualification, minScore);
 
       await updateLeadFields(uid, lead.id, {
-        score: qualification.score,
+        score: qualification.score ?? lead.score ?? null,
         priority: qualification.category,
         score_reason: qualification,
         status: nextStatus,
@@ -326,7 +319,11 @@ export async function runQualifyBatch(
         category: qualification.category,
       });
       processed += 1;
-      details.push(`${lead.business ?? lead.email ?? "Prospect"}: ${qualification.score}/100 (${nextStatus})`);
+      details.push(
+        qualification.score === null || qualification.score === undefined
+          ? `${lead.business ?? lead.email ?? "Prospect"}: not scored (${nextStatus})`
+          : `${lead.business ?? lead.email ?? "Prospect"}: ${qualification.score}/100 (${nextStatus})`,
+      );
       if (i < batch.length - 1) await sleep(900);
     } catch (err) {
       errors.push(`${lead.business ?? lead.email ?? lead.id}: ${errorMessage(err)}`);

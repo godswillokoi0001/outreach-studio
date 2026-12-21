@@ -1,5 +1,6 @@
 import type { SendingTier } from "./global-knowledge/types";
 import { isPlaceholderOrSyntheticEmail } from "./search/contactGate";
+import { isHardDisqualifierReason, isInfrastructureFailureReason } from "./qualification";
 import type { Campaign, Lead, LeadStatus, Message } from "./types";
 
 export const DEFAULT_CAMPAIGN_MIN_SCORE = 65;
@@ -45,11 +46,33 @@ export function isSelfSendEmail(senderEmail?: string | null, recipientEmail?: st
   return Boolean(from && to && from === to);
 }
 
+/**
+ * Legacy records disqualified purely by an infrastructure/research failure
+ * ("None due to infrastructure failure", score 0) are not kill-switched:
+ * they need research, not a hard gate.
+ */
+export function isInfrastructureDisqualified(lead: Partial<Lead> | null | undefined): boolean {
+  if (!lead) return false;
+  if (["unsubscribed", "suppressed", "bounced"].includes(String(lead.status ?? ""))) return false;
+  const reason = lead.score_reason as
+    | (Lead["score_reason"] & { qualification_failure_reason?: string | null })
+    | null
+    | undefined;
+  const text =
+    reason?.qualification_failure_reason ||
+    reason?.disqualification_reason ||
+    reason?.disqualify_reason ||
+    "";
+  return Boolean(text) && isInfrastructureFailureReason(text) && !isHardDisqualifierReason(text);
+}
+
 export function isLeadKillSwitchTriggered(lead: Partial<Lead> | null | undefined): boolean {
   if (!lead) return true;
-  if (lead.status === "disqualified" || lead.status === "unsubscribed" || lead.status === "suppressed" || lead.status === "bounced") {
+  if (lead.status === "unsubscribed" || lead.status === "suppressed" || lead.status === "bounced") {
     return true;
   }
+  if (isInfrastructureDisqualified(lead)) return false;
+  if (lead.status === "disqualified") return true;
   const reason = lead.score_reason as
     | (Lead["score_reason"] & { kill_switch_triggered?: boolean; tier?: string })
     | null
@@ -129,6 +152,15 @@ export function evaluateLeadSendEligibility(input: {
       eligible: false,
       code: "KILL_SWITCH",
       reason: disqReason,
+    };
+  }
+
+  if (isInfrastructureDisqualified(input.lead)) {
+    return {
+      eligible: false,
+      code: "UNSCORED",
+      reason:
+        "Qualification previously failed for infrastructure/research reasons, so this lead needs research and re-qualification — it was not disqualified on evidence.",
     };
   }
 
