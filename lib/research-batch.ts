@@ -56,11 +56,17 @@ export function researchIsStale(lead: Pick<Lead, "research" | "research_at">, no
 
 /** The "unresearched or stale" filter behind Research Next N. */
 export function needsBatchResearch(
-  lead: Pick<Lead, "research" | "research_at" | "status">,
+  lead: Pick<Lead, "research" | "research_at" | "status"> & { research_ok?: boolean },
   now = Date.now(),
 ): boolean {
   if (isBlockedResearchLead(lead)) return false;
-  return !hasVerifiedResearch(lead) || researchIsStale(lead, now);
+  if (researchIsStale(lead, now)) return true;
+  if (hasVerifiedResearch(lead)) return false;
+  // List reads strip the research blob, so a fresh verified pass shows up
+  // only as research_ok + research_at. Without this every lead looks
+  // unresearched and "next" batches re-research the whole campaign.
+  if (!lead.research && lead.research_ok) return false;
+  return true;
 }
 
 export function chunkLeadIds(ids: string[], size = RESEARCH_BATCH_CHUNK_SIZE): string[][] {
@@ -93,8 +99,7 @@ export function buildResearchBatchPlan(input: {
 
   let candidates = input.leads.filter((lead) => {
     if (input.mode === "selected" && !selected.has(lead.id)) return false;
-    if (input.mode === "next" && !needsBatchResearch(lead, now)) return false;
-    if (input.mode === "campaign" && isBlockedResearchLead(lead)) {
+    if ((input.mode === "campaign" || input.mode === "next") && isBlockedResearchLead(lead)) {
       skipped.push({
         leadId: lead.id,
         business: lead.business,
@@ -102,6 +107,7 @@ export function buildResearchBatchPlan(input: {
       });
       return false;
     }
+    if (input.mode === "next" && !needsBatchResearch(lead, now)) return false;
     return true;
   });
 

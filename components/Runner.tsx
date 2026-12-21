@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { errorMessage } from "@/lib/client";
 import {
   runComposeBatch,
@@ -13,9 +13,26 @@ import {
 } from "@/lib/pipeline-client";
 import { useAuth } from "./AuthProvider";
 import { useTaskDock, type TaskHandle } from "./Loading";
-import { confirmDialog } from "./Feedback";
+import { confirmDialog, useToast } from "./Feedback";
+import { invalidateDataCache } from "@/lib/db-client";
 
 let activeRunner: string | null = null;
+const runnerListeners = new Set<() => void>();
+
+/** Shared busy state: while any batch runs, every Runner button disables. */
+function setActiveRunner(next: string | null): void {
+  activeRunner = next;
+  for (const listener of runnerListeners) listener();
+}
+
+function subscribeRunner(listener: () => void): () => void {
+  runnerListeners.add(listener);
+  return () => runnerListeners.delete(listener);
+}
+
+function useSharedRunnerBusy(): string | null {
+  return useSyncExternalStore(subscribeRunner, () => activeRunner, () => null);
+}
 
 /** A batch that loses the tab to a reload or crash is resumed from a user-scoped key. */
 function jobStorageKey(uid: string): string {
@@ -86,6 +103,7 @@ export function BatchRunner({
   onDone,
   confirmText,
   limit = 3,
+  disabled = false,
 }: {
   type: RunnerType;
   campaignId?: string;
@@ -94,9 +112,12 @@ export function BatchRunner({
   onDone?: () => void | Promise<void>;
   confirmText?: string;
   limit?: number;
+  disabled?: boolean;
 }) {
   const { user, workspaceToken, reconnectWorkspace } = useAuth();
   const dock = useTaskDock();
+  const toast = useToast();
+  const sharedBusy = useSharedRunnerBusy();
   const [running, setRunning] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -104,6 +125,14 @@ export function BatchRunner({
   const stallCount = useRef(0);
   const pausedRef = useRef(false);
   const runRef = useRef<(() => Promise<void>) | null>(null);
+
+  const runnerTargetKey = `${type}:${campaignId ?? "all"}`;
+  const [prevTargetKey, setPrevTargetKey] = useState(runnerTargetKey);
+  if (prevTargetKey !== runnerTargetKey) {
+    setPrevTargetKey(runnerTargetKey);
+    setNote(null);
+    setError(null);
+  }
 
   const executeBatch = async (): Promise<BatchResult> => {
     switch (type) {
@@ -123,10 +152,19 @@ export function BatchRunner({
   };
 
   const run = async () => {
-    if (activeRunner) return;
+    if (activeRunner || disabled) return;
+    const runnerKey = `${user.uid}:${type}:${campaignId ?? "all"}`;
+    setActiveRunner(runnerKey);
+    const releaseClaim = () => {
+      if (activeRunner === runnerKey) setActiveRunner(null);
+    };
     if ((type === "send" || type === "sync") && !workspaceToken) {
-      const ok = await reconnectWorkspace();
-      if (!ok) return;
+      const ok = await reconnectWorkspace().catch(() => false);
+      if (!ok) {
+        releaseClaim();
+        toast.error("Google is not connected", "Connect Google, then try again. Nothing was sent.");
+        return;
+      }
     }
     if (confirmText) {
       const proceed = await confirmDialog({
@@ -135,10 +173,12 @@ export function BatchRunner({
         confirmLabel: type === "send" ? "Send now" : "Continue",
         tone: type === "send" ? "bad" : "info",
       });
-      if (!proceed) return;
+      if (!proceed) {
+        releaseClaim();
+        return;
+      }
     }
 
-    activeRunner = `${user.uid}:${type}:${campaignId ?? "all"}`;
     stopRef.current = false;
     stallCount.current = 0;
     pausedRef.current = false;
@@ -161,12 +201,21 @@ export function BatchRunner({
 
     let total = 0;
     let ended = false;
+    const waitInterruptibly = async (ms: number) => {
+      let remaining = ms;
+      while (remaining > 0 && !stopRef.current) {
+        const slice = Math.min(250, remaining);
+        await new Promise<void>((resolve) => setTimeout(resolve, slice));
+        remaining -= slice;
+      }
+    };
     try {
       for (let i = 0; i < 80; i++) {
         if (stopRef.current) {
           ended = true;
           handle.finish("stopped", `Stopped after ${total} item${total === 1 ? "" : "s"}. Progress is saved.`);
           setNote(`Stopped. ${total} processed; progress is saved.`);
+          toast.info(`${TITLES[type]} stopped`, `${total} processed; progress is saved.`);
           break;
         }
 
@@ -204,7 +253,7 @@ export function BatchRunner({
             detail: `Retrying briefly in ${waitSec}s (attempt ${stallCount.current}/${MAX_STALLS})…`,
             estimatedMs: Date.now() - startedAt + waitSec * 1000 + 4_000,
           });
-          await new Promise<void>((resolve) => setTimeout(resolve, waitSec * 1000));
+          await waitInterruptibly(waitSec * 1000);
           continue;
         }
 
@@ -218,6 +267,7 @@ export function BatchRunner({
           pausedRef.current = true;
           handle.finish("error", pausedMessage);
           setNote(pausedMessage);
+          toast.error(`${TITLES[type]} paused`, pausedMessage);
           break;
         }
 
@@ -226,6 +276,8 @@ export function BatchRunner({
           const message = total ? `Finished: ${total} processed.` : result.info || "Nothing to process.";
           handle.finish(result.errors.length && !total ? "error" : "done", message);
           setNote(message);
+          if (result.errors.length && !total) toast.error(TITLES[type], result.errors[0]);
+          else toast.success(TITLES[type], message);
           break;
         }
 
@@ -234,6 +286,7 @@ export function BatchRunner({
           const message = result.info || "Nothing further to process.";
           handle.finish("done", message);
           setNote(message);
+          toast.info(TITLES[type], message);
           break;
         }
 
@@ -244,22 +297,39 @@ export function BatchRunner({
             detail: `${result.info ? `${result.info}. ` : ""}Waiting ${wait}s to respect your send interval…`,
             estimatedMs: Date.now() - startedAt + wait * 1000 + Math.max(1200, result.remaining * PER_ITEM_MS[type]),
           });
-          await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+          await waitInterruptibly(wait * 1000);
         }
       }
       if (!ended) {
         const message = `Processed ${total}. Press the button again to keep going from where this stopped.`;
         handle.finish("done", message);
         setNote(message);
+        toast.info(TITLES[type], message);
       }
-      await onDone?.();
+      // Batches write on the server; drop the read cache so the page
+      // reload that follows shows the new state, not the pre-batch one.
+      invalidateDataCache();
+      try {
+        await onDone?.();
+      } catch {
+        // The batch itself finished; a failed page refresh must not be
+        // reported as a batch failure.
+        toast.error("Could not refresh this page", "The batch finished. Reload to see the latest counts.");
+      }
     } catch (err) {
       const message = errorMessage(err);
       setError(message);
       setNote(null);
       handle.finish("error", message);
+      toast.error(`${TITLES[type]} failed`, message);
+      invalidateDataCache();
+      try {
+        await onDone?.();
+      } catch {
+        /* refresh failure is secondary to the batch error already shown */
+      }
     } finally {
-      activeRunner = null;
+      setActiveRunner(null);
       // A paused run stays resumable; a finished or stopped one does not.
       writeStoredJob(
         user.uid,
@@ -278,7 +348,7 @@ export function BatchRunner({
   // Resume a batch that was interrupted by a reload or a crash. Sending is
   // excluded: email always needs a deliberate confirmation press.
   useEffect(() => {
-    if (type === "send") return undefined;
+    if (type === "send" || disabled) return undefined;
     const job = readStoredJob(user.uid);
     if (!job || job.type !== type || job.campaignId !== campaignId) return undefined;
     if (Date.now() - job.startedAt > RESUME_WINDOW_MS) {
@@ -291,14 +361,16 @@ export function BatchRunner({
       void runRef.current?.();
     }, 700);
     return () => window.clearTimeout(timer);
-  }, [user.uid, type, campaignId]);
+  }, [user.uid, type, campaignId, disabled]);
 
+  const anotherRunning = sharedBusy !== null && !running;
   return (
     <span className="row" style={{ gap: 8 }}>
       <button
         className={`btn btn-sm${variant === "primary" ? " btn-primary" : ""}`}
         onClick={() => void run()}
-        disabled={running}
+        disabled={running || anotherRunning || disabled}
+        title={anotherRunning ? "Another batch is running. Wait for it to finish." : undefined}
         type="button"
       >
         {running ? "Working…" : label}
