@@ -157,7 +157,7 @@ export async function runFixAndRerunFailed(input: {
           maxAttempts: MAX_PROCESS_ATTEMPTS,
           ...(input.mode ? { mode: input.mode } : {}),
         },
-        { attachWorkspace: true, retryTransient: false, signal },
+        { attachWorkspace: true, retryTransient: false, signal, timeoutMs: 60_000 },
       );
 
       if (Array.isArray(res.needsRetryIds) && res.needsRetryIds.includes(id)) {

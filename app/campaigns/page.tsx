@@ -14,7 +14,10 @@ import { prospectDisplayName } from "@/lib/review-queue";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
 import { Badge, Banner, Card, EmptyState, ErrorBanner, Field, LoadingState } from "@/components/ui";
 import { MoreActionsMenu, type ActionMenuItem } from "@/components/ui/PageActionBar";
-import { confirmDialog } from "@/components/Feedback";
+import { confirmDialog, useToast } from "@/components/Feedback";
+import { campaignActionsForStatus, campaignCanRunBatches, type CampaignAction } from "@/lib/campaign-status";
+import { formatImportReport } from "@/lib/import-report";
+import { invalidateDataCache } from "@/lib/db-client";
 import { authedPost, errorMessage } from "@/lib/client";
 import { runWithAutoRetry } from "@/lib/resilience/client-runner";
 import {
@@ -75,6 +78,7 @@ type Enriched = Campaign & {
 
 export default function CampaignsPage() {
   const { user, workspaceToken, reconnectWorkspace } = useAuth();
+  const toast = useToast();
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -93,6 +97,10 @@ export default function CampaignsPage() {
   const [startWith, setStartWith] = useState<"unassigned" | "recent" | "empty">("unassigned");
   const [selectedId, setSelectedId] = usePersistedPageState<string>("campaigns:selected", "");
   const fullInstructionRef = useRef("");
+  // Idempotent create: if assigning/importing fails after the campaign row
+  // exists, retrying reuses that campaign instead of creating a duplicate.
+  const createdCampaignRef = useRef<{ planKey: string; campaign: Campaign } | null>(null);
+  const [createResumable, setCreateResumable] = useState(false);
 
   // "Open Campaign →" links (toasts, prospect research) select that campaign.
   useEffect(() => {
@@ -103,7 +111,13 @@ export default function CampaignsPage() {
     }
   }, [campaigns, selectedId, setSelectedId]);
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (force = false) => {
+    if (force) {
+      invalidateDataCache("campaigns");
+      invalidateDataCache("leads");
+      invalidateDataCache("messages");
+      invalidateDataCache("replies");
+    }
     setLoading(true);
     setError(null);
     try {
@@ -183,14 +197,10 @@ export default function CampaignsPage() {
     () => leads.filter((l) => !l.campaign_id && l.status === "new").length,
     [leads],
   );
-  const recentCount = useMemo(
-    () =>
-      [...leads]
-        .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
-        .slice(0, 50)
-        .filter((l) => !l.campaign_id && l.status === "new").length,
-    [leads],
-  );
+  // Same pool as "unassigned" (new + no campaign), newest first, capped by
+  // the plan limit at create time — the count must not slice first and
+  // filter second, which understated it.
+  const recentCount = unassignedCount;
 
   const makePlan = async () => {
     if (instruction.trim().length < 8 && !criteria.industry) return;
@@ -231,92 +241,121 @@ export default function CampaignsPage() {
         model: settings.model,
       });
       rememberLocation(geo);
+      createdCampaignRef.current = null;
+      setCreateResumable(false);
       setPlan(result.plan);
     } catch (err) {
-      setFailure(errorMessage(err));
+      const message = errorMessage(err);
+      setFailure(message);
+      toast.error("Could not build the plan", message);
     } finally {
       setBusy(null);
     }
   };
 
   const create = async () => {
-    if (!plan) return;
+    if (!plan || busy !== null) return;
     setBusy("create");
     setFailure(null);
+    setNotice(null);
+    const planKey = `${plan.name}|${fullInstructionRef.current || instruction}|${plan.sheet_url}|${startWith}`;
     try {
-      let importedCount = 0;
-      const campaign = await createCampaign(user.uid, {
-        name: plan.name,
-        instruction: fullInstructionRef.current || instruction,
-        config: {
-          ...plan.config,
-          summary: plan.summary,
-          warnings: plan.warnings,
-        },
-        sheetSource: plan.sheet_url || null,
-      });
+      let campaign: Campaign;
+      const resumed = createdCampaignRef.current?.planKey === planKey;
+      if (resumed) {
+        campaign = createdCampaignRef.current!.campaign;
+      } else {
+        campaign = await createCampaign(user.uid, {
+          name: plan.name,
+          instruction: fullInstructionRef.current || instruction,
+          config: {
+            ...plan.config,
+            // Approval is always required; auto-approve flags are dead.
+            require_approval: true,
+            auto_approve_initial: false,
+            auto_approve_followups: false,
+            summary: plan.summary,
+            warnings: plan.warnings,
+          },
+          sheetSource: plan.sheet_url || null,
+        });
+        createdCampaignRef.current = { planKey, campaign };
+        setCreateResumable(true);
+      }
 
+      let assignedCount = 0;
+      let importReport: string | null = null;
       if (plan.sheet_url) {
         if (!workspaceToken) {
           await reconnectWorkspace();
         }
-        try {
-          const tabsRes = await authedPost<{ spreadsheetId: string; tabs: { title: string }[] }>(
-            "/api/workspace/sheets",
-            { action: "tabs", url: plan.sheet_url },
-            { requireWorkspace: true },
-          );
-          const firstTab = tabsRes.tabs[0]?.title;
-          if (firstTab) {
-            const valuesRes = await authedPost<{ spreadsheetId: string; tab: string; values: string[][] }>(
-              "/api/workspace/sheets",
-              { action: "values", url: plan.sheet_url, tab: firstTab },
-              { requireWorkspace: true },
-            );
-            const imp = await importSheetRows(user.uid, {
-              spreadsheetId: valuesRes.spreadsheetId,
-              tab: valuesRes.tab,
-              rows: valuesRes.values,
-              limit: plan.config.lead_count,
-              campaignId: campaign.id,
-            });
-            importedCount = imp.created;
-          }
-        } catch (sheetErr) {
-          setFailure(
-            `Campaign created, but sheet import hit an issue: ${errorMessage(sheetErr)}. You can import via the Google Sheets page.`,
-          );
+        const tabsRes = await authedPost<{ spreadsheetId: string; tabs: { title: string }[] }>(
+          "/api/workspace/sheets",
+          { action: "tabs", url: plan.sheet_url },
+          { requireWorkspace: true },
+        );
+        const firstTab = tabsRes.tabs[0]?.title;
+        if (!firstTab) {
+          throw new Error("That spreadsheet has no worksheet to import from. The campaign was created; import prospects from the Google Sheets page, or press Create again after fixing the sheet.");
         }
+        const valuesRes = await authedPost<{ spreadsheetId: string; tab: string; values: string[][] }>(
+          "/api/workspace/sheets",
+          { action: "values", url: plan.sheet_url, tab: firstTab },
+          { requireWorkspace: true },
+        );
+        const imp = await importSheetRows(user.uid, {
+          spreadsheetId: valuesRes.spreadsheetId,
+          tab: valuesRes.tab,
+          rows: valuesRes.values,
+          limit: plan.config.lead_count,
+          campaignId: campaign.id,
+        });
+        assignedCount = imp.created;
+        importReport = formatImportReport(imp);
       } else if (startWith === "unassigned") {
-        importedCount = await assignLeadsToCampaign(user.uid, campaign.id, plan.config);
+        assignedCount = await assignLeadsToCampaign(user.uid, campaign.id, plan.config);
       } else if (startWith === "recent") {
         const recent = [...leads]
           .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
           .filter((l) => !l.campaign_id && l.status === "new")
           .slice(0, plan.config.lead_count)
           .map((l) => l.id);
-        importedCount = recent.length
+        assignedCount = recent.length
           ? await addLeadsToCampaign(user.uid, campaign.id, recent)
           : 0;
       }
 
       setNotice(
-        `Campaign created${importedCount ? ` with ${importedCount} prospects assigned` : ""}. Open it on the left, then take the next step it shows.`,
+        `Campaign ${resumed ? "resumed" : "created"}${assignedCount ? ` with ${assignedCount} prospects assigned` : " with no prospects assigned yet"}. ${importReport ?? ""} Open it on the left, then take the next step it shows.`.replace(/\s+/g, " "),
       );
+      toast.success(
+        resumed ? "Campaign creation finished" : "Campaign created",
+        assignedCount ? `${assignedCount} prospects assigned.` : "No prospects assigned yet.",
+      );
+      createdCampaignRef.current = null;
+      setCreateResumable(false);
       setSelectedId(campaign.id);
       setPlannerOpen(false);
       setPlan(null);
       setInstruction("");
-      await reload();
+      await reload(true);
     } catch (err) {
-      setFailure(errorMessage(err));
+      const message = errorMessage(err);
+      const created = createdCampaignRef.current?.planKey === planKey;
+      setFailure(
+        created
+          ? `The campaign was created, but finishing setup failed: ${message} Press Create again to resume — it will not create a duplicate campaign.`
+          : message,
+      );
+      toast.error(created ? "Campaign setup incomplete" : "Could not create campaign", message);
+      if (created) await reload(true);
     } finally {
       setBusy(null);
     }
   };
 
-  const addProspects = async (campaignId: string, leadIds: string[]) => {
-    if (leadIds.length === 0) return;
+  const addProspects = async (campaignId: string, leadIds: string[]): Promise<boolean> => {
+    if (leadIds.length === 0) return false;
     setBusy(`${campaignId}:add`);
     setFailure(null);
     setNotice(null);
@@ -331,16 +370,21 @@ export default function CampaignsPage() {
           ? `Added ${moved} prospect${moved === 1 ? "" : "s"} to this campaign. New ones are queued, so research can run now.`
           : "Those prospects are already in this campaign.",
       );
-      await reload();
+      if (moved) toast.success("Prospects added", `${moved} added to this campaign.`);
+      await reload(true);
+      return true;
     } catch (err) {
-      setFailure(errorMessage(err));
+      const message = errorMessage(err);
+      setFailure(message);
+      toast.error("Could not add prospects", message);
+      return false;
     } finally {
       setBusy(null);
     }
   };
 
-  const removeProspects = async (campaignId: string, leadIds: string[]) => {
-    if (leadIds.length === 0) return;
+  const removeProspects = async (campaignId: string, leadIds: string[]): Promise<boolean> => {
+    if (leadIds.length === 0) return false;
     setBusy(`${campaignId}:remove`);
     setFailure(null);
     setNotice(null);
@@ -351,32 +395,77 @@ export default function CampaignsPage() {
           ? `Took ${moved} prospect${moved === 1 ? "" : "s"} out of this campaign. Their research, score and email history are kept, so you can move them elsewhere from Leads.`
           : "Those prospects were not in this campaign.",
       );
-      await reload();
+      await reload(true);
+      return true;
     } catch (err) {
-      setFailure(errorMessage(err));
+      const message = errorMessage(err);
+      setFailure(message);
+      toast.error("Could not remove prospects", message);
+      return false;
     } finally {
       setBusy(null);
     }
   };
 
-  const act = async (
-    campaign: Campaign,
-    action: "approve" | "pause" | "resume" | "unarchive" | "archive" | "complete" | "delete" | "assign",
-  ) => {
-    const confirmations: Record<string, string> = {
-      approve:
-        "Approve this campaign? Research, writing and sending become available. Each email still needs your approval before it leaves.",
-      pause: "Pause this campaign? Nothing is researched or sent until you resume.",
-      unarchive: "Unarchive this campaign? It returns to your active list.",
-      archive: "Archive this campaign? It stops appearing in your active list.",
+  const act = async (campaign: Campaign, action: CampaignAction) => {
+    if (busy !== null) return;
+    if (!campaignActionsForStatus(campaign.status).includes(action)) {
+      toast.error(
+        "That action is not available",
+        `A ${label(campaign.status)} campaign cannot be ${action === "assign" ? "given more prospects" : `${action}d`} from here. Reload to see its current status.`,
+      );
+      return;
+    }
+    const memberCount = leads.filter((l) => l.campaign_id === campaign.id).length;
+    const confirmations: Partial<Record<CampaignAction, { title: string; message: string; confirmLabel: string; tone: "bad" | "info" }>> = {
+      approve: {
+        title: "Approve this campaign?",
+        message: "Research, writing and sending become available. Each email still needs your approval before it leaves.",
+        confirmLabel: "Approve campaign",
+        tone: "info",
+      },
+      pause: {
+        title: "Pause this campaign?",
+        message: "Nothing is researched or sent until you resume.",
+        confirmLabel: "Pause campaign",
+        tone: "info",
+      },
+      resume: {
+        title: "Resume this campaign?",
+        message: "Research, writing and sending become available again, exactly where you stopped.",
+        confirmLabel: "Resume campaign",
+        tone: "info",
+      },
+      complete: {
+        title: "Mark this campaign complete?",
+        message: "Batches stop for this campaign. Prospects, emails and replies are kept, and you can archive it afterwards.",
+        confirmLabel: "Mark complete",
+        tone: "info",
+      },
+      unarchive: {
+        title: "Unarchive this campaign?",
+        message: "It returns to your active list as approved.",
+        confirmLabel: "Unarchive campaign",
+        tone: "info",
+      },
+      archive: {
+        title: "Archive this campaign?",
+        message: "It stops appearing in your active list and batches are disabled. Nothing is deleted.",
+        confirmLabel: "Archive campaign",
+        tone: "bad",
+      },
+      delete: {
+        title: `Delete "${campaign.name}"?`,
+        message: memberCount
+          ? `The campaign is deleted and its ${memberCount} prospect${memberCount === 1 ? " is" : "s are"} unlinked — prospects, research and email history are kept and can be moved to another campaign from Leads. This cannot be undone.`
+          : "The campaign is deleted. This cannot be undone.",
+        confirmLabel: "Delete campaign",
+        tone: "bad",
+      },
     };
-    if (confirmations[action]) {
-      const proceed = await confirmDialog({
-        title: "Confirm this campaign action",
-        message: confirmations[action],
-        confirmLabel: "Continue",
-        tone: action === "archive" ? "bad" : "info",
-      });
+    const confirmation = confirmations[action];
+    if (confirmation) {
+      const proceed = await confirmDialog(confirmation);
       if (!proceed) return;
     }
     setBusy(`${campaign.id}:${action}`);
@@ -390,15 +479,33 @@ export default function CampaignsPage() {
             ? `Added ${assigned} unprocessed prospect${assigned === 1 ? "" : "s"} to ${campaign.name}.`
             : "No matching unprocessed prospects were found.",
         );
+        if (assigned) toast.success("Prospects added", `${assigned} added to ${campaign.name}.`);
       } else if (action === "delete") {
-        await deleteCampaign(user.uid, campaign.id);
-        setNotice(`Campaign "${campaign.name}" deleted.`);
+        const { unlinked } = await deleteCampaign(user.uid, campaign.id);
+        if (selectedId === campaign.id) setSelectedId("");
+        setNotice(
+          `Campaign "${campaign.name}" deleted${unlinked ? ` and ${unlinked} prospect${unlinked === 1 ? "" : "s"} unlinked (kept in Leads)` : ""}.`,
+        );
+        toast.success("Campaign deleted", unlinked ? `${unlinked} prospects unlinked and kept.` : undefined);
       } else {
         await updateCampaignAction(user.uid, campaign.id, action);
+        const doneLabel: Record<string, string> = {
+          approve: "Campaign approved",
+          pause: "Campaign paused",
+          resume: "Campaign resumed",
+          unarchive: "Campaign unarchived",
+          archive: "Campaign archived",
+          complete: "Campaign completed",
+        };
+        setNotice(`${doneLabel[action] ?? "Campaign updated"}: ${campaign.name}.`);
+        toast.success(doneLabel[action] ?? "Campaign updated", campaign.name);
       }
-      await reload();
+      await reload(true);
     } catch (err) {
-      setFailure(errorMessage(err));
+      const message = errorMessage(err);
+      setFailure(message);
+      toast.error("Campaign action failed", message);
+      await reload(true);
     } finally {
       setBusy(null);
     }
@@ -435,7 +542,12 @@ export default function CampaignsPage() {
       <div className="stack">
         {failure && <ErrorBanner>{failure}</ErrorBanner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
-        {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
+        {error && <ErrorBanner onRetry={() => void reload(true)}>{error}</ErrorBanner>}
+        {(leads.length >= 1000 || messages.length >= 1000 || replies.length >= 1000 || campaigns.length >= 1000) && (
+          <Banner tone="warn">
+            Showing the first 1,000 loaded rows per list. Campaign counts cover loaded prospects, emails and replies only.
+          </Banner>
+        )}
 
         {plannerOpen && (
           <Card
@@ -444,10 +556,28 @@ export default function CampaignsPage() {
           >
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>1 · Who to target</div>
             <div className="discover-inputs">
-              <LocationPicker value={geo} onChange={setGeo} title="Target location" />
+              <LocationPicker
+                value={geo}
+                onChange={(next) => {
+                  setGeo(next);
+                  setPlan(null);
+                  createdCampaignRef.current = null;
+                  setCreateResumable(false);
+                  setFailure(null);
+                  setNotice(null);
+                }}
+                title="Target location"
+              />
               <CriteriaForm
                 value={criteria}
-                onChange={setCriteria}
+                onChange={(next) => {
+                  setCriteria(next);
+                  setPlan(null);
+                  createdCampaignRef.current = null;
+                  setCreateResumable(false);
+                  setFailure(null);
+                  setNotice(null);
+                }}
                 uid={user.uid}
                 busy={busy !== null}
               />
@@ -460,7 +590,9 @@ export default function CampaignsPage() {
                     type="radio"
                     name="start-with"
                     checked={startWith === "unassigned"}
-                    onChange={() => setStartWith("unassigned")}
+                    disabled={busy !== null}
+                    onChange={() => { setStartWith("unassigned"); setPlan(null); createdCampaignRef.current = null;
+      setCreateResumable(false); }}
                   />
                   <span>Unassigned prospects ({unassignedCount})</span>
                 </label>
@@ -469,7 +601,9 @@ export default function CampaignsPage() {
                     type="radio"
                     name="start-with"
                     checked={startWith === "recent"}
-                    onChange={() => setStartWith("recent")}
+                    disabled={busy !== null}
+                    onChange={() => { setStartWith("recent"); setPlan(null); createdCampaignRef.current = null;
+      setCreateResumable(false); }}
                   />
                   <span>Most recently added ({recentCount})</span>
                 </label>
@@ -478,7 +612,9 @@ export default function CampaignsPage() {
                     type="radio"
                     name="start-with"
                     checked={startWith === "empty"}
-                    onChange={() => setStartWith("empty")}
+                    disabled={busy !== null}
+                    onChange={() => { setStartWith("empty"); setPlan(null); createdCampaignRef.current = null;
+      setCreateResumable(false); }}
                   />
                   <span>Start empty</span>
                 </label>
@@ -494,7 +630,15 @@ export default function CampaignsPage() {
               <textarea
                 className="textarea"
                 value={instruction}
-                onChange={(e) => setInstruction(e.target.value)}
+                disabled={busy !== null}
+                onChange={(e) => {
+                  setInstruction(e.target.value);
+                  setPlan(null);
+                  createdCampaignRef.current = null;
+                  setCreateResumable(false);
+                  setFailure(null);
+                  setNotice(null);
+                }}
                 placeholder="Optional. For example: only churches with a Facebook page and no website."
                 rows={3}
                 aria-label="Campaign instruction"
@@ -519,7 +663,7 @@ export default function CampaignsPage() {
             )}
 
             {plan && (
-              <div className="stack" style={{ marginTop: 20 }}>
+              <fieldset disabled={busy !== null} className="stack" style={{ marginTop: 20, border: 0, padding: 0, minWidth: 0 }}>
                 <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>Review the plan</div>
                 <Banner tone="info">
                   <strong style={{ display: "block", marginBottom: 4 }}>{plan.name}</strong>
@@ -538,11 +682,11 @@ export default function CampaignsPage() {
                 {plan.sheet_url && <p className="tiny">Prospects will be imported from: {plan.sheet_url}</p>}
                 <div className="row">
                   <button className="btn btn-primary" onClick={() => void create()} disabled={busy !== null} type="button">
-                    {busy === "create" ? "Creating…" : "Create campaign"}
+                    {busy === "create" ? "Creating…" : createResumable ? "Resume creation" : "Create campaign"}
                   </button>
                   <span className="tiny muted">You approve it from the campaign panel before anything runs.</span>
                 </div>
-              </div>
+              </fieldset>
             )}
           </Card>
         )}
@@ -553,7 +697,22 @@ export default function CampaignsPage() {
           </Card>
         )}
 
-        {!loading && enriched.length === 0 && (
+        {!loading && enriched.length === 0 && error && (
+          <Card>
+            <EmptyState
+              title="Campaigns could not be loaded"
+              actions={
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void reload(true)}>
+                  Try again
+                </button>
+              }
+            >
+              This does not mean you have no campaigns. Check your connection and try again.
+            </EmptyState>
+          </Card>
+        )}
+
+        {!loading && enriched.length === 0 && !error && (
           <Card>
             <EmptyState
               title="No campaigns yet"
@@ -629,6 +788,7 @@ export default function CampaignsPage() {
             {selected && (
               <section aria-label={`${selected.name} workspace`}>
                 <CampaignDetail
+                  key={selected.id}
                   campaign={selected}
                   busy={busy}
                   prospects={leads.filter((lead) => lead.campaign_id === selected.id)}
@@ -636,7 +796,7 @@ export default function CampaignsPage() {
                   onAct={act}
                   onAddLeads={addProspects}
                   onRemoveLeads={removeProspects}
-                  onDone={reload}
+                  onDone={() => reload(true)}
                 />
               </section>
             )}
@@ -661,9 +821,9 @@ function CampaignDetail({
   prospects: Lead[];
   allLeads: Lead[];
   busy: string | null;
-  onAct: (campaign: Campaign, action: "approve" | "pause" | "resume" | "unarchive" | "archive" | "complete" | "delete" | "assign") => Promise<void>;
-  onAddLeads: (campaignId: string, leadIds: string[]) => Promise<void>;
-  onRemoveLeads: (campaignId: string, leadIds: string[]) => Promise<void>;
+  onAct: (campaign: Campaign, action: CampaignAction) => Promise<void>;
+  onAddLeads: (campaignId: string, leadIds: string[]) => Promise<boolean>;
+  onRemoveLeads: (campaignId: string, leadIds: string[]) => Promise<boolean>;
   onDone: () => void | Promise<void>;
 }) {
   const c = campaign;
@@ -708,7 +868,7 @@ function CampaignDetail({
       state: c.toQualify ? "active" : c.qualified ? "done" : "idle",
     },
     {
-      label: "Emails drafted",
+      label: "Emails written",
       value: c.drafted,
       note: c.toCompose
         ? `${c.toCompose} still need an email`
@@ -739,7 +899,7 @@ function CampaignDetail({
             {c.sheet_source ? " · linked to a worksheet" : ""}
             {c.config.services?.length ? ` · ${c.config.services.join(", ")}` : ""}
             {` · minimum score ${c.config.min_score} / 100`}
-            {c.config.require_approval ? " · approval required" : " · auto-send when approved"}
+            {" · approval required for every email"}
           </div>
         </div>
         <div className="row" style={{ gap: 8 }}>
@@ -761,60 +921,26 @@ function CampaignDetail({
                   onSelect: () => router.push("/conversations"),
                 },
                 { label: "All prospects", section: "Go to", onSelect: () => router.push("/leads") },
-                ...(c.status !== "approved" && c.status !== "completed" && c.status !== "archived"
-                  ? [
-                      {
-                        label: "Approve campaign",
-                        section: "Manage",
-                        disabled: busy !== null,
-                        onSelect: () => void onAct(c, "approve"),
-                      } as ActionMenuItem,
-                    ]
-                  : []),
-                {
-                  label: "Add unassigned prospects",
-                  section: "Manage",
-                  disabled: busy !== null,
-                  onSelect: () => void onAct(c, "assign"),
-                },
-                c.status === "paused"
-                  ? {
-                      label: "Resume campaign",
-                      section: "Manage",
-                      disabled: busy !== null,
-                      onSelect: () => void onAct(c, "resume"),
-                    }
-                  : {
-                      label: "Pause campaign",
-                      section: "Manage",
-                      disabled: busy !== null,
-                      onSelect: () => void onAct(c, "pause"),
-                    },
-                c.status === "archived"
-                  ? {
-                      label: "Unarchive campaign",
-                      section: "Manage",
-                      disabled: busy !== null,
-                      onSelect: () => void onAct(c, "unarchive"),
-                    }
-                  : {
-                      label: "Archive campaign",
-                      section: "Danger zone",
-                      tone: "danger" as const,
-                      disabled: busy !== null,
-                      onSelect: () => void onAct(c, "archive"),
-                    },
-                ...(c.status === "archived"
-                  ? [
-                      {
-                        label: "Delete campaign",
-                        section: "Danger zone",
-                        tone: "danger" as const,
-                        disabled: busy !== null,
-                        onSelect: () => void onAct(c, "delete"),
-                      } as ActionMenuItem,
-                    ]
-                  : []),
+                ...campaignActionsForStatus(c.status).map((action): ActionMenuItem => {
+                  const labels: Record<CampaignAction, string> = {
+                    approve: "Approve campaign",
+                    pause: "Pause campaign",
+                    resume: "Resume campaign",
+                    unarchive: "Unarchive campaign",
+                    archive: "Archive campaign",
+                    complete: "Mark complete",
+                    delete: "Delete campaign",
+                    assign: "Add unassigned prospects",
+                  };
+                  const danger = action === "archive" || action === "delete";
+                  return {
+                    label: busy === `${c.id}:${action}` ? `${labels[action]}…` : labels[action],
+                    section: danger ? "Danger zone" : "Manage",
+                    tone: danger ? ("danger" as const) : undefined,
+                    disabled: busy !== null,
+                    onSelect: () => void onAct(c, action),
+                  };
+                }),
               ] as ActionMenuItem[]
             }
           />
@@ -922,9 +1048,13 @@ function CampaignDetail({
                 className="btn btn-sm btn-primary"
                 disabled={picked.length === 0 || busy !== null}
                 onClick={() =>
-                  void onAddLeads(c.id, picked).then(() => {
-                    setPicked([]);
-                    setPicking(false);
+                  void onAddLeads(c.id, picked).then((ok) => {
+                    // Only clear the picker on success; on failure the
+                    // selection stays so it can be retried.
+                    if (ok) {
+                      setPicked([]);
+                      setPicking(false);
+                    }
                   })
                 }
               >
@@ -1013,13 +1143,14 @@ function CampaignDetail({
             <dd>{c.config.identity === "personal" ? "You personally" : "The business"}</dd>
           </dl>
           <div className="row" style={{ marginTop: 10 }}>
-            <BatchRunner type="research" campaignId={c.id} label="Research a batch" limit={2} onDone={onDone} />
-            <BatchRunner type="qualify" campaignId={c.id} label="Qualify a batch" limit={3} onDone={onDone} />
-            <BatchRunner type="compose" campaignId={c.id} label="Write a batch" limit={2} onDone={onDone} />
+            <BatchRunner type="research" campaignId={c.id} label="Research a batch" limit={2} disabled={!campaignCanRunBatches(c.status) || busy !== null} onDone={onDone} />
+            <BatchRunner type="qualify" campaignId={c.id} label="Qualify a batch" limit={3} disabled={!campaignCanRunBatches(c.status) || busy !== null} onDone={onDone} />
+            <BatchRunner type="compose" campaignId={c.id} label="Write a batch" limit={2} disabled={!campaignCanRunBatches(c.status) || busy !== null} onDone={onDone} />
             <BatchRunner
               type="send"
               campaignId={c.id}
               label="Send approved"
+              disabled={!campaignCanRunBatches(c.status) || busy !== null}
               confirmText="Send approved emails now from your connected Gmail account? They go to real prospects."
               onDone={onDone}
             />
@@ -1042,18 +1173,23 @@ function NextAction({
   campaignId: string;
   campaign: Campaign;
   busy: string | null;
-  onAct: (campaign: Campaign, action: "approve" | "pause" | "resume" | "unarchive" | "archive" | "complete" | "delete" | "assign") => Promise<void>;
+  onAct: (campaign: Campaign, action: CampaignAction) => Promise<void>;
   onDone: () => void | Promise<void>;
 }) {
   if (next.kind === "approve" || next.kind === "resume") {
     return (
       <button
         className="btn btn-primary"
-        onClick={() => void onAct(campaign, next.kind === "resume" ? "resume" : "approve")}
+        onClick={() =>
+          void onAct(
+            campaign,
+            next.kind === "resume" ? (campaign.status === "archived" ? "unarchive" : "resume") : "approve",
+          )
+        }
         disabled={busy !== null}
         type="button"
       >
-        {next.cta}
+        {busy ? "Working…" : next.cta}
         <ArrowRight size={14} />
       </button>
     );
@@ -1072,6 +1208,7 @@ function NextAction({
       campaignId={campaignId}
       label={next.cta}
       variant="primary"
+      disabled={busy !== null}
       limit={next.kind === "qualify" ? 3 : 2}
       confirmText={next.kind === "send" ? next.confirmText : undefined}
       onDone={onDone}
@@ -1088,6 +1225,23 @@ function nextStepFor(campaign: {
   approvedReady: number;
   replies: number;
 }): NextStep {
+  if (campaign.status === "archived") {
+    return {
+      kind: "resume",
+      title: "This campaign is archived",
+      hint: "Batches are disabled while it is archived. Unarchive it to return it to your active list.",
+      cta: "Unarchive campaign",
+    };
+  }
+  if (campaign.status === "completed") {
+    return {
+      kind: "link",
+      href: "/conversations",
+      title: "This campaign is complete",
+      hint: "No batches run for a completed campaign. Replies and history stay available, and you can archive it from Campaign actions.",
+      cta: "Open conversations",
+    };
+  }
   if (campaign.status === "paused") {
     return {
       kind: "resume",
@@ -1096,7 +1250,7 @@ function nextStepFor(campaign: {
       cta: "Resume campaign",
     };
   }
-  if (campaign.status !== "approved" && campaign.status !== "completed") {
+  if (campaign.status === "draft") {
     return {
       kind: "approve",
       title: "Approve this campaign",
@@ -1194,6 +1348,47 @@ function ConfigEditor({
 }) {
   const set = <K extends keyof CampaignConfig>(key: K, value: CampaignConfig[K]) =>
     onChange({ ...config, [key]: value });
+  // Local text state for list/number fields: deriving the input value
+  // from the parsed config made commas, spaces and clearing impossible.
+  const [servicesText, setServicesText] = useState(config.services.join(", "));
+  const [followupText, setFollowupText] = useState(config.followup_days.join(", "));
+  const [numberText, setNumberText] = useState<Record<string, string>>({});
+  const lastServices = useRef(config.services.join(", "));
+  const lastFollowup = useRef(config.followup_days.join(", "));
+  useEffect(() => {
+    const joined = config.services.join(", ");
+    if (joined !== lastServices.current) {
+      lastServices.current = joined;
+      setServicesText(joined);
+    }
+  }, [config.services]);
+  useEffect(() => {
+    const joined = config.followup_days.join(", ");
+    if (joined !== lastFollowup.current) {
+      lastFollowup.current = joined;
+      setFollowupText(joined);
+    }
+  }, [config.followup_days]);
+  const numberField = (
+    key: "lead_count" | "send_limit" | "interval_seconds" | "min_score",
+    min: number,
+    max: number,
+  ) => ({
+    value: numberText[key] ?? String(config[key]),
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      setNumberText((prev) => ({ ...prev, [key]: e.target.value }));
+      const parsed = Number(e.target.value);
+      if (e.target.value.trim() !== "" && Number.isFinite(parsed)) {
+        set(key, Math.max(min, Math.min(max, Math.round(parsed))));
+      }
+    },
+    onBlur: () =>
+      setNumberText((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }),
+  });
   return (
     <div className="grid grid-3">
       <Field label="Campaign objective">
@@ -1219,16 +1414,17 @@ function ConfigEditor({
       <Field label="Services" hint="Separate with commas.">
         <input
           className="input"
-          value={config.services.join(", ")}
-          onChange={(e) =>
-            set(
-              "services",
-              e.target.value
-                .split(",")
-                .map((s) => s.trim())
-                .filter(Boolean),
-            )
-          }
+          value={servicesText}
+          onChange={(e) => {
+            setServicesText(e.target.value);
+            const parsed = e.target.value
+              .split(",")
+              .map((item) => item.trim())
+              .filter(Boolean);
+            lastServices.current = parsed.join(", ");
+            set("services", parsed);
+          }}
+          onBlur={() => setServicesText(config.services.join(", "))}
         />
       </Field>
       <Field label="Prospects to process" hint="Up to 200.">
@@ -1237,8 +1433,7 @@ function ConfigEditor({
           type="number"
           min={1}
           max={200}
-          value={config.lead_count}
-          onChange={(e) => set("lead_count", Number(e.target.value))}
+          {...numberField("lead_count", 1, 200)}
         />
       </Field>
       <Field label="Daily send limit" hint="Emails per day, up to 500.">
@@ -1247,8 +1442,7 @@ function ConfigEditor({
           type="number"
           min={1}
           max={500}
-          value={config.send_limit}
-          onChange={(e) => set("send_limit", Number(e.target.value))}
+          {...numberField("send_limit", 1, 500)}
         />
       </Field>
       <Field label="Gap between emails" hint="Seconds, 30 to 600.">
@@ -1257,8 +1451,7 @@ function ConfigEditor({
           type="number"
           min={30}
           max={600}
-          value={config.interval_seconds}
-          onChange={(e) => set("interval_seconds", Number(e.target.value))}
+          {...numberField("interval_seconds", 30, 600)}
         />
       </Field>
       <Field label="Minimum score" hint="Out of 100. Below this, no email is written.">
@@ -1267,23 +1460,24 @@ function ConfigEditor({
           type="number"
           min={0}
           max={100}
-          value={config.min_score}
-          onChange={(e) => set("min_score", Number(e.target.value))}
+          {...numberField("min_score", 0, 100)}
         />
       </Field>
       <Field label="Follow-up days" hint="Days after the first email, separated with commas.">
         <input
           className="input"
-          value={config.followup_days.join(", ")}
-          onChange={(e) =>
-            set(
-              "followup_days",
-              e.target.value
-                .split(",")
-                .map((d) => Number(d.trim()))
-                .filter((d) => d > 0),
-            )
-          }
+          value={followupText}
+          onChange={(e) => {
+            setFollowupText(e.target.value);
+            const parsed = e.target.value
+              .split(",")
+              .map((d) => Number(d.trim()))
+              .filter((d) => Number.isFinite(d) && d > 0)
+              .map((d) => Math.round(d));
+            lastFollowup.current = parsed.join(", ");
+            set("followup_days", parsed);
+          }}
+          onBlur={() => setFollowupText(config.followup_days.join(", "))}
         />
       </Field>
       <Field label="Writes as">
@@ -1307,23 +1501,9 @@ function ConfigEditor({
         />
       </Field>
       <div className="stack" style={{ gap: 8, paddingTop: 22 }}>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={config.require_approval}
-            onChange={(e) => set("require_approval", e.target.checked)}
-          />
-          <span>Require my approval before sending</span>
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={config.auto_approve_followups}
-            onChange={(e) => set("auto_approve_followups", e.target.checked)}
-            disabled={config.require_approval}
-          />
-          <span>Auto-approve follow-ups</span>
-        </label>
+        <p className="tiny muted" style={{ margin: 0 }}>
+          Every email needs your approval before sending. There is no auto-approve option.
+        </p>
       </div>
     </div>
   );

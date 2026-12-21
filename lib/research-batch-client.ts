@@ -158,7 +158,7 @@ export async function runResearchBatch(input: RunResearchBatchInput): Promise<Re
   const post = async <T,>(body: Record<string, unknown>): Promise<T> =>
     input.jobPost
       ? ((await input.jobPost(body)) as T)
-      : authedPost<T>("/api/research/batch-step", body, { retryTransient: false });
+      : authedPost<T>("/api/research/batch-step", body, { retryTransient: false, timeoutMs: 60_000 });
   const wait = input.wait ?? sleep;
   const control = input.control;
   const processed: string[] = [];
@@ -321,7 +321,7 @@ export async function runResearchBatch(input: RunResearchBatchInput): Promise<Re
 async function runResearchBatchChunks(input: RunResearchBatchInput & { leadIds: string[] }): Promise<ResearchBatchOutcome> {
   const post =
     input.post ??
-    ((path: string, body: unknown) => authedPost<ResearchBatchStepResponse>(path, body, { retryTransient: false }));
+    ((path: string, body: unknown) => authedPost<ResearchBatchStepResponse>(path, body, { retryTransient: false, timeoutMs: 60_000 }));
   const wait = input.wait ?? sleep;
   const leadIds = input.leadIds;
   const total = leadIds.length;

@@ -23,7 +23,9 @@ import { Badge, Banner, Card, EmptyState, ErrorBanner, LoadingState } from "@/co
 import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
-import { useToast } from "@/components/Feedback";
+import { confirmDialog, useToast } from "@/components/Feedback";
+import { invalidateDataCache } from "@/lib/db-client";
+import { campaignCanRunBatches } from "@/lib/campaign-status";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import { DEFAULT_CRITERIA, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
 import { countLeadBuckets } from "@/lib/lead-counts";
@@ -137,10 +139,12 @@ function ProspectCard({
   candidate,
   onToggle,
   onAskAi,
+  disabled = false,
 }: {
   candidate: Candidate;
   onToggle: (selected: boolean) => void;
   onAskAi: (candidate: Candidate) => void;
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const sourcesFor = (field: string) => candidate.contact.sources.find((source) => source.field.toLowerCase() === field.toLowerCase());
@@ -155,6 +159,7 @@ function ProspectCard({
           <input
             type="checkbox"
             checked={Boolean(candidate.selected)}
+            disabled={disabled}
             onChange={(event) => onToggle(event.target.checked)}
             aria-label={`Select ${candidate.business}`}
           />
@@ -446,6 +451,8 @@ export default function ResearchPage() {
   const toast = useToast();
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [leads, setLeads] = useState<Lead[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [campaignId, setCampaignId] = usePersistedPageState<string>("research:campaign", "");
 
   const [criteria, setCriteria] = usePersistedPageState<ResearchCriteria>("research:criteria", DEFAULT_CRITERIA);
@@ -467,6 +474,12 @@ export default function ResearchPage() {
     total: number;
   } | null>(null);
   const researchControl = useRef({ paused: false, stopped: false });
+  const researchRunningRef = useRef(false);
+  const resumableSeqRef = useRef(0);
+  const campaignIdRef = useRef(campaignId);
+  useEffect(() => {
+    campaignIdRef.current = campaignId;
+  }, [campaignId]);
   const [resumableJob, setResumableJob] = useState<{
     jobId: string;
     status: string;
@@ -481,13 +494,16 @@ export default function ResearchPage() {
 
   /** Read the persisted job for this campaign so a refresh never loses progress. */
   const refreshResumableJob = useCallback(async () => {
-    if (!campaignId) {
+    const forCampaign = campaignId;
+    const seq = ++resumableSeqRef.current;
+    const isCurrent = () => seq === resumableSeqRef.current && campaignIdRef.current === forCampaign;
+    if (!forCampaign) {
       setResumableJob(null);
       return;
     }
-    const storedId = readStoredResearchJobId(campaignId);
+    const storedId = readStoredResearchJobId(forCampaign);
     if (!storedId) {
-      setResumableJob(null);
+      if (isCurrent()) setResumableJob(null);
       return;
     }
     try {
@@ -495,9 +511,11 @@ export default function ResearchPage() {
         action: "status",
         jobId: storedId,
       });
+      if (!isCurrent()) return;
       const job = res.job;
       if (!job || job.terminal || job.pending <= 0) {
-        clearStoredResearchJobId(campaignId);
+        // Only a terminal (or vanished) job loses its stored id.
+        clearStoredResearchJobId(forCampaign);
         setResumableJob(null);
         return;
       }
@@ -510,10 +528,14 @@ export default function ResearchPage() {
         total: job.total,
         pending: job.pending,
       });
-    } catch {
-      // Stale or unreachable job: let the user start a fresh run.
-      clearStoredResearchJobId(campaignId);
-      setResumableJob(null);
+    } catch (err) {
+      if (!isCurrent()) return;
+      // A network blip must not throw away the resume handle; only a job
+      // the server says does not exist is cleared.
+      if (/not found/i.test(errorMessage(err))) {
+        clearStoredResearchJobId(forCampaign);
+        setResumableJob(null);
+      }
     }
   }, [campaignId]);
 
@@ -528,15 +550,27 @@ export default function ResearchPage() {
     };
   }, [refreshResumableJob]);
 
-  const reload = useCallback(async () => {
-    try {
-      const [c, l] = await Promise.all([listCampaigns(user.uid), listLeads(user.uid)]);
-      setCampaigns(c);
-      setLeads(l);
-    } catch (err) {
-      setError(errorMessage(err));
-    }
-  }, [user.uid]);
+  const reload = useCallback(
+    async (force = false) => {
+      // Server-side batch writes never touch this tab's read cache, so a
+      // plain reload after research would show pre-batch counts.
+      if (force) {
+        invalidateDataCache("leads");
+        invalidateDataCache("campaigns");
+      }
+      try {
+        const [c, l] = await Promise.all([listCampaigns(user.uid), listLeads(user.uid)]);
+        setCampaigns(c);
+        setLeads(l);
+        setLoadError(null);
+      } catch (err) {
+        setLoadError(errorMessage(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [user.uid],
+  );
 
   useEffect(() => {
     let active = true;
@@ -545,10 +579,12 @@ export default function ResearchPage() {
         if (!active) return;
         setCampaigns(c);
         setLeads(l);
+        setLoading(false);
       },
       (err) => {
         if (!active) return;
-        setError(errorMessage(err));
+        setLoadError(errorMessage(err));
+        setLoading(false);
       },
     );
     return () => {
@@ -582,6 +618,7 @@ export default function ResearchPage() {
   }, [leads, campaignId]);
 
   const discover = async () => {
+    if (busy !== null) return;
     setBusy("discover");
     setError(null);
     setNotice(null);
@@ -627,7 +664,9 @@ export default function ResearchPage() {
         }, 120);
       }
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Prospect search failed", message);
       if (typeof window !== "undefined") {
         window.scrollTo({ top: 0, behavior: "smooth" });
       }
@@ -637,6 +676,9 @@ export default function ResearchPage() {
   };
 
   const saveSelected = async (opts?: { requireCampaign?: boolean }) => {
+    if (busy !== null) return;
+    // Snapshot the selection and target campaign: edits or a campaign
+    // switch during the save must not change what gets saved or reported.
     const selected = candidates.filter((c) => c.selected);
     if (!selected.length) {
       setError("Select at least one candidate to save.");
@@ -647,11 +689,18 @@ export default function ResearchPage() {
       setError("Choose a campaign first, then add these prospects to it.");
       return;
     }
+    const geoSnapshot = geoSummary(geo);
+    const industrySnapshot = criteria.industry;
     setBusy("save");
     setError(null);
+    setNotice(null);
+    let created = 0;
+    let duplicates = 0;
+    let linked = 0;
+    const failures: string[] = [];
+    const savedKeys = new Set<string>();
+    const keyOf = (c: Candidate) => `${c.business}|${c.contact.email}`;
     try {
-      let created = 0;
-      let duplicates = 0;
       for (const c of selected) {
         const detail = [
           c.why ? `Discovery note: ${c.why}` : "",
@@ -665,39 +714,61 @@ export default function ResearchPage() {
         ]
           .filter(Boolean)
           .join("\n");
-        const res = await createLead(user.uid, {
-          business: c.business,
-          contact_name: c.contact.decision_maker,
-          role: c.contact.role,
-          email: c.contact.email,
-          phone: c.contact.phone || c.contact.whatsapp,
-          website: c.website,
-          location: c.location || geoSummary(geo),
-          industry: c.industry || criteria.industry,
-          notes: detail,
-          source: "gemini_search",
-          campaignId: targetCampaign,
-        });
-        if (res.duplicate) duplicates += 1;
-        else created += 1;
+        try {
+          const res = await createLead(user.uid, {
+            business: c.business,
+            contact_name: c.contact.decision_maker,
+            role: c.contact.role,
+            email: c.contact.email,
+            phone: c.contact.phone || c.contact.whatsapp,
+            website: c.website,
+            location: c.location || geoSnapshot,
+            industry: c.industry || industrySnapshot,
+            notes: detail,
+            source: "gemini_search",
+            campaignId: targetCampaign,
+          });
+          savedKeys.add(keyOf(c));
+          if (res.duplicate) {
+            duplicates += 1;
+            if (res.linked) linked += 1;
+          } else {
+            created += 1;
+          }
+        } catch (err) {
+          failures.push(`${c.business || c.contact.email || "Prospect"}: ${errorMessage(err)}`);
+        }
       }
       const campaignName = campaigns.find((c) => c.id === targetCampaign)?.name;
-      setNotice(
-        `Saved ${created} new prospects${duplicates ? `, ${duplicates} already existed and were linked` : ""}${targetCampaign ? ` to ${campaignName ?? "the selected campaign"}` : ""}.`,
-      );
-      if (targetCampaign) {
+      const report = [
+        `Saved ${created} new prospect${created === 1 ? "" : "s"}`,
+        duplicates
+          ? `${duplicates} already existed${linked ? ` (${linked} linked to ${campaignName ?? "the campaign"})` : ""}`
+          : "",
+        failures.length ? `${failures.length} could not be saved: ${failures.slice(0, 3).join("; ")}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      setNotice(`${report}${targetCampaign && created ? ` in ${campaignName ?? "the selected campaign"}` : ""}.`);
+      if (failures.length) {
+        toast.error("Some prospects could not be saved", report);
+      } else if (targetCampaign && created + linked > 0) {
         toast.toast({
           tone: "ok",
-          title: `Added ${selected.length} prospect${selected.length === 1 ? "" : "s"} to ${campaignName ?? "campaign"}`,
-          message: "The campaign lead count is updated.",
+          title: `Added ${created + linked} prospect${created + linked === 1 ? "" : "s"} to ${campaignName ?? "campaign"}`,
+          message: duplicates && !linked ? "Duplicates were skipped." : "The campaign lead count is updated.",
           href: `/campaigns?campaign=${encodeURIComponent(targetCampaign)}`,
           hrefLabel: "Open Campaign →",
         });
       }
-      setCandidates((prev) => prev.filter((c) => !c.selected));
-      await reload();
+      // Remove only the snapshot rows that actually saved; failed rows
+      // stay selected so they can be retried.
+      setCandidates((prev) => prev.filter((c) => !savedKeys.has(keyOf(c))));
+      await reload(true);
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Could not save prospects", message);
     } finally {
       setBusy(null);
     }
@@ -705,15 +776,21 @@ export default function ResearchPage() {
 
   /** Campaign-wide research in durable 3-lead steps, with a live progress strip. */
   const startResearchBatch = async (limit?: number, resumeJobId?: string) => {
-    if (researchBatch || !campaignId) return;
-    const campaignLeads = leads.filter((lead) => lead.campaign_id === campaignId);
+    if (researchRunningRef.current || researchBatch || !campaignId || busy !== null) return;
+    const forCampaign = campaignId;
+    const campaignLeads = leads.filter((lead) => lead.campaign_id === forCampaign);
+    // "Next N" and "everyone left" both mean unresearched-or-stale only;
+    // campaign mode would re-research fresh leads too.
     const plan = resumeJobId
       ? { leadIds: [] as string[], chunks: [] as string[][], skipped: [] as { leadId: string; business: string | null; reason: string }[] }
-      : buildResearchBatchPlan({ leads: campaignLeads, mode: "campaign", limit });
+      : buildResearchBatchPlan({ leads: campaignLeads, mode: "next", limit });
     if (!resumeJobId && plan.leadIds.length === 0) {
       toast.info("Nothing to research", "Every lead in this campaign already has verified research.");
       return;
     }
+    researchRunningRef.current = true;
+    setError(null);
+    setNotice(null);
     researchControl.current = { paused: false, stopped: false };
     const resumedProgress = resumeJobId && resumableJob?.jobId === resumeJobId ? resumableJob : null;
     setResearchBatch({
@@ -727,7 +804,7 @@ export default function ResearchPage() {
       const outcome = await runResearchBatch({
         chunks: plan.chunks,
         control: researchControl.current,
-        campaignId,
+        campaignId: forCampaign,
         jobId: resumeJobId,
         onProgress: (progress) =>
           setResearchBatch({
@@ -738,7 +815,7 @@ export default function ResearchPage() {
             total: progress.total,
           }),
       });
-      await reload();
+      await reload(true);
       if (outcome.stopped && outcome.jobId && !outcome.job?.terminal) {
         setResumableJob({
           jobId: outcome.jobId,
@@ -758,35 +835,65 @@ export default function ResearchPage() {
         );
       }
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Batch research failed", message);
+      await reload(true);
       void refreshResumableJob();
     } finally {
+      researchRunningRef.current = false;
       setResearchBatch(null);
     }
   };
 
   const cancelResumableJob = async (jobId: string) => {
+    if (busy !== null || researchBatch) return;
+    const proceed = await confirmDialog({
+      title: "Discard unfinished research?",
+      message: "The saved progress for this batch is discarded. Prospects already researched keep their results; unprocessed ones stay unchanged.",
+      confirmLabel: "Discard",
+      tone: "bad",
+    });
+    if (!proceed) return;
+    const forCampaign = campaignId;
+    setBusy("discard");
+    setError(null);
+    setNotice(null);
     try {
       await authedPost("/api/research/batch-step", { action: "cancel", jobId });
-      clearStoredResearchJobId(campaignId);
-      setResumableJob(null);
-      toast.info("Research job cancelled", "Unprocessed leads stay unchanged.");
-      await reload();
+      clearStoredResearchJobId(forCampaign);
+      if (campaignIdRef.current === forCampaign) setResumableJob(null);
+      toast.info("Research job discarded", "Unprocessed leads stay unchanged.");
+      await reload(true);
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Could not discard research job", message);
+    } finally {
+      setBusy(null);
     }
   };
 
   const runComposeFromMenu = async () => {
-    if (!campaignId || busy !== null) return;
+    if (!campaignId || busy !== null || researchBatch) return;
+    const proceed = await confirmDialog({
+      title: "Write emails for qualified prospects?",
+      message: "Drafts are written from your knowledge base and land in Email review. Nothing is sent without your approval.",
+      confirmLabel: "Write emails",
+      tone: "info",
+    });
+    if (!proceed) return;
     setBusy("compose");
     setError(null);
+    setNotice(null);
     try {
       const result = await runComposeBatch(user.uid, campaignId, 2);
-      await reload();
+      await reload(true);
       toast.success("Emails written", result.info);
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Could not write emails", message);
     } finally {
       setBusy(null);
     }
@@ -803,8 +910,14 @@ export default function ResearchPage() {
       />
 
       <div className="stack">
-        {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
+        {loadError && <ErrorBanner onRetry={() => void reload(true)}>{loadError}</ErrorBanner>}
+        {error && <ErrorBanner onRetry={() => void reload(true)}>{error}</ErrorBanner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
+        {(leads.length >= 1000 || campaigns.length >= 1000) && (
+          <Banner tone="warn">
+            Showing the first 1,000 loaded rows. Counts on this page cover loaded prospects and campaigns only.
+          </Banner>
+        )}
 
         <Card title="Research a campaign" sub="Runs in small batches and saves as it goes, so closing the tab loses nothing.">
           <div className="row" style={{ marginBottom: 14, alignItems: "center", flexWrap: "wrap", gap: 10 }}>
@@ -814,7 +927,14 @@ export default function ResearchPage() {
               className="select"
               style={{ maxWidth: 380, flex: "1 1 220px" }}
               value={campaignId}
-              onChange={(e) => setCampaignId(e.target.value)}
+              disabled={loading || busy !== null || researchBatch !== null}
+              title={researchBatch ? "Wait for the running batch to finish before switching campaign." : undefined}
+              onChange={(e) => {
+                setCampaignId(e.target.value);
+                setResumableJob(null);
+                setError(null);
+                setNotice(null);
+              }}
             >
               <option value="">Select a campaign…</option>
               {campaigns.map((c) => (
@@ -830,7 +950,20 @@ export default function ResearchPage() {
             )}
           </div>
 
-          {!campaignId ? (
+          {loading ? (
+            <LoadingState label="Loading campaigns and prospects…" lines={3} />
+          ) : loadError && campaigns.length === 0 ? (
+            <EmptyState
+              title="Campaigns could not be loaded"
+              actions={
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void reload(true)}>
+                  Try again
+                </button>
+              }
+            >
+              This does not mean you have no campaigns. Check your connection and try again.
+            </EmptyState>
+          ) : !campaignId ? (
             <EmptyState
               title={campaigns.length === 0 ? "Create your first campaign" : "Select a campaign above"}
               actions={
@@ -876,12 +1009,15 @@ export default function ResearchPage() {
               <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>2 · Run in order</div>
               <p className="hint" style={{ marginBottom: 10 }}>
                 Research first, then qualify, then write emails. You can stop after any step and continue later.
+                {!campaignCanRunBatches(active?.status)
+                  ? ` This campaign is ${label(active?.status ?? "")}, so batches are disabled until it is approved${active?.status === "paused" ? " or resumed" : ""}.`
+                  : ""}
               </p>
               <PageActionBar
                 primary={
                   <ActionSplitButton
                     label="1 · Research"
-                    disabled={researchBatch !== null}
+                    disabled={researchBatch !== null || busy !== null || !campaignCanRunBatches(active?.status)}
                     busy={researchBatch !== null}
                     onClick={() => void startResearchBatch(RESEARCH_BATCH_NEXT)}
                     title={`Research the next ${RESEARCH_BATCH_NEXT} leads in safe 3-lead steps`}
@@ -912,16 +1048,17 @@ export default function ResearchPage() {
                     campaignId={campaignId}
                     label="2 · Qualify"
                     limit={3}
-                    onDone={reload}
+                    disabled={busy !== null || researchBatch !== null || !campaignCanRunBatches(active?.status)}
+                    onDone={() => reload(true)}
                   />
                 }
                 more={[
                   {
-                    label: "3 · Write emails",
+                    label: busy === "compose" ? "3 · Writing emails…" : "3 · Write emails",
                     section: "Next steps",
                     hint: "Qualified only",
                     onSelect: () => void runComposeFromMenu(),
-                    disabled: busy !== null,
+                    disabled: busy !== null || researchBatch !== null || !campaignCanRunBatches(active?.status),
                   },
                   { label: "4 · Review and send", section: "Next steps", onSelect: () => router.push("/review") },
                 ]}
@@ -939,6 +1076,7 @@ export default function ResearchPage() {
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
+                    disabled={busy !== null}
                     onClick={() => void startResearchBatch(undefined, resumableJob.jobId)}
                   >
                     Resume research
@@ -946,9 +1084,10 @@ export default function ResearchPage() {
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
+                    disabled={busy !== null}
                     onClick={() => void cancelResumableJob(resumableJob.jobId)}
                   >
-                    Discard
+                    {busy === "discard" ? "Discarding…" : "Discard"}
                   </button>
                 </div>
               )}
@@ -1026,10 +1165,22 @@ export default function ResearchPage() {
         >
           <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>1 · Where and who</div>
           <div className="discover-inputs">
-            <LocationPicker value={geo} onChange={setGeo} title="Target location" />
+            <LocationPicker
+              value={geo}
+              onChange={(next) => {
+                setGeo(next);
+                setError(null);
+                setNotice(null);
+              }}
+              title="Target location"
+            />
             <CriteriaForm
               value={criteria}
-              onChange={setCriteria}
+              onChange={(next) => {
+                setCriteria(next);
+                setError(null);
+                setNotice(null);
+              }}
               uid={user.uid}
               busy={busy !== null}
               onAutoResult={(next) => setCriteria(next)}
@@ -1054,6 +1205,7 @@ export default function ResearchPage() {
               <button
                 className="btn btn-sm btn-ghost"
                 type="button"
+                disabled={busy !== null}
                 onClick={() =>
                   setCandidates((prev) =>
                     prev.map((item) => ({ ...item, selected: selectedCount !== prev.length })),
@@ -1127,6 +1279,7 @@ export default function ResearchPage() {
                 <ProspectCard
                   key={`${candidate.business}-${index}`}
                   candidate={candidate}
+                  disabled={busy !== null}
                   onToggle={(selected) =>
                     setCandidates((prev) => prev.map((item, i) => (i === index ? { ...item, selected } : item)))
                   }

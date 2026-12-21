@@ -837,6 +837,61 @@ export function rewriteItemBlocker(item: {
   return null;
 }
 
+export interface StudioRowState {
+  /** Why this row cannot be approved/scheduled, or null. */
+  blocker: string | null;
+  blocked: boolean;
+  /** Rewritten and not blocked: counts as Ready and can schedule/save. */
+  ready: boolean;
+  /** Ready, or already saved as a draft and not blocked. */
+  actionable: boolean;
+}
+
+/**
+ * The single ready/blocked derivation for a Studio row. Counts, filters,
+ * ready-id lists, badges and action buttons all read this, so a
+ * Gatekeeper-held or contact-blocked row can never be "Ready" in one
+ * place and "Blocked" in another.
+ */
+export function deriveStudioRowState(item: {
+  status: RewriteItemStatus;
+  contactBlocker?: string | null;
+  gatekeeperStatus?: string | null;
+  gatekeeperReason?: string | null;
+  /** Local promotion hold, when the server has not refreshed the row yet. */
+  promoteHold?: string | null;
+}): StudioRowState {
+  const blocker =
+    rewriteItemBlocker(item) ??
+    item.promoteHold ??
+    (item.status === "held_by_gatekeeper"
+      ? item.gatekeeperReason || "Held by the Gatekeeper"
+      : null);
+  const blocked = Boolean(blocker) && item.status !== "accepted";
+  const ready =
+    !blocked &&
+    isRewriteItemReady({
+      status: item.status,
+      contactBlocker: blocker,
+      gatekeeperStatus: item.gatekeeperStatus,
+    });
+  return {
+    blocker: blocked ? blocker : null,
+    blocked,
+    ready,
+    actionable: ready || (item.status === "accepted" && !blocker),
+  };
+}
+
+/** Selections for rows that no longer exist are ghosts: drop them. */
+export function pruneGhostSelections(
+  selectedIds: string[],
+  existingIds: Iterable<string>,
+): string[] {
+  const existing = new Set(existingIds);
+  return selectedIds.filter((id) => existing.has(id));
+}
+
 export interface RewriteStudioCounts {
   ready: number;
   pending: number;
@@ -864,12 +919,10 @@ export function countRewriteStudioItems(
     ready: 0, pending: 0, retry: 0, saved: 0, skipped: 0, blocked: 0, total: items.length,
   };
   for (const item of items) {
-    if (
-      (rewriteItemBlocker(item) || item.status === "held_by_gatekeeper") &&
-      item.status !== "accepted"
-    ) {
+    const state = deriveStudioRowState(item);
+    if (state.blocked) {
       counts.blocked += 1;
-    } else if (item.status === "rewritten") counts.ready += 1;
+    } else if (state.ready) counts.ready += 1;
     else if (item.status === "accepted") counts.saved += 1;
     else if (item.status === "skipped") counts.skipped += 1;
     else if (item.status === "pending") counts.pending += 1;

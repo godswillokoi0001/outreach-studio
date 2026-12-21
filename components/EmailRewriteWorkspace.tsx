@@ -26,6 +26,8 @@ import { MAX_PROCESS_ATTEMPTS } from "@/lib/resilience/policy";
 import { runStudioQueue, studioProspectLabel } from "@/lib/studio-queue";
 import {
   countRewriteStudioItems,
+  deriveStudioRowState,
+  pruneGhostSelections,
   type ApprovedRewriteMessage,
   type EmailRewriteItem,
   type EmailRewriteWorkspaceState,
@@ -36,7 +38,7 @@ import {
 import { Badge, Banner, Modal } from "./ui";
 import { ResilientProgressBanner } from "./ui/ResilientProgressBanner";
 import { MoreActionsMenu } from "./ui/PageActionBar";
-import { useToast } from "./Feedback";
+import { useConfirm, useToast } from "./Feedback";
 
 interface EmailRewriteWorkspaceProps {
   selectedIds: string[];
@@ -121,8 +123,11 @@ interface StudioRow extends EmailRewriteItem {
   label: string;
   effectiveStatus: RewriteItemStatus;
   failureReason?: string;
-  /** Contact blocker (disqualified/opted out/no email…): never ready. */
+  /** Single ready/blocked derivation (see deriveStudioRowState). */
   blocker: string | null;
+  blocked: boolean;
+  ready: boolean;
+  actionable: boolean;
 }
 
 const BATCH_SIZES = [10, 25] as const;
@@ -150,6 +155,7 @@ export function EmailRewriteWorkspace({
   onBusyChange,
 }: EmailRewriteWorkspaceProps) {
   const toast = useToast();
+  const confirmDialog = useConfirm();
 
   const [workspace, setWorkspace] = useState<EmailRewriteWorkspaceState | null>(null);
   const [job, setJob] = useState<BackgroundJobRecord | null>(null);
@@ -177,6 +183,8 @@ export function EmailRewriteWorkspace({
   );
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Initial load failed: show a retry state, never "Nothing queued". */
+  const [loadFailed, setLoadFailed] = useState(false);
   /** Calm live progress for the autonomous fix-until-pass loop. */
   const [promotion, setPromotion] = useState<{
     remaining: number;
@@ -215,7 +223,10 @@ export function EmailRewriteWorkspace({
       }>("/api/ai/review-rewrite");
       setJob(res.job);
       setWorkspace(res.workspace);
+      setLoadFailed(false);
+      setError(null);
     } catch (err) {
+      setLoadFailed(true);
       setError(errorMessage(err));
     }
   }, []);
@@ -280,6 +291,13 @@ export function EmailRewriteWorkspace({
             ? "system_retry"
             : "failed"
           : item.status;
+      const state = deriveStudioRowState({
+        status: effectiveStatus,
+        contactBlocker: item.contactBlocker,
+        gatekeeperStatus: item.gatekeeperStatus,
+        gatekeeperReason: item.gatekeeperReason,
+        promoteHold: promoteHolds[item.messageId] ?? null,
+      });
       return {
         ...item,
         label: studioProspectLabel({
@@ -288,7 +306,10 @@ export function EmailRewriteWorkspace({
         }),
         effectiveStatus,
         failureReason: localFailure && !settled ? localFailure.reason : item.statusReason,
-        blocker: item.contactBlocker ?? promoteHolds[item.messageId] ?? null,
+        blocker: state.blocker,
+        blocked: state.blocked,
+        ready: state.ready,
+        actionable: state.actionable,
       };
     });
   }, [workspace, itemFailures, promoteHolds]);
@@ -301,21 +322,25 @@ export function EmailRewriteWorkspace({
   const counts = useMemo(
     () =>
       countRewriteStudioItems(
-        rows.map((row) => ({ status: row.effectiveStatus, contactBlocker: row.blocker })),
+        rows.map((row) => ({
+          status: row.effectiveStatus,
+          contactBlocker: row.blocker,
+          gatekeeperStatus: row.gatekeeperStatus,
+          gatekeeperReason: row.gatekeeperReason,
+        })),
       ),
     [rows],
   );
 
   const filteredRows = useMemo(() => {
     if (statusFilter === "all") return rows;
-    if (statusFilter === "blocked") return rows.filter((r) => r.blocker && r.effectiveStatus !== "accepted");
-    if (statusFilter === "ready")
-      return rows.filter((r) => r.effectiveStatus === "rewritten" && !r.blocker);
+    if (statusFilter === "blocked") return rows.filter((r) => r.blocked);
+    if (statusFilter === "ready") return rows.filter((r) => r.ready);
     if (statusFilter === "pending")
-      return rows.filter((r) => r.effectiveStatus === "pending" && !r.blocker);
+      return rows.filter((r) => r.effectiveStatus === "pending" && !r.blocked);
     return rows.filter(
       (r) =>
-        !r.blocker &&
+        !r.blocked &&
         (r.effectiveStatus === "system_retry" ||
           r.effectiveStatus === "failed" ||
           r.effectiveStatus === "rejected" ||
@@ -329,12 +354,21 @@ export function EmailRewriteWorkspace({
   }, [filteredRows, activeMessageId]);
 
   const readyIds = useMemo(
-    () =>
-      rows
-        .filter((r) => r.effectiveStatus === "rewritten" && !r.blocker)
-        .map((r) => r.messageId),
+    () => rows.filter((r) => r.ready).map((r) => r.messageId),
     [rows],
   );
+
+  // Ghost selections: ids ticked for rows that have since left the Studio
+  // must not count, render, or be sent to remove.
+  const validSelectedQueueIds = useMemo(
+    () => pruneGhostSelections(selectedQueueIds, rows.map((r) => r.messageId)),
+    [selectedQueueIds, rows],
+  );
+  useEffect(() => {
+    if (validSelectedQueueIds.length === selectedQueueIds.length) return undefined;
+    const timer = window.setTimeout(() => setSelectedQueueIds(validSelectedQueueIds), 0);
+    return () => window.clearTimeout(timer);
+  }, [validSelectedQueueIds, selectedQueueIds.length]);
 
   /** Everything Retry Remaining should pick up, in queue order. */
   const retryTargets = useMemo(
@@ -342,7 +376,7 @@ export function EmailRewriteWorkspace({
       rows
         .filter(
           (r) =>
-            !r.blocker &&
+            !r.blocked &&
             (r.effectiveStatus === "pending" ||
               r.effectiveStatus === "system_retry" ||
               r.effectiveStatus === "needs_attention" ||
@@ -361,15 +395,22 @@ export function EmailRewriteWorkspace({
     async (
       action: string,
       payload: Record<string, unknown>,
-      opts?: { healing?: boolean },
+      opts?: { healing?: boolean; signal?: AbortSignal },
     ): Promise<ActionResponse> => {
       const controller = new AbortController();
       if (opts?.healing) healingAbortRef.current = controller;
+      const onCallerAbort = () => controller.abort();
+      if (opts?.signal?.aborted) controller.abort();
+      else opts?.signal?.addEventListener("abort", onCallerAbort, { once: true });
       const request = () =>
         authedPost<ActionResponse>(
           "/api/ai/review-rewrite/action",
           { action, ...payload },
-          opts?.healing ? { retryTransient: false } : undefined,
+          // The signal must actually reach fetch, or Cancel/healing abort
+          // only stops the UI waiting while the request runs on.
+          opts?.healing
+            ? { retryTransient: false, signal: controller.signal }
+            : { signal: controller.signal },
         );
       try {
         const res = opts?.healing
@@ -382,6 +423,7 @@ export function EmailRewriteWorkspace({
         if (res.workspace) setWorkspace(res.workspace);
         return res;
       } finally {
+        opts?.signal?.removeEventListener("abort", onCallerAbort);
         if (opts?.healing) healingAbortRef.current = null;
         setHealing(null);
       }
@@ -427,8 +469,19 @@ export function EmailRewriteWorkspace({
             },
             { retryTransient: false, signal },
           );
-          if (activeRunIdRef.current !== runId) return;
           if (res.workspace) setWorkspace(res.workspace);
+          if (res.outcome && res.outcome !== "ready") {
+            // Skipped/held is not a finished rewrite: record it as such
+            // instead of counting it done.
+            throw new Error(
+              res.heldReason ||
+                res.message ||
+                (res.outcome === "skipped"
+                  ? "Skipped — this contact cannot be emailed."
+                  : "Held by Gatekeeper — it still needs a fix."),
+            );
+          }
+          if (activeRunIdRef.current !== runId) return;
           setItemFailures((prev) => {
             if (!prev[messageId]) return prev;
             const next = { ...prev };
@@ -641,11 +694,10 @@ export function EmailRewriteWorkspace({
         const res = await authedPost<PromoteApiResponse>(
           "/api/emails/resolve-and-promote",
           { items: [entry], targetStatus: target, attempt, maxAttempts },
-          { retryTransient: false, signal },
+          { retryTransient: false, signal, timeoutMs: 55_000 },
         );
-        if (activePromoteRunIdRef.current !== runId) {
-          return { state: "already_finalized" };
-        }
+        // Even if Stop/unmount landed mid-request, a promotion the server
+        // completed must sync to the parent — never silently drop it.
         if (res.workspace) setWorkspace(res.workspace);
 
         if (res.promoted.length > 0) {
@@ -684,6 +736,9 @@ export function EmailRewriteWorkspace({
           advanceAfter(res.workspace, cleared);
         }
 
+        if (activePromoteRunIdRef.current !== runId) {
+          return { state: "already_finalized" };
+        }
         if (res.promotedIds.includes(id)) {
           return { state: "completed" };
         }
@@ -724,9 +779,13 @@ export function EmailRewriteWorkspace({
       return;
     }
     const prunedNote = pruned > 0 ? ` · ${pruned} already finalized removed` : "";
-    if (held.length > 0) {
+    if (held.length > 0 && moved > 0) {
       toast.success(
         `✓ ${moved} email${moved === 1 ? "" : "s"} verified & moved to ${destination} · ${held.length} held (${held[0].reason})${prunedNote}`,
+      );
+    } else if (held.length > 0) {
+      toast.info(
+        `Nothing moved to ${destination} · ${held.length} held (${held[0].reason})${prunedNote}`,
       );
     } else if (moved > 0) {
       toast.success(
@@ -742,11 +801,13 @@ export function EmailRewriteWorkspace({
   };
 
   const stopPromotion = useCallback(() => {
+    // Flag only: the in-flight item finishes and syncs, then promote()
+    // reports the stopped outcome. Clearing busy/promotion here hid work
+    // that was still landing on the server.
+    if (promoteStopRef.current) return;
     promoteStopRef.current = true;
-    activePromoteRunIdRef.current += 1;
-    setPromotion(null);
-    setBusyAction(null);
-  }, []);
+    toast.info("Stopping…", "The email being checked will finish and sync; the rest stay in Studio.");
+  }, [toast]);
 
   /** Save to Approved (single or all ready) — auto-fixes until it passes. */
   const saveToApproved = async (ids: string[], kind: "one" | "all") => {
@@ -855,8 +916,12 @@ export function EmailRewriteWorkspace({
         subject: editing ? editSubject : activeRow.rewrittenSubject,
         body: editing ? editBody : activeRow.rewrittenBody,
       });
-      setEditing(false);
       const pruned = res.alreadyFinalizedIds ?? [];
+      if ((res.updatedCount ?? 0) === 0 && pruned.length === 0) {
+        toast.info("Nothing saved", res.message ?? "That email is no longer in the Studio.");
+        return;
+      }
+      setEditing(false);
       if (pruned.length > 0) {
         advanceAfter(res.workspace, pruned);
         toast.info(
@@ -878,11 +943,15 @@ export function EmailRewriteWorkspace({
     setBusyAction(`edit:${activeRow.messageId}`);
     setError(null);
     try {
-      await postAction("edit", {
+      const res = await postAction("edit", {
         messageId: activeRow.messageId,
         subject: editSubject,
         body: editBody,
       });
+      if ((res.updatedCount ?? 0) === 0) {
+        toast.info("Nothing saved", res.message ?? "That email is no longer in the Studio.");
+        return;
+      }
       setEditing(false);
       toast.success("Edit saved");
     } catch (err) {
@@ -945,12 +1014,14 @@ export function EmailRewriteWorkspace({
       setSelectedQueueIds((prev) => prev.filter((id) => !removed.has(id)));
       setEditing(false);
       setActiveMessageId(nextId);
-      const count = res.updatedIds?.length ?? unique.length;
+      const count = res.updatedIds?.length ?? res.updatedCount ?? 0;
       if (count > 0) {
         toast.info(
           `Removed ${count} email${count === 1 ? "" : "s"} from Studio`,
           "The emails themselves are untouched — remove only clears this working queue.",
         );
+      } else {
+        toast.info("Nothing removed", res.message ?? "Those emails were already out of the Studio.");
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -959,14 +1030,24 @@ export function EmailRewriteWorkspace({
     }
   };
 
-  const clearStudioQueue = () => void removeFromStudio(rows.map((row) => row.messageId));
+  const clearStudioQueue = async () => {
+    if (rows.length === 0 || busyAction !== null) return;
+    const ok = await confirmDialog({
+      title: `Clear the Studio queue (${rows.length} email${rows.length === 1 ? "" : "s"})?`,
+      message:
+        "Every card leaves the Rewrite Studio working queue. The emails themselves stay in Email Review, unchanged — nothing is deleted or sent.",
+      confirmLabel: "Clear queue",
+    });
+    if (!ok) return;
+    await removeFromStudio(rows.map((row) => row.messageId));
+  };
 
   const rewriteAgain = async () => {
     if (!activeRow) return;
     setBusyAction(`regenerate:${activeRow.messageId}`);
     setError(null);
     try {
-      await postAction(
+      const res = await postAction(
         "regenerate",
         {
           messageId: activeRow.messageId,
@@ -974,16 +1055,40 @@ export function EmailRewriteWorkspace({
         },
         { healing: true },
       );
+      setRegenOpen(false);
+      setRegenInstruction("");
+      if (res.outcome && res.outcome !== "ready") {
+        toast.info(
+          res.outcome === "skipped" ? "Skipped" : "Still held by Gatekeeper",
+          res.heldReason || res.message || "This one still needs a fix before it can be approved.",
+        );
+        return;
+      }
       setHolds((prev) => {
         const next = { ...prev };
         delete next[activeRow.messageId];
         return next;
       });
-      setRegenOpen(false);
-      setRegenInstruction("");
       toast.success("Email rewritten");
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const chooseSubject = async (messageId: string, subject: string, body: string) => {
+    if (busyAction !== null) return;
+    setBusyAction(`subject:${messageId}`);
+    setError(null);
+    try {
+      const res = await postAction("edit", { messageId, subject, body });
+      if ((res.updatedCount ?? 0) === 0) {
+        toast.info("Subject not changed", res.message ?? "That email is no longer in the Studio.");
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+      toast.info("Subject not changed", errorMessage(err));
     } finally {
       setBusyAction(null);
     }
@@ -994,12 +1099,7 @@ export function EmailRewriteWorkspace({
     onBusyChange?.(busy);
     return () => onBusyChange?.(false);
   }, [busy, onBusyChange]);
-  const isReadyRow = (row: StudioRow | null) =>
-    Boolean(
-      row &&
-        !row.blocker &&
-        (row.effectiveStatus === "rewritten" || row.effectiveStatus === "accepted"),
-    );
+  const isReadyRow = (row: StudioRow | null) => Boolean(row?.actionable);
   const hasRewriteCopy = Boolean(
     activeRow?.rewrittenBody?.trim() && activeRow.rewrittenBody !== activeRow.originalBody,
   );
@@ -1008,8 +1108,10 @@ export function EmailRewriteWorkspace({
     ? `Rewriting ${Math.max(1, queue!.index)} of ${queue!.total}${queue!.label ? `: ${queue!.label}` : "…"}`
     : activeRunning && job
       ? `${job.currentStep || "Rewriting…"} · ${job.progressPct}%`
-      : rows.length === 0
-        ? "Nothing queued — load a batch to start."
+      : loadFailed && workspace === null
+        ? "Couldn't load the queue — try again."
+        : rows.length === 0
+          ? "Nothing queued — load a batch to start."
         : `${counts.ready} ready · ${counts.pending} waiting${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}${counts.retry > 0 ? ` · ${counts.retry} needs retry` : ""}`;
 
   const progressPct = queueRunning
@@ -1178,7 +1280,7 @@ export function EmailRewriteWorkspace({
                           section: "Queue",
                           icon: <X size={14} aria-hidden="true" />,
                           hint: rows.length > 0 ? String(rows.length) : undefined,
-                          onSelect: clearStudioQueue,
+                          onSelect: () => void clearStudioQueue(),
                           disabled: busy || activeRunning || rows.length === 0,
                           title:
                             "Remove every card from this queue. The emails themselves stay in Review.",
@@ -1320,6 +1422,35 @@ export function EmailRewriteWorkspace({
                 <Loader2 size={18} className="spin" aria-hidden="true" />
                 <span className="tiny muted">Loading your Studio queue…</span>
               </div>
+            ) : loadFailed && workspace === null ? (
+              <div
+                className="stack"
+                style={{
+                  gap: 10,
+                  padding: "26px 18px",
+                  border: "1px dashed var(--line-strong)",
+                  borderRadius: "var(--radius-lg)",
+                  alignItems: "center",
+                  textAlign: "center",
+                }}
+                role="alert"
+              >
+                <AlertTriangle size={22} aria-hidden="true" style={{ color: "var(--warn)" }} />
+                <div className="strong" style={{ fontSize: 15 }}>
+                  Couldn&apos;t load your Studio queue
+                </div>
+                <div className="tiny muted" style={{ maxWidth: 420, lineHeight: 1.6 }}>
+                  {error ?? "The queue could not be read. Nothing was changed."}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={() => void loadState()}
+                >
+                  Try again
+                </button>
+              </div>
             ) : rows.length === 0 ? (
               <div
                 className="stack"
@@ -1404,10 +1535,10 @@ export function EmailRewriteWorkspace({
                   ))}
                 </div>
 
-                {selectedQueueIds.length > 0 && (
+                {validSelectedQueueIds.length > 0 && (
                   <div className="selection-bar" role="status" style={{ marginBottom: 12 }}>
                     <span>
-                      <strong>{selectedQueueIds.length} selected</strong>
+                      <strong>{validSelectedQueueIds.length} selected</strong>
                       <span className="muted"> · removing only takes them out of the Studio</span>
                     </span>
                     <button
@@ -1415,7 +1546,7 @@ export function EmailRewriteWorkspace({
                       className="btn btn-sm"
                       style={{ marginLeft: "auto" }}
                       disabled={busy}
-                      onClick={() => void removeFromStudio(selectedQueueIds)}
+                      onClick={() => void removeFromStudio(validSelectedQueueIds)}
                       title="Remove only these cards from the Studio. The emails stay in Review."
                     >
                       {busyAction === "remove" ? (
@@ -1784,11 +1915,11 @@ export function EmailRewriteWorkspace({
                                       aria-pressed={opt === activeRow.rewrittenSubject}
                                       disabled={busy}
                                       onClick={() =>
-                                        void postAction("edit", {
-                                          messageId: activeRow.messageId,
-                                          subject: opt,
-                                          body: activeRow.rewrittenBody,
-                                        })
+                                        void chooseSubject(
+                                          activeRow.messageId,
+                                          opt,
+                                          activeRow.rewrittenBody,
+                                        )
                                       }
                                     >
                                       {opt}
@@ -2038,10 +2169,14 @@ export function EmailRewriteWorkspace({
                       disabled={busy}
                       onClick={async () => {
                         try {
-                          await postAction("restore_version", {
+                          const res = await postAction("restore_version", {
                             messageId: activeRow.messageId,
                             versionId: v.versionId,
                           });
+                          if ((res.updatedCount ?? 0) === 0) {
+                            toast.info("Nothing restored", res.message ?? "That version is no longer available.");
+                            return;
+                          }
                           setHistoryOpen(false);
                           toast.success("Version restored");
                         } catch (err) {

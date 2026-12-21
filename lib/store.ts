@@ -776,13 +776,25 @@ export async function updateCampaignAction(
 // Delete campaign
 // ---------------------------------------------------------------------------
 
-export async function deleteCampaign(uid: string, id: string): Promise<void> {
+export async function deleteCampaign(uid: string, id: string): Promise<{ unlinked: number }> {
   const path = `users/${uid}/campaigns/${id}`;
   try {
+    // Unlink prospects first so no lead keeps pointing at a deleted
+    // campaign. Prospects, research and email history are kept; only the
+    // campaign grouping goes away. If unlinking fails, the campaign is
+    // NOT deleted, so the user can retry from a consistent state.
+    const leads = await listLeads(uid, { force: true });
+    const memberIds = leads.filter((l) => l.campaign_id === id).map((l) => l.id);
+    let unlinked = 0;
+    if (memberIds.length > 0) {
+      unlinked = await moveLeadsToCampaign(uid, memberIds, null);
+    }
     await deleteDoc(doc(db, "users", uid, "campaigns", id));
-    await writeAuditLog(uid, "campaign_deleted", "campaign", id);
+    await writeAuditLog(uid, "campaign_deleted", "campaign", id, { unlinked });
+    return { unlinked };
   } catch (err) {
     handleDataError(err, OperationType.DELETE, path);
+    throw err instanceof Error ? err : new Error("Could not delete this campaign. Please try again.");
   }
 }
 
@@ -912,7 +924,7 @@ export async function createLead(
     campaignId?: string | null;
     research?: ResearchResult | null;
   },
-): Promise<{ id: string; duplicate: boolean }> {
+): Promise<{ id: string; duplicate: boolean; linked: boolean }> {
   const email = normalizeEmail(input.email ?? "");
   const campaignId = campaignRef(input.campaignId);
   // Duplicate detection must see rows added since the last cached read.
@@ -926,10 +938,12 @@ export async function createLead(
     if (dup) {
       // "Add to campaign" on an existing prospect must still link it, or the
       // button reports success while the campaign stays empty.
+      let linked = false;
       if (campaignId && dup.campaign_id !== campaignId) {
         await addLeadsToCampaign(uid, campaignId, [dup.id]);
+        linked = true;
       }
-      return { id: dup.id, duplicate: true };
+      return { id: dup.id, duplicate: true, linked };
     }
   }
   const id = randomId("lead");
@@ -973,7 +987,7 @@ export async function createLead(
       }
     }
     await writeLeadEvent(uid, id, "lead_created", { source: input.source ?? "manual" });
-    return { id, duplicate: false };
+    return { id, duplicate: false, linked: Boolean(campaignId) };
   } catch (err) {
     handleDataError(err, OperationType.CREATE, path);
   }
@@ -2715,8 +2729,10 @@ export async function getGrowthProfile(uid: string): Promise<GrowthProfile> {
       idealCustomer: String(raw.idealCustomer ?? ""),
       updatedAt: raw.updatedAt ? String(raw.updatedAt) : undefined,
     };
-  } catch {
-    return { ...EMPTY_GROWTH_PROFILE };
+  } catch (err) {
+    // A load failure must not pose as an empty profile the user then
+    // overwrites by saving.
+    handleDataError(err, OperationType.GET, `users/${uid}/knowledge/${docId}`);
   }
 }
 
@@ -2763,8 +2779,8 @@ export async function getGrowthAdvisorReport(uid: string): Promise<GrowthAdvisor
     const raw = JSON.parse(String(snap.data().content ?? "null")) as GrowthAdvisorReport | null;
     if (!raw || !Array.isArray(raw.recommendations)) return null;
     return raw;
-  } catch {
-    return null;
+  } catch (err) {
+    handleDataError(err, OperationType.GET, `users/${uid}/knowledge/${docId}`);
   }
 }
 

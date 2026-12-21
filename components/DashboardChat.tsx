@@ -2,6 +2,7 @@
 
 import { usePathname, useRouter } from "next/navigation";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -60,6 +61,7 @@ import {
   describeToolCall,
   getConfirmationPrompt,
   isConfirmationRequired,
+  shouldRetryAgentTool,
   normalizeAgentTurnResponse,
   type AgentContent,
   type AgentFunctionCall,
@@ -423,6 +425,19 @@ export function DashboardChat({
   const [busy, setBusyState] = useState(false);
   const [statusLabel, setStatusLabel] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
+  const [resolvingConfirm, setResolvingConfirm] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [persistenceNotice, setPersistenceNotice] = useState<string | null>(null);
+  const persistenceNoticeRef = useRef<string | null>(null);
+  const notePersistenceFailure = useCallback(
+    (message: string) => {
+      if (persistenceNoticeRef.current === message) return;
+      persistenceNoticeRef.current = message;
+      setPersistenceNotice(message);
+      narrate(message);
+    },
+    [narrate],
+  );
   const [collapsed, setCollapsed] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [live, setLive] = useState(() => {
@@ -583,8 +598,10 @@ export function DashboardChat({
       showCursor: cursorEnabled,
       ...(dockPos ? { x: dockPos.x, y: dockPos.y } : {}),
     };
-    void saveSettings(user.uid, { ui_prefs: JSON.stringify(prefs) }).catch(() => undefined);
-  }, [dockMode, dockPos, user.uid, mode, live, confirmRisky, cursorEnabled]);
+    void saveSettings(user.uid, { ui_prefs: JSON.stringify(prefs) }).catch(() =>
+      notePersistenceFailure("Operator preferences could not be saved to your account; they are kept in this browser only."),
+    );
+  }, [dockMode, dockPos, user.uid, mode, live, confirmRisky, cursorEnabled, notePersistenceFailure]);
   const [conversations, setConversations] = useState<Conversation[]>(() => {
     if (typeof window === "undefined") return [];
     const stored = readStored<Conversation[]>(userScopedKey(CONV_KEY, user.uid));
@@ -609,6 +626,9 @@ export function DashboardChat({
   const pathnameRef = useRef(pathname);
   const cancelledRef = useRef(false);
   const runAbortRef = useRef<AbortController | null>(null);
+  /** Bumped on reset/open/clear so a stale run can never write into a new chat. */
+  const runGenerationRef = useRef(0);
+  const resolvingConfirmRef = useRef(false);
   const phaseRef = useRef("Working");
   const lastProgressRef = useRef(0);
   const checkpointRef = useRef<AgentRunCheckpoint | null>(null);
@@ -626,10 +646,29 @@ export function DashboardChat({
     }
   };
   const stopRun = () => {
+    if (cancelledRef.current) return;
     cancelledRef.current = true;
     runAbortRef.current?.abort();
-    narrate("Stopping — cancelling the current step.");
+    setStopping(true);
+    setStatusLabel("Stopping — cancelling the current step…");
+    narrate("Stopping — cancelling the current step. Anything already completed stays saved.");
   };
+  /** Reset/open/clear: abort in-flight work and invalidate its generation. */
+  const abortRunForReset = useCallback(() => {
+    runGenerationRef.current += 1;
+    cancelledRef.current = true;
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    resolvingConfirmRef.current = false;
+    setResolvingConfirm(false);
+    setStopping(false);
+    checkpointRef.current = null;
+    try {
+      window.localStorage.removeItem(userScopedKey(CHECKPOINT_KEY, user.uid));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [user.uid]);
   // Bulk jobs pause between chunks; Stop still wins through cancelledRef.
   const batchPauseRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -663,7 +702,9 @@ export function DashboardChat({
       setMessages([]);
       setRecent([]);
       setPendingConfirm(null);
-      cancelledRef.current = false;
+      abortRunForReset();
+      setBusy(false);
+      setStatusLabel(null);
     };
     window.addEventListener(OPERATOR_MEMORY_CLEARED, onCleared);
     window.addEventListener(ACCOUNT_SWITCHED_EVENT, onCleared);
@@ -671,7 +712,9 @@ export function DashboardChat({
       window.removeEventListener(OPERATOR_MEMORY_CLEARED, onCleared);
       window.removeEventListener(ACCOUNT_SWITCHED_EVENT, onCleared);
     };
-  }, []);
+    // setBusy is a stable wrapper around state setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [abortRunForReset]);
 
   // Memory lives in the database strictly scoped to user.uid. Never merge or
   // re-upload local browser entries from another account into Supabase.
@@ -707,14 +750,18 @@ export function DashboardChat({
           setSessionSeconds(0);
         }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (active) {
+          notePersistenceFailure("Saved conversations could not be loaded from your account. New messages still work, but history may be missing until this succeeds.");
+        }
+      })
       .finally(() => {
         if (active) memoryReadyRef.current = true;
       });
     return () => {
       active = false;
     };
-  }, [user.uid]);
+  }, [user.uid, notePersistenceFailure]);
 
   useEffect(() => {
     try {
@@ -804,12 +851,13 @@ export function DashboardChat({
     memoryTimerRef.current = window.setTimeout(() => {
       void saveOperatorMemory(user.uid, current).catch((err: unknown) => {
         if (isFatalAutosaveError(err)) memoryWriteBlockedRef.current = true;
+        notePersistenceFailure("This conversation could not be saved to your account yet. It is kept in this browser; check your connection before reloading.");
       });
     }, 900);
     return () => {
       if (memoryTimerRef.current) window.clearTimeout(memoryTimerRef.current);
     };
-  }, [conversations, user.uid]);
+  }, [conversations, user.uid, notePersistenceFailure]);
 
   // Keep the open conversation saved as it grows, so reopening the operator
   // (or reloading) returns the same thread, action log included.
@@ -941,6 +989,7 @@ export function DashboardChat({
     if (memoryReadyRef.current && !memoryWriteBlockedRef.current) {
       void saveOperatorMemory(user.uid, finalized).catch((err: unknown) => {
         if (isFatalAutosaveError(err)) memoryWriteBlockedRef.current = true;
+        notePersistenceFailure("This conversation could not be saved to your account yet. It is kept in this browser; check your connection before reloading.");
       });
     }
   };
@@ -1177,6 +1226,7 @@ export function DashboardChat({
   ): Promise<ToolExecutionResult> => {
     const plan = readOperatorBatchPlan(result.data);
     if (!plan) return result;
+    const generation = runGenerationRef.current;
 
     batchPauseRef.current = false;
     const initial = operatorBatchProgressLine(plan, {
@@ -1212,7 +1262,7 @@ export function DashboardChat({
           },
           { retryTransient: false, timeoutMs: AGENT_BATCH_CHUNK_TIMEOUT_MS, signal: runAbortRef.current?.signal },
         ),
-      shouldStop: () => cancelledRef.current,
+      shouldStop: () => cancelledRef.current || runGenerationRef.current !== generation,
       shouldPause: () => batchPauseRef.current,
       onProgress: (progress) => {
         const line = operatorBatchProgressLine(plan, progress);
@@ -1251,7 +1301,9 @@ export function DashboardChat({
     model?: string,
     runMode: OperatorMode = "agent",
     turnStartedAt?: number,
+    generation: number = runGenerationRef.current,
   ) => {
+    const isStaleRun = () => runGenerationRef.current !== generation;
     const effectiveStartedAt = turnStartedAt ?? nowEpochMs();
     let workingHistory = [...contents];
     let round = startRound;
@@ -1274,6 +1326,7 @@ export function DashboardChat({
     };
 
     while (round < MAX_TOOL_ROUNDS) {
+      if (isStaleRun()) return;
       if (cancelledRef.current) {
         updateAssistantMessage(assistantMsgId, (m) => ({
           ...m,
@@ -1289,6 +1342,7 @@ export function DashboardChat({
         AGENT_SUMMARY_TIMEOUT_MS,
         "Reading the workspace",
       ).catch(() => "");
+      if (isStaleRun()) return;
       // One flat 8-attempt budget: a 429/timeout/empty reply rotates provider
       // automatically and never dumps "click Retry" after a single blip.
       const rawTurn = await runWithAutoRetry({
@@ -1320,6 +1374,7 @@ export function DashboardChat({
           ),
       });
 
+      if (isStaleRun()) return;
       const turn = normalizeAgentTurnResponse(rawTurn);
       // Say so when the chosen model could not answer and another one did, so a
       // silent fallback never looks like the selected model was used.
@@ -1337,6 +1392,7 @@ export function DashboardChat({
       }
 
       if (requestedCalls.length === 0) {
+        if (isStaleRun()) return;
         workingHistory = [...workingHistory, modelContent];
         historyRef.current = workingHistory;
         const finishedAt = nowEpochMs();
@@ -1370,6 +1426,7 @@ export function DashboardChat({
       let successfulCalls = 0;
 
       for (const fc of safeCalls) {
+        if (isStaleRun()) return;
         if (cancelledRef.current) break;
         const toolName = fc.name ?? "unknown_tool";
         const stepId = makeLocalId("step");
@@ -1408,8 +1465,17 @@ export function DashboardChat({
               data: { ok: false, skipped: true, error: guard.reason },
             }
           : await withDeadline(executeAgentTool(toolName, fc.args, toolEnv), AGENT_TOOL_TIMEOUT_MS, label);
-        // One honest retry for transient failures — never for a missing Google session.
-        while (!guard.skip && !res.ok && !res.needsWorkspace && attempts < 2 && !cancelledRef.current) {
+        // One honest retry for transient failures of READ-ONLY tools only.
+        // A mutating tool may already have landed; never run it twice.
+        while (
+          !guard.skip &&
+          shouldRetryAgentTool(toolName) &&
+          !res.ok &&
+          !res.needsWorkspace &&
+          attempts < 2 &&
+          !cancelledRef.current &&
+          !isStaleRun()
+        ) {
           attempts += 1;
           await wait(700);
           res = await withDeadline(executeAgentTool(toolName, fc.args, toolEnv), AGENT_TOOL_TIMEOUT_MS, label);
@@ -1422,7 +1488,9 @@ export function DashboardChat({
             failedToolSignatures.add(signature);
           }
         }
+        if (isStaleRun()) return;
         res = await driveBatchPlan(assistantMsgId, stepId, toolName, res, env);
+        if (isStaleRun()) return;
         const check = await verifyAction(toolName, res, routeArg);
         patchStep(assistantMsgId, stepId, {
           status: res.ok ? "done" : "error",
@@ -1443,6 +1511,7 @@ export function DashboardChat({
         });
       }
 
+      if (isStaleRun()) return;
       if (cancelledRef.current) {
         updateAssistantMessage(assistantMsgId, (m) => ({
           ...m,
@@ -1752,6 +1821,8 @@ export function DashboardChat({
     }
 
     cancelledRef.current = false;
+    setStopping(false);
+    const generation = runGenerationRef.current;
     setView("chat");
     setInput("");
     setAttachments([]);
@@ -1839,8 +1910,10 @@ export function DashboardChat({
       // Read the knowledge base once per request: it is the source of truth for
       // every draft, plan and claim the operator makes in this turn.
       knowledgeRef.current = await buildLiveKnowledgeDigest(user.uid).catch(() => "");
-      await runAgentLoop(assistantId, nextHistory, 0, undefined, mode, turnStartedAt);
+      if (runGenerationRef.current !== generation) return;
+      await runAgentLoop(assistantId, nextHistory, 0, undefined, mode, turnStartedAt, generation);
     } catch (err) {
+      if (runGenerationRef.current !== generation) return;
       // Only keep history clean if no tool exchange completed yet
       if (historyRef.current === prevHistory) {
         historyRef.current = prevHistory;
@@ -1848,112 +1921,145 @@ export function DashboardChat({
       const msg = errorMessage(err);
       updateAssistantMessage(assistantId, (m) => ({
         ...m,
-        error: msg,
-        retryPrompt: clean,
-        text: m.text || "I ran into an error while handling that request.",
+        error: cancelledRef.current ? undefined : msg,
+        retryPrompt: cancelledRef.current ? undefined : clean,
+        text: m.text || (cancelledRef.current ? "Stopped." : "I ran into an error while handling that request."),
       }));
     } finally {
-      checkpointRef.current = null;
-      try { window.localStorage.removeItem(userScopedKey(CHECKPOINT_KEY, user.uid)); } catch { /* storage unavailable */ }
-      setStatusLabel(null);
-      setBusy(false);
+      if (runGenerationRef.current === generation) {
+        checkpointRef.current = null;
+        try { window.localStorage.removeItem(userScopedKey(CHECKPOINT_KEY, user.uid)); } catch { /* storage unavailable */ }
+        setStatusLabel(null);
+        setStopping(false);
+        setBusy(false);
+      }
     }
   };
 
   const resolveConfirmation = async (approved: boolean) => {
-    if (!pendingConfirm) return;
+    // Ref guard: a double-click must never execute gated tools twice.
+    if (!pendingConfirm || resolvingConfirmRef.current) return;
+    resolvingConfirmRef.current = true;
+    setResolvingConfirm(true);
     const pending = pendingConfirm;
+    const generation = runGenerationRef.current;
     setPendingConfirm(null);
     setBusy(true);
     setElapsed(0);
     cancelledRef.current = false;
+    setStopping(false);
+    runAbortRef.current = new AbortController();
     narrate(approved ? "Running the action you confirmed." : "Cancelling that action.");
 
-    const env = makeExecEnv();
-    const gatedResponses: { id?: string; name: string; response: Record<string, unknown> }[] = [];
+    try {
+      const env = makeExecEnv();
+      const gatedResponses: { id?: string; name: string; response: Record<string, unknown> }[] = [];
 
-    // Clear "awaiting" placeholder steps and replace with live execution steps
-    updateAssistantMessage(pending.assistantMsgId, (m) => ({
-      ...m,
-      steps: (m.steps ?? []).filter((s) => s.status !== "awaiting"),
-    }));
+      updateAssistantMessage(pending.assistantMsgId, (m) => ({
+        ...m,
+        steps: (m.steps ?? []).filter((step) => step.status !== "awaiting"),
+      }));
 
-    for (const fc of pending.gatedCalls) {
-      const toolName = fc.name ?? "unknown_tool";
-      const stepId = makeLocalId("step");
-      const label = describeToolCall(toolName, fc.args);
+      for (const fc of pending.gatedCalls) {
+        if (runGenerationRef.current !== generation) return;
+        const toolName = fc.name ?? "unknown_tool";
+        const stepId = makeLocalId("step");
+        const label = describeToolCall(toolName, fc.args);
 
-      if (!approved) {
+        if (!approved) {
+          appendStep(pending.assistantMsgId, {
+            id: stepId,
+            toolName,
+            label,
+            status: "cancelled",
+            summary: "Cancelled by user",
+          });
+          gatedResponses.push({
+            id: fc.id,
+            name: toolName,
+            response: { cancelled_by_user: true, message: "The user declined to confirm this action." },
+          });
+          continue;
+        }
+
+        setStatusLabel(label);
         appendStep(pending.assistantMsgId, {
           id: stepId,
           toolName,
           label,
-          status: "cancelled",
-          summary: "Cancelled by user",
+          status: "running",
         });
-        gatedResponses.push({
-          id: fc.id,
-          name: toolName,
-          response: { cancelled_by_user: true, message: "The user declined to confirm this action." },
-        });
-        continue;
+        try {
+          const executed = await executeAgentTool(toolName, fc.args, env);
+          if (runGenerationRef.current !== generation) return;
+          const res = await driveBatchPlan(pending.assistantMsgId, stepId, toolName, executed, env);
+          if (runGenerationRef.current !== generation) return;
+          patchStep(pending.assistantMsgId, stepId, {
+            status: res.ok ? "done" : "error",
+            summary: res.summary,
+            needsWorkspace: res.needsWorkspace,
+            navigatedTo: res.navigatedTo,
+          });
+          gatedResponses.push({ id: fc.id, name: toolName, response: res.data });
+        } catch (err) {
+          const msg = errorMessage(err);
+          patchStep(pending.assistantMsgId, stepId, {
+            status: "error",
+            summary: msg,
+          });
+          gatedResponses.push({
+            id: fc.id,
+            name: toolName,
+            response: { ok: false, error: msg },
+          });
+        }
       }
 
-      setStatusLabel(label);
-      appendStep(pending.assistantMsgId, {
-        id: stepId,
-        toolName,
-        label,
-        status: "running",
-      });
-      const executed = await executeAgentTool(toolName, fc.args, env);
-      const res = await driveBatchPlan(pending.assistantMsgId, stepId, toolName, executed, env);
-      patchStep(pending.assistantMsgId, stepId, {
-        status: res.ok ? "done" : "error",
-        summary: res.summary,
-        needsWorkspace: res.needsWorkspace,
-        navigatedTo: res.navigatedTo,
-      });
-      gatedResponses.push({
-        id: fc.id,
-        name: toolName,
-        response: res.data,
-      });
-    }
-
-    const allResponses = [...pending.priorResponses, ...gatedResponses];
-    const responseTurn: AgentContent = {
-      role: "user",
-      parts: allResponses.map((r) => ({
-        functionResponse: {
-          ...(r.id ? { id: r.id } : {}),
-          name: r.name,
-          response: r.response,
-        },
-      })),
-    };
-
-    const nextHistory = [...pending.baseHistory, pending.modelContent, responseTurn];
-    historyRef.current = nextHistory;
-
-    try {
-      await runAgentLoop(pending.assistantMsgId, nextHistory, pending.round + 1, pending.model, modeRef.current, nowEpochMs());
+      if (runGenerationRef.current !== generation) return;
+      const allResponses = [...pending.priorResponses, ...gatedResponses];
+      const responseTurn: AgentContent = {
+        role: "user",
+        parts: allResponses.map((r) => ({
+          functionResponse: {
+            ...(r.id ? { id: r.id } : {}),
+            name: r.name,
+            response: r.response,
+          },
+        })),
+      };
+      const nextHistory = [...pending.baseHistory, pending.modelContent, responseTurn];
+      historyRef.current = nextHistory;
+      await runAgentLoop(
+        pending.assistantMsgId,
+        nextHistory,
+        pending.round + 1,
+        pending.model,
+        modeRef.current,
+        nowEpochMs(),
+        generation,
+      );
     } catch (err) {
+      if (runGenerationRef.current !== generation) return;
       const msg = errorMessage(err);
       updateAssistantMessage(pending.assistantMsgId, (m) => ({
         ...m,
-        error: msg,
-        text: m.text || "I ran into an error while finishing that action.",
+        error: cancelledRef.current ? undefined : msg,
+        text: m.text || (cancelledRef.current ? "Stopped." : "I ran into an error while finishing that action."),
       }));
     } finally {
-      setStatusLabel(null);
-      setBusy(false);
+      resolvingConfirmRef.current = false;
+      setResolvingConfirm(false);
+      if (runGenerationRef.current === generation) {
+        setStatusLabel(null);
+        setStopping(false);
+        setBusy(false);
+      }
     }
   };
 
   const resetChat = () => {
     finalizeActiveSession();
-    cancelledRef.current = true;
+    abortRunForReset();
     historyRef.current = [];
     activeIdRef.current = null;
     setActiveId(null);
@@ -1969,7 +2075,7 @@ export function DashboardChat({
     if (conversation.id !== activeIdRef.current) {
       finalizeActiveSession();
     }
-    cancelledRef.current = true;
+    abortRunForReset();
     historyRef.current = conversation.contents ?? [];
     activeIdRef.current = conversation.id;
     setActiveId(conversation.id);
@@ -1993,7 +2099,9 @@ export function DashboardChat({
 
   const deleteConversation = (id: string) => {
     setConversations((prev) => prev.filter((item) => item.id !== id));
-    void deleteOperatorMemory(user.uid, id).catch(() => undefined);
+    void deleteOperatorMemory(user.uid, id).catch(() =>
+      notePersistenceFailure("That conversation could not be deleted from your account; it may reappear on reload."),
+    );
     if (activeIdRef.current === id) resetChat();
   };
 
@@ -2011,7 +2119,9 @@ export function DashboardChat({
   const clearAllConversations = () => {
     setConversations([]);
     resetChat();
-    void clearOperatorMemory(user.uid).catch(() => undefined);
+    void clearOperatorMemory(user.uid).catch(() =>
+      notePersistenceFailure("Saved conversations could not be cleared from your account; they may reappear on reload."),
+    );
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2063,8 +2173,10 @@ export function DashboardChat({
       : []),
   ];
 
-  const liveLine = busy
-    ? statusLabel ?? "Working…"
+  const liveLine = stopping
+    ? "Stopping — cancelling the current step…"
+    : busy
+      ? statusLabel ?? "Working…"
     : pendingConfirm
       ? "Waiting for your confirmation"
       : live
@@ -2086,9 +2198,10 @@ export function DashboardChat({
           type="button"
           className="btn btn-sm"
           onClick={stopRun}
+          disabled={stopping}
         >
           <Square size={11} />
-          <span>Stop</span>
+          <span>{stopping ? "Stopping…" : "Stop"}</span>
         </button>
       </div>
     );
@@ -2299,6 +2412,22 @@ export function DashboardChat({
 
       {collapsed ? null : (
       <>
+      {persistenceNotice && (
+        <div className="banner" data-tone="bad" role="alert" style={{ margin: "8px 12px 0", padding: "8px 11px", fontSize: 12.4 }}>
+          <span>{persistenceNotice}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ marginLeft: "auto" }}
+            onClick={() => {
+              persistenceNoticeRef.current = null;
+              setPersistenceNotice(null);
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <div className="chat-messages" ref={scrollRef}>
         {view === "history" ? (
           <div className="agent-history">
@@ -2659,6 +2788,7 @@ export function DashboardChat({
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
+                disabled={resolvingConfirm}
                 onClick={() => void resolveConfirmation(true)}
               >
                 {pendingConfirm.gatedCalls.length === 1
@@ -2671,6 +2801,7 @@ export function DashboardChat({
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={resolvingConfirm}
                 onClick={() => void resolveConfirmation(false)}
               >
                 Cancel
@@ -2895,9 +3026,10 @@ export function DashboardChat({
                   type="button"
                   className="btn btn-sm btn-danger"
                   onClick={stopRun}
+                  disabled={stopping}
                 >
                   <Square size={11} />
-                  <span>Stop</span>
+                  <span>{stopping ? "Stopping…" : "Stop"}</span>
                 </button>
               ) : (
                 <button

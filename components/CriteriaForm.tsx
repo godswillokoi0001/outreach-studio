@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ListFilter, SlidersHorizontal, Zap } from "lucide-react";
 import { authedPost, errorMessage } from "@/lib/client";
 import { buildLiveKnowledgeDigest } from "@/lib/pipeline-client";
@@ -15,6 +15,7 @@ import {
   type ResearchCriteria,
 } from "@/lib/criteria";
 import { Field } from "./ui";
+import { useToast } from "./Feedback";
 
 /**
  * Predefined filters instead of free typing: six essential fields, with the
@@ -37,13 +38,36 @@ export function CriteriaForm({
   disabled?: boolean;
   onAutoResult?: (criteria: ResearchCriteria) => void;
 }) {
+  const toast = useToast();
   const [advanced, setAdvanced] = useState(false);
   const [autoBusy, setAutoBusy] = useState<"auto" | "instruction" | null>(null);
   const [autoError, setAutoError] = useState<string | null>(null);
   const [instruction, setInstruction] = useState("");
+  // Local text for number fields so they can be cleared while typing;
+  // clamping on every keystroke made them impossible to edit.
+  const [countText, setCountText] = useState(String(value.count));
+  const [minScoreText, setMinScoreText] = useState(String(value.minScore));
+  const lastCount = useRef(value.count);
+  const lastMinScore = useRef(value.minScore);
+  useEffect(() => {
+    if (value.count !== lastCount.current) {
+      lastCount.current = value.count;
+      setCountText(String(value.count));
+    }
+  }, [value.count]);
+  useEffect(() => {
+    if (value.minScore !== lastMinScore.current) {
+      lastMinScore.current = value.minScore;
+      setMinScoreText(String(value.minScore));
+    }
+  }, [value.minScore]);
 
-  const set = <K extends keyof ResearchCriteria>(key: K, next: ResearchCriteria[K]) =>
+  const locked = Boolean(disabled || busy || autoBusy !== null);
+
+  const set = <K extends keyof ResearchCriteria>(key: K, next: ResearchCriteria[K]) => {
+    setAutoError(null);
     onChange({ ...value, [key]: next });
+  };
 
   const toggleService = (service: string) => {
     const services = value.services.includes(service)
@@ -53,6 +77,7 @@ export function CriteriaForm({
   };
 
   const runAuto = async (mode: "auto" | "instruction") => {
+    if (autoBusy !== null || busy || disabled) return;
     setAutoBusy(mode);
     setAutoError(null);
     try {
@@ -66,7 +91,9 @@ export function CriteriaForm({
       onChange(res.criteria);
       onAutoResult?.(res.criteria);
     } catch (err) {
-      setAutoError(errorMessage(err));
+      const message = errorMessage(err);
+      setAutoError(message);
+      toast.error("Could not fill the form", message);
     } finally {
       setAutoBusy(null);
     }
@@ -102,7 +129,7 @@ export function CriteriaForm({
           title="Let the AI choose the filters from your knowledge base"
         >
           <Zap size={13} aria-hidden="true" />
-          <span>{value.auto ? "Auto is on" : "Auto"}</span>
+          <span>{autoBusy === "auto" ? "Choosing…" : value.auto ? "Auto is on" : "Auto"}</span>
         </button>
       </div>
 
@@ -124,7 +151,10 @@ export function CriteriaForm({
         <input
           className="input"
           value={instruction}
-          onChange={(event) => setInstruction(event.target.value)}
+          onChange={(event) => {
+            setInstruction(event.target.value);
+            setAutoError(null);
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter") {
               event.preventDefault();
@@ -133,16 +163,16 @@ export function CriteriaForm({
           }}
           placeholder="Or describe it: find private schools in Lekki with no website"
           aria-label="Describe the prospects you want"
-          disabled={disabled || busy}
+          disabled={locked}
         />
         <button
           type="button"
           className="btn btn-sm"
           onClick={() => void runAuto("instruction")}
-          disabled={!instruction.trim() || autoBusy !== null || busy || disabled}
+          disabled={!instruction.trim() || locked}
         >
           <SlidersHorizontal size={13} />
-          <span>Fill form</span>
+          <span>{autoBusy === "instruction" ? "Filling…" : "Fill form"}</span>
         </button>
       </div>
 
@@ -152,9 +182,12 @@ export function CriteriaForm({
             className="select"
             value={value.industry}
             onChange={(event) => set("industry", event.target.value)}
-            disabled={disabled}
+            disabled={locked}
           >
             <option value="">Any segment</option>
+            {value.industry && !INDUSTRY_OPTIONS.includes(value.industry) ? (
+              <option value={value.industry}>{value.industry}</option>
+            ) : null}
             {INDUSTRY_OPTIONS.map((option) => (
               <option key={option} value={option}>
                 {option}
@@ -168,7 +201,7 @@ export function CriteriaForm({
             className="select"
             value={value.businessSize}
             onChange={(event) => set("businessSize", event.target.value)}
-            disabled={disabled}
+            disabled={locked}
           >
             {BUSINESS_SIZE_OPTIONS.map((option) => (
               <option key={option} value={option}>
@@ -183,7 +216,7 @@ export function CriteriaForm({
             className="select"
             value={value.onlinePresence}
             onChange={(event) => set("onlinePresence", event.target.value)}
-            disabled={disabled}
+            disabled={locked}
           >
             {ONLINE_PRESENCE_OPTIONS.map((option) => (
               <option key={option} value={option}>
@@ -198,7 +231,7 @@ export function CriteriaForm({
             className="select"
             value={value.rating}
             onChange={(event) => set("rating", event.target.value)}
-            disabled={disabled}
+            disabled={locked}
           >
             {RATING_OPTIONS.map((option) => (
               <option key={option} value={option}>
@@ -217,13 +250,25 @@ export function CriteriaForm({
             type="number"
             min={3}
             max={20}
-            value={value.count}
-            onChange={(event) => set("count", Math.max(3, Math.min(20, Number(event.target.value) || 8)))}
-            disabled={disabled}
+            value={countText}
+            onChange={(event) => {
+              setCountText(event.target.value);
+              const parsed = Number(event.target.value);
+              if (Number.isFinite(parsed) && event.target.value.trim() !== "") {
+                const next = Math.max(3, Math.min(20, Math.round(parsed)));
+                lastCount.current = next;
+                set("count", next);
+              }
+            }}
+            onBlur={() => setCountText(String(value.count))}
+            disabled={locked}
           />
         </Field>
 
-        <Field label="Services to pitch" hint="Up to four, from your knowledge base.">
+        <Field
+          label="Services to pitch"
+          hint={value.services.length >= 4 ? "Four chosen — remove one to pick another." : "Up to four, from your knowledge base."}
+        >
           <div className="criteria-services">
             {SERVICE_OPTIONS.map((service) => (
               <button
@@ -233,7 +278,7 @@ export function CriteriaForm({
                 data-on={value.services.includes(service) ? "true" : "false"}
                 aria-pressed={value.services.includes(service)}
                 onClick={() => toggleService(service)}
-                disabled={disabled}
+                disabled={locked || (!value.services.includes(service) && value.services.length >= 4)}
               >
                 {service}
               </button>
@@ -259,7 +304,7 @@ export function CriteriaForm({
               className="select"
               value={value.budget}
               onChange={(event) => set("budget", event.target.value)}
-              disabled={disabled}
+              disabled={locked}
             >
               {BUDGET_OPTIONS.map((option) => (
                 <option key={option} value={option}>
@@ -274,9 +319,18 @@ export function CriteriaForm({
               type="number"
               min={0}
               max={100}
-              value={value.minScore}
-              onChange={(event) => set("minScore", Math.max(0, Math.min(100, Number(event.target.value) || 55)))}
-              disabled={disabled}
+              value={minScoreText}
+              onChange={(event) => {
+                setMinScoreText(event.target.value);
+                const parsed = Number(event.target.value);
+                if (Number.isFinite(parsed) && event.target.value.trim() !== "") {
+                  const next = Math.max(0, Math.min(100, Math.round(parsed)));
+                  lastMinScore.current = next;
+                  set("minScore", next);
+                }
+              }}
+              onBlur={() => setMinScoreText(String(value.minScore))}
+              disabled={locked}
             />
           </Field>
           <Field label="Extra notes">
@@ -285,7 +339,7 @@ export function CriteriaForm({
               value={value.focus}
               onChange={(event) => set("focus", event.target.value)}
               placeholder="e.g. only businesses with a Facebook page and no site"
-              disabled={disabled}
+              disabled={locked}
             />
           </Field>
         </div>

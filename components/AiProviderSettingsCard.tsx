@@ -78,7 +78,7 @@ export function AiProviderSettingsCard() {
     setError(null);
     try {
       const token = await getAccessToken();
-      if (!token) return;
+      if (!token) throw new Error("Sign in again to load AI engine settings.");
       const res = await fetch("/api/account/ai-provider", {
         headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
         cache: "no-store",
@@ -300,6 +300,23 @@ export function AiProviderSettingsCard() {
       setBusy(null);
     }
   };
+
+  if (error && !state) {
+    // Never present the default "Built-in AI" mode when the real settings
+    // failed to load — the account may be on its own key.
+    return (
+      <Card title="AI engine" sub="Your AI provider and model." actions={<Badge tone="bad">Couldn&apos;t check</Badge>}>
+        <Banner tone="bad">
+          <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10, flexWrap: "wrap" }}>
+            <span>AI settings could not be loaded: {error}</span>
+            <button type="button" className="btn btn-sm" onClick={() => { setLoading(true); void loadState(); }}>
+              Retry
+            </button>
+          </div>
+        </Banner>
+      </Card>
+    );
+  }
 
   if (loading) {
     return (

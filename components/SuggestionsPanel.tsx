@@ -10,7 +10,7 @@ import {
   RefreshCw,
   TrendingUp,
 } from "lucide-react";
-import { Badge, Banner, Card } from "./ui";
+import { Badge, Banner, Card, EmptyState } from "./ui";
 import { GrowthExecuteModal } from "./GrowthExecuteModal";
 import { CATEGORY_LABELS, type GrowthRecommendation } from "@/lib/growth-advisor";
 import type { PerformanceInsight } from "@/lib/intelligence";
@@ -61,7 +61,7 @@ export function SuggestionsPanel({
               type="button"
               className="btn btn-sm btn-ghost"
               onClick={() => void runResearch({ force: true })}
-              disabled={researching || !completeness.complete}
+              disabled={researching || loading || !completeness.complete}
               title="Runs live web research with AI; can use your AI allowance"
             >
               <RefreshCw size={12} className={researching ? "spin" : ""} />
@@ -75,6 +75,27 @@ export function SuggestionsPanel({
         }
       >
         <div className="stack" style={{ gap: 12 }}>
+          {loading && (
+            <div className="row tiny muted" style={{ gap: 8, padding: "12px 0" }} aria-busy="true">
+              <Loader2 size={14} className="spin" />
+              <span>Loading suggestions…</span>
+            </div>
+          )}
+
+          {!loading && !researching && !error && completeness.complete && topRecs.length === 0 && (
+            <EmptyState
+              title="No suggestions yet"
+              actions={
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void runResearch({ force: true })}>
+                  Start research
+                </button>
+              }
+            >
+              Run research to get recommendations based on your business profile and results.
+              Nothing runs until you press the button.
+            </EmptyState>
+          )}
+
           {!completeness.complete && !loading && (
             <Banner tone="warn">
               <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>

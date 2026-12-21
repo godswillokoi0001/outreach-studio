@@ -55,7 +55,11 @@ import { authedGet, authedPost, errorMessage } from "@/lib/client";
 import { invalidateDataCache } from "@/lib/db-client";
 import type { ComposedEmail } from "@/lib/compose";
 import {
+  countToastTone,
+  deleteConfirmationMessage,
+  drawerActionGate,
   hasSendableEmail,
+  isHeldReviewRow,
   MAX_REWRITE_BATCH,
   prospectDisplayName,
   QUICK_REWRITE_BATCH,
@@ -90,7 +94,6 @@ import { diagnoseHeldMessage, summarizeHeld, type HeldDiagnosis } from "@/lib/he
 import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
 import { scheduleApprovedWithAutoFix, type ScheduleApprovedLiveState } from "@/lib/schedule-approved-client";
 import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
-import { startGoogleConnection } from "@/lib/workspace";
 import { formatEmailHtml, stripTrackingPixels } from "@/lib/email-format";
 import {
   buildLiveKnowledgeDigest,
@@ -305,7 +308,7 @@ export default function ReviewPage() {
   const [openEmailId, setOpenEmailId] = usePersistedPageState<string | null>("review:open", null);
   const [researchLead, setResearchLead] = useState<Lead | null>(null);
   const [researchMessageId, setResearchMessageId] = useState<string | null>(null);
-  const [review, setReview] = useState<MessageRow | null>(null);
+  const [reviewSnapshot, setReview] = useState<MessageRow | null>(null);
   const [drawerMode, setDrawerMode] = useState<"review" | "rewrite" | null>(null);
   const [drawerPane, setDrawerPane] = useState<"draft" | "assist">("draft");
   const [subject, setSubject] = useState("");
@@ -471,7 +474,7 @@ export default function ReviewPage() {
     authedPost<{ bounced?: number; unconfirmedFailed?: number; throttled?: boolean }>(
       "/api/emails/sync-bounces",
       {},
-      { silent: true, attachWorkspace: true },
+      { silent: true, attachWorkspace: true, timeoutMs: 35_000 },
     )
       .then((res) => {
         if (active && !res.throttled && ((res.bounced ?? 0) > 0 || (res.unconfirmedFailed ?? 0) > 0)) {
@@ -493,7 +496,7 @@ export default function ReviewPage() {
   /** Deep re-research on demand: refresh verified issues, then redraft this email. */
   const reResearchLead = useCallback(
     async (lead: Lead): Promise<ReResearchResponse> => {
-      const messageId = researchMessageId ?? (review && review.lead_id === lead.id ? review.id : null);
+      const messageId = researchMessageId ?? (reviewSnapshot && reviewSnapshot.lead_id === lead.id ? reviewSnapshot.id : null);
       const [settings, knowledge] = await Promise.all([
         getSettings(user.uid),
         buildLiveKnowledgeDigest(user.uid).catch(() => ""),
@@ -501,13 +504,11 @@ export default function ReviewPage() {
       const message = messageId ? messages.find((m) => m.id === messageId) : undefined;
       const campaign =
         campaigns.find((c) => c.id === (message?.campaign_id ?? lead.campaign_id))?.config ?? null;
-      const result = await authedPost<ReResearchResponse>(`/api/leads/${lead.id}/re-research`, {
-        lead,
-        messageId,
-        campaign,
-        settings,
-        knowledge,
-      });
+      const result = await authedPost<ReResearchResponse>(
+        `/api/leads/${lead.id}/re-research`,
+        { lead, messageId, campaign, settings, knowledge },
+        { timeoutMs: 90_000 },
+      );
       if (messageId && result.subject && result.body) {
         setSubject(result.subject);
         setBody(result.body);
@@ -524,7 +525,7 @@ export default function ReviewPage() {
       await reload();
       return result;
     },
-    [campaigns, messages, reload, researchMessageId, review, toast, user.uid],
+    [campaigns, messages, reload, researchMessageId, reviewSnapshot, toast, user.uid],
   );
 
   // Direct Studio entry: how many drafts are already sitting in the queue.
@@ -621,15 +622,26 @@ export default function ReviewPage() {
       });
   }, [initialMessages, leads, campaigns]);
 
+  // The drawer derives from the live rows, never from the snapshot taken
+  // when it was opened: a send/schedule/approval that lands while the
+  // drawer is open must change its status and actions immediately.
+  const review: MessageRow | null = reviewSnapshot
+    ? rows.find((row) => row.id === reviewSnapshot.id) ?? null
+    : null;
+  const drawerGate = review ? drawerActionGate(review) : null;
+  useEffect(() => {
+    if (!reviewSnapshot || loading || drawerMode !== "review" || review) return undefined;
+    const timer = window.setTimeout(() => closeDrawer(), 0);
+    return () => window.clearTimeout(timer);
+  }, [reviewSnapshot, loading, drawerMode, review, closeDrawer]);
+
   const inCampaign = useMemo(
     () => (campaign ? rows.filter((m) => m.campaign_id === campaign) : rows),
     [rows, campaign],
   );
 
   const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
-  const heldRows = inCampaign.filter(
-    (m) => m.gatekeeper_status === "held" || m.gatekeeper_status === "blocked",
-  );
+  const heldRows = inCampaign.filter(isHeldReviewRow);
   // Why each held/blocked email is stuck and what happens next, shown in the
   // list itself — auto-fix scope, banner counts and row actions all read from
   // this one diagnosis so they can never disagree.
@@ -695,7 +707,7 @@ export default function ReviewPage() {
       return inCampaign.filter((m) => !hasSendableEmail(m.lead_email) && m.status !== "sent");
     }
     if (tab === "held") {
-      return inCampaign.filter((m) => m.gatekeeper_status === "held" || m.gatekeeper_status === "blocked");
+      return inCampaign.filter(isHeldReviewRow);
     }
     const allowed = tab === "all" ? null : new Set(tab.split(","));
     const result = inCampaign.filter((m) => {
@@ -1102,10 +1114,14 @@ export default function ReviewPage() {
       setSelectedIds((prev) => prev.filter((id) => !(options.ids ?? []).includes(id)));
       closeDrawer();
       await reload();
-      toast.success(
-        `${changed} email${changed === 1 ? "" : "s"} moved back to Awaiting approval`,
-        "Nothing was sent or deleted. Edit and approve again when ready.",
-      );
+      if (countToastTone(changed) === "success") {
+        toast.success(
+          `${changed} email${changed === 1 ? "" : "s"} moved back to Awaiting approval`,
+          "Nothing was sent or deleted. Edit and approve again when ready.",
+        );
+      } else {
+        toast.info("Nothing moved back", "Those emails were no longer approved, so nothing changed.");
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -1144,6 +1160,10 @@ export default function ReviewPage() {
       repairOnly = false,
     ) => {
       const unique = Array.from(new Set(ids.filter(Boolean)));
+      if (unique.length === 0) {
+        toast.info("Nothing to check", "Select at least one email first.");
+        return;
+      }
       setGatekeeperRun({
         ids: unique,
         intent,
@@ -1159,7 +1179,7 @@ export default function ReviewPage() {
         },
       });
     },
-    [rows],
+    [rows, toast],
   );
 
   const sendNow = async (message: MessageRow) => {
@@ -1230,7 +1250,9 @@ export default function ReviewPage() {
           result.errors[0] ?? "Gmail confirmed every send.",
         );
       } else {
-        setNotice(result.info ?? result.errors[0] ?? "Nothing was sent.");
+        const message = result.info ?? result.errors[0] ?? "Nothing was sent.";
+        setNotice(message);
+        toast.info("Nothing sent", message);
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -1296,6 +1318,7 @@ export default function ReviewPage() {
         );
       } else {
         setNotice(outcome.summary);
+        toast.info("Nothing scheduled", outcome.summary);
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -1357,10 +1380,12 @@ export default function ReviewPage() {
           }),
       });
       await reload();
-      toast.success(
-        outcome.stopped ? "Research stopped" : "Batch research finished",
-        `${outcome.verified} verified · ${outcome.skipped + plan.skipped.length} skipped. Rewrite now uses this proof.`,
-      );
+      const researchSummary = `${outcome.verified} verified · ${outcome.skipped + plan.skipped.length} skipped.${outcome.verified > 0 ? " Rewrite now uses this proof." : ""}`;
+      if (outcome.verified > 0 && !outcome.stopped) {
+        toast.success("Batch research finished", researchSummary);
+      } else {
+        toast.info(outcome.stopped ? "Research stopped" : "Batch research finished", researchSummary);
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -1430,7 +1455,10 @@ export default function ReviewPage() {
   };
 
   const performPrimarySend = async (split: SendSplit, passing: string[]) => {
-    if (passing.length === 0) return;
+    if (passing.length === 0 && split.scheduleIds.length === 0) {
+      toast.info("Nothing sent", "No email passed Gatekeeper, so nothing was sent.");
+      return;
+    }
     setBusy("send");
     setError(null);
     setNotice(null);
@@ -1443,24 +1471,40 @@ export default function ReviewPage() {
         sent = result.sent;
         failures = result.failures;
       }
+      let scheduled = 0;
+      let heldCount = 0;
+      let scheduleSummary = "";
       if (split.scheduleIds.length > 0) {
-        await scheduleApprovedWithAutoFix({
+        const outcome = await scheduleApprovedWithAutoFix({
           messageIds: split.scheduleIds,
           stopRef: scheduleStopRef,
           onLiveState: (state) => setScheduleLiveState(state),
         });
+        scheduled = outcome.scheduledIds.length;
+        heldCount = outcome.heldItems.length;
+        scheduleSummary = outcome.summary;
       }
       setSendOpen(false);
       await reload();
-      if (sent > 0) {
-        toast.success(
-          `Sent ${sent} email${sent === 1 ? "" : "s"}${
-            split.scheduleIds.length ? `, scheduled ${split.scheduleIds.length}` : ""
-          }`,
-          failures[0] ?? "Gmail confirmed every send.",
-        );
+      if (sent > 0 || scheduled > 0) {
+        const parts = [
+          sent > 0 ? `Sent ${sent} email${sent === 1 ? "" : "s"}` : null,
+          scheduled > 0 ? `scheduled ${scheduled}` : null,
+          heldCount > 0 ? `${heldCount} held by Gatekeeper` : null,
+          failures.length > 0 ? `${failures.length} failed` : null,
+        ].filter(Boolean);
+        const title = parts.join(", ");
+        const detail =
+          failures[0] ??
+          (heldCount > 0 ? scheduleSummary : sent > 0 ? "Gmail confirmed every send." : scheduleSummary);
+        if (failures.length > 0 || heldCount > 0) toast.info(title, detail);
+        else toast.success(title, detail);
       } else {
-        setNotice(failures[0] ?? "Nothing was sent.");
+        const message =
+          failures[0] ??
+          (heldCount > 0 ? scheduleSummary : "Nothing was sent or scheduled.");
+        setNotice(message);
+        toast.info("Nothing sent", message);
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -1528,7 +1572,14 @@ export default function ReviewPage() {
         );
         setSelectedIds((prev) => prev.filter((id) => !updatedSet.has(id)));
       }
-      if (mode === "recover") {
+      if (res.updatedIds.length === 0) {
+        toast.info(
+          "Nothing changed",
+          mode === "recover"
+            ? "Those emails were no longer cancelled, so nothing moved back to Approved."
+            : "Those emails were no longer scheduled, so no schedule was cancelled.",
+        );
+      } else if (mode === "recover") {
         toast.success(
           res.updatedIds.length === 1
             ? "Moved back to Approved."
@@ -1592,10 +1643,14 @@ export default function ReviewPage() {
         firstSendAt: string | null;
         lastSendAt: string | null;
       }>("/api/emails/repack-scheduled", {});
-      toast.success(
-        `Re-packed ${res.repacked} email${res.repacked === 1 ? "" : "s"} to 1-min gaps`,
-        res.firstSendAt ? `Next send starts in ~1 minute (${res.repacked} queued).` : undefined,
-      );
+      if (res.repacked > 0) {
+        toast.success(
+          `Re-packed ${res.repacked} email${res.repacked === 1 ? "" : "s"} to 1-min gaps`,
+          res.firstSendAt ? `Next send starts in ~1 minute (${res.repacked} queued).` : undefined,
+        );
+      } else {
+        toast.info("Nothing re-packed", "There were no unsent scheduled emails left to tighten.");
+      }
       await reload();
     } catch (err) {
       setError(errorMessage(err));
@@ -1761,7 +1816,7 @@ export default function ReviewPage() {
         skipped: partition.skipped.length + totalApprovalSkipped,
       });
       setNotice(skipReasons.length ? `${text} ${skipReasons.join(" ")}` : text);
-      if (approved > 0) {
+      if (totalApproved > 0) {
         toast.success(`Approved ${totalApproved} email${totalApproved === 1 ? "" : "s"}`, text);
       } else {
         toast.info("Nothing approved", text);
@@ -1905,14 +1960,16 @@ export default function ReviewPage() {
         repaired: number;
         held: number;
         scheduled: number;
-      }>("/api/emails/requeue-failed", {});
+      }>("/api/emails/requeue-failed", {}, { timeoutMs: 35_000 });
       await reload();
-      toast.success(
-        "Auto-fix finished",
-        `${result.repaired} repaired \u00b7 ${result.scheduled} re-queued${
-          result.held ? ` \u00b7 ${result.held} still need a human` : ""
-        }.`,
-      );
+      const autoFixSummary = `${result.repaired} repaired \u00b7 ${result.scheduled} re-queued${
+        result.held ? ` \u00b7 ${result.held} still need a human` : ""
+      }.`;
+      if (result.repaired > 0 || result.scheduled > 0) {
+        toast.success("Auto-fix finished", autoFixSummary);
+      } else {
+        toast.info("Auto-fix checked", autoFixSummary);
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -1962,24 +2019,26 @@ export default function ReviewPage() {
 
   const deleteUnfixableFailed = async (
     ids: string[],
-    options?: { isBatchUnfixable?: boolean; deleteUncontactableLead?: boolean; skipConfirm?: boolean },
+    options?: { isBatchUnfixable?: boolean; deleteUncontactableLead?: boolean },
   ) => {
     if (ids.length === 0) return;
-    if (!options?.skipConfirm) {
-      const isPlural = ids.length > 1;
-      const ok = await confirmDialog({
-        title: options?.isBatchUnfixable
-          ? `Permanently delete ${ids.length} unfixable failed email${ids.length === 1 ? "" : "s"} from the system?`
-          : isPlural
-            ? `Permanently delete ${ids.length} selected emails?`
-            : "Permanently delete this email?",
-        message:
-          "They will be permanently removed from your account, queues, and tracking history so they never reappear.",
-        confirmLabel: options?.isBatchUnfixable ? "Delete All Unfixable" : isPlural ? "Delete Selected" : "Delete email",
-        tone: "bad",
-      });
-      if (!ok) return;
-    }
+    // Every delete confirms, and the copy discloses when an uncontactable
+    // lead may be deleted with the email.
+    const isPlural = ids.length > 1;
+    const ok = await confirmDialog({
+      title: options?.isBatchUnfixable
+        ? `Permanently delete ${ids.length} unfixable failed email${ids.length === 1 ? "" : "s"} from the system?`
+        : isPlural
+          ? `Permanently delete ${ids.length} selected emails?`
+          : "Permanently delete this email?",
+      message: deleteConfirmationMessage({
+        count: ids.length,
+        deleteUncontactableLead: options?.deleteUncontactableLead,
+      }),
+      confirmLabel: options?.isBatchUnfixable ? "Delete All Unfixable" : isPlural ? "Delete Selected" : "Delete email",
+      tone: "bad",
+    });
+    if (!ok) return;
     const idSet = new Set(ids);
     setBusy(ids.length === 1 ? `delete:${ids[0]}` : "delete_unfixable");
     setError(null);
@@ -1991,10 +2050,14 @@ export default function ReviewPage() {
       setSelectedIds((prev) => prev.filter((sid) => !idSet.has(sid)));
       await reload();
       if (review && idSet.has(review.id)) closeDrawer();
-      toast.success(
-        removed === 1 ? "Email permanently deleted" : `Permanently deleted ${removed} emails`,
-        "Removed from the system.",
-      );
+      if (removed > 0) {
+        toast.success(
+          removed === 1 ? "Email permanently deleted" : `Permanently deleted ${removed} emails`,
+          "Removed from the system.",
+        );
+      } else {
+        toast.info("Nothing deleted", "Those emails were already gone, so nothing changed.");
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -2022,10 +2085,14 @@ export default function ReviewPage() {
     try {
       const removed = await deleteMessages(user.uid, ids);
       await reload();
-      toast.success(
-        "Rejected and failed emails deleted",
-        `${removed} record${removed === 1 ? "" : "s"} removed from your account.`,
-      );
+      if (removed > 0) {
+        toast.success(
+          "Rejected and failed emails deleted",
+          `${removed} record${removed === 1 ? "" : "s"} removed from your account.`,
+        );
+      } else {
+        toast.info("Nothing deleted", "Those records were already gone, so nothing changed.");
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -2534,6 +2601,8 @@ export default function ReviewPage() {
                 resetTab();
                 resetCampaign();
                 resetPage();
+                setQuery("");
+                setSelectedIds([]);
                 closeDrawer();
               },
             },
@@ -2658,14 +2727,35 @@ export default function ReviewPage() {
                       className="btn btn-sm btn-primary"
                       disabled={busy !== null}
                       onClick={() => {
+                        if (busy !== null) return;
                         lastDueFlushAt.current = Date.now();
-                        void processDueScheduledSends(user.uid, { limit: 5 }).then((result) => {
-                          if (!result.ok && (result.blockedReason || result.skippedReason)) setError(result.blockedReason || result.skippedReason);
-                          void reload();
-                        }).catch((err) => setError(errorMessage(err)));
+                        setBusy("send_due");
+                        setError(null);
+                        void processDueScheduledSends(user.uid, { limit: 5 })
+                          .then(async (result) => {
+                            await reload();
+                            if (result.sentCount > 0) {
+                              toast.success(
+                                `Sent ${result.sentCount} due email${result.sentCount === 1 ? "" : "s"}`,
+                                result.errors[0] ?? "Gmail confirmed the send.",
+                              );
+                            } else {
+                              const reason =
+                                result.blockedReason ||
+                                result.skippedReason ||
+                                result.errors[0] ||
+                                "Nothing was due to send.";
+                              if (!result.ok && (result.blockedReason || result.skippedReason)) {
+                                setError(reason);
+                              }
+                              toast.info("Nothing sent", reason);
+                            }
+                          })
+                          .catch((err) => setError(errorMessage(err)))
+                          .finally(() => setBusy(null));
                       }}
                     >
-                      Send due now ({dueScheduled.length})
+                      {busy === "send_due" ? "Sending due…" : `Send due now (${dueScheduled.length})`}
                     </button>
                   )}
                 </div>
@@ -2804,7 +2894,6 @@ export default function ReviewPage() {
                 onDismiss={() => setScheduleLiveState(null)}
                 onDeleteMessage={(id) =>
                   void deleteUnfixableFailed([id], {
-                    skipConfirm: true,
                     deleteUncontactableLead: true,
                   })
                 }
@@ -2990,7 +3079,6 @@ export default function ReviewPage() {
                   onDismiss={() => setFixLiveState(null)}
                   onDeleteMessage={(id) =>
                     void deleteUnfixableFailed([id], {
-                      skipConfirm: true,
                       deleteUncontactableLead: true,
                     })
                   }
@@ -3179,7 +3267,6 @@ export default function ReviewPage() {
                               disabled={busy !== null}
                               onClick={() =>
                                 void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
                                   deleteUncontactableLead: true,
                                 })
                               }
@@ -3204,7 +3291,7 @@ export default function ReviewPage() {
                               type="button"
                               className="btn btn-sm btn-primary"
                               disabled={busy !== null}
-                              onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                              onClick={() => void reconnectWorkspace(true)}
                             >
                               Reconnect Google
                             </button>
@@ -3216,7 +3303,6 @@ export default function ReviewPage() {
                               disabled={busy !== null}
                               onClick={() =>
                                 void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
                                 })
                               }
                             >
@@ -3241,7 +3327,6 @@ export default function ReviewPage() {
                               disabled={busy !== null}
                               onClick={() =>
                                 void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
                                 })
                               }
                             >
@@ -3276,7 +3361,7 @@ export default function ReviewPage() {
                           type="button"
                           className="btn btn-sm btn-danger"
                           disabled={busy !== null}
-                          onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                          onClick={() => void deleteUnfixableFailed([message.id])}
                         >
                           <Trash2 size={12} aria-hidden="true" />
                           Delete
@@ -3452,7 +3537,6 @@ export default function ReviewPage() {
                                 disabled={busy !== null}
                                 onClick={() =>
                                   void deleteUnfixableFailed([message.id], {
-                                    skipConfirm: true,
                                     deleteUncontactableLead: true,
                                   })
                                 }
@@ -3477,7 +3561,7 @@ export default function ReviewPage() {
                                 type="button"
                                 className="btn btn-sm btn-primary"
                                 disabled={busy !== null}
-                                onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                                onClick={() => void reconnectWorkspace(true)}
                               >
                                 Reconnect Google
                               </button>
@@ -3489,7 +3573,6 @@ export default function ReviewPage() {
                                 disabled={busy !== null}
                                 onClick={() =>
                                   void deleteUnfixableFailed([message.id], {
-                                    skipConfirm: true,
                                   })
                                 }
                               >
@@ -3514,7 +3597,6 @@ export default function ReviewPage() {
                                 disabled={busy !== null}
                                 onClick={() =>
                                   void deleteUnfixableFailed([message.id], {
-                                    skipConfirm: true,
                                   })
                                 }
                               >
@@ -3554,7 +3636,6 @@ export default function ReviewPage() {
                               disabled={busy !== null}
                               onClick={() =>
                                 void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
                                 })
                               }
                             >
@@ -3859,19 +3940,33 @@ export default function ReviewPage() {
                   </Banner>
                 )}
 
+                {drawerGate?.readOnly && (
+                  <Banner tone="info">
+                    {review.status === "sent" || review.status === "sending"
+                      ? "This email has been sent, so its copy is read-only."
+                      : review.status === "scheduled"
+                        ? "This email is scheduled, so its copy is read-only. Cancel the schedule to edit it."
+                        : "This email is blocked by Gatekeeper, so its copy is read-only until the contact is fixed in Leads."}
+                  </Banner>
+                )}
+
                 <div className="field">
                   <label className="label" htmlFor="review-subject">Subject</label>
                   <div className="row reply-subject-row">
                     <input
                       id="review-subject"
                       className="input"
-                      value={subject}
-                      onChange={(e) => setSubject(e.target.value)}
+                      value={drawerGate?.readOnly ? review.subject ?? "" : subject}
+                      readOnly={Boolean(drawerGate?.readOnly)}
+                      aria-readonly={drawerGate?.readOnly || undefined}
+                      onChange={(e) => {
+                        if (!drawerGate?.readOnly) setSubject(e.target.value);
+                      }}
                     />
                     <button
                       className="btn btn-sm btn-ghost"
                       onClick={() => void suggestSubject(review)}
-                      disabled={subjectBusy || busy !== null}
+                      disabled={subjectBusy || busy !== null || Boolean(drawerGate?.readOnly)}
                       type="button"
                       title="Suggest subject lines for this email"
                     >
@@ -3887,7 +3982,10 @@ export default function ReviewPage() {
                           className="btn btn-sm"
                           type="button"
                           title="Use this subject"
-                          onClick={() => setSubject(idea)}
+                          disabled={Boolean(drawerGate?.readOnly)}
+                          onClick={() => {
+                            if (!drawerGate?.readOnly) setSubject(idea);
+                          }}
                         >
                           {idea}
                         </button>
@@ -3896,7 +3994,7 @@ export default function ReviewPage() {
                   )}
                 </div>
 
-                <EmailBodyEditor value={body} onChange={setBody} minHeight={260} />
+                <EmailBodyEditor value={drawerGate?.readOnly ? review.body ?? "" : body} onChange={setBody} minHeight={260} readOnly={Boolean(drawerGate?.readOnly)} />
 
                 {emailFooter.trim() && (
                   <div className="footer-preview">
@@ -3931,6 +4029,7 @@ export default function ReviewPage() {
                     onClick={() => void approveMessage(review)}
                     disabled={
                       busy !== null ||
+                      !drawerGate?.canApprove ||
                       !hasSendableEmail(review.lead_email) ||
                       (review.gatekeeper_status === "passed" && !isReadyToApprovePreview(review)) ||
                       review.gatekeeper_status === "blocked"
@@ -3958,7 +4057,7 @@ export default function ReviewPage() {
                     className="btn btn-sm"
                     style={{ order: 3 }}
                     onClick={() => void saveDraftOnly(review)}
-                    disabled={busy !== null}
+                    disabled={busy !== null || !drawerGate?.canSave}
                     type="button"
                   >
                     <Save size={12} aria-hidden="true" />
@@ -3981,7 +4080,7 @@ export default function ReviewPage() {
                     className="btn btn-sm"
                     style={{ order: 4 }}
                     onClick={() => void act("regenerate", review.id)}
-                    disabled={busy !== null}
+                    disabled={busy !== null || !drawerGate?.canRewrite}
                     type="button"
                     title="Write a fresh version of this draft"
                   >
@@ -4021,8 +4120,8 @@ export default function ReviewPage() {
                     }
                     disabled={
                       busy !== null ||
-                      !hasSendableEmail(review.lead_email) ||
-                      (review.status !== "approved" && review.status !== "scheduled" && review.status !== "cancelled")
+                      !drawerGate?.canSchedule ||
+                      !hasSendableEmail(review.lead_email)
                     }
                     type="button"
                     title="Schedule for their best send time"
@@ -4038,9 +4137,15 @@ export default function ReviewPage() {
                     onClick={() =>
                       review.status === "cancelled"
                         ? void sendCancelledNow(review.id)
-                        : void sendNow(review)
+                        : review.status === "scheduled"
+                          ? void sendScheduledNow(review.id)
+                          : void sendNow(review)
                     }
-                    disabled={busy !== null || !hasSendableEmail(review.lead_email)}
+                    disabled={
+                      busy !== null ||
+                      !(drawerGate?.canSend || drawerGate?.canSendScheduledNow) ||
+                      !hasSendableEmail(review.lead_email)
+                    }
                     type="button"
                     title={
                       drawerCta.primaryAction === "schedule" && review.status !== "cancelled"
@@ -4067,7 +4172,7 @@ export default function ReviewPage() {
                           icon: <Undo2 size={14} aria-hidden="true" />,
                           hint: "never send",
                           onSelect: () => void act("reject", review.id),
-                          disabled: busy !== null,
+                          disabled: busy !== null || !drawerGate?.canReject,
                           tone: "danger" as const,
                         },
                         {
@@ -4075,7 +4180,7 @@ export default function ReviewPage() {
                           section: "Danger zone",
                           icon: <Trash2 size={14} aria-hidden="true" />,
                           onSelect: () => void removeMessage(review),
-                          disabled: busy !== null,
+                          disabled: busy !== null || !drawerGate?.canDelete,
                           tone: "danger" as const,
                         },
                       ]}
@@ -4117,7 +4222,6 @@ export default function ReviewPage() {
                                   disabled={busy !== null}
                                   onClick={() =>
                                     void deleteUnfixableFailed([review.id], {
-                                      skipConfirm: true,
                                       deleteUncontactableLead: true,
                                     })
                                   }
@@ -4141,7 +4245,7 @@ export default function ReviewPage() {
                                   type="button"
                                   className="btn btn-sm btn-primary"
                                   disabled={busy !== null}
-                                  onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                                  onClick={() => void reconnectWorkspace(true)}
                                 >
                                   Reconnect Google
                                 </button>
@@ -4150,7 +4254,7 @@ export default function ReviewPage() {
                                   className="btn btn-sm btn-danger"
                                   disabled={busy !== null}
                                   onClick={() =>
-                                    void deleteUnfixableFailed([review.id], { skipConfirm: true })
+                                    void deleteUnfixableFailed([review.id])
                                   }
                                 >
                                   <Trash2 size={12} aria-hidden="true" />
@@ -4172,7 +4276,7 @@ export default function ReviewPage() {
                                   className="btn btn-sm btn-danger"
                                   disabled={busy !== null}
                                   onClick={() =>
-                                    void deleteUnfixableFailed([review.id], { skipConfirm: true })
+                                    void deleteUnfixableFailed([review.id])
                                   }
                                 >
                                   <Trash2 size={12} aria-hidden="true" />
@@ -4263,7 +4367,7 @@ export default function ReviewPage() {
                             className="btn btn-sm btn-danger"
                             disabled={busy !== null}
                             onClick={() =>
-                              void deleteUnfixableFailed([review.id], { skipConfirm: true })
+                              void deleteUnfixableFailed([review.id])
                             }
                           >
                             <Trash2 size={12} aria-hidden="true" />
@@ -4344,6 +4448,7 @@ export default function ReviewPage() {
                       subject={subject}
                       body={body}
                       onApplyDraft={(nextSubject, nextBody) => {
+                        if (drawerGate?.readOnly) return;
                         setSubject(nextSubject);
                         setBody(nextBody);
                         writeEmailDraft(review.id, { subject: nextSubject, body: nextBody });
@@ -4412,7 +4517,7 @@ export default function ReviewPage() {
         count={counts.approved}
         timing={sendTiming}
         messages={approvedBatch}
-        busy={busy === "send" || busy === "schedule"}
+        busy={busy === "send" || busy === "schedule" || gatekeeperRun !== null}
         onPrimary={(split) => void handlePrimarySend(split)}
         onForceSend={() => void forceSendAll()}
         onClose={() => setSendOpen(false)}

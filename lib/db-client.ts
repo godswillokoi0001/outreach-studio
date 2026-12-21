@@ -2,6 +2,11 @@
 
 import { getAccessToken } from "./auth";
 import { batchFailureError, planBatchCommits, type BatchOperation } from "./batch-plan";
+import {
+  isRequestTimeout,
+  requestDeadline,
+  requestTimeoutError,
+} from "./request-timeout";
 
 /**
  * The app's data access layer, backed by Supabase through the authenticated
@@ -182,21 +187,41 @@ function describeApiError(parsed: unknown): string | null {
   return null;
 }
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
+async function api<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number | null },
+): Promise<T> {
   const token = await getAccessToken();
   if (!token) throw new Error("Sign in with Google to continue.");
 
-  const res = await fetch(path, {
-    ...init,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-      ...(init?.headers ?? {}),
-    },
-    cache: "no-store",
-    credentials: "same-origin",
-  });
+  const { timeoutMs: explicitTimeout, signal: callerSignal, ...requestInit } = init ?? {};
+  // Same default deadline as lib/client.ts: a hung /api/data read must
+  // surface as an error, never as a screen that loads forever.
+  const { signal, deadline, timeoutMs } = requestDeadline(
+    path,
+    explicitTimeout,
+    callerSignal ?? undefined,
+  );
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...requestInit,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        ...(requestInit.headers ?? {}),
+      },
+      cache: "no-store",
+      credentials: "same-origin",
+      signal,
+    });
+  } catch (err) {
+    if (isRequestTimeout(deadline, callerSignal ?? undefined)) {
+      throw requestTimeoutError(path, timeoutMs);
+    }
+    throw err;
+  }
 
   const text = await res.text().catch(() => "");
   let parsed: unknown = null;
@@ -243,6 +268,8 @@ export interface ReadOptions {
   excludeCategoryPrefixes?: readonly string[];
   /** Explicitly include internal system rows (e.g. account deletion cleanup). */
   includeInternal?: boolean;
+  /** Deadline override; defaults to 20s like every other authed request. */
+  timeoutMs?: number | null;
 }
 
 interface CacheEntry {
@@ -313,7 +340,9 @@ async function readRows(table: string, options?: ReadOptions): Promise<Record<st
     params.set("exclude_category_prefix", options.excludeCategoryPrefixes.join(","));
   }
   if (options?.includeInternal) params.set("include_internal", "1");
-  const data = await api<{ rows?: Record<string, unknown>[] }>(`/api/data?${params.toString()}`);
+  const data = await api<{ rows?: Record<string, unknown>[] }>(`/api/data?${params.toString()}`, {
+    timeoutMs: options?.timeoutMs,
+  });
   return data.rows ?? [];
 }
 
@@ -434,6 +463,25 @@ export interface WriteBatch {
   update(ref: DocumentReference, values: Record<string, unknown>): void;
   delete(ref: DocumentReference): void;
   commit(): Promise<void>;
+}
+
+export interface BatchOp {
+  type: "upsert" | "delete";
+  id: string;
+  values: Record<string, unknown>;
+}
+
+/** Group batch ops by table, preserving first-seen table order. */
+export function groupBatchOps(
+  entries: readonly { table: string; op: BatchOp }[],
+): [string, BatchOp[]][] {
+  const byTable = new Map<string, BatchOp[]>();
+  for (const { table, op } of entries) {
+    const list = byTable.get(table) ?? [];
+    list.push(op);
+    byTable.set(table, list);
+  }
+  return [...byTable.entries()];
 }
 
 export function writeBatch(_database: unknown): WriteBatch {
