@@ -576,7 +576,17 @@ export default function ResearchPage() {
     };
   }, [user.uid]);
 
+  // One campaign needs no choosing; a stale saved id falls back to it too.
+  useEffect(() => {
+    if (campaigns.length === 1 && campaignId !== campaigns[0].id) {
+      setCampaignId(campaigns[0].id);
+    }
+  }, [campaigns, campaignId, setCampaignId]);
+
   const active = campaigns.find((c) => c.id === campaignId);
+  const discoverReady = Boolean(
+    criteria.industry.trim() || criteria.focus.trim() || criteria.services.length > 0 || geoSummary(geo),
+  );
   const activeCounts = useMemo(() => {
     const campLeads = leads.filter((l) => l.campaign_id === campaignId);
     return {
@@ -1015,11 +1025,15 @@ export default function ResearchPage() {
             <button
               className="btn btn-primary"
               onClick={() => void discover()}
-              disabled={busy !== null}
+              disabled={busy !== null || !discoverReady}
               type="button"
+              title={discoverReady ? undefined : "Choose an industry, location or focus first"}
             >
               {busy === "discover" ? "Searching…" : "Discover prospects"}
             </button>
+            {!discoverReady && (
+              <span className="tiny muted">Choose an industry, location or focus above first — searching with no brief wastes AI allowance.</span>
+            )}
             {candidates.length > 0 && (
               <button
                 className="btn btn-sm btn-ghost"

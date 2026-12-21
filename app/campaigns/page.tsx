@@ -677,9 +677,15 @@ function CampaignDetail({
       state: c.toQualify ? "active" : c.qualified ? "done" : "idle",
     },
     {
-      label: "Drafted",
+      label: "Emails drafted",
       value: c.drafted,
-      note: c.toCompose ? `${c.toCompose} to write` : c.pending ? `${c.pending} to review` : c.drafted ? "ready" : "no drafts",
+      note: c.toCompose
+        ? `${c.toCompose} qualified prospect${c.toCompose === 1 ? "" : "s"} still need${c.toCompose === 1 ? "s" : ""} an email`
+        : c.pending
+          ? `${c.pending} to review`
+          : c.drafted
+            ? "ready"
+            : "no drafts",
       state: c.toCompose ? "active" : c.drafted ? "done" : "idle",
     },
     {

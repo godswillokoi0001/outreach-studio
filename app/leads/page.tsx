@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { clearPageState, usePersistedPageState } from "@/lib/usePersistedPageState";
+import { countLeadBuckets, leadQualificationBucket } from "@/lib/lead-counts";
 import { Bot, Eye, Globe, Link2, Loader2, Phone, Plus, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, EmptyState, ErrorBanner, Field, LoadingState, Modal, Pager } from "@/components/ui";
@@ -55,11 +56,10 @@ export default function LeadsPage() {
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
   const [bulkCampaign, setBulkCampaign] = useState("");
-  const [search, setSearch, resetSearch] = usePersistedPageState<string>("leads:search", "");
-  const [query, setQuery] = usePersistedPageState<string>("leads:query", "");
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
   const [page, setPage, resetPage] = usePersistedPageState<number>("leads:page", 1);
   const [selected, setSelected] = useState<Lead | null>(null);
-  const [selectedLeadId, setSelectedLeadId] = usePersistedPageState<string | null>("leads:open", null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -119,37 +119,24 @@ export default function LeadsPage() {
    */
   const closeLead = useCallback(() => {
     setSelected(null);
-    setSelectedLeadId(null);
     clearPageState("leads:open");
-  }, [setSelectedLeadId]);
+  }, []);
 
-  // Restore the lead drawer across navigation once the list has loaded.
+  // The drawer and search deliberately do not restore across visits: a
+  // stale dialog or search reopening unprompted reads as the app acting on
+  // its own. Clear any trace older versions persisted.
   useEffect(() => {
-    if (loading || !selectedLeadId || selected?.id === selectedLeadId) return;
-    const lead = allLeads.find((l) => l.id === selectedLeadId);
-    if (!lead) {
-      // The stored lead no longer exists (deleted in another tab): drop the id
-      // instead of keeping a restore loop alive.
-      const timer = window.setTimeout(() => {
-        setSelectedLeadId(null);
-        clearPageState("leads:open");
-      }, 0);
-      return () => window.clearTimeout(timer);
-    }
-    const timer = window.setTimeout(() => setSelected(lead), 0);
-    return () => window.clearTimeout(timer);
-  }, [loading, selectedLeadId, allLeads, selected, setSelectedLeadId]);
-
-  useEffect(() => {
-    if (loading) return;
-    if (selected?.id && selected.id !== selectedLeadId) setSelectedLeadId(selected.id);
-    else if (!selected && selectedLeadId) setSelectedLeadId(null);
-  }, [loading, selected, selectedLeadId, setSelectedLeadId]);
+    clearPageState("leads:open");
+    clearPageState("leads:search");
+    clearPageState("leads:query");
+  }, []);
 
   const unverifiedLeads = useMemo(
     () => allLeads.filter((l) => isLeadMissingVerifiedContact(l).needsVerification),
     [allLeads],
   );
+
+  const bucketCounts = useMemo(() => countLeadBuckets(allLeads), [allLeads]);
 
   const campaignNames = useMemo(() => {
     const map: Record<string, string> = {};
@@ -185,22 +172,9 @@ export default function LeadsPage() {
         if (campaignFilter !== "unassigned" && l.campaign_id !== campaignFilter) return false;
       }
 
-      // 2. Qualification status filter
-      if (qualFilter === "qualified") {
-        const isQualified =
-          ["qualified", "email_generated", "approved", "sent", "replied", "converted"].includes(l.status) ||
-          l.score_reason?.category === "high" ||
-          l.score_reason?.category === "medium";
-        if (!isQualified) return false;
-      } else if (qualFilter === "not_qualified") {
-        const isDisqualified = l.status === "disqualified" || l.score_reason?.category === "not_qualified";
-        if (!isDisqualified) return false;
-      } else if (qualFilter === "needs_review") {
-        const isNeedsReview =
-          ["new", "queued_research", "researched", "needs_research"].includes(l.status) ||
-          l.score_reason?.category === "needs_research";
-        if (!isNeedsReview) return false;
-      }
+      // 2. Qualification bucket — the shared definition (lib/lead-counts),
+      // so this filter's Qualified count matches Dashboard/Analytics.
+      if (qualFilter !== "all" && leadQualificationBucket(l) !== qualFilter) return false;
 
       // 3. Location filter
       if (loc && !(l.location ?? "").toLowerCase().includes(loc)) {
@@ -325,9 +299,7 @@ export default function LeadsPage() {
     setSortOption("newest");
     setPage(1);
     setSelected(null);
-    setSelectedLeadId(null);
     resetCampaign();
-    resetSearch();
     resetPage();
   };
 
@@ -532,10 +504,10 @@ export default function LeadsPage() {
                 }}
                 aria-label="Filter by qualification"
               >
-                <option value="all">Qualification: All</option>
-                <option value="qualified">Qualified</option>
-                <option value="needs_review">Needs review</option>
-                <option value="not_qualified">Not qualified</option>
+                <option value="all">Qualification: All ({allLeads.length})</option>
+                <option value="qualified">Qualified ({bucketCounts.qualified})</option>
+                <option value="needs_review">Needs review ({bucketCounts.needs_review})</option>
+                <option value="not_qualified">Not qualified ({bucketCounts.not_qualified})</option>
               </select>
 
               {/* Campaign Filter */}
