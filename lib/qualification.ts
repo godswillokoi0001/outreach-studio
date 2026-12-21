@@ -198,10 +198,34 @@ export function normalizeQualification(
  * the low-fit floor is "researched" (not qualified, not disqualified);
  * only not_qualified/kill-switch evidence disqualifies.
  */
+/** The honest needs-contact result: no score invented, no disqualification. */
+export function needsContactQualification(input: {
+  reason: string;
+  previousScore?: number | null;
+}): QualificationResult {
+  return {
+    score: input.previousScore ?? null,
+    category: "needs_contact",
+    reasons: [input.reason],
+    opportunity: "",
+    value_tier: "unknown",
+    recommended_service: "",
+    tier: undefined,
+    kill_switch_triggered: false,
+    disqualification_reason: null,
+    disqualify_reason: undefined,
+    verified_facts: [],
+    missing_data: ["Verified contact email"],
+    qualification_failure_reason: input.reason,
+    contact_verification_status: "Needs Contact Verification",
+  };
+}
+
 export function statusAfterQualification(
   qualification: Pick<QualificationResult, "category" | "score" | "kill_switch_triggered" | "tier">,
   minScore: number,
-): "qualified" | "disqualified" | "needs_research" | "researched" {
+): "qualified" | "disqualified" | "needs_research" | "needs_contact" | "researched" {
+  if (qualification.category === "needs_contact") return "needs_contact";
   if (qualification.category === "needs_research") return "needs_research";
   if (
     qualification.kill_switch_triggered ||

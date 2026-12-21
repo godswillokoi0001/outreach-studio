@@ -119,8 +119,14 @@ export default function SheetsPage() {
         rows: sheetData.values,
         limit,
       });
+      const rejectedText = result.rejected.length
+        ? ` ${result.rejected.length} rows not added (email verification): ${result.rejected
+            .slice(0, 8)
+            .map((r) => `row ${r.row} ${r.email ?? "no email"} — ${r.state}: ${r.reason}`)
+            .join("; ")}${result.rejected.length > 8 ? "; …" : ""}`
+        : "";
       setNotice(
-        `Imported ${result.created} leads (${result.duplicates} duplicates skipped, ${result.skipped} empty rows).`,
+        `Imported ${result.created} verified leads (${result.held} held as needs-contact, ${result.duplicates} duplicates skipped, ${result.skipped} empty rows).${rejectedText}`,
       );
       await loadCampaigns();
     } catch (err) {

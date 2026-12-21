@@ -8,6 +8,7 @@ import {
   type VerifyLeadLike,
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
+import { assessEmailGate, needsContactStatusApplies } from "./email-gate";
 import {
   RESEARCH_JOB_CHUNK_LIMIT,
   RESEARCH_JOB_LEASE_MS,
@@ -174,6 +175,9 @@ export interface LeadResearchOutcome {
   researchStatus: "verified" | "limited_public_info";
   hookCount: number;
   issueCount: number;
+  /** Email gate: true when no verified address — lead is needs_contact. */
+  needsContact?: boolean;
+  needsContactReason?: string;
 }
 
 /** Verify/recover the address, then run the same independent research pipeline. */
@@ -197,10 +201,32 @@ export async function researchLeadNow(ownerId: string, lead: Lead): Promise<Lead
     persist: true,
   });
   const research = outcome.research;
+  // Email gate (2026-12-21): verification during research, before
+  // qualification/drafting. No verified address => needs_contact with the
+  // reason recorded; existing drafted/progressed leads are not demoted.
+  const gate = assessEmailGate(lead);
+  if (!gate.verified && needsContactStatusApplies(lead) && supabaseServer) {
+    const { error } = await supabaseServer
+      .from("leads")
+      .update({
+        status: "needs_contact",
+        email_verified: false,
+        research: {
+          ...research,
+          contact_verification_status: "Needs Contact Verification",
+          missing_data: Array.from(new Set([...(research.missing_data ?? []), gate.reason])),
+        },
+      } as never)
+      .eq("id", lead.id)
+      .eq("owner_id", ownerId);
+    if (error) console.error(`[research-jobs] needs_contact persist failed for ${lead.id}: ${error.message}`);
+  }
   return {
     researchStatus: research.research_status === "verified" ? "verified" : "limited_public_info",
     hookCount: research.appreciation_hooks?.length ?? 0,
     issueCount: research.verified_site_issues?.length ?? 0,
+    needsContact: !gate.verified,
+    needsContactReason: gate.verified ? undefined : gate.reason,
   };
 }
 

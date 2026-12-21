@@ -3315,7 +3315,7 @@ test("AI Rewrite: KB preflight gap detection, diff highlighting, deterministic s
 
   const goodAudit = runDeterministicRewriteAudit({
     subject: "mobile booking gap at bright dental",
-    body: "Hi team at Bright Dental,\n\nI saw your booking form requires five extra taps on phones.\n\nWe help Austin clinics simplify mobile scheduling without redesigning the whole site. Would a 2-minute teardown video be helpful?\n\nBest,\nAlex · Apex Web\nReply stop to opt out.",
+    body: "Hi team at Bright Dental,\n\nI saw your booking form requires five extra taps on phones.\n\nWe help Austin clinics simplify mobile scheduling without redesigning the whole site. Would a 2-minute teardown video be helpful?\n\nBest,\nAlex · Apex Web",
     kind: "initial",
     leadBusiness: "Bright Dental",
     leadContactName: "",
@@ -3538,7 +3538,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
                   },
                   subject: "quick question",
                   subjectOptions: ["quick question", "dallas consulting note"],
-                  body: "Hi team at Bad Claim Biz,\n\nOur system delivers 500% guaranteed ROI in 48 hours for Texas consultants.\n\nOpen to chatting this week?\n\nAlex · Apex Web\nReply stop to opt out.",
+                  body: "Hi team at Bad Claim Biz,\n\nOur system delivers 500% guaranteed ROI in 48 hours for Texas consultants.\n\nOpen to chatting this week?\n\nAlex · Apex Web",
                 }),
               },
             },
@@ -4007,17 +4007,17 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
     assert.ok(itemA1.subjectOptions.length >= 2);
     assert.ok(!itemA1.rewrittenBody.includes("[First Name]"));
 
-    // Sparse Quiet Co kept verifiedHooks = [] without guessing
+    // Sparse Quiet Co kept verifiedHooks = [] without guessing; with no
+    // verified fact to personalize from, preflight holds it (not Ready).
     const itemA2 = finishedWs.itemsByMessageId["msg_a2"];
-    assert.equal(itemA2.status, "rewritten");
+    assert.equal(itemA2.status, "needs_attention", JSON.stringify(itemA2.check));
     assert.equal(itemA2.analysis?.verifiedHooks.length, 0);
 
-    // Bad Claim Biz hallucinated ROI -> deterministic gate catches it -> one
-    // corrective retry. Rewrite Studio still hands it back Ready: the Gatekeeper
-    // judgement happens once, at Schedule/Send, not inside the rewrite.
+    // Bad Claim Biz hallucinated ROI -> preflight holds it with reasons;
+    // never handed back Ready (2026-12-21 direction).
     const itemA3 = finishedWs.itemsByMessageId["msg_a3"];
-    assert.equal(itemA3.status, "rewritten");
-    assert.equal(itemA3.outcome, "ready");
+    assert.equal(itemA3.status, "needs_attention", JSON.stringify(itemA3.check));
+    assert.equal(itemA3.outcome, "held_by_gatekeeper");
     assert.equal(itemA3.check?.attempts, 2);
     assert.equal(itemA3.check?.passed, false);
     assert.ok((itemA3.check?.issues ?? []).some((issue) => issue.includes("500% guaranteed ROI")));
@@ -4028,7 +4028,7 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
 
     // 4. Job state & workspace survive simulated reload; Bob cannot see Alice's job/items
     const reloadedAlice = await getRewriteJobAndWorkspace({ ownerId: ownerA });
-    assert.equal(reloadedAlice.job?.status, "succeeded");
+    assert.equal(reloadedAlice.job?.status, "completed_with_errors");
     assert.equal(Object.keys(reloadedAlice.workspace.itemsByMessageId).length, 3);
 
     const bobState = await getRewriteJobAndWorkspace({ ownerId: ownerB });
@@ -4041,12 +4041,12 @@ test("AI Rewrite E2E: multi-lead pipeline, sample style prompt, deterministic re
       /not found/i,
     );
 
-    // 5. Accept All Passed accepts the self-check-passing msg_a1 & msg_a2 ONLY;
-    // msg_a3 stays a normal rewrite (no badge) until the user acts on it.
+    // 5. Accept All Passed accepts only the self-check-passing msg_a1;
+    // held items stay needs_attention until fixed.
     const acceptAllRes = await applyRewriteItemAction({ ownerId: ownerA, action: "accept_all_passed" });
-    assert.equal(acceptAllRes.updatedCount, 2);
+    assert.equal(acceptAllRes.updatedCount, 1);
     assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a1"].status, "accepted");
-    assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a3"].status, "rewritten");
+    assert.equal(acceptAllRes.workspace.itemsByMessageId["msg_a3"].status, "needs_attention");
     assert.equal(messagesDb.get("msg_a1")?.subject, "Quick mobile booking note");
 
     // Version history preserves original & allows restoring it
@@ -15615,7 +15615,7 @@ test("runStudioQueue never pauses on consecutive AI provider errors: every remai
   assert.ok(failedItems.every((item) => item.isSystem === true));
 });
 
-test("regenerate auto-fixes Re: + @gmail.com into Ready and keeps a Gatekeeper-failing draft Ready (no hold, no delete)", async () => {
+test("regenerate auto-fixes Re: + @gmail.com into Ready and holds a Gatekeeper-failing draft with reasons (no delete)", async () => {
   const {
     __configureEmailRewriteStoreForTests,
     applyRewriteItemAction,
@@ -15985,18 +15985,19 @@ test("regenerate auto-fixes Re: + @gmail.com into Ready and keeps a Gatekeeper-f
     assert.equal(/verified google listing/i.test(churchItem?.rewrittenSubject ?? ""), false);
     assert.equal(leadsDb.get("lead_church")?.email, "driftwoodbaptist@gmail.com");
 
-    // 2. A draft that would fail the Gatekeeper is still rewritten straight to
-    // Ready: Rewrite Studio never holds, never deletes, never calls the gate.
+    // 2. A draft that fails preflight/Gatekeeper is held with exact reasons,
+    // never saved as Ready, and never deleted (2026-12-21 direction).
     const unfixableRes = await applyRewriteItemAction({
       ownerId,
       action: "regenerate",
       messageId: "msg_unfixable",
     });
-    assert.equal(unfixableRes.outcome, "ready");
+    assert.equal(unfixableRes.outcome, "held_by_gatekeeper");
     assert.ok(unfixableCalls >= 1);
     const readyItem = unfixableRes.workspace.itemsByMessageId["msg_unfixable"];
-    assert.equal(readyItem?.status, "rewritten");
-    assert.equal(readyItem?.outcome, "ready");
+    assert.equal(readyItem?.status, "needs_attention");
+    assert.equal(readyItem?.outcome, "held_by_gatekeeper");
+    assert.ok((readyItem?.check?.issues.length ?? 0) > 0);
     const persistedMsg = messagesDb.get("msg_unfixable");
     assert.ok(persistedMsg, "A rewritten email must never be deleted by the Studio");
     assert.notEqual(persistedMsg?.gatekeeper_status, "held");

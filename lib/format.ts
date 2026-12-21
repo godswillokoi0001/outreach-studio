@@ -19,6 +19,7 @@ export function statusTone(status: string): "ok" | "warn" | "bad" | "info" | "go
     case "replied":
     case "followup_pending":
     case "needs_research":
+    case "needs_contact":
       return "gold";
     case "disqualified":
     case "bounced":
@@ -47,6 +48,7 @@ export function priorityTone(priority: string | null): "ok" | "warn" | "bad" | "
     case "not_qualified":
       return "bad";
     case "needs_research":
+    case "needs_contact":
       return "info";
     default:
       return undefined;
@@ -60,6 +62,7 @@ export const STATUS_LABELS: Record<string, string> = {
   qualified: "Qualified",
   disqualified: "Disqualified",
   needs_research: "Needs research",
+  needs_contact: "Needs contact",
   email_generated: "Email drafted",
   approved: "Approved",
   sent: "Sent",

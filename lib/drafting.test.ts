@@ -478,6 +478,9 @@ test("bulk drafting keeps leads whose research blob was omitted from the list re
       id: `lead-${index}`,
       campaign_id: "camp-1",
       business: `Prospect ${index}`,
+      email: `office${index}@prospect${index}.org`,
+      email_norm: `office${index}@prospect${index}.org`,
+      email_verified: true,
       status: "qualified",
       research: undefined,
     }) as unknown as Lead,
@@ -489,11 +492,11 @@ test("bulk drafting keeps leads whose research blob was omitted from the list re
 
 test("bulk drafting queue skips live drafts, retries failed ones and never mixes campaigns", () => {
   const leads = [
-    { id: "l1", campaign_id: "camp-1", status: "qualified" },
-    { id: "l2", campaign_id: "camp-1", status: "qualified" },
-    { id: "l3", campaign_id: "camp-1", status: "qualified" },
-    { id: "l4", campaign_id: "camp-2", status: "qualified" },
-    { id: "l5", campaign_id: "camp-1", status: "researched" },
+    { id: "l1", email: "office@church1.org", email_norm: "office@church1.org", email_verified: true, campaign_id: "camp-1", status: "qualified" },
+    { id: "l2", email: "office@church2.org", email_norm: "office@church2.org", email_verified: true, campaign_id: "camp-1", status: "qualified" },
+    { id: "l3", email: "office@church3.org", email_norm: "office@church3.org", email_verified: true, campaign_id: "camp-1", status: "qualified" },
+    { id: "l4", email: "office@church4.org", email_norm: "office@church4.org", email_verified: true, campaign_id: "camp-2", status: "qualified" },
+    { id: "l5", email: "office@church5.org", email_norm: "office@church5.org", email_verified: true, campaign_id: "camp-1", status: "researched" },
   ] as unknown as Lead[];
   const messages = [
     { lead_id: "l1", kind: "initial", status: "pending_approval" },

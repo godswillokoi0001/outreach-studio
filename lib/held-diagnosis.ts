@@ -9,7 +9,10 @@
  * never promise work that will not be tried.
  */
 
-import { classifySendFailure } from "./send-failure";
+import { classifySendFailure, SPAM_BLOCKED_STRONG_RE } from "./send-failure";
+
+/** Bounded auto-fix: after this many failed fix runs a person decides. */
+export const MAX_AUTO_FIX_ATTEMPTS = 3;
 
 export type HeldCategory = "fixable_copy" | "needs_research_or_contact" | "human_only";
 
@@ -99,6 +102,41 @@ export function diagnoseHeldMessage(input: HeldDiagnosisInput): HeldDiagnosis {
     typeof report?.failureReason === "string" ? report.failureReason.trim() : "";
   const leadStatus = String(input.leadStatus ?? "").toLowerCase();
   const leadEmail = String(input.leadEmail ?? "").trim();
+
+  // 0. Spam-filter blocks are needs-a-person on every read, wherever the
+  // evidence lives (stored category, reasons, or send error). This branch
+  // was missing, so spam rows fell through to "copy fixes" and the Failed
+  // tab flipped between needs-a-person and all-auto-fixable.
+  const spamEvidence = [
+    storedFailureReason,
+    cantBeFixedReason,
+    ...allReasons,
+    input.lastSendError ?? "",
+    input.error ?? "",
+  ].join(" ");
+  if (report?.failureCategory === "spam_blocked" || SPAM_BLOCKED_STRONG_RE.test(spamEvidence)) {
+    return humanOnly(
+      storedFailureReason ||
+        firstReason ||
+        "Blocked by the receiver's spam filter — a sender reputation/authentication problem.",
+      "Can't be fixed automatically — do not retry from the same sender. Check SPF, DKIM and DMARC for the sending domain, fix authentication first, and only then write a fresh email.",
+      "spam-filter blocked",
+    );
+  }
+
+  // 0b. Auto-fix is bounded: items that already exhausted their fix runs
+  // become needs-a-person with the latest reason, not endless auto-fixable.
+  const autoFixAttempts =
+    typeof report?.autoFixAttempts === "number" ? report.autoFixAttempts : 0;
+  if (autoFixAttempts >= MAX_AUTO_FIX_ATTEMPTS) {
+    return humanOnly(
+      firstReason ||
+        storedFailureReason ||
+        `Auto-fix ran ${autoFixAttempts} times and this email still cannot pass.`,
+      `Auto-fix already ran ${autoFixAttempts} times without passing, so it won't be attempted again. Edit the copy or fix the contact in Leads, then check again, or delete it.`,
+      "auto-fix exhausted",
+    );
+  }
 
   // 1. The lead's own status is decisive, whatever the stored reasons say.
   if (leadStatus === "disqualified") {
@@ -191,6 +229,12 @@ export function diagnoseHeldMessage(input: HeldDiagnosisInput): HeldDiagnosis {
         textDiagnosis.failureReason,
         textDiagnosis.recommendedAction,
         "opted out / suppressed",
+      );
+    case "spam_blocked":
+      return humanOnly(
+        textDiagnosis.failureReason,
+        textDiagnosis.recommendedAction,
+        "spam-filter blocked",
       );
     case "missing_email":
       return textDiagnosis.cantBeFixed

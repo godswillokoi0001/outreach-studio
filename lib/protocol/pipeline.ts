@@ -10,7 +10,11 @@
  * identically in the browser gate, the server route, the scheduler and a test.
  */
 
-import { evaluateGreetingName, MAX_GREETING_NAME_TOKENS, safeGreeting } from "../contact-name";
+import {
+  describeGreetingProblem,
+  evaluateGreetingName,
+  safeGreeting,
+} from "../contact-name";
 import { formatOutboundEmailMime, hasRawMarkdownLink } from "../email-mime";
 import {
   countClosingSalutations,
@@ -281,9 +285,7 @@ function stage1(input: ProtocolInput): { stage: ProtocolStage; body: string } {
     if (!verdict.ok) {
       // Polluted scraped text is a hard Stage 1 failure, but the receipt still
       // carries the safe greeting so the 1-click fix can pass on re-check.
-      reasons.push(
-        `${verdict.problem === "too_many_words" ? `The greeting "${greetingName}" has more than ${MAX_GREETING_NAME_TOKENS} name words` : `The greeting "${greetingName}" is polluted with site navigation or the organisation name`}. Use "${verdict.suggested}".`,
-      );
+      reasons.push(`${describeGreetingProblem(verdict, greetingName)} Use "${verdict.suggested}".`);
       body = body.replace(GREETING_LINE_RE, safe);
       remedied = true;
     } else if (lead?.contact_name_verified !== true || !evidenceIsOnOwnDomain(lead)) {

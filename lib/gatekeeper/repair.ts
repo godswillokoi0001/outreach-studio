@@ -26,6 +26,7 @@ import {
 } from "../outreach-rules";
 import { receiptReasons, runProtocol, type ProtocolLead } from "../protocol/pipeline";
 import { splitSenderName } from "../signoff";
+import { assessResearchCompleteness } from "../research-completeness";
 import { greetingOf, inspectEmailDeterministically } from "./inspect";
 import { auditEmailSemantics, type GatekeeperSemanticInput } from "./semantic";
 import type {
@@ -64,6 +65,25 @@ export function verifyGatekeeperCopy(input: VerifyCopyInput): VerifyCopyResult {
     allowCallAsk: input.allowCallAsk,
   });
   const checks: GatekeeperCheck[] = [...deterministic.checks];
+  // Research completeness is part of the pass verdict everywhere: the fix
+  // path used to release copy the full inspection then held for incomplete
+  // research, so the same hash passed in one place and failed in another.
+  if (input.lead) {
+    const researchCheck = assessResearchCompleteness({
+      research: input.lead.research as never,
+      researchAt: input.lead.research_at,
+      researchOk: input.lead.research_ok,
+    });
+    if (!researchCheck.complete) {
+      checks.push({
+        id: "proof_confirmed",
+        label: "Research incomplete",
+        passed: false,
+        reason: `Research is incomplete (missing: ${researchCheck.missing.join(", ")}). Finish research before this email can pass.`,
+        layer: "deterministic",
+      });
+    }
+  }
   const reasons: string[] = [];
   for (const check of checks) if (!check.passed && check.reason) reasons.push(check.reason);
 

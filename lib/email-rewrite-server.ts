@@ -11,6 +11,7 @@ import {
   validateAndNormalizeSubject,
 } from "./outreach-rules";
 import { inspectEmailDeterministically } from "./gatekeeper/inspect";
+import { runDraftPreflight } from "./preflight";
 import type { GatekeeperLead, GatekeeperReport } from "./gatekeeper/types";
 import {
   advanceBackgroundJobStep,
@@ -1706,7 +1707,14 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
         senderCompany: snap.settings.sender_company,
       });
 
-      return { detAudit, priorityGate, protocol, gatekeeperDet };
+      const preflight = runDraftPreflight({
+        subject: subjToCheck,
+        body: bodyToCheck,
+        lead: lead as unknown as GatekeeperLead,
+        senderName: senderNameVal,
+        includeOptOutFooter: snap.settings.include_opt_out_footer === true,
+      });
+      return { detAudit, priorityGate, protocol, gatekeeperDet, preflight };
     };
 
     let checkPass = runAllChecks(candidateSubject, candidateBody);
@@ -1753,7 +1761,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       candidateSubject = finalSubjectVerdict.normalizedSubject || candidateSubject;
     }
 
-    const { detAudit, priorityGate, protocol, gatekeeperDet } = checkPass;
+    const { detAudit, priorityGate, protocol, gatekeeperDet, preflight } = checkPass;
     const kbGroundedOnly = detAudit.noPlaceholdersOrWrongNames;
     const matchesBrandVoice = detAudit.clearCtaAndLengthFit;
     const gatekeeperIssues = gatekeeperDet.passed
@@ -1761,7 +1769,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       : gatekeeperDet.checks.filter((c) => !c.passed && c.reason).map((c) => String(c.reason));
 
     lastCheckIssues = Array.from(
-      new Set([...detAudit.issues, ...priorityGate.issues, ...receiptReasons(protocol), ...gatekeeperIssues]),
+      new Set([...detAudit.issues, ...priorityGate.issues, ...receiptReasons(protocol), ...gatekeeperIssues, ...preflight.reasons]),
     );
 
     criteriaPassed = {
@@ -1777,6 +1785,7 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       priorityGate.passed &&
       protocol.passed &&
       gatekeeperDet.passed &&
+      preflight.passed &&
       kbGroundedOnly &&
       matchesBrandVoice &&
       lastCheckIssues.length === 0;
@@ -1785,10 +1794,11 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
     // Update userPrompt only if needed; loop feeds exact issues back cleanly
   }
 
-  // Rewrite Studio never blocks on the Gatekeeper: a generated draft is Ready.
-  // It is checked once, at Schedule/Send time, by the Gatekeeper.
-  const itemStatus: EmailRewriteItem["status"] = "rewritten";
-  const outcome: RewriteOutcome = "ready";
+  // Preflight gate (2026-12-21): only a draft passing every check is
+  // Ready. Anything else is held with the exact remaining reasons —
+  // never saved as ready rubbish.
+  const itemStatus: EmailRewriteItem["status"] = passed ? "rewritten" : "needs_attention";
+  const outcome: RewriteOutcome = passed ? "ready" : "held_by_gatekeeper";
   const newVersion: RewriteVersionEntry = {
     versionId: `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     createdAt: new Date().toISOString(),
@@ -3435,8 +3445,17 @@ export async function applyRewriteItemAction(input: {
       workspace,
       updatedCount: 1,
       ok: true,
-      outcome: updatedItem.status === "skipped" ? "skipped" : "ready",
-      ...(updatedItem.status === "skipped" ? { heldReason: updatedItem.statusReason } : {}),
+      outcome:
+        updatedItem.status === "skipped"
+          ? "skipped"
+          : updatedItem.status === "needs_attention" || updatedItem.status === "held_by_gatekeeper"
+            ? "held_by_gatekeeper"
+            : "ready",
+      ...(updatedItem.status === "skipped"
+        ? { heldReason: updatedItem.statusReason }
+        : updatedItem.status === "needs_attention"
+          ? { heldReason: updatedItem.check?.issues?.[0] }
+          : {}),
     };
   }
 
@@ -3907,8 +3926,10 @@ export async function getRewriteJobAndWorkspace(input: {
       const blocker = lead ? rewriteHumanBlockerReason(lead) : "Missing email address";
       const gatekeeperHeld =
         item.gatekeeperStatus === "held" || item.gatekeeperStatus === "blocked";
-      if (blocker || gatekeeperHeld) {
-        const reason = blocker ?? item.gatekeeperReason ?? "Held by the Gatekeeper";
+      const preflightFailed = item.check?.passed === false;
+      if (blocker || gatekeeperHeld || preflightFailed) {
+        const reason =
+          blocker ?? item.gatekeeperReason ?? item.check?.issues?.[0] ?? "Held by the Gatekeeper";
         if (item.statusReason !== reason) {
           workspace.itemsByMessageId[id] = { ...item, statusReason: reason };
           changed = true;

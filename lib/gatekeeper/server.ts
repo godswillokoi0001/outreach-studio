@@ -23,6 +23,12 @@ import {
   type GatekeeperAudit,
 } from "./repair";
 import { auditEmailSemantics } from "./semantic";
+import { MAX_AUTO_FIX_ATTEMPTS } from "../held-diagnosis";
+import {
+  verifyOrRecoverRealEmail,
+  type VerifyLeadLike,
+} from "../email-verification/verifyAndRecover";
+import { getLeadBouncedEmails } from "../send-failure";
 import type {
   GatekeeperCheck,
   GatekeeperFix,
@@ -48,6 +54,11 @@ function mapMessageRow(row: Record<string, unknown>): GatekeeperMessageInput {
     body: row.body === null || row.body === undefined ? null : String(row.body),
     kind: row.kind === "followup" ? "followup" : row.kind === "reply" ? "reply" : "initial",
     status: String(row.status ?? ""),
+    to_email: row.to_email ? String(row.to_email) : null,
+    priorReport:
+      row.gatekeeper_report && typeof row.gatekeeper_report === "object"
+        ? (row.gatekeeper_report as GatekeeperReport)
+        : null,
   };
 }
 
@@ -66,6 +77,11 @@ function mapLeadRow(row: Record<string, unknown>): GatekeeperLead {
         ? (row.contact_name_evidence as GatekeeperLead["contact_name_evidence"])
         : null,
     status: row.status ? String(row.status) : null,
+    email_verified: typeof row.email_verified === "boolean" ? row.email_verified : null,
+    email_verified_at: row.email_verified_at ? String(row.email_verified_at) : null,
+    email_source: row.email_source ? String(row.email_source) : null,
+    email_evidence_url: row.email_evidence_url ? String(row.email_evidence_url) : null,
+    do_not_contact: typeof row.do_not_contact === "boolean" ? row.do_not_contact : null,
     research: (row.research as GatekeeperLead["research"]) ?? null,
     research_at: row.research_at ? String(row.research_at) : null,
     research_ok: typeof row.research_ok === "boolean" ? row.research_ok : null,
@@ -86,6 +102,54 @@ export interface GatekeeperStore {
 
 let storeOverride: GatekeeperStore | null = null;
 let auditOverride: GatekeeperAudit | null = null;
+let recipientVerifierOverride: typeof verifyOrRecoverRealEmail | null = null;
+
+/** Test seam for recipient verification (same call promote/schedule makes). */
+export function __configureGatekeeperRecipientVerifierForTests(
+  verifier: typeof verifyOrRecoverRealEmail | null,
+): void {
+  recipientVerifierOverride = verifier;
+}
+
+/**
+ * Recipient verification is part of the pass verdict, not a schedule-time
+ * surprise: the fix path released copy as "ready" that scheduling then held
+ * because the address could not be verified. Same deep-hunt call, same
+ * timeout as promote-to-scheduled, so pass here means pass there.
+ * In unit tests (store overridden, no verifier configured) it is skipped.
+ */
+async function verifyRecipient(input: {
+  ownerId: string;
+  lead: GatekeeperLead;
+  currentEmail: string | null | undefined;
+}): Promise<{ ok: boolean; email: string | null; reason: string | null }> {
+  if (storeOverride && !recipientVerifierOverride) {
+    return { ok: true, email: input.currentEmail ?? input.lead.email ?? null, reason: null };
+  }
+  const verify = recipientVerifierOverride ?? verifyOrRecoverRealEmail;
+  const result = await verify({
+    ownerId: input.ownerId,
+    lead: input.lead as unknown as VerifyLeadLike,
+    currentEmail: input.currentEmail ?? input.lead.email,
+    excludedEmails: getLeadBouncedEmails(input.lead as never),
+    deepHunt: true,
+    timeoutMs: 12_000,
+  }).catch(() => null);
+  if (!result) {
+    return {
+      ok: false,
+      email: null,
+      reason: "Recipient email could not be verified — the verification check did not complete.",
+    };
+  }
+  return {
+    ok: Boolean(result.ok && result.email),
+    email: result.email ?? null,
+    reason: result.ok
+      ? null
+      : result.reason ?? "Recipient email could not be verified.",
+  };
+}
 
 /** Test seams: exactly the IO the Gatekeeper performs, nothing else. */
 export function __configureGatekeeperStoreForTests(store: GatekeeperStore | null): void {
@@ -105,7 +169,7 @@ function gatekeeperStore(): GatekeeperStore {
       if (!supabaseServer) throw new Error("The workspace database is not configured.");
       const { data, error } = await supabaseServer
         .from("messages")
-        .select("id, owner_id, lead_id, subject, body, kind, status, gatekeeper_status, gatekeeper_report, gatekeeper_verified_hash")
+        .select("id, owner_id, lead_id, subject, body, kind, status, to_email, gatekeeper_status, gatekeeper_report, gatekeeper_verified_hash")
         .eq("owner_id", ownerId)
         .neq("kind", "followup")
         .in("id", ids);
@@ -116,7 +180,7 @@ function gatekeeperStore(): GatekeeperStore {
       if (!supabaseServer || ids.length === 0) return [];
       const { data } = await supabaseServer
         .from("leads")
-        .select("id, owner_id, business, website, email, contact_name, contact_name_verified, contact_name_evidence, role, status, research, research_at, research_ok")
+        .select("id, owner_id, business, website, email, contact_name, contact_name_verified, contact_name_evidence, role, status, email_verified, email_verified_at, email_source, email_evidence_url, do_not_contact, research, research_at, research_ok")
         .eq("owner_id", ownerId)
         .in("id", ids);
       return (data ?? []) as Record<string, unknown>[];
@@ -287,6 +351,41 @@ async function checkOne(input: {
     return { messageId: message.id, report, status: "blocked" };
   }
 
+  // Sticky spam block: a receiver spam-filter rejection is needs-a-person
+  // forever for automation, whatever later copy checks say. Re-inspection
+  // must never wash the category away and flip the row back to auto-fixable.
+  const priorReport = message.priorReport ?? null;
+  const priorAttempts =
+    typeof priorReport?.autoFixAttempts === "number" ? priorReport.autoFixAttempts : 0;
+  if (priorReport?.failureCategory === "spam_blocked") {
+    const reason =
+      priorReport.failureReason ||
+      "Blocked by the receiver's spam filter — do not resend the same email from the same sender.";
+    const report: GatekeeperReport = {
+      checkedAt: new Date().toISOString(),
+      passed: false,
+      outcome: "block",
+      score: 0,
+      fixable: "human_only_blocker",
+      checks: [
+        {
+          id: "contact_safety",
+          label: "Spam-filter blocked",
+          passed: false,
+          reason,
+          layer: "deterministic",
+        },
+      ],
+      reasons: [reason],
+      cantBeFixed: true,
+      cantBeFixedReason: reason,
+      failureCategory: "spam_blocked",
+      failureReason: reason,
+      autoFixAttempts: priorAttempts,
+    };
+    return { messageId: message.id, report, status: "held" };
+  }
+
   // Live name confirmation when the stored evidence isn't enough on its own.
   const greeting = (message.body ?? "").match(/^\s*(hi|hello|hey|dear)\s+([^,\n!]{1,40})[,!]/i);
   const greetingName = greeting?.[2]?.trim() ?? "";
@@ -360,6 +459,25 @@ async function checkOne(input: {
       layer: "deterministic",
     });
   }
+  // Recipient verification before any pass is claimed — the same deep-hunt
+  // check scheduling runs, so "passed/ready" here cannot fail there.
+  const recipient = await verifyRecipient({
+    ownerId,
+    lead,
+    currentEmail: message.to_email ?? lead.email,
+  });
+  const recipientFailed = !recipient.ok;
+  if (recipientFailed) {
+    checks.push({
+      id: "contact_safety",
+      label: "Recipient unverified",
+      passed: false,
+      reason: recipient.reason ?? "Recipient email could not be verified.",
+      layer: "deterministic",
+    });
+  } else if (recipient.email && recipient.email !== lead.email) {
+    lead = { ...lead, email: recipient.email, email_verified: true };
+  }
   for (const check of checks) if (!check.passed && check.reason) reasons.push(check.reason);
 
   let fix: GatekeeperFix | null = deterministic.fix;
@@ -406,7 +524,7 @@ async function checkOne(input: {
       audit: runAudit,
     });
 
-  if (deterministic.passed && researchCheck.complete) {
+  if (deterministic.passed && researchCheck.complete && !recipientFailed) {
     const semantic = await runAudit({ ownerId, email: semanticFields });
     if (!semantic.passed) {
       checks.push({
@@ -484,7 +602,16 @@ async function checkOne(input: {
     score: scoreChecks(checks),
     checks,
     reasons: passed ? [] : Array.from(new Set(reasons)).slice(0, 6),
-    fixable: deterministic.fixable,
+    fixable: recipientFailed ? "human_only_blocker" : deterministic.fixable,
+    autoFixAttempts: priorAttempts,
+    ...(recipientFailed
+      ? {
+          cantBeFixed: true,
+          cantBeFixedReason: recipient.reason ?? "Recipient email could not be verified.",
+          failureCategory: "unverifiable_recipient",
+          failureReason: recipient.reason ?? "Recipient email could not be verified.",
+        }
+      : {}),
     ...(fix
       ? {
           suggestedSubject: fix.subject,
@@ -815,6 +942,30 @@ export async function applyGatekeeperFixes(input: {
     }
     const lead = leads.get(message.lead_id) ?? null;
     const report = (row.gatekeeper_report ?? null) as GatekeeperReport | null;
+    const priorAttempts =
+      typeof report?.autoFixAttempts === "number" ? report.autoFixAttempts : 0;
+
+    // Spam-filter blocks are never auto-fixed or retried from the same sender.
+    if (report?.failureCategory === "spam_blocked") {
+      held.push({
+        id,
+        reasons: [
+          report.failureReason ||
+            "Blocked by the receiver's spam filter — do not resend the same email from the same sender.",
+        ],
+      });
+      continue;
+    }
+    // Bounded auto-fix: exhausted items stay needs-a-person.
+    if (priorAttempts >= MAX_AUTO_FIX_ATTEMPTS) {
+      held.push({
+        id,
+        reasons: [
+          `Auto-fix already ran ${priorAttempts} times without passing, so it won't be attempted again. Edit the copy or fix the contact in Leads, then check again, or delete it.`,
+        ],
+      });
+      continue;
+    }
 
     // 1. Candidate copy: the user's edit, the stored verified suggestion, or a
     //    freshly generated rewrite. The rejected text is never re-submitted.
@@ -880,16 +1031,29 @@ export async function applyGatekeeperFixes(input: {
             : reason ?? "We couldn't build a version that passes every check. Edit the copy by hand and try again.",
         ],
       });
-      if (humanOnly) {
-        await persistReport(input.ownerId, id, "held", {
-          checkedAt: new Date().toISOString(),
-          passed: false,
-          score: 0,
-          checks: report?.checks ?? [],
-          reasons: [reason ?? "This email has a human-only blocker."],
-          fixable: "human_only_blocker",
-        });
-      }
+      // Persist the LATEST reasons + attempt count on every failed fix run,
+      // so held rows never show stale reasons or stay auto-fixable forever.
+      const attempts = priorAttempts + 1;
+      const exhausted = attempts >= MAX_AUTO_FIX_ATTEMPTS;
+      await persistReport(input.ownerId, id, "held", {
+        checkedAt: new Date().toISOString(),
+        passed: false,
+        score: 0,
+        checks: verdict?.checks ?? report?.checks ?? [],
+        reasons: verdict?.reasons?.length
+          ? verdict.reasons
+          : [reason ?? "This email still cannot pass."],
+        fixable: humanOnly || exhausted ? "human_only_blocker" : "auto_fixable",
+        autoFixAttempts: attempts,
+        ...(exhausted
+          ? {
+              cantBeFixed: true,
+              cantBeFixedReason: `Auto-fix ran ${attempts} times and this email still cannot pass: ${reason ?? "see Gatekeeper reasons"}`,
+            }
+          : {}),
+        ...(report?.failureCategory ? { failureCategory: report.failureCategory } : {}),
+        ...(report?.failureReason ? { failureReason: report.failureReason } : {}),
+      });
       continue;
     }
 
@@ -927,7 +1091,17 @@ export async function applyGatekeeperFixes(input: {
         score: scoreChecks(finalVerdict.checks),
         checks: finalVerdict.checks,
         reasons: finalVerdict.reasons,
-        fixable: report?.fixable ?? "auto_fixable",
+        fixable:
+          priorAttempts + 1 >= MAX_AUTO_FIX_ATTEMPTS
+            ? "human_only_blocker"
+            : report?.fixable ?? "auto_fixable",
+        autoFixAttempts: priorAttempts + 1,
+        ...(priorAttempts + 1 >= MAX_AUTO_FIX_ATTEMPTS
+          ? {
+              cantBeFixed: true,
+              cantBeFixedReason: `Auto-fix ran ${priorAttempts + 1} times and this email still cannot pass: ${finalVerdict.reasons[0] ?? "see Gatekeeper reasons"}`,
+            }
+          : {}),
         ...(report?.suggestedSubject && report?.suggestedBody
           ? {
               suggestedSubject: report.suggestedSubject,
@@ -937,6 +1111,49 @@ export async function applyGatekeeperFixes(input: {
           : {}),
       });
       continue;
+    }
+
+    // Recipient verification before "ready" is claimed — same deep-hunt
+    // check scheduling runs. A fix pass must never fail at schedule time
+    // for an unverifiable address.
+    if (lead) {
+      const recipient = await verifyRecipient({
+        ownerId: input.ownerId,
+        lead,
+        currentEmail: message.to_email ?? lead.email,
+      });
+      if (!recipient.ok) {
+        const reason = recipient.reason ?? "Recipient email could not be verified.";
+        held.push({ id, reasons: [reason] });
+        await persistReport(input.ownerId, id, "held", {
+          checkedAt: new Date().toISOString(),
+          passed: false,
+          score: 0,
+          checks: [
+            ...finalVerdict.checks,
+            {
+              id: "contact_safety",
+              label: "Recipient unverified",
+              passed: false,
+              reason,
+              layer: "deterministic",
+            },
+          ],
+          reasons: [reason],
+          fixable: "human_only_blocker",
+          cantBeFixed: true,
+          cantBeFixedReason: reason,
+          failureCategory: "unverifiable_recipient",
+          failureReason: reason,
+          autoFixAttempts: priorAttempts + 1,
+        });
+        continue;
+      }
+      if (recipient.email && recipient.email !== (message.to_email ?? lead.email)) {
+        await store
+          .updateMessage(input.ownerId, id, { to_email: recipient.email })
+          .catch(() => undefined);
+      }
     }
 
     const hash = contentHash(savedMessage.subject, savedMessage.body);

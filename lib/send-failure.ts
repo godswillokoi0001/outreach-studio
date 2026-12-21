@@ -127,6 +127,16 @@ export function isSpamBlockedFailure(error: unknown): boolean {
   return SPAM_BLOCKED_RE.test(cleanLine(error));
 }
 
+/**
+ * Strong spam-block wording, safe to match inside Gatekeeper reasons (where a
+ * copy critique may merely say an email "reads like spam"). The live string
+ * "Email address blocked by spam filter — this usually means the recipient
+ * domain blocks outreach emails, or our sender address is flagged" must
+ * classify identically on every read, wherever it was stored.
+ */
+export const SPAM_BLOCKED_STRONG_RE =
+  /blocked by (?:a |the )?(?:spam|junk|content) filter|spam filter|sender address is flagged|recipient domain blocks|550[\s-]?5\.7\.\d|5\.7\.1|message (?:was )?(?:blocked|rejected)|blocklist|blacklist|denylist|policy (?:rejection|violation)/i;
+
 function unwrapTransientInterruptWrapper(text: string): string {
   const m = text.match(/^Temporary Gmail delivery interruption \((.+)\)\.?$/i);
   return m?.[1]?.trim() || text;
@@ -221,7 +231,7 @@ export function classifySendFailure(
   // 1b. Spam-filter / policy block at the receiver. Checked before the
   // invalid-address branch: a 550 spam rejection also says "rejected", but
   // the address may be perfectly valid — the sender is the problem.
-  if (SPAM_BLOCKED_RE.test(rawDetail)) {
+  if (SPAM_BLOCKED_RE.test(rawDetail) || SPAM_BLOCKED_STRONG_RE.test(gatekeeperText)) {
     return {
       failureCategory: "spam_blocked",
       failureReason:
@@ -404,7 +414,19 @@ export function mergeDiagnosisIntoGatekeeperReport(
         }
       : {}),
   };
-  if (diagnosis.cantBeFixed) {
+  // A spam block is sticky: a later diagnosis that clears cantBeFixed must
+  // never resurrect the row as auto-fixable (the Failed tab flipped between
+  // "needs a person" and "all auto-fixable" across reads).
+  const stickySpam =
+    diagnosis.failureCategory === "spam_blocked" || base.failureCategory === "spam_blocked";
+  if (stickySpam) {
+    merged.failureCategory = "spam_blocked";
+    merged.cantBeFixed = true;
+    merged.cantBeFixedReason =
+      diagnosis.cantBeFixedReason ||
+      (typeof base.cantBeFixedReason === "string" ? base.cantBeFixedReason : "") ||
+      "Spam-filter blocked: suppressed from auto-retry so the same sender/content is never resent.";
+  } else if (diagnosis.cantBeFixed) {
     merged.cantBeFixed = true;
     if (diagnosis.cantBeFixedReason) {
       merged.cantBeFixedReason = diagnosis.cantBeFixedReason;

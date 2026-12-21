@@ -337,7 +337,14 @@ test("sanitizeAgentContents never slices mid-functionCall pair and wraps non-obj
 
 test("lead buckets partition every lead exactly once (live count defect 2026-12-21)", () => {
   const lead = (status: string, category?: string, research_at: string | null = null) =>
-    ({ status, score_reason: category ? { category } : null, research_at }) as never;
+    ({
+      status,
+      score_reason: category ? { category } : null,
+      research_at,
+      email: "office@example-church.org",
+      email_norm: "office@example-church.org",
+      email_verified: true,
+    }) as never;
   // Disqualified with a stale high category is NOT qualified.
   assert.equal(leadQualificationBucket(lead("disqualified", "high")), "not_qualified");
   // Progressed lead with stale not_qualified category stays qualified.

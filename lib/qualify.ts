@@ -4,7 +4,9 @@ import { getActiveOwnerAiContext } from "./ai/context";
 import { LLMGateway } from "./llm/gateway";
 import { verifyEmailDeliverability } from "./search/emailVerify";
 import type { CampaignConfig, Lead, QualificationResult, ResearchResult } from "./types";
+import { assessEmailGate, needsContactStatusApplies } from "./email-gate";
 import {
+  needsContactQualification,
   needsResearchQualification,
   normalizeQualification,
   researchCannotQualify,
@@ -77,6 +79,14 @@ export async function qualifyLeadServer(
   model?: string,
   options?: { ownerId?: string },
 ): Promise<QualificationResult> {
+  // Email gate first (2026-12-21 direction): verification happens during
+  // research, before qualification scoring. An unverified/missing address
+  // is needs_contact — no model call, no invented score, no disqualification.
+  const emailGate = assessEmailGate(lead);
+  if (!emailGate.verified && needsContactStatusApplies(lead)) {
+    return needsContactQualification({ reason: emailGate.reason, previousScore: lead.score ?? null });
+  }
+
   // Infrastructure/research failure must never disqualify: when research
   // cannot support a verdict, say needs_research without calling the model
   // (and without inventing a score).

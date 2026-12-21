@@ -71,6 +71,11 @@ export interface GatekeeperReport {
   verifiedContentHash?: string;
   /** When the verified hash was recorded. */
   verifiedAt?: string;
+  /** Failed auto-fix runs so far; at the cap the row needs a person. */
+  autoFixAttempts?: number;
+  /** Sticky send-failure category (e.g. spam_blocked) preserved across checks. */
+  failureCategory?: string;
+  failureReason?: string;
 }
 
 export type GatekeeperStatus = "not_checked" | "pending" | "passed" | "held" | "blocked";
@@ -90,6 +95,11 @@ export interface GatekeeperLead {
     method?: string;
   } | null;
   status?: string | null;
+  email_verified?: boolean | null;
+  email_verified_at?: string | null;
+  email_source?: string | null;
+  email_evidence_url?: string | null;
+  do_not_contact?: boolean | null;
   research?: {
     summary?: string;
     website_status?: string;
@@ -123,6 +133,9 @@ export interface GatekeeperMessageInput {
   body: string | null;
   kind: "initial" | "followup" | "reply";
   status: string;
+  to_email?: string | null;
+  /** Report stored before this check, for sticky fields (spam, attempts). */
+  priorReport?: GatekeeperReport | null;
 }
 
 export interface GatekeeperDeterministicResult {

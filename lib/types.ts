@@ -5,6 +5,7 @@ export type LeadStatus =
   | "qualified"
   | "disqualified"
   | "needs_research"
+  | "needs_contact"
   | "email_generated"
   | "approved"
   | "sent"
@@ -15,7 +16,7 @@ export type LeadStatus =
   | "unsubscribed"
   | "suppressed";
 
-export type Priority = "high" | "medium" | "low" | "not_qualified" | "needs_research";
+export type Priority = "high" | "medium" | "low" | "not_qualified" | "needs_research" | "needs_contact";
 
 export interface Finding {
   area: string;

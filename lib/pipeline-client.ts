@@ -42,6 +42,7 @@ import { composeDuplicateSkips, selectComposeQueue } from "./compose-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
+import { hasVerifiedEmail } from "./email-gate";
 import { assessResearchCompleteness } from "./research-completeness";
 
 export interface BatchResult {
@@ -232,11 +233,16 @@ export async function runResearchBatch(
         research,
         research_at: research.checked_at ?? new Date().toISOString(),
         research_ok: complete,
+        // Email gate: unverified/missing contact => needs_contact (not
+        // disqualified, not qualified, not drafted) with the reason kept
+        // in the research record.
         status: research.kill_switch_triggered
           ? "disqualified"
-          : complete
-            ? "researched"
-            : "needs_research",
+          : !hasVerifiedEmail(lead)
+            ? "needs_contact"
+            : complete
+              ? "researched"
+              : "needs_research",
       });
       await writeLeadEvent(uid, lead.id, "researched", {
         confidence: research.confidence,
@@ -277,7 +283,8 @@ export async function runQualifyBatch(
   ]);
   const campaignMap = new Map<string, Campaign>(campaigns.map((c) => [c.id, c]));
   const scoped = scopeLeadsByCampaign(allLeads, campaignId);
-  const queue = scoped.filter((l) => l.status === "researched");
+  // Email gate: qualification only runs for verified addresses.
+  const queue = scoped.filter((l) => l.status === "researched" && hasVerifiedEmail(l));
   const batch = queue.slice(0, limit);
   const details: string[] = [];
   const errors: string[] = [];

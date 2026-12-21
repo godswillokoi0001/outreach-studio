@@ -26,6 +26,7 @@ import { NarratorControl } from "@/components/NarratorControl";
 import { useToast } from "@/components/Feedback";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import { DEFAULT_CRITERIA, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
+import { countLeadBuckets } from "@/lib/lead-counts";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
 import { authedPost, errorMessage } from "@/lib/client";
 import { buildLiveKnowledgeDigest, runComposeBatch } from "@/lib/pipeline-client";
@@ -568,14 +569,15 @@ export default function ResearchPage() {
   );
   const activeCounts = useMemo(() => {
     const campLeads = leads.filter((l) => l.campaign_id === campaignId);
+    const buckets = countLeadBuckets(campLeads);
     return {
       leads: campLeads.length,
-      researched: campLeads.filter((l) => Boolean(l.research_at)).length,
-      qualified: campLeads.filter((l) =>
-        ["qualified", "email_generated", "approved", "sent", "replied", "converted", "followup_pending"].includes(
-          l.status,
-        ),
-      ).length,
+      researched: buckets.researched,
+      // Qualification only counts verified emails; needs-contact is its
+      // own honest count, never folded into qualified or disqualified.
+      qualified: buckets.qualified,
+      verifiedEmail: buckets.verifiedEmail,
+      needsContact: buckets.needsContact,
     };
   }, [leads, campaignId]);
 
@@ -850,6 +852,8 @@ export default function ResearchPage() {
                 {[
                   ["Prospects", activeCounts.leads],
                   ["Researched", activeCounts.researched],
+                  ["Verified email", activeCounts.verifiedEmail],
+                  ["Needs contact", activeCounts.needsContact],
                   ["Qualified", activeCounts.qualified],
                   ["Minimum score", active?.config.min_score ?? "—"],
                 ].map(([statLabel, value]) => (

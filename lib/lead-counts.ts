@@ -1,4 +1,5 @@
 import type { Lead } from "./types";
+import { countEmailGate, hasVerifiedEmail } from "./email-gate";
 
 /**
  * Single source of truth for lead counts shown across Dashboard, Leads,
@@ -40,26 +41,34 @@ export type LeadQualificationBucket = "qualified" | "not_qualified" | "needs_rev
  * score_reason said high, and a lead that progressed to drafting/sending
  * stays qualified even if an old category said not_qualified.
  */
+const CONTACTED_STATUSES = new Set(["sent", "replied", "converted", "followup_pending"]);
+
 export function leadQualificationBucket(
-  lead: Pick<Lead, "status" | "score_reason">,
+  lead: Pick<Lead, "status" | "score_reason" | "email" | "email_norm" | "email_verified" | "do_not_contact">,
 ): LeadQualificationBucket {
   const status = String(lead.status ?? "").toLowerCase();
   if (STOPPED_STATUSES.has(status)) return "not_qualified";
-  if (QUALIFIED_STATUSES.has(status)) return "qualified";
+  if (status === "needs_contact") return "needs_review";
+  // Qualification only counts verified emails (2026-12-21 gate): a drafted
+  // or qualified lead whose address was never verified is needs-review,
+  // not qualified. Already-contacted leads stay qualified historically.
+  if (QUALIFIED_STATUSES.has(status)) {
+    return CONTACTED_STATUSES.has(status) || hasVerifiedEmail(lead) ? "qualified" : "needs_review";
+  }
   const category = String(lead.score_reason?.category ?? "").toLowerCase();
   if (category === "not_qualified") return "not_qualified";
   return "needs_review";
 }
 
-export function isQualifiedLead(lead: Pick<Lead, "status" | "score_reason">): boolean {
+export function isQualifiedLead(lead: Parameters<typeof leadQualificationBucket>[0]): boolean {
   return leadQualificationBucket(lead) === "qualified";
 }
 
-export function isNotQualifiedLead(lead: Pick<Lead, "status" | "score_reason">): boolean {
+export function isNotQualifiedLead(lead: Parameters<typeof leadQualificationBucket>[0]): boolean {
   return leadQualificationBucket(lead) === "not_qualified";
 }
 
-export function isNeedsReviewLead(lead: Pick<Lead, "status" | "score_reason">): boolean {
+export function isNeedsReviewLead(lead: Parameters<typeof leadQualificationBucket>[0]): boolean {
   return leadQualificationBucket(lead) === "needs_review";
 }
 
@@ -74,7 +83,9 @@ export function isResearchedLead(lead: Pick<Lead, "research_at">): boolean {
   return Boolean(lead.research_at);
 }
 
-export function countLeadBuckets(leads: Array<Pick<Lead, "status" | "score_reason" | "research_at">>) {
+export function countLeadBuckets(
+  leads: Array<Pick<Lead, "status" | "score_reason" | "research_at" | "email" | "email_norm" | "email_verified" | "do_not_contact">>,
+) {
   let qualified = 0;
   let notQualified = 0;
   let needsReview = 0;
@@ -86,5 +97,6 @@ export function countLeadBuckets(leads: Array<Pick<Lead, "status" | "score_reaso
     else needsReview += 1;
     if (isResearchedLead(lead)) researched += 1;
   }
-  return { total: leads.length, qualified, notQualified, needsReview, researched };
+  const gate = countEmailGate(leads);
+  return { total: leads.length, qualified, notQualified, needsReview, researched, ...gate };
 }

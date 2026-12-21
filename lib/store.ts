@@ -988,7 +988,14 @@ export async function importSheetRows(
     limit?: number;
     campaignId?: string | null;
   },
-): Promise<{ created: number; duplicates: number; skipped: number }> {
+): Promise<{
+  created: number;
+  duplicates: number;
+  skipped: number;
+  /** Rows NOT added as sendable prospects, with verification reasons. */
+  rejected: { row: number; email: string | null; state: string; reason: string }[];
+  held: number;
+}> {
   const [header = [], ...body] = input.rows;
   const mapping =
     input.mapping && Object.keys(input.mapping).length
@@ -1007,6 +1014,26 @@ export async function importSheetRows(
   let created = 0;
   let duplicates = 0;
   let skipped = 0;
+  let held = 0;
+  const rejected: { row: number; email: string | null; state: string; reason: string }[] = [];
+
+  // Import gate (2026-12-21): SMTP/MX-verify every prospect email BEFORE
+  // adding. Unverifiable/invalid rows are not added as sendable prospects;
+  // they are listed in the import report for review. Risky rows are added
+  // only as needs_contact. If verification itself fails, import stops
+  // honestly instead of importing unverified prospects.
+  const emailCol = mapping.email;
+  const candidateEmails = body
+    .map((row) => normalizeEmail(emailCol !== undefined && emailCol >= 0 ? String(row[emailCol] ?? "") : "") ?? extractEmailsFromRow(row))
+    .filter((e): e is string => Boolean(e));
+  const verdicts = new Map<string, { state: string; reason: string; evidence: string; checkedAt: string }>();
+  if (candidateEmails.length > 0) {
+    const res = await authedPost<{ results: { email: string; state: string; reason: string; evidence: string; checkedAt: string }[] }>(
+      "/api/workspace/verify-emails",
+      { emails: Array.from(new Set(candidateEmails)).slice(0, 500) },
+    );
+    for (const r of res.results) verdicts.set(r.email, r);
+  }
 
   for (const [index, row] of body.entries()) {
     if (created >= limit) break;
@@ -1022,6 +1049,16 @@ export async function importSheetRows(
     const email = normalizeEmail(get("email")) ?? extractEmailsFromRow(row);
     if (!business && !email) {
       skipped += 1;
+      continue;
+    }
+    const verdict = email ? verdicts.get(email) : undefined;
+    if (!email || !verdict || verdict.state === "invalid" || verdict.state === "unverifiable") {
+      rejected.push({
+        row: index + 2,
+        email,
+        state: verdict?.state ?? "unverifiable",
+        reason: verdict?.reason ?? "No email address on this row to verify.",
+      });
       continue;
     }
 
@@ -1078,7 +1115,12 @@ export async function importSheetRows(
         source: "google_sheets",
         source_ref: sourceRef,
         sheet_row: index + 2,
-        status: input.campaignId ? "queued_research" : "new",
+        // Verified -> research queue; risky -> needs_contact (not sendable).
+        status: verdict.state === "verified" ? (input.campaignId ? "queued_research" : "new") : "needs_contact",
+        email_verified: verdict.state === "verified",
+        email_source: `sheet_import_smtp:${verdict.state}`,
+        email_evidence_url: null,
+        email_verified_at: verdict.checkedAt,
         score: null,
         priority: null,
         score_reason: null,
@@ -1094,6 +1136,7 @@ export async function importSheetRows(
         existingByEmail.set(email, { id, email_norm: email } as Lead);
       }
       created += 1;
+      if (verdict.state === "risky") held += 1;
     } catch (err) {
       handleDataError(err, OperationType.CREATE, path);
     }
@@ -1104,8 +1147,10 @@ export async function importSheetRows(
     created,
     duplicates,
     skipped,
+    rejected: rejected.length,
+    held,
   });
-  return { created, duplicates, skipped };
+  return { created, duplicates, skipped, rejected, held };
 }
 
 export async function assignLeadsToCampaign(

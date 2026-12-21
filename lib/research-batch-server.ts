@@ -7,6 +7,7 @@ import {
   type VerifyLeadLike,
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
+import { assessEmailGate, needsContactStatusApplies } from "./email-gate";
 import { legacyResearchBatchStep } from "./research-jobs-server";
 import { RESEARCH_LEAD_COLUMNS, mapResearchLeadRow } from "./research-jobs-server";
 
@@ -96,6 +97,14 @@ async function inlineResearchStep(input: {
         persist: true,
       });
       const research = outcome.research;
+      const gate = assessEmailGate(lead);
+      if (!gate.verified && needsContactStatusApplies(lead)) {
+        await supabaseServer
+          .from("leads")
+          .update({ status: "needs_contact", email_verified: false } as never)
+          .eq("id", lead.id)
+          .eq("owner_id", input.ownerId);
+      }
       processed.push(id);
       results.push({
         leadId: id,

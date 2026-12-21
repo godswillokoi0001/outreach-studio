@@ -23,8 +23,9 @@ function lead(partial: Record<string, unknown>): Lead {
     campaign_id: "camp-1",
     business: "Fairview Presbyterian Church",
     status: "qualified",
-    email: "office@fairviewpresbyterian.example",
-    email_norm: "office@fairviewpresbyterian.example",
+    email: "office@fairviewpresbyterianchurch.com",
+    email_norm: "office@fairviewpresbyterianchurch.com",
+    email_verified: true,
     ...partial,
   } as unknown as Lead;
 }

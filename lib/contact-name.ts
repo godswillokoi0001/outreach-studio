@@ -12,7 +12,8 @@ export type ContactNameProblem =
   | "too_many_words"
   | "blacklisted_token"
   | "polluted_name_mixed_with_org"
-  | "role_placeholder";
+  | "role_placeholder"
+  | "unverified_name";
 
 /** Words that are never part of a human's name: nav, UI, org or role nouns. */
 export const NAME_BLOCKLIST: ReadonlySet<string> = new Set([
@@ -207,6 +208,32 @@ export function evaluateGreetingName(input: {
     return { ok: false, problem: "polluted_name_mixed_with_org", token: tokens[glued], suggested };
   }
 
+  // A person greeting is only allowed when it names the VERIFIED contact.
+  // "Hi Pastor New," passed every hygiene rule while the verified contact was
+  // someone else, so the fix path released it and scheduling held it — the
+  // same copy must give the same verdict everywhere, deterministically.
+  const personTokens = tokens.filter((token) => !isTitleToken(token));
+  const contactTokens = nameTokens(
+    sanitizeContactName(input.contactName, { companyName: input.companyName }).name,
+  );
+  // verified === undefined means the caller has no verification signal
+  // (hygiene only); Gatekeeper/protocol always pass a boolean, so the
+  // pass/schedule verdicts are strict. Explicit false, or a greeting that
+  // names someone other than the verified contact, always fails.
+  const matchesVerifiedContact =
+    input.verified === undefined ||
+    (input.verified === true &&
+      personTokens.length > 0 &&
+      personTokens.every((token) => contactTokens.includes(token)));
+  if (!matchesVerifiedContact) {
+    return {
+      ok: false,
+      problem: "unverified_name",
+      token: personTokens.join(" ") || tokens.join(" "),
+      suggested,
+    };
+  }
+
   return { ok: true, problem: null, token: null, suggested };
 }
 
@@ -251,6 +278,9 @@ export function describeGreetingProblem(verdict: GreetingNameVerdict, greetingNa
   }
   if (verdict.problem === "role_placeholder") {
     return `The greeting "${greetingName}" is a job title, not a verified person's name.`;
+  }
+  if (verdict.problem === "unverified_name") {
+    return `Greeting uses an unverified name (${greetingName}) instead of the verified contact name.`;
   }
   if (verdict.problem === "polluted_name_mixed_with_org") {
     return `The greeting "${greetingName}" mixes their organisation's name into the person's name.`;

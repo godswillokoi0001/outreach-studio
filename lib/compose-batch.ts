@@ -12,6 +12,7 @@ import {
   type DuplicateDraftSkip,
 } from "./draft-dedupe";
 import type { Lead, Message } from "./types";
+import { hasVerifiedEmail } from "./email-gate";
 
 export interface ComposeQueueInput {
   leads: Lead[];
@@ -42,8 +43,9 @@ export function selectComposeQueue(input: ComposeQueueInput): Lead[] {
   const scoped = input.campaignId
     ? input.leads.filter((lead) => lead.campaign_id === input.campaignId)
     : input.leads;
+  // Email gate: only verified addresses are drafted (2026-12-21).
   const eligible = scoped.filter(
-    (lead) => lead.status === "qualified" && !existing.has(lead.id),
+    (lead) => lead.status === "qualified" && hasVerifiedEmail(lead) && !existing.has(lead.id),
   );
   // One inbox, one draft: sibling lead rows for the same email (one per
   // role) collapse to the best record, and any inbox that already has a
@@ -71,7 +73,7 @@ export function composeDuplicateSkips(input: {
     ? input.leads.filter((lead) => lead.campaign_id === input.campaignId)
     : input.leads;
   const eligible = scoped.filter(
-    (lead) => lead.status === "qualified" && !existing.has(lead.id),
+    (lead) => lead.status === "qualified" && hasVerifiedEmail(lead) && !existing.has(lead.id),
   );
   const collapsedIds = new Set(collapseSharedInboxCandidates(eligible).map((lead) => lead.id));
   const collapsedOut = eligible
