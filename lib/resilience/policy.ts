@@ -11,6 +11,8 @@
  * follow-up — it is pure policy.
  */
 
+import { isNonRetryableAiErrorClass } from "../llm/error-class";
+
 export const MAX_PROCESS_ATTEMPTS = 8;
 
 /** A dead socket must never leave a spinner running forever. */
@@ -167,6 +169,86 @@ export function describeProcessFailure(error: unknown): string {
   return "The process could not finish this step.";
 }
 
+/** Wording that means "a human must fix billing or credentials first". */
+const BILLING_AUTH_PATTERNS = [
+  /billing[ -]?(?:restricted|required|error|issue)/i,
+  /payment required/i,
+  /insufficient (?:credit|credits|balance|funds)/i,
+  /no resource package|resource package (?:exhausted|expired)|top[ -]?up/i,
+  /invalid (?:api )?key|invalid credentials|incorrect api key/i,
+  /api key (?:is )?(?:invalid|expired|revoked|rejected)/i,
+  /unauthorized|authentication (?:failed|error)/i,
+];
+
+/**
+ * True when an AI failure is a billing/auth wall: retrying the identical
+ * request (per item, per attempt, per bulk job) can never succeed until a
+ * human tops up billing or replaces the key. Structured signals from the
+ * gateway (`errorClass`, `code`, provider flags, HTTP 402) win over any
+ * `retryable: true` an outer layer attached; clear billing/auth wording is
+ * honoured next. A mixed provider-state summary ("Google: auth \u00b7 Groq:
+ * 429") deliberately does not match — that pool may recover on its own.
+ */
+export function isAiBillingOrAuthFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return typeof error === "string" && BILLING_AUTH_PATTERNS.some((pattern) => pattern.test(error));
+  }
+  const candidate = error as {
+    errorClass?: unknown;
+    code?: unknown;
+    status?: unknown;
+    authFailed?: unknown;
+    creditsExhausted?: unknown;
+    billingExhausted?: unknown;
+  };
+  if (typeof candidate.errorClass === "string" && isNonRetryableAiErrorClass(candidate.errorClass)) {
+    return true;
+  }
+  if (
+    typeof candidate.code === "string" &&
+    /billing|invalid_credentials|auth_blocked|no_platform_keys|byok_key_missing/i.test(candidate.code)
+  ) {
+    return true;
+  }
+  if (candidate.authFailed === true || candidate.creditsExhausted === true || candidate.billingExhausted === true) {
+    return true;
+  }
+  if (candidate.status === 402) return true;
+  const reason = describeProcessFailure(error);
+  return BILLING_AUTH_PATTERNS.some((pattern) => pattern.test(reason));
+}
+
+/**
+ * Bulk circuit breaker: once one item hits a billing/auth wall, every later
+ * item would hit the same wall. Trip once, stop spending attempts, and let
+ * the job report the un-attempted remainder honestly instead of failing
+ * each item individually against a dead provider account.
+ */
+export interface AiCircuitBreaker {
+  readonly tripped: boolean;
+  readonly reason: string | null;
+  /** Record an item failure; returns true when the breaker is (now) open. */
+  recordFailure(error: unknown): boolean;
+}
+
+export function createAiCircuitBreaker(): AiCircuitBreaker {
+  let reason: string | null = null;
+  return {
+    get tripped() {
+      return reason !== null;
+    },
+    get reason() {
+      return reason;
+    },
+    recordFailure(error: unknown): boolean {
+      if (reason !== null) return true;
+      if (!isAiBillingOrAuthFailure(error)) return false;
+      reason = describeProcessFailure(error);
+      return true;
+    },
+  };
+}
+
 /**
  * Decide once what a failure means. Retryable failures get the remaining
  * budget; a human blocker parks ONLY its own item; Stop and 401/403 end at once.
@@ -184,7 +266,24 @@ export function classifyProcessFailure(error: unknown): ProcessFailure {
     return { kind: "human_blocker", retryable: false, status, reason, retryAfterMs: null };
   }
 
+  // Billing/auth is checked BEFORE any retryable flag or status: the gateway
+  // pool used to mark every exhausted-pool error retryable, so outer layers
+  // retried a billing wall eight times per item.
+  if (isAiBillingOrAuthFailure(error)) {
+    return { kind: "fatal", retryable: false, status: status || 402, reason, retryAfterMs: null };
+  }
+
   if (status === 401 || status === 403) {
+    return { kind: "fatal", retryable: false, status, reason, retryAfterMs: null };
+  }
+
+  // An explicit non-retryable verdict from the layer that saw the failure is
+  // final; pattern-matching the message must not resurrect it.
+  if (
+    error &&
+    typeof error === "object" &&
+    (error as { retryable?: unknown }).retryable === false
+  ) {
     return { kind: "fatal", retryable: false, status, reason, retryAfterMs: null };
   }
 

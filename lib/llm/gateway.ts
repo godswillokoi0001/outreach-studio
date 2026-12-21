@@ -39,7 +39,13 @@ import {
   listUserAiKeys,
   quarantineAdminKeyModel,
 } from "./store";
-import { classifyAiFailure, type AiErrorClass } from "./error-class";
+import {
+  classifyAiFailure,
+  dominantPoolErrorClass,
+  isNonRetryableAiErrorClass,
+  poolFailureRetryable,
+  type AiErrorClass,
+} from "./error-class";
 import {
   GEMINI_CURRENT_MODELS,
   getProviderMeta,
@@ -122,6 +128,8 @@ export interface GatewayHop {
   model: string;
   status: number;
   reason: string;
+  /** Taxonomy class for this hop; drives the pool error's retryable verdict. */
+  errorClass?: AiErrorClass;
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -182,6 +190,14 @@ export function summarizeGatewayFailure(
     providerStates?: string;
   } = {},
 ): string {
+  const hopClasses = hops.map((h) => h.errorClass).filter((c): c is AiErrorClass => Boolean(c));
+  if (hopClasses.length > 0 && hopClasses.length === hops.length && !poolFailureRetryable(hopClasses)) {
+    // Every attempted provider hit a billing/auth wall. "Click Retry" would
+    // be a lie: nothing changes until a human fixes billing or the key.
+    return dominantPoolErrorClass(hopClasses) === "billing_restricted"
+      ? "AI provider billing is blocked on every configured key. An administrator needs to check the provider account before this can run again."
+      : "Every configured AI key failed authentication. An administrator needs to replace the invalid key before this can run again.";
+  }
   if (opts.providerStates) {
     return `${opts.providerStates} — click Retry.`;
   }
@@ -224,6 +240,8 @@ export class LLMGatewayError extends Error {
   retryAfterMs?: number | null;
   /** Per-provider state line ("Groq: cooling down · NVIDIA: ready ..."). */
   providerSummary?: string;
+  /** Taxonomy class so outer retry layers never re-derive it from wording. */
+  errorClass?: AiErrorClass;
 
   constructor(
     message: string,
@@ -235,6 +253,7 @@ export class LLMGatewayError extends Error {
       retryable?: boolean;
       retryAfterMs?: number | null;
       providerSummary?: string;
+      errorClass?: AiErrorClass;
     } = {},
   ) {
     super(message);
@@ -246,6 +265,7 @@ export class LLMGatewayError extends Error {
     this.retryable = opts.retryable;
     this.retryAfterMs = opts.retryAfterMs ?? null;
     this.providerSummary = opts.providerSummary;
+    this.errorClass = opts.errorClass;
   }
 }
 
@@ -389,12 +409,43 @@ async function runPooledAutoFailover<T>(input: {
       describeProviderAvailability(adminKeys).every(
         (row) => row.state === "paused" || row.state === "auth error" || row.state === "cooling down",
       );
+    // Why the pool is empty decides retryability. A billing/auth wall, paused
+    // keys or a capability filter will reject the identical retry too; only
+    // a real cooldown clearing soon is worth an automatic retry.
+    const allBillingOrAuth =
+      enabledKeys.length > 0 &&
+      enabledKeys.every((k) => k.healthStatus === "billing_blocked" || k.healthStatus === "invalid");
+    const anyBilling = enabledKeys.some((k) => k.healthStatus === "billing_blocked");
+    const transientWait =
+      soonestMs !== null &&
+      soonestMs <= MAX_TRANSIENT_COOLDOWN_MS &&
+      enabledKeys.some(
+        (k) =>
+          k.healthStatus === "cooldown" ||
+          k.healthStatus === "rate_limited" ||
+          k.healthStatus === "quota_exhausted",
+      );
+    const poolErrorClass: AiErrorClass =
+      adminKeys.length === 0
+        ? "provider_unavailable"
+        : allBillingOrAuth
+          ? anyBilling
+            ? "billing_restricted"
+            : "invalid_credentials"
+          : transientWait || shortWait
+            ? "rate_limited"
+            : "provider_unavailable";
+    const poolRetryable = !allBillingOrAuth && (transientWait || shortWait);
     const errMsg =
       adminKeys.length === 0
-        ? "No platform AI provider keys are configured yet. Ask an administrator to add free-tier or paid keys in Admin → AI Engine, or add your own key in Settings."
-        : shortWait
-          ? `All enabled AI providers are cooling down (${providerStates}) — click Retry in a moment.`
-          : `No enabled AI provider could take this request (${providerStates}). Enable another provider, unpause a key, or try a smaller request.`;
+        ? "No platform AI provider keys are configured yet. Ask an administrator to add free-tier or paid keys in Admin \u2192 AI Engine, or add your own key in Settings."
+        : allBillingOrAuth
+          ? anyBilling
+            ? `AI provider billing is blocked on every enabled key (${providerStates}). An administrator needs to check the provider account before this can run again.`
+            : `Every enabled AI key failed authentication (${providerStates}). An administrator needs to replace the invalid key before this can run again.`
+          : shortWait || transientWait
+            ? `All enabled AI providers are cooling down (${providerStates}) \u2014 click Retry in a moment.`
+            : `No enabled AI provider could take this request (${providerStates}). Enable another provider, unpause a key, or try a smaller request.`;
 
     const failReceipt: GatewayReceipt = {
       ownerId: input.req.ownerId,
@@ -411,25 +462,42 @@ async function runPooledAutoFailover<T>(input: {
       latencyMs: Date.now() - input.startedAt,
       status: "failed",
       errorSummary: errMsg,
-      errorClass: adminKeys.length === 0 ? "provider_unavailable" : shortWait ? "rate_limited" : "provider_unavailable",
+      errorClass: poolErrorClass,
       retryCount: 0,
       jobId: input.req.jobId ?? null,
       fallbackSucceeded: false,
     };
-    void appendAiExecutionLog(failReceipt).catch(() => {});
+    void appendAiExecutionLog(failReceipt).catch((logErr) => {
+      console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+    });
     throw new LLMGatewayError(errMsg, {
-      status: adminKeys.length === 0 ? 503 : 429,
-      code: adminKeys.length === 0 ? "NO_PLATFORM_KEYS" : shortWait ? "RATE_LIMIT_RESETS_SHORTLY" : "ALL_KEYS_EXHAUSTED",
+      status:
+        adminKeys.length === 0
+          ? 503
+          : allBillingOrAuth
+            ? anyBilling
+              ? 402
+              : 401
+            : poolRetryable
+              ? 429
+              : 503,
+      code:
+        adminKeys.length === 0
+          ? "NO_PLATFORM_KEYS"
+          : allBillingOrAuth
+            ? "POOL_BILLING_OR_AUTH_BLOCKED"
+            : poolRetryable
+              ? "RATE_LIMIT_RESETS_SHORTLY"
+              : "ALL_KEYS_EXHAUSTED",
       receipt: failReceipt,
-      // A transient pool never dead-ends: the client can auto-refresh.
-      retryable: adminKeys.length > 0,
-      retryAfterMs: soonestMs,
+      retryable: poolRetryable,
+      retryAfterMs: poolRetryable ? soonestMs : null,
       providerSummary: providerStates,
+      errorClass: poolErrorClass,
     });
   }
 
   let lastErr: unknown = null;
-  let lastProviderErr: GatewayProviderError | null = null;
   // Attempts and skips are counted separately: skipping a benched or cooling
   // candidate must never consume the failover budget.
   let attempts = 0;
@@ -573,7 +641,9 @@ async function runPooledAutoFailover<T>(input: {
         jobId: input.req.jobId ?? null,
         fallbackSucceeded: input.fallbackUsedFromByok || i > 0,
       };
-      void appendAiExecutionLog(receipt).catch(() => {});
+      void appendAiExecutionLog(receipt).catch((logErr) => {
+        console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+      });
       return { parsed, raw, receipt };
     } catch (err) {
       lastErr = err;
@@ -584,7 +654,6 @@ async function runPooledAutoFailover<T>(input: {
               status: 502,
               retryable: true,
             });
-      lastProviderErr = gErr;
       if (isGoogleGrounding && (gErr.status === 400 || gErr.status === 403 || /search|grounding|billing|permission/i.test(gErr.message))) {
         markGoogleGroundingBlocked(candidate.key.id);
       }
@@ -593,16 +662,29 @@ async function runPooledAutoFailover<T>(input: {
       // picked again, then fail over inside this same request.
       if (gErr.status === 404 || gErr.status === 410 || RETIRED_MODEL_RE.test(gErr.message)) {
         quarantineCandidateModel(candidate.key.id, candidate.model.id);
-        void quarantineAdminKeyModel(candidate.key.id, candidate.model.id).catch(() => {});
+        void quarantineAdminKeyModel(candidate.key.id, candidate.model.id).catch((quarantineErr) => {
+          console.warn("[llm-gateway] retired-model quarantine write failed", quarantineErr instanceof Error ? quarantineErr.message : quarantineErr);
+        });
       }
       recordCandidateFailure(candidate.key, candidate.model.id, gErr);
       const hopReason = (gErr.message || "").replace(/\s+/g, " ").slice(0, 160);
+      const hopErrorClass = classifyAiFailure({
+        status: gErr.status,
+        message: gErr.message,
+        authFailed: gErr.authFailed,
+        billingExhausted: gErr.creditsExhausted,
+        quotaExhausted: gErr.dailyQuotaExhausted,
+        rateLimited: gErr.rateLimited,
+        modelNotFound: gErr.modelNotFound,
+        modelUnsupported: gErr.modelUnsupported,
+      });
       hops.push({
         keyId: candidate.key.id,
         provider: candidate.key.provider,
         model: candidate.model.id,
         status: gErr.status,
         reason: hopReason,
+        errorClass: hopErrorClass,
       });
       // One receipt per hop, so Admin can see exactly which provider rejected
       // the request and why instead of only the final collapsed failure.
@@ -624,20 +706,13 @@ async function runPooledAutoFailover<T>(input: {
         errorSummary: `${candidate.key.provider}/${candidate.model.id} ${gErr.status}: ${hopReason}${
           gErr.providerBody ? ` | body: ${gErr.providerBody}` : ""
         }`.slice(0, 300),
-        errorClass: classifyAiFailure({
-          status: gErr.status,
-          message: gErr.message,
-          authFailed: gErr.authFailed,
-          billingExhausted: gErr.creditsExhausted,
-          quotaExhausted: gErr.dailyQuotaExhausted,
-          rateLimited: gErr.rateLimited,
-          modelNotFound: gErr.modelNotFound,
-          modelUnsupported: gErr.modelUnsupported,
-        }),
+        errorClass: hopErrorClass,
         retryCount: Math.max(0, attempts - 1),
         jobId: input.req.jobId ?? null,
         fallbackSucceeded: false,
-      } as GatewayReceipt).catch(() => {});
+      } as GatewayReceipt).catch((logErr) => {
+        console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+      });
       // On upstream timeout (504), immediately skip remaining models on this stalled provider key in this request
       keyFailures.set(
         candidate.key.id,
@@ -662,10 +737,13 @@ async function runPooledAutoFailover<T>(input: {
     }
   }
 
-  // Every attempt failed inside this request's wall budget. The caller gets a
-  // structured retryable payload (`retryable` + `retryAfterMs`) and its own
-  // 8-attempt runner waits outside the serverless request instead of stalling
-  // this one for a long cooldown.
+  // Every attempt failed inside this request's wall budget. The retryable
+  // verdict is derived from the hop classes: transient hops may recover and
+  // the caller's runner waits outside the serverless request; a pool where
+  // every hop hit billing/auth is a wall no automatic retry can cross.
+  const hopClasses = hops.map((hop) => hop.errorClass).filter((c): c is AiErrorClass => Boolean(c));
+  const poolRetryable = poolFailureRetryable(hopClasses);
+  const poolErrorClass = dominantPoolErrorClass(hopClasses);
 
   const soonestCooldown = hops.length > 0 ? getSoonestCooldownRemainingMs(adminKeys) : null;
   const finalErrMsg = summarizeGatewayFailure(hops, {
@@ -694,31 +772,29 @@ async function runPooledAutoFailover<T>(input: {
     latencyMs: Date.now() - input.startedAt,
     status: "failed",
     errorSummary: hopSummary ? `${finalErrMsg} [${hopSummary}]` : finalErrMsg,
-    errorClass: lastProviderErr
-      ? classifyAiFailure({
-          status: lastProviderErr.status,
-          message: lastProviderErr.message,
-          authFailed: lastProviderErr.authFailed,
-          billingExhausted: lastProviderErr.creditsExhausted,
-          quotaExhausted: lastProviderErr.dailyQuotaExhausted,
-          rateLimited: lastProviderErr.rateLimited,
-          modelUnsupported: lastProviderErr.modelUnsupported,
-          modelNotFound: lastProviderErr.modelNotFound,
-        })
-      : ("provider_unavailable" as AiErrorClass),
+    errorClass: poolErrorClass,
     retryCount: Math.max(0, attempts - 1),
     jobId: input.req.jobId ?? null,
     fallbackSucceeded: false,
   };
-  void appendAiExecutionLog(failReceipt).catch(() => {});
+  void appendAiExecutionLog(failReceipt).catch((logErr) => {
+    console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+  });
 
   throw new LLMGatewayError(finalErrMsg, {
-    status: lastErr instanceof GatewayProviderError ? lastErr.status : 502,
-    code: "POOL_FAILOVER_EXHAUSTED",
+    status: poolRetryable
+      ? lastErr instanceof GatewayProviderError
+        ? lastErr.status
+        : 502
+      : poolErrorClass === "billing_restricted"
+        ? 402
+        : 401,
+    code: poolRetryable ? "POOL_FAILOVER_EXHAUSTED" : "POOL_BILLING_OR_AUTH_BLOCKED",
     receipt: failReceipt,
-    retryable: true,
-    retryAfterMs: soonestCooldown,
+    retryable: poolRetryable,
+    retryAfterMs: poolRetryable ? soonestCooldown : null,
     providerSummary: summarizeProviderStates(adminKeys, hops, skipReasons),
+    errorClass: poolErrorClass,
   });
 }
 
@@ -773,7 +849,13 @@ async function executeGatewayCore<T>(
       }
       throw new LLMGatewayError(
         "Your AI mode is set to 'Use my own API key (BYOK)', but no active key & model are configured. Save a personal key or switch to Managed Auto in Settings.",
-        { status: 400, code: "BYOK_KEY_MISSING", canFallbackToSystemAuto: true },
+        {
+          status: 400,
+          code: "BYOK_KEY_MISSING",
+          canFallbackToSystemAuto: true,
+          retryable: false,
+          errorClass: "invalid_credentials",
+        },
       );
     }
 
@@ -826,7 +908,9 @@ async function executeGatewayCore<T>(
         jobId: req.jobId ?? null,
         fallbackSucceeded: false,
       };
-      void appendAiExecutionLog(receipt).catch(() => {});
+      void appendAiExecutionLog(receipt).catch((logErr) => {
+        console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+      });
       return { parsed, raw, receipt };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -874,9 +958,12 @@ async function executeGatewayCore<T>(
         jobId: req.jobId ?? null,
         fallbackSucceeded: false,
       };
-      void appendAiExecutionLog(failReceipt).catch(() => {});
+      void appendAiExecutionLog(failReceipt).catch((logErr) => {
+    console.warn("[llm-gateway] AI execution log write failed", logErr instanceof Error ? logErr.message : logErr);
+  });
 
       const unsupported = err instanceof GatewayProviderError && err.modelUnsupported;
+      const byokErrorClass = failReceipt.errorClass;
       throw new LLMGatewayError(
         unsupported
           ? `Your ${meta?.label ?? provider} model "${model}" cannot handle this request. Pick a different model in Settings → AI Engine, or switch to Managed Auto.`
@@ -886,6 +973,13 @@ async function executeGatewayCore<T>(
           code: unsupported ? "BYOK_MODEL_UNSUPPORTED" : "BYOK_CALL_FAILED",
           receipt: failReceipt,
           canFallbackToSystemAuto: true,
+          // A single BYOK key has no pool to fail over to: billing/auth (and
+          // an unsupported model) will reject the identical retry too.
+          retryable:
+            !unsupported &&
+            !isNonRetryableAiErrorClass(byokErrorClass) &&
+            (err instanceof GatewayProviderError ? err.retryable : true),
+          errorClass: byokErrorClass,
         },
       );
     }

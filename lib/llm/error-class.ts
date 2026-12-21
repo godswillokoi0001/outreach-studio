@@ -91,3 +91,41 @@ export const AI_ERROR_CLASS_LABELS: Record<AiErrorClass, string> = {
   invalid_model_response: "Invalid model response",
   application_error: "Application error",
 };
+
+/**
+ * Failure classes a human must fix (top up billing, replace a bad key).
+ * Retrying the identical request can never succeed, so every layer — the
+ * gateway pool, the shared process-retry policy and bulk-job circuit
+ * breakers — must treat these as non-retryable. One definition, used by all.
+ */
+export const NON_RETRYABLE_AI_ERROR_CLASSES: ReadonlySet<AiErrorClass> = new Set([
+  "billing_restricted",
+  "invalid_credentials",
+]);
+
+export function isNonRetryableAiErrorClass(errorClass: AiErrorClass | string | null | undefined): boolean {
+  return typeof errorClass === "string" && NON_RETRYABLE_AI_ERROR_CLASSES.has(errorClass as AiErrorClass);
+}
+
+/**
+ * Whether re-running a request whose provider hops all failed could succeed.
+ * Retryable only when at least one hop failed transiently (rate limit,
+ * timeout, provider down, bad model output...). When every hop was a
+ * billing/auth block — or no provider was even attempted — an automatic
+ * retry just burns the same wall again.
+ */
+export function poolFailureRetryable(hopErrorClasses: readonly AiErrorClass[]): boolean {
+  if (hopErrorClasses.length === 0) return false;
+  return hopErrorClasses.some((errorClass) => !isNonRetryableAiErrorClass(errorClass));
+}
+
+/** The single class that best explains a pool failure, for receipts/UI. */
+export function dominantPoolErrorClass(hopErrorClasses: readonly AiErrorClass[]): AiErrorClass {
+  if (hopErrorClasses.length === 0) return "provider_unavailable";
+  if (hopErrorClasses.every((c) => c === "billing_restricted")) return "billing_restricted";
+  if (hopErrorClasses.every((c) => c === "invalid_credentials")) return "invalid_credentials";
+  if (hopErrorClasses.every((c) => isNonRetryableAiErrorClass(c))) {
+    return hopErrorClasses.includes("billing_restricted") ? "billing_restricted" : "invalid_credentials";
+  }
+  return hopErrorClasses[hopErrorClasses.length - 1];
+}
