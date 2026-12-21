@@ -259,6 +259,7 @@ function mapSqlMessage(row: Record<string, unknown>): Message {
     gatekeeper_score: typeof row.gatekeeper_score === "number" ? row.gatekeeper_score : null,
     gatekeeper_report: (row.gatekeeper_report as Message["gatekeeper_report"]) ?? null,
     gatekeeper_checked_at: row.gatekeeper_checked_at ? String(row.gatekeeper_checked_at) : null,
+    gatekeeper_verified_hash: row.gatekeeper_verified_hash ? String(row.gatekeeper_verified_hash) : null,
     scheduled_for: row.scheduled_for ? String(row.scheduled_for) : null,
     to_email: row.to_email ? String(row.to_email) : null,
     created_at: String(row.created_at ?? ""),
@@ -324,7 +325,7 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
     supabaseServer
       .from("messages")
       .select(
-        "id, owner_id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, scheduled_for, schedule_timezone, schedule_reason, to_email, created_at, updated_at",
+        "id, owner_id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, gatekeeper_verified_hash, scheduled_for, schedule_timezone, schedule_reason, to_email, created_at, updated_at",
       )
       .eq("owner_id", ownerId)
       .neq("kind", "followup")

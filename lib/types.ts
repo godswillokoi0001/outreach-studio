@@ -274,6 +274,7 @@ export interface Message {
   gatekeeper_score?: number | null;
   gatekeeper_report?: import("./gatekeeper/types").GatekeeperReport | null;
   gatekeeper_checked_at?: string | null;
+  gatekeeper_verified_hash?: string | null;
   /** UTC instant the scheduler will send this email, when status is "scheduled". */
   scheduled_for?: string | null;
   /** IANA zone the send was timed for (e.g. America/Chicago). */

@@ -12980,7 +12980,8 @@ test("the scheduler never claims sent without a Gmail id and never fails silentl
 
   // Unfixable copy returns to Awaiting approval as held, never approved or failed.
   assert.match(source, /status: "pending_approval",\s*\n\s*approved_at: null,[\s\S]{0,400}gatekeeper_status: "held"/);
-  assert.match(source, /fastSelfHealScheduledCopy/);
+  assert.match(source, /checkExactScheduledCopy/);
+  assert.doesNotMatch(source, /fastSelfHealScheduledCopy/, "due approved mail is never self-heal rewritten");
 });
 
 test("scheduled planning steps past minutes the queue already holds", async () => {
@@ -14880,7 +14881,7 @@ test("fixAndRerunFailedMessages classifies copy/bridge failures as protocol_or_c
   }
 });
 
-test("resolveAndPromote(scheduled) auto-fixes failing Approved emails until pass, promotes straight to scheduled, and marks unfixable emails cleanly", async () => {
+test("resolveAndPromote(scheduled) never rewrites Approved emails: exact copy held unchanged, unfixable marked cleanly", async () => {
   const { resolveAndPromote, __configurePromoteDepsForTests } = await import("./promote-server");
   const fixture = await promotionFixture({
     ownerId: "owner_sched_autofix",
@@ -14977,10 +14978,12 @@ test("resolveAndPromote(scheduled) auto-fixes failing Approved emails until pass
       attempt: 1,
       maxAttempts: 8,
     });
-    assert.equal(rewriteCalls, 1);
-    assert.deepEqual(attempt1.promotedIds, ["m_fixable"]);
-    assert.equal(fixture.rows.get("m_fixable")?.status, "scheduled");
-    assert.equal(attempt1.heldItems.length, 0);
+    assert.equal(rewriteCalls, 0, "scheduling approved mail must not rewrite it");
+    assert.deepEqual(attempt1.promotedIds, []);
+    assert.equal(attempt1.heldItems.length, 1);
+    assert.equal(fixture.rows.get("m_fixable")?.status, "approved");
+    assert.equal(fixture.rows.get("m_fixable")?.subject, "a fresh homepage concept");
+    assert.match(fixture.rows.get("m_fixable")?.body ?? "", /I noticed your site is slow/);
 
     const blockedRes = await resolveAndPromote({
       ownerId: "owner_sched_autofix",
@@ -14992,7 +14995,7 @@ test("resolveAndPromote(scheduled) auto-fixes failing Approved emails until pass
     assert.equal(blockedRes.promotedIds.length, 0);
     assert.equal(blockedRes.heldItems[0]?.id, "m_unfixable");
     assert.equal(blockedRes.heldItems[0]?.cantBeFixed, true);
-    assert.match(blockedRes.heldItems[0]?.reason ?? "", /no valid replacement email exists/i);
+    assert.match(blockedRes.heldItems[0]?.reason ?? "", /Invalid recipient email address/i);
   } finally {
     __configurePromoteDepsForTests(null);
     fixture.__configureEmailRewriteStoreForTests(null);

@@ -1,9 +1,11 @@
 /**
  * Autonomous "fix until pass, then promote" engine.
  *
- * Save to Approved / Save All / Schedule / Schedule All now go through this:
- * every item gets a deterministic pre-repair (verified greeting + one canonical
- * sign-off), then the five-stage protocol. A passing item is promoted straight
+ * Save to Approved / Save All go through the fix-and-promote path below.
+ * Scheduling an already-approved email NEVER repairs or rewrites it: the exact
+ * approved copy/hash is checked and queued unchanged, or held unchanged with
+ * the reason. Auto-fix only happens on an explicit fix action. Other items get
+ * a deterministic pre-repair, then the five-stage protocol. A passing item is promoted straight
  * to the user's chosen destination. A failing, still-fixable item is re-researched
  * and rewritten with its exact failed reasons, then re-checked in the same call.
  * Only a genuine human blocker (missing/invalid/suppressed contact, dead site)
@@ -46,6 +48,8 @@ import {
 import { getLeadBouncedEmails } from "./send-failure";
 import { supabaseServer } from "./supabase-server";
 import { inspectGatekeeperBatch } from "./gatekeeper/server";
+import { contentHash } from "./gatekeeper/hash";
+import { checkExactScheduledCopy } from "./scheduled-repair";
 import { isInitialOutreachMessage, type Lead, type Message } from "./types";
 
 export const PROMOTE_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
@@ -196,7 +200,7 @@ function humanBlockerFor(lead: Lead | undefined): string | null {
   if (!lead) return "Missing prospect record";
   const email = String(lead.email ?? "").trim();
   if (!email) return "Missing recipient email address";
-  if (!EMAIL_RE.test(email)) return "Invalid recipient email address";
+  if (!EMAIL_RE.test(email) || /\.(invalid|test|example|localhost)$/i.test(email)) return "Invalid recipient email address";
   if (STOPPED_LEAD_STATUSES.has(String(lead.status ?? "").toLowerCase())) {
     return `Contact is ${String(lead.status).replace(/_/g, " ")}`;
   }
@@ -422,6 +426,82 @@ export async function resolveAndPromote(input: {
       (message.status === "sent" && Boolean(message.gmail_id));
     if (alreadyFinalized) {
       alreadyFinalizedIds.push(id);
+      delete nextItems[id];
+      continue;
+    }
+
+    // Scheduling approved mail: exact approved copy only. No client/workspace
+    // draft substitution, recipient hunt, decision-maker lookup, research,
+    // deterministic repair, or AI rewrite — those belong to explicit Fix.
+    if (targetStatus === "scheduled" && message.status === "approved") {
+      const exactSubject = message.subject ?? "";
+      const exactBody = message.body ?? "";
+      const exactLead = leadById.get(message.lead_id);
+      const storedHash =
+        message.gatekeeper_verified_hash || message.gatekeeper_report?.verifiedContentHash || null;
+      const blocker = humanBlockerFor(exactLead);
+      if (blocker) {
+        await hold(item, blocker, undefined, undefined, { permanent: true });
+        continue;
+      }
+      if (message.gatekeeper_status !== "passed") {
+        await hold(
+          item,
+          "Not Gatekeeper-passed: the exact approved copy is held unchanged. Run an explicit fix or Gatekeeper check before scheduling.",
+        );
+        continue;
+      }
+      if (storedHash && storedHash !== contentHash(exactSubject, exactBody)) {
+        await hold(
+          item,
+          "The approved copy changed after its Gatekeeper pass, so it is held unchanged for a fresh check.",
+        );
+        continue;
+      }
+      const exactCheck = checkExactScheduledCopy({
+        message: { id, lead_id: message.lead_id, subject: exactSubject, body: exactBody, kind: message.kind, status: message.status },
+        lead: exactLead as never,
+        senderName,
+        senderCompany: snap.settings.sender_company,
+        senderRole: snap.settings.sender_role,
+        verifiedHash: storedHash,
+      });
+      if (!exactCheck.passed) {
+        await hold(item, exactCheck.reasons[0] ?? "The exact approved copy did not pass the scheduling check.");
+        continue;
+      }
+      let plan: { scheduled: number; info: string } = { scheduled: 0, info: "" };
+      try {
+        plan = await deps.schedule(input.ownerId, [id]);
+      } catch {
+        plan = { scheduled: 0, info: "" };
+      }
+      const rows = await deps.readScheduled(input.ownerId, [id]);
+      const scheduledRow = rows.find((entry) => entry.id === id);
+      const isScheduled =
+        plan.scheduled > 0 &&
+        (scheduledRow?.status === "scheduled" || scheduledRow?.status === undefined) &&
+        Boolean(scheduledRow?.scheduled_for);
+      if (!isScheduled) {
+        const exactReason = scheduledRow?.last_send_error?.trim() ?? "";
+        await hold(
+          item,
+          exactReason
+            ? `Held before scheduling: ${exactReason}`
+            : `Database did not confirm status=scheduled with scheduled_for after scheduling (${plan.info || "no scheduler confirmation"}).`,
+        );
+        continue;
+      }
+      promoted.push({
+        id,
+        status: "scheduled",
+        subject: exactSubject,
+        body: exactBody,
+        approvedAt: message.approved_at ?? null,
+        scheduledFor: scheduledRow?.scheduled_for ?? null,
+        timeZone: scheduledRow?.schedule_timezone ?? null,
+      });
+      promotedIds.push(id);
       delete nextItems[id];
       continue;
     }

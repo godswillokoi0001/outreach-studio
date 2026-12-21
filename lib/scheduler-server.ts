@@ -44,7 +44,7 @@ import {
   type Settings,
 } from "./types";
 import {
-  fastSelfHealScheduledCopy,
+  checkExactScheduledCopy,
   heldReportFor,
   repairScheduledCopy,
   sanitizeRecipientEmail,
@@ -302,6 +302,7 @@ function messageFromRow(row: Row): Message {
     gatekeeper_score: row.gatekeeper_score === null || row.gatekeeper_score === undefined ? null : num(row.gatekeeper_score),
     gatekeeper_report: (row.gatekeeper_report as Message["gatekeeper_report"]) ?? null,
     gatekeeper_checked_at: iso(row.gatekeeper_checked_at),
+    gatekeeper_verified_hash: row.gatekeeper_verified_hash ? str(row.gatekeeper_verified_hash) : null,
     created_at: iso(row.created_at) ?? new Date().toISOString(),
     updated_at: iso(row.updated_at) ?? new Date().toISOString(),
   };
@@ -784,9 +785,9 @@ export async function scheduleEmailsForBestWindows(
     }),
   );
 
-  // The same protocol rules that guard a send also guard the queue: a fixable
-  // row is repaired before it is scheduled, and a row that cannot pass is held
-  // on the Approved tab instead of being queued to fail later.
+  // Scheduling approved mail checks the EXACT approved copy/hash and queues
+  // it unchanged. It never repairs/rewrites; a failing row is held with its
+  // original copy intact for an explicit fix action.
   const repairedById = new Map<string, { subject: string; body: string }>();
   const blocked: { id: string; result: ScheduledRepairResult }[] = [];
   const schedulable: Message[] = [];
@@ -821,31 +822,16 @@ export async function scheduleEmailsForBestWindows(
         `[scheduler] Auto-updated recipient to verified email found on website (${message.id} -> ${deliverability.email})`,
       );
     }
-    const repair = repairScheduledCopy({
+    const repair = checkExactScheduledCopy({
       message,
       lead: lead as unknown as ScheduledRepairContext["lead"],
       senderName: context.settings.sender_name,
       senderCompany: context.settings.sender_company,
       senderRole: context.settings.sender_role,
+      verifiedHash: message.gatekeeper_verified_hash || message.gatekeeper_report?.verifiedContentHash || null,
     });
     if (!repair.passed) {
       blocked.push({ id: message.id, result: repair });
-      continue;
-    }
-    if (repair.body !== (message.body ?? "") || repair.subject !== (message.subject ?? "")) {
-      // Changed copy has not passed the Gatekeeper: park it for a fresh
-      // check instead of scheduling it under the old verdict.
-      blocked.push({
-        id: message.id,
-        result: {
-          passed: false,
-          subject: repair.subject,
-          body: repair.body,
-          reasons: ["Copy needed repair before scheduling, so it needs a fresh Gatekeeper check."],
-          report: repair.report ?? null,
-          source: repair.source,
-        },
-      });
       continue;
     }
     schedulable.push(message);
@@ -862,8 +848,6 @@ export async function scheduleEmailsForBestWindows(
         scheduled_for: null,
         schedule_timezone: null,
         schedule_reason: null,
-        subject: held.result.subject,
-        body: held.result.body,
         gatekeeper_status: "held",
         gatekeeper_verified_hash: null,
         gatekeeper_score: held.result.report?.score ?? 0,
@@ -1200,7 +1184,7 @@ export async function claimDueMessages(
       .eq("id", str(row.id))
       .eq("status", "scheduled")
       .eq("kind", "initial")
-      .select("id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, schedule_timezone, schedule_reason, processing_started_at, send_attempts, last_send_error, to_email, tracking_id, opened_at, last_opened_at, open_count, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, created_at, updated_at");
+      .select("id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, schedule_timezone, schedule_reason, processing_started_at, send_attempts, last_send_error, to_email, tracking_id, opened_at, last_opened_at, open_count, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, gatekeeper_verified_hash, created_at, updated_at");
     if (updateError) continue;
     const claimedRow = ((updated ?? []) as Row[])[0];
     if (claimedRow) claimed.push(messageFromRow(claimedRow));
@@ -2732,8 +2716,12 @@ export async function processDueInitialEmails(
           senderCompany: context.settings.sender_company,
           senderRole: context.settings.sender_role,
         };
-        let repaired = repairScheduledCopy(repairContext);
-        if (!repaired.passed) repaired = await fastSelfHealScheduledCopy(repairContext);
+        // Due approved/scheduled mail sends the exact approved copy only;
+        // no repair or self-heal rewrite at send time.
+        const repaired = checkExactScheduledCopy({
+          ...repairContext,
+          verifiedHash: message.gatekeeper_verified_hash || message.gatekeeper_report?.verifiedContentHash || null,
+        });
 
         if (!repaired.passed) {
           const nowIso = new Date().toISOString();
@@ -2783,21 +2771,6 @@ export async function processDueInitialEmails(
           } else {
             summary.failed += 1;
             summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as cancelled.`);
-          }
-          continue;
-        }
-
-        if (repaired.body !== (message.body ?? "") || repaired.subject !== (message.subject ?? "")) {
-          // Copy changed after approval: save it, void the verdict and return
-          // to Awaiting approval. Deterministic repair alone is not a
-          // Gatekeeper pass, and changed copy is never sent unchecked.
-          const nowIso = new Date().toISOString();
-          const reason = "Copy needed repair before sending, so it was returned to Awaiting approval for a fresh Gatekeeper check.";
-          if (await updateRowConfirmed(client, "messages", ownerId, message.id, { subject: repaired.subject, body: repaired.body, status: "pending_approval", approved_at: null, scheduled_for: null, schedule_timezone: null, schedule_reason: null, processing_started_at: null, gatekeeper_status: "pending", gatekeeper_verified_hash: null, last_send_error: reason, error: reason, updated_at: nowIso })) {
-            summary.skipped += 1;
-          } else {
-            summary.failed += 1;
-            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as skipped.`);
           }
           continue;
         }

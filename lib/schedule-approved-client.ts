@@ -35,13 +35,10 @@ export interface ScheduleApprovedOutcome {
 }
 
 /**
- * Autonomous 1-by-1 "Auto-fix until pass, then schedule" runner for the
- * Approved tab and Confirm Schedule dialog.
- *
- * Replaces passive Gatekeeper holds that used to stop with
- * "N emails are held on the Approved tab with an exact reason":
- * every item runs through `POST /api/emails/resolve-and-promote` (`targetStatus: "scheduled"`)
- * up to 8 attempts via `runBatchUntilDone`, updating live counts/badges after each email.
+ * 1-by-1 schedule runner for the Approved tab and Confirm Schedule dialog.
+ * Approved copy is checked and queued EXACTLY as approved — scheduling never
+ * repairs or rewrites it. A failing exact copy is held unchanged with its
+ * reason; auto-fix only happens on an explicit fix action.
  */
 export async function scheduleApprovedWithAutoFix(input: {
   messageIds: string[];
@@ -147,7 +144,7 @@ export async function scheduleApprovedWithAutoFix(input: {
             scheduledFor: row.scheduledFor ?? null,
             timeZone: row.timeZone ?? null,
             fixesApplied: [
-              ...(attempt > 1 ? [`Auto-rewrote & fixed copy on attempt ${attempt}`] : ["Verified copy, greeting, subject & sign-off"]),
+              "Verified exact approved copy and hash — no rewrite during scheduling",
               "Passed 5-stage Send Protocol & queued in prime window",
             ],
           });
@@ -224,7 +221,7 @@ export async function scheduleApprovedWithAutoFix(input: {
 
   const parts: string[] = [];
   if (scheduledIds.length > 0) {
-    parts.push(`${scheduledIds.length} auto-fixed & scheduled for prime window`);
+    parts.push(`${scheduledIds.length} scheduled for prime window`);
   }
   if (alreadyFinalizedIds.length > 0) {
     parts.push(`${alreadyFinalizedIds.length} already scheduled`);

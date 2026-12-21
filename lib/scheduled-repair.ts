@@ -22,6 +22,7 @@ import { gateScheduledSend, type DeterministicInspectionInput } from "./gatekeep
 import type { GatekeeperLead, GatekeeperReport } from "./gatekeeper/types";
 import { receiptReasons, runProtocol } from "./protocol/pipeline";
 import { buildHumanFallbackSubject, humanTitleCase, validateAndNormalizeSubject } from "./outreach-rules";
+import { contentHash } from "./gatekeeper/hash";
 
 export const FAST_SELF_HEAL_TIMEOUT_MS = 12_000;
 
@@ -88,6 +89,53 @@ function inspectionInput(context: ScheduledRepairContext, subject: string, body:
     senderName: context.senderName,
     senderCompany: context.senderCompany ?? "",
     allowCallAsk: false,
+  };
+}
+
+/**
+ * Check the EXACT approved copy — no sanitising, greeting/sign-off repair,
+ * subject replacement, protocol normalisation, or rewrite. Scheduling an
+ * approved email must queue byte-for-byte the copy that was approved (and,
+ * when a verified hash was stored, only when it still matches). Any failure
+ * holds the original copy unchanged; fixing is an explicit user action.
+ */
+export function checkExactScheduledCopy(
+  context: ScheduledRepairContext & { verifiedHash?: string | null },
+): ScheduledRepairResult {
+  const subject = context.message.subject ?? "";
+  const body = context.message.body ?? "";
+  const reasons: string[] = [];
+  if (context.verifiedHash && context.verifiedHash !== contentHash(subject, body)) {
+    reasons.push("The approved copy changed after its Gatekeeper pass, so it needs a fresh check before scheduling.");
+  }
+  const gate = gateScheduledSend(inspectionInput(context, subject, body));
+  if (!gate.allowed) reasons.push(gate.reason ?? "Held by the Gatekeeper before scheduling.");
+  const protocol = runProtocol({
+    message: {
+      id: context.message.id,
+      subject,
+      body,
+      kind: context.message.kind ?? "initial",
+      status: context.message.status ?? "approved",
+    },
+    lead: context.lead as unknown as Parameters<typeof runProtocol>[0]["lead"],
+    senderName: context.senderName,
+    senderCompany: context.senderCompany ?? "",
+    senderRole: context.senderRole ?? "",
+    intent: "schedule",
+  });
+  if (!protocol.passed) {
+    for (const reason of receiptReasons(protocol)) if (!reasons.includes(reason)) reasons.push(reason);
+  } else if (protocol.subject !== subject || protocol.body !== body) {
+    reasons.push("The exact approved copy needs changes to pass, so it is held unchanged for an explicit fix.");
+  }
+  return {
+    passed: reasons.length === 0,
+    subject,
+    body,
+    reasons: Array.from(new Set(reasons)).slice(0, 6),
+    report: gate.report,
+    source: "deterministic",
   };
 }
 
