@@ -83,6 +83,7 @@ import {
 } from "@/lib/approval";
 import { isVerifiedSent } from "@/lib/send-counts";
 import { isFailureUnfixable, readFailureDiagnosisFromMessage } from "@/lib/send-failure";
+import { diagnoseHeldMessage, summarizeHeld, type HeldDiagnosis } from "@/lib/held-diagnosis";
 import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
 import { scheduleApprovedWithAutoFix, type ScheduleApprovedLiveState } from "@/lib/schedule-approved-client";
 import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
@@ -608,6 +609,42 @@ export default function ReviewPage() {
     [rows, campaign],
   );
 
+  const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
+  const heldRows = inCampaign.filter(
+    (m) => m.gatekeeper_status === "held" || m.gatekeeper_status === "blocked",
+  );
+  // Why each held/blocked email is stuck and what happens next, shown in the
+  // list itself — auto-fix scope, banner counts and row actions all read from
+  // this one diagnosis so they can never disagree.
+  const heldDiagnosisFor = (message: MessageRow): HeldDiagnosis | null => {
+    if (message.gatekeeper_status !== "held" && message.gatekeeper_status !== "blocked") {
+      return null;
+    }
+    if (message.status === "scheduled" || message.status === "sent") return null;
+    const lead = leadMap.get(message.lead_id);
+    return diagnoseHeldMessage({
+      gatekeeperStatus: message.gatekeeper_status,
+      gatekeeperReport: message.gatekeeper_report,
+      leadEmail: message.lead_email,
+      leadStatus: lead?.status,
+      leadDoNotContact: lead?.do_not_contact,
+      leadEmailVerified: lead?.email_verified,
+      lastSendError: message.last_send_error,
+      error: message.error,
+    });
+  };
+  const heldDiagnosisById = new Map(
+    heldRows.map((m) => [m.id, heldDiagnosisFor(m)] as const),
+  );
+  const heldSummary = summarizeHeld(
+    heldRows
+      .map((m) => heldDiagnosisById.get(m.id))
+      .filter((d): d is HeldDiagnosis => Boolean(d)),
+  );
+  const autoFixableHeldIds = heldRows
+    .filter((m) => heldDiagnosisById.get(m.id)?.autoFixable)
+    .map((m) => m.id);
+
   const counts = useMemo(() => {
     const sendable = inCampaign.filter((m) => hasSendableEmail(m.lead_email));
     return {
@@ -715,28 +752,24 @@ export default function ReviewPage() {
     const unfixableSet = new Set(unfixableIds);
     return failedIds.filter((id) => !unfixableSet.has(id));
   }, [failedIds, unfixableIds]);
-  const selectedDeletableIds = useMemo(
-    () =>
-      selectedIds.filter((id) => {
-        const row = inCampaign.find((m) => m.id === id);
-        if (!row) return false;
-        // A queued or protocol-held email is never a delete candidate: deleting it
-        // would throw away a valid send or hide the reason it needs a human.
-        if (row.status === "scheduled" || row.status === "sending" || row.status === "sent") {
-          return false;
-        }
-        if (row.gatekeeper_status === "held" || row.gatekeeper_status === "blocked") return false;
-        return true;
-      }),
-    [inCampaign, selectedIds],
-  );
+  const selectedDeletableIds = selectedIds.filter((id) => {
+    const row = inCampaign.find((m) => m.id === id);
+    if (!row) return false;
+    // A queued or auto-fixable held email is never a delete candidate: deleting
+    // it would throw away a valid send. Human-only held rows (disqualified,
+    // opted out, exhausted hunt) are exactly the ones a person may clear out.
+    if (row.status === "scheduled" || row.status === "sending" || row.status === "sent") {
+      return false;
+    }
+    if (row.gatekeeper_status === "held" || row.gatekeeper_status === "blocked") {
+      return heldDiagnosisById.get(row.id)?.category === "human_only";
+    }
+    return true;
+  });
   const cancelledIds = useMemo(
     () => inCampaign.filter((m) => m.status === "cancelled").map((m) => m.id),
     [inCampaign],
   );
-  const heldRows = inCampaign.filter((m) => m.gatekeeper_status === "held" || m.gatekeeper_status === "blocked");
-
-  const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
   const campaignMap = useMemo(
     () => new Map(campaigns.map((c) => [c.id, c] as const)),
     [campaigns],
@@ -798,6 +831,7 @@ export default function ReviewPage() {
   const decision = review
     ? drawerDecision(review, drawerCta.primaryAction === "send")
     : null;
+  const reviewHeldDiagnosis = review ? heldDiagnosisFor(review) : null;
 
   const [clockMs, setClockMs] = useState(0);
   useEffect(() => {
@@ -2142,17 +2176,24 @@ export default function ReviewPage() {
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                disabled={heldRows.length === 0 || busy !== null}
+                disabled={autoFixableHeldIds.length === 0 || busy !== null}
+                title={
+                  heldSummary.humanOnly > 0
+                    ? `Auto-fix attempts only the ${heldSummary.autoFixable} it can fix. The ${heldSummary.humanOnly} that need a person (${heldSummary.humanOnlyLabels.join(", ")}) are left for you.`
+                    : undefined
+                }
                 onClick={() =>
                   gate(
-                    heldRows.map((message) => message.id),
+                    autoFixableHeldIds,
                     "schedule",
                     () => undefined,
                     true,
                   )
                 }
               >
-                Fix held emails ({heldRows.length})
+                {autoFixableHeldIds.length > 0
+                  ? `Fix held emails (${autoFixableHeldIds.length})`
+                  : "No held emails can be auto-fixed"}
               </button>
             ) : tab === "approved" || tab === "scheduled" || tab === "sent" ? (
               <ActionSplitButton
@@ -2737,30 +2778,38 @@ export default function ReviewPage() {
                 className="row"
                 style={noticeStrip()}
               >
-                <div className="stack" style={{ gap: 2 }}>
+                <div className="stack" style={{ gap: 2, minWidth: 0 }}>
                   <span className="strong" style={{ fontSize: 13 }}>
                     {heldRows.length} held back by Gatekeeper
+                    {heldSummary.text ? ` — ${heldSummary.text}` : ""}
                   </span>
                   <span className="tiny muted">
-                    Each one needs a fix before it can go out. Auto-fix repairs what it can,
-                    checks again, and schedules only the passes.
+                    {heldSummary.autoFixable > 0
+                      ? `Auto-fix rewrites copy, refreshes research and hunts for a verified address, then schedules only Gatekeeper passes.${
+                          heldSummary.humanOnly > 0
+                            ? ` It won't attempt the ${heldSummary.humanOnly} that need${heldSummary.humanOnly === 1 ? "s" : ""} a person — fix those contacts in Leads or delete them.`
+                            : ""
+                        }`
+                      : "None of these can be fixed automatically. Fix the contacts in Leads, then check them again, or delete them."}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy !== null}
-                  onClick={() => void scheduleAll(heldRows.map((m) => m.id))}
-                >
-                  {busy === "schedule" ? (
-                    <>
-                      <Loader2 size={12} className="spin" aria-hidden="true" />
-                      Fixing…
-                    </>
-                  ) : (
-                    `Auto-fix & schedule all (${heldRows.length})`
-                  )}
-                </button>
+                {heldSummary.autoFixable > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={busy !== null}
+                    onClick={() => void scheduleAll(autoFixableHeldIds)}
+                  >
+                    {busy === "schedule" ? (
+                      <>
+                        <Loader2 size={12} className="spin" aria-hidden="true" />
+                        Fixing…
+                      </>
+                    ) : (
+                      `Auto-fix & schedule (${heldSummary.autoFixable})`
+                    )}
+                  </button>
+                )}
               </div>
             )}
             {selectedDeletableIds.length > 0 && (
@@ -2848,7 +2897,13 @@ export default function ReviewPage() {
                           : `${unfixableIds.length} failed email${unfixableIds.length === 1 ? "" : "s"} can't be fixed`)}
                     </span>
                     <span className="tiny muted">
-                      Fixing repairs the wording, subject and address, then tries again. The rest can be deleted.
+                      {fixableFailedIds.length > 0
+                        ? `Fix & retry hunts for a verified address, repairs the wording and subject, re-checks Gatekeeper, then resends or schedules.${
+                            unfixableIds.length > 0
+                              ? ` It won't attempt the ${unfixableIds.length} that can't be fixed automatically (disqualified/not qualified, opted out or replied, or no valid address after searching) — delete those or fix the contact in Leads.`
+                              : ""
+                          }`
+                        : "None of these can be fixed automatically (disqualified/not qualified, opted out or replied, or no valid address after searching). Delete them, or fix the contact in Leads and check again."}
                     </span>
                   </div>
                   <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -2957,6 +3012,7 @@ export default function ReviewPage() {
                 const diagnosis = isFailed
                   ? readFailureDiagnosisFromMessage(message, message.lead_email)
                   : null;
+                const heldDiag = diagnosis ? null : heldDiagnosisFor(message);
                 const isUnfixable = Boolean(
                   diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)),
                 );
@@ -2986,15 +3042,33 @@ export default function ReviewPage() {
                       subtitle={
                         diagnosis
                           ? diagnosis.cantBeFixedReason || diagnosis.failureReason
-                          : message.subject ?? "No subject yet"
+                          : heldDiag
+                            ? heldDiag.reason
+                            : message.subject ?? "No subject yet"
                       }
                       meta={
                         diagnosis
                           ? diagnosis.recommendedAction
-                          : `${hasSendableEmail(message.lead_email) ? message.lead_email : "No email address"} · ${fmtDate(message.created_at)}`
+                          : heldDiag
+                            ? heldDiag.nextAction
+                            : `${hasSendableEmail(message.lead_email) ? message.lead_email : "No email address"} · ${fmtDate(message.created_at)}`
                       }
-                      status={isUnfixable ? "Can't be fixed" : plainStatus(message).text}
-                      statusTone={isUnfixable ? "bad" : plainStatus(message).tone}
+                      status={
+                        isUnfixable
+                          ? "Can't be fixed"
+                          : heldDiag?.category === "human_only"
+                            ? "Needs a person"
+                            : heldDiag?.category === "needs_research_or_contact"
+                              ? "Needs research/contact"
+                              : plainStatus(message).text
+                      }
+                      statusTone={
+                        isUnfixable || heldDiag?.category === "human_only"
+                          ? "bad"
+                          : heldDiag?.category === "needs_research_or_contact"
+                            ? "warn"
+                            : plainStatus(message).tone
+                      }
                       onClick={() => openReview(message)}
                     />
                     {isApprovablePreview(message) && (
@@ -3140,16 +3214,27 @@ export default function ReviewPage() {
                         )}
                       </div>
                     )}
-                    {!diagnosis && message.gatekeeper_status === "held" && message.status !== "scheduled" && message.status !== "sent" && (
+                    {heldDiag && (
                       <div className="mobile-row-actions" style={mobileActionsStyle}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          disabled={busy !== null}
-                          onClick={() => void scheduleAll([message.id])}
-                        >
-                          Fix &amp; schedule
-                        </button>
+                        {heldDiag.autoFixable ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={busy !== null}
+                            onClick={() => void scheduleAll([message.id])}
+                          >
+                            Fix &amp; schedule
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busy !== null}
+                            onClick={() => openReview(message)}
+                          >
+                            Review
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
@@ -3197,6 +3282,7 @@ export default function ReviewPage() {
                     const diagnosis = isFailed
                       ? readFailureDiagnosisFromMessage(message, message.lead_email)
                       : null;
+                    const heldDiag = diagnosis ? null : heldDiagnosisFor(message);
                     const rowUnfixable = Boolean(
                       diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)),
                     );
@@ -3278,10 +3364,31 @@ export default function ReviewPage() {
                             </div>
                           </div>
                         )}
+                        {heldDiag && (
+                          <div className="stack" style={{ gap: 2, marginTop: 4 }}>
+                            <div
+                              className="tiny"
+                              style={{
+                                color:
+                                  heldDiag.category === "human_only"
+                                    ? "var(--bad)"
+                                    : "var(--warn)",
+                                fontWeight: 600,
+                              }}
+                            >
+                              {heldDiag.reason}
+                            </div>
+                            <div className="tiny muted">{heldDiag.nextAction}</div>
+                          </div>
+                        )}
                       </td>
                       <td style={{ minWidth: 0 }}>
                         {diagnosis && (diagnosis.cantBeFixed || isFailureUnfixable(message, message.lead_email)) ? (
                           <Badge tone="bad">Can&apos;t be fixed</Badge>
+                        ) : heldDiag?.category === "human_only" ? (
+                          <Badge tone="bad">Needs a person</Badge>
+                        ) : heldDiag?.category === "needs_research_or_contact" ? (
+                          <Badge tone="warn">Needs research/contact</Badge>
                         ) : (
                           <Badge tone={plainStatus(message).tone}>{plainStatus(message).text}</Badge>
                         )}
@@ -3379,17 +3486,29 @@ export default function ReviewPage() {
                             </>
                           )
                         ) : null}
-                        {!diagnosis && message.gatekeeper_status === "held" && message.status !== "scheduled" && message.status !== "sent" && (
+                        {heldDiag && (
                           <>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-primary"
-                              title="Fix what Gatekeeper flagged, check again, then schedule"
-                              disabled={busy !== null}
-                              onClick={() => void scheduleAll([message.id])}
-                            >
-                              Fix &amp; schedule
-                            </button>
+                            {heldDiag.autoFixable ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                title="Fix what Gatekeeper flagged, check again, then schedule"
+                                disabled={busy !== null}
+                                onClick={() => void scheduleAll([message.id])}
+                              >
+                                Fix &amp; schedule
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                title="Auto-fix cannot clear this one — review the email and contact"
+                                disabled={busy !== null}
+                                onClick={() => openReview(message)}
+                              >
+                                Review
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="btn btn-sm btn-danger btn-icon"
@@ -4051,6 +4170,23 @@ export default function ReviewPage() {
                         <Badge tone={review.gatekeeper_status === "blocked" ? "bad" : "warn"}>
                           {review.gatekeeper_status === "blocked" ? "Blocked" : "Needs fixes"}
                         </Badge>
+                        {reviewHeldDiagnosis && (
+                          <Badge
+                            tone={
+                              reviewHeldDiagnosis.category === "human_only"
+                                ? "bad"
+                                : reviewHeldDiagnosis.category === "needs_research_or_contact"
+                                  ? "warn"
+                                  : "info"
+                            }
+                          >
+                            {reviewHeldDiagnosis.category === "human_only"
+                              ? "Needs a person"
+                              : reviewHeldDiagnosis.category === "needs_research_or_contact"
+                                ? "Needs research/contact"
+                                : "Can be auto-fixed"}
+                          </Badge>
+                        )}
                       </div>
                       {(review.gatekeeper_report?.reasons ?? []).length > 0 ? (
                         <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 4 }}>
@@ -4065,11 +4201,31 @@ export default function ReviewPage() {
                             : "This draft needs fixes before it can be approved."}
                         </span>
                       )}
-                      {review.gatekeeper_status === "blocked" ? (
+                      {reviewHeldDiagnosis && (
+                        <span className="muted">{reviewHeldDiagnosis.nextAction}</span>
+                      )}
+                      {review.gatekeeper_status === "blocked" && (
                         <span className="muted">
-                          Fix the contact in Leads, then check this draft again. It cannot be
-                          approved or sent while blocked.
+                          It cannot be approved or sent while blocked.
                         </span>
+                      )}
+                      {reviewHeldDiagnosis && !reviewHeldDiagnosis.autoFixable ? (
+                        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              void deleteUnfixableFailed([review.id], { skipConfirm: true })
+                            }
+                          >
+                            <Trash2 size={12} aria-hidden="true" />
+                            Delete
+                          </button>
+                          <span className="tiny muted" style={{ alignSelf: "center" }}>
+                            Auto-fix won&apos;t attempt this one.
+                          </span>
+                        </div>
                       ) : (
                         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                           <button

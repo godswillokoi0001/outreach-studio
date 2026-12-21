@@ -242,7 +242,9 @@ export async function runFixAndRerunFailed(input: {
     const reasonTag =
       first?.failureCategory === "gmail_auth"
         ? "needs Google reconnect"
-        : first?.failureCategory === "invalid_email"
+        : first?.failureCategory === "invalid_email" ||
+            first?.failureCategory === "missing_email" ||
+            first?.failureCategory === "unverifiable_recipient"
           ? "needs manual email"
           : "still needs attention";
     parts.push(`${retryableRemaining.length} ${reasonTag}`);

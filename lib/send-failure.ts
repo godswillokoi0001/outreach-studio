@@ -11,11 +11,20 @@ import type { Lead, Message, ResearchResult } from "./types";
 
 export type FailureCategory =
   | "invalid_email"
+  | "missing_email"
+  | "unverifiable_recipient"
+  | "not_qualified"
   | "protocol_or_copy"
   | "gmail_auth"
   | "transient_send"
   | "suppressed_or_replied";
 
+/**
+ * Note on `not_qualified`: it also covers the unscored / needs-re-qualification
+ * case, which research CAN clear. That variant is told apart by
+ * `cantBeFixed: false` on the diagnosis, so always check the flag (or
+ * `isFailureUnfixable`), not the category alone.
+ */
 export interface SendFailureDiagnosis {
   failureCategory: FailureCategory;
   failureReason: string;
@@ -33,6 +42,12 @@ export interface ClassifyFailureContext {
   bouncedEmails?: string[] | null;
   isBounce?: boolean;
   gatekeeperReasons?: string[] | null;
+  /**
+   * True when the caller already ran the full address hunt (website, sitemap,
+   * public web) and found nothing usable. A missing/unverifiable address is
+   * then a human-only dead end (`cantBeFixed`), not another auto-retry.
+   */
+  searchExhausted?: boolean;
 }
 
 function cleanLine(value: unknown, max = 260): string {
@@ -58,17 +73,58 @@ function normalizeEmailList(emails: Array<string | null | undefined>): string[] 
 }
 
 const COPY_OR_PROTOCOL_ERROR_RE =
-  /\b(?:paragraph|sentence|bridge|jumps?\s+in|no\s+connection|connection\s+to\s+the\s+first|i\s+noticed|opener|greeting|sign[- ]?off|subject|mission|protocol|gatekeeper|research|placeholder|parroted|jargon|flow|first[- ]line|call\s+ask|copy|missing\s+stored\s+research|unscored|below_min_score|below\s+the\s+campaign\s+minimum\s+score|disqualified)\b/i;
+  /\b(?:paragraph|sentence|bridge|jumps?\s+in|no\s+connection|connection\s+to\s+the\s+first|i\s+noticed|opener|greeting|sign[- ]?off|subject|mission|protocol|gatekeeper|research|placeholder|parroted|jargon|flow|first[- ]line|call\s+ask|copy|missing\s+stored\s+research)\b/i;
+
+/**
+ * Qualification dead ends. Copy repair, address hunts and retries can never
+ * clear these — only a person reviewing the lead (or deleting the email) can.
+ * Checked BEFORE the copy/protocol branch: "disqualified" used to match the
+ * copy regex and promise an auto-repair that could never pass.
+ */
+const NOT_QUALIFIED_RE =
+  /\bdisqualified\b|\bnot[_ ]qualified\b|\bbelow[_ ]min[_ ]score\b|below the campaign minimum|below the minimum (?:required )?score|kill[- ]switch/i;
+
+/**
+ * Not-yet-qualified (infrastructure/research failure, never scored). Unlike a
+ * true disqualification this CAN be fixed — by research and re-qualification,
+ * not by rewriting copy. Must be checked before NOT_QUALIFIED_RE because the
+ * infrastructure wording literally contains "not disqualified on evidence".
+ */
+const UNSCORED_RE =
+  /not disqualified on evidence|needs research and re-qualification|has not been qualified yet|\bunscored\b|not yet (?:scored|qualified)/i;
+
+/** No address on file at all. Research/a hunt may still find one. */
+const MISSING_EMAIL_RE =
+  /missing (?:a )?(?:valid |usable )?(?:recipient|email address)|(?:recipient )?email address is missing|no (?:valid |usable )?email address|has no email|no email on file|missing recipient email/i;
+
+/**
+ * An address exists but cannot be verified as real/deliverable. Requires
+ * recipient/email/address context so an unverified greeting NAME (copy-fixable
+ * with a safe greeting) never lands here.
+ */
+const UNVERIFIABLE_RECIPIENT_RE =
+  /(?:recipient|email|address)[^.]{0,40}(?:could not be verified|cannot be verified|can't be verified|unverifiable|not verified)|could not verify (?:the )?(?:current )?(?:email|recipient|address)|needs contact verification|no verified email/i;
+
+/** The address hunt already ran everywhere and found nothing usable. */
+const SEARCH_EXHAUSTED_RE =
+  /no valid replacement|searched [^.]*no valid|could not find (?:a )?(?:valid |verified )?(?:email|address)|no (?:valid |verified )?(?:email|address) (?:exists|was found|found)|all (?:recovery )?tiers|search exhausted|hunt exhausted/i;
 
 const PERMANENT_UNFIXABLE_RE =
-  /no valid replacement(?: email)?(?: exists| was found)|already replied or opted out|opted out or (?:was )?marked do not contact|missing prospect record/i;
+  /no valid replacement(?: email)?(?: exists| was found)|already replied or opted out|opted out or (?:was )?marked do not contact|missing prospect record|no linked prospect/i;
 
 function unwrapTransientInterruptWrapper(text: string): string {
   const m = text.match(/^Temporary Gmail delivery interruption \((.+)\)\.?$/i);
   return m?.[1]?.trim() || text;
 }
 
-/** True when a failed row represents a permanently unfixable blocker (exhausted email hunt or opted-out/replied). */
+/**
+ * True when a failed row is a human-only dead end for automation: opted
+ * out/replied/suppressed, disqualified/not qualified/below the campaign
+ * minimum, or a missing/unverifiable address whose hunt already ran dry.
+ * Legacy rows mislabelled as copy/transient failures are re-derived from
+ * their stored reason text, so a disqualified contact is never offered
+ * another pointless auto-repair.
+ */
 export function isFailureUnfixable(
   message: Pick<Message, "status" | "error" | "last_send_error" | "gatekeeper_report" | "to_email">,
   leadEmail?: string | null,
@@ -88,11 +144,11 @@ export function isFailureUnfixable(
     .filter(Boolean)
     .join(" ");
   if (PERMANENT_UNFIXABLE_RE.test(combined)) return true;
-  const diag = classifySendFailure(message.last_send_error || message.error, {
+  const diag = classifySendFailure(combined || message.last_send_error || message.error, {
     email: message.to_email || leadEmail,
     isBounce: message.status === "bounced",
   });
-  return diag.failureCategory === "suppressed_or_replied";
+  return diag.cantBeFixed === true;
 }
 
 /**
@@ -112,23 +168,68 @@ export function classifySendFailure(
     context.bouncedEmail ?? undefined,
   ]);
   const bouncedEmail = bouncedEmails[0] || (context.isBounce && email ? email : undefined);
+  // Human-only blockers are often only spelled out in the Gatekeeper reasons,
+  // while the headline error stays generic ("Held by Gatekeeper").
+  const gatekeeperText = (context.gatekeeperReasons ?? []).filter(Boolean).join(" ");
+  const haystack = [rawDetail, gatekeeperText].filter(Boolean).join(" ");
+  const searchExhausted = context.searchExhausted === true || SEARCH_EXHAUSTED_RE.test(haystack);
 
-  // 1. Replied / opted out / suppressed
+  // 1. Replied / opted out / suppressed / stopped — never email again. The
+  // Gatekeeper-reasons side only counts explicit contact-safety wording, so a
+  // copy critique mentioning a reply can never suppress a live prospect.
   if (
-    /\b(?:replied|already replied|opted?\s*out|unsubscribed|suppressed|suppression list|do not contact|converted)\b/i.test(
+    /\b(?:replied|already replied|opted?\s*out|unsubscribed|suppressed|suppression list|do not contact|converted)\b|contact is (?:stopped|converted)|marked "(?:stopped|converted|suppressed|opted out|unsubscribed|do not contact)"/i.test(
       rawDetail,
+    ) ||
+    /already replied|opted?\s*out|unsubscribed|suppressed|do not contact|contact is (?:stopped|converted|replied)|marked "(?:stopped|converted|suppressed|opted out|unsubscribed|do not contact|replied)"/i.test(
+      gatekeeperText,
     )
   ) {
+    const reason = "Prospect already replied or opted out.";
     return {
       failureCategory: "suppressed_or_replied",
-      failureReason: "Prospect already replied or opted out.",
-      recommendedAction: "Do not resend — archive or review conversation.",
+      failureReason: reason,
+      recommendedAction:
+        "Can't be fixed automatically — do not resend. Review the conversation or delete this email.",
+      cantBeFixed: true,
+      cantBeFixedReason: reason,
       ...(bouncedEmail ? { bouncedEmail } : {}),
       ...(bouncedEmails.length ? { bouncedEmails } : {}),
     };
   }
 
-  // 2. Gmail auth / token expired / insufficient scopes
+  // 2. Not yet qualified (unscored / infrastructure failure). Research and
+  // re-qualification can fix this; copy repair cannot. Checked before the
+  // disqualified branch — its wording contains "not disqualified".
+  if (UNSCORED_RE.test(haystack)) {
+    return {
+      failureCategory: "not_qualified",
+      failureReason:
+        "This prospect has not been qualified yet, so the email cannot be approved or sent.",
+      recommendedAction:
+        "Run research and re-qualification for this lead in Leads, then check the email again. Rewriting the copy cannot fix this.",
+      cantBeFixed: false,
+    };
+  }
+
+  // 3. Disqualified / not qualified / below the campaign minimum. Human-only:
+  // no rewrite, address hunt or retry can make this contact eligible.
+  if (NOT_QUALIFIED_RE.test(haystack)) {
+    const detail =
+      (context.gatekeeperReasons ?? []).find((r) => NOT_QUALIFIED_RE.test(r))?.trim() ||
+      (NOT_QUALIFIED_RE.test(rawDetail) ? unwrapTransientInterruptWrapper(rawDetail) : "");
+    const reason = detail || "Contact is disqualified / not qualified.";
+    return {
+      failureCategory: "not_qualified",
+      failureReason: reason,
+      recommendedAction:
+        "Can't be fixed automatically — the contact is disqualified or not qualified. Review the lead in Leads (re-qualify it only if the evidence changed) or delete this email.",
+      cantBeFixed: true,
+      cantBeFixedReason: reason,
+    };
+  }
+
+  // 4. Gmail auth / token expired / insufficient scopes
   if (
     /\b(?:invalid_grant|unauthorized|unauthenticated|insufficient authentication scopes|expired|revoked|not connected|connect google|reconnect google|reconnect gmail)\b|\b40[13]\b/i.test(
       rawDetail,
@@ -138,14 +239,53 @@ export function classifySendFailure(
       failureCategory: "gmail_auth",
       failureReason: "Gmail connection expired or disconnected.",
       recommendedAction: "Reconnect Google in Integrations, then click Fix & Re-run.",
+      cantBeFixed: false,
     };
   }
 
-  // 3. Invalid / bounced / unverified email address
+  // 5. Missing email address — distinct from a wrong one. A hunt/research may
+  // still find an address; once that search has run dry it is human-only.
+  if (!context.isBounce && MISSING_EMAIL_RE.test(haystack)) {
+    const reason = searchExhausted
+      ? "No email address on file, and searching their website and the public web found no valid replacement."
+      : "No email address on file for this prospect.";
+    return {
+      failureCategory: "missing_email",
+      failureReason: reason,
+      recommendedAction: searchExhausted
+        ? "Can't be fixed automatically — add a verified email address in Leads, or delete this email."
+        : "Fix & retry searches their website and the public web for a verified address; or add one in Leads.",
+      cantBeFixed: searchExhausted,
+      ...(searchExhausted ? { cantBeFixedReason: reason } : {}),
+    };
+  }
+
+  // 6. Unverifiable recipient — an address exists but cannot be confirmed as
+  // real. Fixable by finding a verified address, until the hunt is exhausted.
+  if (!context.isBounce && UNVERIFIABLE_RECIPIENT_RE.test(haystack)) {
+    const labelEmail = email || "unknown address";
+    const reason = searchExhausted
+      ? `Recipient email could not be verified (${labelEmail}), and searching their website and the public web found no valid replacement.`
+      : `Recipient email could not be verified (${labelEmail}).`;
+    return {
+      failureCategory: "unverifiable_recipient",
+      failureReason: reason,
+      recommendedAction: searchExhausted
+        ? "Can't be fixed automatically — add a verified email address in Leads, or delete this email."
+        : "Fix & retry hunts for a verified address on their website/online; or add one in Leads. Do not send to the unverified address.",
+      cantBeFixed: searchExhausted,
+      ...(searchExhausted ? { cantBeFixedReason: reason } : {}),
+      ...(bouncedEmail ? { bouncedEmail } : {}),
+      ...(bouncedEmails.length ? { bouncedEmails } : {}),
+    };
+  }
+
+  // 7. Invalid / bounced email address. A bare "placeholder" is copy, not an
+  // address problem, so only placeholder/synthetic/guessed ADDRESSES land here.
   if (
     context.isBounce ||
-    /\b(?:bounced?|address not found|550[\s-]?5\.1\.1|user unknown|recipient address rejected|mailbox unavailable|does not exist|domain couldn['’]?t be found|no live mail servers|no valid email|no verified email|missing (?:a )?(?:valid |usable )?(?:recipient|email)|missing email|invalid (?:recipient )?email|guessed|synthetic|placeholder|not valid|could not verify current email|needs contact verification)\b/i.test(
-      rawDetail,
+    /\b(?:bounced?|address not found|550[\s-]?5\.1\.1|user unknown|recipient address rejected|mailbox unavailable|does not exist|domain couldn['’]?t be found|no live mail servers|no valid email|invalid (?:recipient )?email|(?:guessed|synthetic|placeholder) (?:email|address)|not valid)\b/i.test(
+      haystack,
     )
   ) {
     const labelEmail = bouncedEmail || email || "unknown address";
@@ -163,15 +303,19 @@ export function classifySendFailure(
     return {
       failureCategory: "invalid_email",
       failureReason,
-      recommendedAction: isExplicitBounce
-        ? "Automatically find a valid email from their website and re-send or schedule."
-        : "Find a valid email on their website/online, replace it, and resend or schedule.",
+      recommendedAction: searchExhausted
+        ? "Can't be fixed automatically — the address hunt already ran dry. Add a verified email address in Leads, or delete this email."
+        : isExplicitBounce
+          ? "Automatically find a valid email from their website and re-send or schedule."
+          : "Find a valid email on their website/online, replace it, and resend or schedule.",
+      cantBeFixed: searchExhausted,
+      ...(searchExhausted ? { cantBeFixedReason: failureReason } : {}),
       ...(bouncedEmail ? { bouncedEmail } : {}),
       ...(bouncedEmails.length ? { bouncedEmails } : {}),
     };
   }
 
-  // 4. Protocol / Gatekeeper / copy / research / qualification
+  // 8. Protocol / Gatekeeper / copy / research
   if (
     (context.gatekeeperReasons && context.gatekeeperReasons.length > 0) ||
     COPY_OR_PROTOCOL_ERROR_RE.test(rawDetail)
@@ -184,15 +328,17 @@ export function classifySendFailure(
       failureCategory: "protocol_or_copy",
       failureReason: specific,
       recommendedAction: "Auto-repair the email copy/greeting and resend or schedule.",
+      cantBeFixed: false,
     };
   }
 
-  // 5. Transient Gmail / network / rate limit / daily cap
+  // 9. Transient Gmail / network / rate limit / daily cap
   const detail = rawDetail || "unexpected delivery error";
   return {
     failureCategory: "transient_send",
     failureReason: `Temporary Gmail delivery interruption (${detail}).`,
     recommendedAction: "Verify email & retry sending or schedule for the next slot.",
+    cantBeFixed: false,
   };
 }
 
@@ -254,12 +400,23 @@ export function readFailureDiagnosisFromMessage(
     : bouncedEmail
       ? [bouncedEmail]
       : undefined;
+  const combinedText = [reason, message.last_send_error ?? "", message.error ?? ""]
+    .filter(Boolean)
+    .join(" ");
+  // Re-derive from the stored words: legacy rows labelled copy/transient/invalid
+  // whose reason actually says disqualified, opted out, missing or unverifiable
+  // must read back as what they are, not what they were first called.
+  const reclassified = classifySendFailure(combinedText, {
+    email: message.to_email || leadEmail,
+    bouncedEmail,
+    bouncedEmails,
+    isBounce: message.status === "bounced",
+  });
   const inferredUnfixable =
     report?.cantBeFixed === true ||
     category === "suppressed_or_replied" ||
-    PERMANENT_UNFIXABLE_RE.test(
-      [reason, message.last_send_error ?? "", message.error ?? ""].filter(Boolean).join(" "),
-    );
+    reclassified.cantBeFixed === true ||
+    PERMANENT_UNFIXABLE_RE.test(combinedText);
   const cantBeFixed = inferredUnfixable;
   const cantBeFixedReason =
     typeof report?.cantBeFixedReason === "string"
@@ -271,15 +428,38 @@ export function readFailureDiagnosisFromMessage(
     ? (report.fixesApplied as unknown[]).map((v) => String(v ?? "").trim()).filter(Boolean)
     : undefined;
 
-  if (
-    (category === "invalid_email" ||
-      category === "protocol_or_copy" ||
-      category === "gmail_auth" ||
-      category === "transient_send" ||
-      category === "suppressed_or_replied") &&
-    reason &&
-    action
-  ) {
+  const knownCategory =
+    category === "invalid_email" ||
+    category === "missing_email" ||
+    category === "unverifiable_recipient" ||
+    category === "not_qualified" ||
+    category === "protocol_or_copy" ||
+    category === "gmail_auth" ||
+    category === "transient_send" ||
+    category === "suppressed_or_replied";
+
+  // Self-heal legacy mislabels: a human-only blocker, or a missing/unverifiable
+  // address filed under invalid_email, wins over the stored category.
+  const reclassifiedWins =
+    reclassified.failureCategory !== category &&
+    ((reclassified.cantBeFixed === true &&
+      (reclassified.failureCategory === "not_qualified" ||
+        reclassified.failureCategory === "suppressed_or_replied")) ||
+      (category === "invalid_email" &&
+        (reclassified.failureCategory === "missing_email" ||
+          reclassified.failureCategory === "unverifiable_recipient")));
+  if (reclassifiedWins) {
+    return {
+      ...reclassified,
+      ...(bouncedEmail && !reclassified.bouncedEmail ? { bouncedEmail } : {}),
+      ...(bouncedEmails?.length && !reclassified.bouncedEmails ? { bouncedEmails } : {}),
+      ...(cantBeFixed ? { cantBeFixed: true } : {}),
+      ...(cantBeFixedReason ? { cantBeFixedReason } : {}),
+      ...(fixesApplied?.length ? { fixesApplied } : {}),
+    };
+  }
+
+  if (knownCategory && reason && action) {
     // Self-heal legacy rows that misclassified copy/bridge errors as transient_send.
     if (category === "transient_send" && COPY_OR_PROTOCOL_ERROR_RE.test(reason)) {
       const cleanedCopyReason = unwrapTransientInterruptWrapper(reason);
@@ -306,12 +486,19 @@ export function readFailureDiagnosisFromMessage(
     };
   }
 
-  const derived = classifySendFailure(message.last_send_error || message.error, {
-    email: message.to_email || leadEmail,
-    bouncedEmail,
-    bouncedEmails,
-    isBounce: message.status === "bounced",
-  });
+  const derived =
+    reason &&
+    (reclassified.failureCategory === "not_qualified" ||
+      reclassified.failureCategory === "suppressed_or_replied" ||
+      reclassified.failureCategory === "missing_email" ||
+      reclassified.failureCategory === "unverifiable_recipient")
+      ? reclassified
+      : classifySendFailure(message.last_send_error || message.error || reason, {
+          email: message.to_email || leadEmail,
+          bouncedEmail,
+          bouncedEmails,
+          isBounce: message.status === "bounced",
+        });
   return {
     ...derived,
     ...(cantBeFixed ? { cantBeFixed: true } : {}),
