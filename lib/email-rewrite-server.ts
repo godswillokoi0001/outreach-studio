@@ -2536,6 +2536,14 @@ export async function rewriteEmailsForOperator(input: {
   ownerId: string;
   messageIds: string[];
   instruction?: string;
+  /**
+   * Autopilot runs research as its own tick stage. Forcing another deep
+   * refresh here (25s) inside the rewrite stage is what blew the tick
+   * budget and looped missions at 0 of N.
+   */
+  skipResearchRefresh?: boolean;
+  /** Absolute deadline for the rewrite stage, forwarded to self-check. */
+  deadlineMs?: number;
 }): Promise<{ items: OperatorRewriteItemResult[]; workspace: EmailRewriteWorkspaceState }> {
   const store = getStore();
   const snap = await store.loadOwnerSnapshot(input.ownerId);
@@ -2576,7 +2584,9 @@ export async function rewriteEmailsForOperator(input: {
     }
 
     try {
-      const enrichedLead = await ensureFreshResearchForDraft(input.ownerId, lead, { forceRefresh: true });
+      const enrichedLead = input.skipResearchRefresh
+        ? lead
+        : await ensureFreshResearchForDraft(input.ownerId, lead, { forceRefresh: true });
       leadMap.set(lead.id, enrichedLead);
       const rewrittenItem = await rewriteAndSelfCheckOneMessage({
         ownerId: input.ownerId,
@@ -2586,6 +2596,7 @@ export async function rewriteEmailsForOperator(input: {
         kb,
         existingItem: workspace.itemsByMessageId[messageId],
         instruction: input.instruction,
+        deadlineMs: input.deadlineMs,
       });
 
       const fresh = (await store.loadWorkspace(input.ownerId)) ?? workspace;

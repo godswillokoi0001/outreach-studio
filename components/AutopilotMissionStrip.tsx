@@ -7,15 +7,16 @@ import {
   autopilotPollingMode,
   describeMissionProgress,
   describeMissionStatus,
+  describeMissionSupport,
   missionIsActive,
 } from "@/lib/autopilot/plan";
 
 /** Repeated per-lead hiccup lines collapse into one honest summary line. */
 function collapseFeed(feed: { text: string; tone?: "ok" | "warn" | "bad"; at: string }[]) {
   const unique = [...new Map(feed.map((e) => [e.text, e])).values()];
-  const hiccups = unique.filter((e) => /hiccuped/i.test(e.text));
+  const hiccups = unique.filter((e) => /hiccup|hit a problem/i.test(e.text));
   if (hiccups.length < 2) return unique;
-  const rest = unique.filter((e) => !/hiccuped/i.test(e.text));
+  const rest = unique.filter((e) => !/hiccup|hit a problem/i.test(e.text));
   return [
     { text: `${hiccups.length} prospects hit a hiccup — retrying automatically.`, tone: "warn" as const, at: hiccups[0].at },
     ...rest,
@@ -113,6 +114,9 @@ export function AutopilotMissionStrip({
       </div>
 
       <p className="autopilot-strip-status">{describeMissionStatus(mission)}</p>
+      <p className="autopilot-strip-support" style={{ fontSize: 11, opacity: 0.65, overflowWrap: "anywhere" }}>
+        {describeMissionSupport(mission)}
+      </p>
 
       {failure && mission.status === "paused" && (
         <div className="autopilot-strip-error" role="alert">

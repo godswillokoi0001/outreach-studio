@@ -25,7 +25,13 @@ export const AUTOPILOT_GOALS: AutopilotGoal[] = [
   "full_to_scheduled",
 ];
 
-import { MAX_PROCESS_ATTEMPTS } from "../resilience/policy";
+import {
+  classifyProcessFailure,
+  describeProcessFailure,
+  isAiBillingOrAuthFailure,
+  MAX_PROCESS_ATTEMPTS,
+} from "../resilience/policy";
+import { prospectDisplayName } from "../review-queue";
 
 /** One flat cap for the whole app: no nested retry multipliers. */
 export const AUTOPILOT_MAX_ATTEMPTS = MAX_PROCESS_ATTEMPTS;
@@ -39,6 +45,10 @@ export const AUTOPILOT_MAX_REPAIRS = MAX_PROCESS_ATTEMPTS;
 export const AUTOPILOT_ACTIVITY_LIMIT = 15;
 export const AUTOPILOT_MIN_NAP_MS = 60_000;
 export const AUTOPILOT_MAX_NAP_MS = 10 * 60_000;
+/** Consecutive provider naps before the mission pauses honestly instead of looping. */
+export const AUTOPILOT_MAX_COOLDOWN_CYCLES = MAX_PROCESS_ATTEMPTS;
+/** No worker heartbeat for this long means the scheduler/driver is not running. */
+export const AUTOPILOT_STALE_DRIVER_MS = 3 * 60_000;
 
 export function isAutopilotGoal(value: unknown): value is AutopilotGoal {
   return typeof value === "string" && (AUTOPILOT_GOALS as string[]).includes(value);
@@ -91,6 +101,7 @@ export function coolingDownUntilIso(retryAfterMs: number | null | undefined, now
 
 /** True when the failure is provider capacity, not this email's fault. */
 export function isRateLimitFailure(error: unknown): boolean {
+  if (isAiBillingOrAuthFailure(error)) return false;
   if (gatewayFacts(error).status === 429) return true;
   const text = error instanceof Error ? error.message : String(error ?? "");
   return /quota|rate.?limit|resource_exhausted|429|too many requests|all providers|cooling down/i.test(text);
@@ -136,6 +147,110 @@ export function autopilotPollingMode(status: AutopilotMissionStatus): AutopilotP
   return "idle";
 }
 
+
+export type AutopilotFailureKind =
+  | "billing_auth"
+  | "rate_limited"
+  | "human_blocker"
+  | "transient"
+  | "fatal";
+
+/**
+ * One classification for every mission failure. Billing/auth is checked
+ * before rate-limit wording: a quota/billing wall must pause the mission
+ * with the real reason, never nap-and-retry forever as a generic hiccup.
+ */
+export function classifyAutopilotFailure(error: unknown): {
+  kind: AutopilotFailureKind;
+  reason: string;
+} {
+  const reason = describeProcessFailure(error);
+  if (isAiBillingOrAuthFailure(error)) return { kind: "billing_auth", reason };
+  if (isRateLimitFailure(error)) return { kind: "rate_limited", reason };
+  if (/took longer than|timed? ?out|timeout/i.test(reason)) {
+    return { kind: "transient", reason };
+  }
+  const classified = classifyProcessFailure(error);
+  if (classified.kind === "human_blocker") return { kind: "human_blocker", reason };
+  if (classified.kind === "retryable") return { kind: "transient", reason };
+  return { kind: "fatal", reason };
+}
+
+/**
+ * Bounded retry decision for one item. `attempts` is the count AFTER this
+ * failure. At the cap the item is terminal (failed/set aside) and the rest
+ * of the mission continues without it — one bad lead never blocks the queue.
+ */
+export function autopilotRetryDecision(
+  attempts: number,
+  kind: AutopilotFailureKind,
+  now = Date.now(),
+): { terminal: boolean; nextRetryAt: string | null } {
+  if (kind === "human_blocker" || kind === "fatal") {
+    return { terminal: true, nextRetryAt: null };
+  }
+  if (attempts >= AUTOPILOT_MAX_ATTEMPTS) {
+    return { terminal: true, nextRetryAt: null };
+  }
+  return { terminal: false, nextRetryAt: nextRetryIso(Math.max(1, attempts), now) };
+}
+
+/** Provider naps are bounded too: pause after the cap instead of looping. */
+export function autopilotCooldownDecision(consecutiveNaps: number): {
+  pause: boolean;
+} {
+  return { pause: consecutiveNaps >= AUTOPILOT_MAX_COOLDOWN_CYCLES };
+}
+
+/** Real prospect label for activity lines — never a source placeholder. */
+export function autopilotLeadLabel(
+  lead: {
+    business?: string | null;
+    contact_name?: string | null;
+    email?: string | null;
+    website?: string | null;
+  } | null,
+  fallbackId?: string | null,
+): string {
+  if (!lead) return fallbackId ? "this email" : "this email";
+  return prospectDisplayName({
+    business: lead.business,
+    contactName: lead.contact_name,
+    email: lead.email,
+    website: lead.website,
+  });
+}
+
+/** Supportability line shown in the mission card. */
+export function describeMissionSupport(mission: AutopilotMission): string {
+  const started = mission.started_at ? Date.parse(mission.started_at) : NaN;
+  const startedText = Number.isFinite(started)
+    ? new Date(started).toLocaleString("en-GB", {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "unknown start";
+  const parts = [`Mission ${mission.id}`, `started ${startedText}`];
+  if (mission.last_error?.trim()) parts.push(`last error: ${mission.last_error.trim()}`);
+  return parts.join(" · ");
+}
+
+/** True when no driver (browser tab or cron) has heartbeated recently. */
+export function missionDriverIsStale(
+  mission: Pick<AutopilotMission, "status" | "updated_at" | "paused_until">,
+  now = Date.now(),
+): boolean {
+  if (!missionIsActive(mission.status)) return false;
+  if (mission.status === "cooling_down") {
+    const until = mission.paused_until ? Date.parse(mission.paused_until) : NaN;
+    if (Number.isFinite(until) && until > now) return false;
+  }
+  const updated = mission.updated_at ? Date.parse(mission.updated_at) : NaN;
+  return Number.isFinite(updated) && now - updated > AUTOPILOT_STALE_DRIVER_MS;
+}
+
 /** "Auto-repaired 3 · Held 1 · 42 of 140 done" */
 export function describeMissionProgress(
   mission: Pick<
@@ -159,6 +274,11 @@ export function describeMissionStatus(mission: AutopilotMission, now = Date.now(
   }
   if (mission.status === "stopped") return `Stopped — ${describeMissionProgress(mission)}`;
   if (mission.status === "paused") return `Paused — ${describeMissionProgress(mission)}`;
+  if (missionDriverIsStale(mission, now)) {
+    const updated = Date.parse(mission.updated_at);
+    const minutes = Math.max(1, Math.round((now - updated) / 60_000));
+    return `Waiting for the scheduler — no worker has checked in for ${minutes} min. Keep Email Review open, or run the autopilot cron every 2 minutes. ${describeMissionProgress(mission)}`;
+  }
   if (mission.status === "cooling_down") {
     const until = mission.paused_until ? Date.parse(mission.paused_until) : NaN;
     const minutes = Number.isFinite(until) ? Math.max(1, Math.ceil((until - now) / 60_000)) : 2;

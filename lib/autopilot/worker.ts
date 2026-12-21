@@ -22,11 +22,14 @@ import {
 } from "../gatekeeper/server";
 import {
   AUTOPILOT_MAX_ATTEMPTS,
+  AUTOPILOT_MAX_COOLDOWN_CYCLES,
   AUTOPILOT_MAX_REPAIRS,
+  autopilotCooldownDecision,
+  autopilotLeadLabel,
+  autopilotRetryDecision,
+  classifyAutopilotFailure,
   coolingDownUntilIso,
-  isRateLimitFailure,
   missionIsActive,
-  nextRetryIso,
   retryAfterMsFrom,
 } from "./plan";
 import {
@@ -34,6 +37,7 @@ import {
   countRemainingItems,
   getAutopilotMission,
   getAutopilotMissionById,
+  heartbeatAutopilotMission,
   listAutopilotMissions,
   listRunnableMissions,
   requeueAutopilotItem,
@@ -46,13 +50,21 @@ import type {
   AutopilotTickResult,
 } from "./types";
 
-/** One tick stays comfortably under the 30s serverless ceiling. */
-const TICK_BUDGET_MS = 22_000;
-const MIN_ITEM_BUDGET_MS = 7_000;
+/**
+ * One tick stays under the 60s serverless ceiling. The old 22s budget was
+ * smaller than a single forced deep-research refresh (25s) inside the
+ * rewrite stage, so every attempt timed out, retried identically, and the
+ * mission sat at 0 of N. Research is now its own stage (see below).
+ */
+const TICK_BUDGET_MS = 48_000;
+const MIN_ITEM_BUDGET_MS = 12_000;
 
 class StageTimeoutError extends Error {
+  status = 504;
+  retryable = true;
   constructor(stage: string, ms: number) {
     super(`${stage} took longer than ${Math.round(ms / 1000)}s.`);
+    this.name = "StageTimeoutError";
   }
 }
 
@@ -71,8 +83,10 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, stage: string): P
 }
 
 function labelFor(lead: Lead | null, fallbackId: string | null): string {
-  const name = lead?.business?.trim() || lead?.email?.trim() || lead?.website?.trim();
-  return name || fallbackId || "this email";
+  // Never surface a raw lead id or a source placeholder ("Verified Google
+  // listing") as a prospect name in the activity feed.
+  void fallbackId;
+  return autopilotLeadLabel(lead);
 }
 
 function firstReason(reasons: string[] | undefined): string {
@@ -80,14 +94,11 @@ function firstReason(reasons: string[] | undefined): string {
   return reason ? reason : "The Gatekeeper still found a problem after two repairs.";
 }
 
-function isHumanBlocker(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error ?? "");
-  return /missing email|invalid email|suppressed|unsubscrib|contact is/i.test(text);
-}
-
 type ItemOutcome =
   | { kind: "completed"; repaired: boolean; summary: string }
   | { kind: "held"; summary: string; error: string }
+  | { kind: "deferred"; summary: string }
+  | { kind: "billing_auth"; error: string }
   | { kind: "rate_limited"; error: string }
   | { kind: "transient"; error: string };
 
@@ -151,29 +162,58 @@ async function runRewriteMission(
   const name = labelFor(lead, item.lead_id);
   const intent = mission.goal === "full_to_scheduled" ? "schedule" : "send";
   const deadline = Date.now() + budgetMs;
-  const remaining = () => Math.max(2_000, deadline - Date.now());
+  const remaining = () => Math.max(1_000, deadline - Date.now());
 
-  await updateMissionItem(ctx.ownerId, item.id, { step: "research" });
+  // 1) Research is its own tick stage. Deep research alone can take ~25s;
+  //    forcing it inside the rewrite stage blew the tick budget on every
+  //    attempt, so the same lead hiccuped forever and nothing progressed.
+  if (lead && item.current_step !== "research_done" && researchNeedsDeepRefresh(lead)) {
+    await updateMissionItem(ctx.ownerId, item.id, { step: "research" });
+    const enriched = await withTimeout(
+      ensureFreshResearchForDraft(ctx.ownerId, lead, { forceRefresh: true }),
+      remaining(),
+      "Research",
+    );
+    ctx.leads.set(lead.id, enriched);
+    // Even if the refresh came back thin, move on: the Gatekeeper decides
+    // held vs passed on the evidence that exists. Re-researching the same
+    // lead every tick is the loop we are fixing.
+    return {
+      kind: "deferred",
+      summary: `Research checked for ${name} — rewriting next.`,
+    };
+  }
 
-  // 1) Research + God-Level rewrite, de-anchored from live verified facts.
+  // 2) Rewrite from the research already on file (no second forced refresh).
   await updateMissionItem(ctx.ownerId, item.id, { step: "rewrite" });
   const rewrite = await withTimeout(
-    rewriteEmailsForOperator({ ownerId: ctx.ownerId, messageIds: [item.message_id] }),
+    rewriteEmailsForOperator({
+      ownerId: ctx.ownerId,
+      messageIds: [item.message_id],
+      skipResearchRefresh: true,
+      deadlineMs: deadline,
+    }),
     remaining(),
     "Rewrite",
   );
   const rewritten = rewrite.items[0];
   if (!rewritten || !rewritten.ok) {
     const error = rewritten?.error ?? "The rewrite engine could not draft this email.";
-    if (isRateLimitFailure(error)) return { kind: "rate_limited", error };
-    if (isHumanBlocker(error)) {
+    const failure = classifyAutopilotFailure(error);
+    if (failure.kind === "billing_auth") return { kind: "billing_auth", error };
+    if (failure.kind === "rate_limited") return { kind: "rate_limited", error };
+    if (failure.kind === "human_blocker") {
       return { kind: "held", summary: `Held — ${name}: ${error.toLowerCase()}.`, error };
     }
     return { kind: "transient", error };
   }
 
   // 2) Save the verified draft onto the message before inspecting it.
-  await applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id });
+  await withTimeout(
+    applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id }),
+    remaining(),
+    "Saving the draft",
+  );
 
   // 3) Gatekeeper audit.
   await updateMissionItem(ctx.ownerId, item.id, { step: "gatekeeper" });
@@ -221,6 +261,8 @@ async function runRewriteMission(
         ownerId: ctx.ownerId,
         messageIds: [item.message_id],
         instruction: `Gatekeeper feedback to fix exactly, without inventing anything: ${feedback}`,
+        skipResearchRefresh: true,
+        deadlineMs: deadline,
       }),
       remaining(),
       "Rewrite",
@@ -229,7 +271,11 @@ async function runRewriteMission(
       heldReasons = [retry.items[0]?.error ?? "The rewrite engine could not repair this email."];
       continue;
     }
-    await applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id });
+    await withTimeout(
+    applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id }),
+    remaining(),
+    "Saving the draft",
+  );
     inspection = await withTimeout(
       inspectGatekeeperBatch({ ownerId: ctx.ownerId, messageIds: [item.message_id], intent }),
       remaining(),
@@ -379,6 +425,9 @@ export async function processAutopilotTick(input: {
   if (mission.status === "cooling_down") {
     const until = mission.paused_until ? Date.parse(mission.paused_until) : 0;
     if (Number.isFinite(until) && until > now) {
+      // Heartbeat: the UI distinguishes "cooling down, driver alive" from
+      // "waiting for the scheduler" by mission.updated_at.
+      await heartbeatAutopilotMission(ownerId, mission.id);
       return {
         ...empty,
         missions: [mission.id],
@@ -411,13 +460,20 @@ export async function processAutopilotTick(input: {
         message: done?.last_activity_log ?? "Mission complete.",
       };
     }
+    // Heartbeat while waiting for a retry window, so a live driver never
+    // looks like a dead scheduler (and a dead one is honestly labelled).
+    await heartbeatAutopilotMission(ownerId, mission.id);
     return { ...empty, missions: [mission.id], message: "Waiting for the next scheduled retry." };
   }
 
-  const { data: leadRows } = await supabaseServer
-    .from("leads")
-    .select("*")
-    .eq("owner_id", ownerId);
+  // Only the claimed items' leads — loading every lead the owner has was
+  // part of why ticks were slow enough to time out.
+  const claimedLeadIds = Array.from(
+    new Set(claimed.map((item) => item.lead_id).filter((id): id is string => Boolean(id))),
+  );
+  const { data: leadRows } = claimedLeadIds.length
+    ? await supabaseServer.from("leads").select("*").eq("owner_id", ownerId).in("id", claimedLeadIds)
+    : { data: [] as unknown[] };
   const ctx: TickContext = {
     ownerId,
     leads: new Map(
@@ -435,6 +491,77 @@ export async function processAutopilotTick(input: {
     processed: 0,
   };
 
+  const nameOf = (item: AutopilotMissionItem) =>
+    labelFor(item.lead_id ? ctx.leads.get(item.lead_id) ?? null : null, item.lead_id);
+  const keepStep = (item: AutopilotMissionItem) =>
+    item.current_step === "research_done" ? ("research_done" as const) : null;
+
+  /** Provider capacity: bounded naps, then an honest pause with the reason. */
+  const handleRateLimited = async (
+    item: AutopilotMissionItem,
+    error: string,
+    retryAfterMs: number | null,
+    rest: AutopilotMissionItem[],
+  ): Promise<AutopilotTickResult> => {
+    await requeueAutopilotItem(ownerId, item.id, { error });
+    if (rest.length > 0) await releaseUnprocessed(ownerId, rest);
+    const naps = mission!.consecutive_failures + 1;
+    if (autopilotCooldownDecision(naps).pause) {
+      const paused = await updateMission(ownerId, mission!, {
+        status: "paused",
+        pausedUntil: null,
+        lastError: error,
+        consecutiveFailures: naps,
+        activity: {
+          text: `Paused after ${naps} provider cooldowns — ${error}. Fix the provider account or wait, then press Retry.`,
+          tone: "bad",
+        },
+      });
+      if (paused) mission = paused;
+      result.paused = true;
+      result.message = `Paused after ${naps} provider cooldowns — ${error}`;
+      return result;
+    }
+    const pausedUntil = coolingDownUntilIso(retryAfterMs, Date.now());
+    const cached = await updateMission(ownerId, mission!, {
+      status: "cooling_down",
+      pausedUntil,
+      lastError: error,
+      consecutiveFailures: naps,
+      activity: {
+        text: `AI providers cooling down (${naps}/${AUTOPILOT_MAX_COOLDOWN_CYCLES}) — ${error}`,
+        tone: "warn",
+      },
+    });
+    if (cached) mission = cached;
+    result.coolingDown = true;
+    result.message = "AI providers are cooling down — the mission resumes automatically.";
+    return result;
+  };
+
+  /** Billing/auth wall: pause once with the real reason; never retry blindly. */
+  const handleBillingAuth = async (
+    item: AutopilotMissionItem,
+    error: string,
+    rest: AutopilotMissionItem[],
+  ): Promise<AutopilotTickResult> => {
+    await requeueAutopilotItem(ownerId, item.id, { error });
+    if (rest.length > 0) await releaseUnprocessed(ownerId, rest);
+    const paused = await updateMission(ownerId, mission!, {
+      status: "paused",
+      pausedUntil: null,
+      lastError: error,
+      activity: {
+        text: `Paused — AI billing/auth needs attention: ${error}. Fix the provider account, then press Retry.`,
+        tone: "bad",
+      },
+    });
+    if (paused) mission = paused;
+    result.paused = true;
+    result.message = `Paused — AI billing/auth needs attention: ${error}`;
+    return result;
+  };
+
   let remainingClaimed = [...claimed];
   for (let index = 0; index < claimed.length; index += 1) {
     const item = claimed[index];
@@ -445,6 +572,28 @@ export async function processAutopilotTick(input: {
       break;
     }
     remainingClaimed = claimed.slice(index + 1);
+
+    // Terminal guard: an item already at the cap (e.g. stale-lock recoveries
+    // counted by the claim function) is set aside, never processed again,
+    // and the rest of the queue continues without it.
+    if (item.attempts >= AUTOPILOT_MAX_ATTEMPTS) {
+      const reason = item.last_error ?? "Repeated worker interruptions.";
+      await updateMissionItem(ownerId, item.id, {
+        status: "failed",
+        processingStartedAt: null,
+        outcome: `Set aside after ${item.attempts} tries — ${reason}`,
+        step: null,
+      });
+      const next = await updateMission(ownerId, mission, {
+        increment: { failed_items: 1 },
+        activity: { text: `Set aside ${nameOf(item)} after ${item.attempts} tries — ${reason}`, tone: "bad" },
+      });
+      if (next) mission = next;
+      result.failed += 1;
+      result.processed += 1;
+      continue;
+    }
+
     await updateMissionItem(ownerId, item.id, { processingStartedAt: new Date().toISOString(), lastError: null });
 
     try {
@@ -454,33 +603,49 @@ export async function processAutopilotTick(input: {
           : await runRewriteMission(item, mission, ctx, budgetMs);
 
       if (outcome.kind === "rate_limited") {
-        await requeueAutopilotItem(ownerId, item.id, { error: outcome.error });
-        if (remainingClaimed.length > 0) await releaseUnprocessed(ownerId, remainingClaimed);
-        const pausedUntil = coolingDownUntilIso(retryAfterMsFrom(outcome.error), Date.now());
-        const cached = await updateMission(ownerId, mission, {
-          status: "cooling_down",
-          pausedUntil,
-          activity: { text: "Free AI providers cooling down — auto-resuming in ~2 min.", tone: "warn" },
+        return handleRateLimited(item, outcome.error, retryAfterMsFrom(outcome.error), remainingClaimed);
+      }
+      if (outcome.kind === "billing_auth") {
+        return handleBillingAuth(item, outcome.error, remainingClaimed);
+      }
+
+      if (outcome.kind === "deferred") {
+        // Research stage done; rewrite runs next tick with a full budget.
+        await updateMissionItem(ownerId, item.id, {
+          status: "queued",
+          nextRetryAt: new Date().toISOString(),
+          processingStartedAt: null,
+          lastError: null,
+          step: "research_done",
         });
-        if (cached) mission = cached;
-        result.coolingDown = true;
-        result.message = "Free AI providers cooling down — the mission resumes automatically.";
-        return result;
+        const next = await updateMission(ownerId, mission, {
+          consecutiveFailures: 0,
+          lastError: null,
+          activity: { text: outcome.summary, tone: "ok" },
+        });
+        if (next) mission = next;
+        result.processed += 1;
+        continue;
       }
 
       if (outcome.kind === "transient") {
         const attempts = item.attempts + 1;
-        if (attempts < AUTOPILOT_MAX_ATTEMPTS) {
+        const decision = autopilotRetryDecision(attempts, "transient");
+        if (!decision.terminal) {
           await updateMissionItem(ownerId, item.id, {
             status: "queued",
             attempts,
-            nextRetryAt: nextRetryIso(attempts),
+            nextRetryAt: decision.nextRetryAt,
             processingStartedAt: null,
             lastError: outcome.error,
-            step: null,
+            step: keepStep(item),
           });
           const next = await updateMission(ownerId, mission, {
-            activity: { text: `${labelFor(ctx.leads.get(item.lead_id ?? "") ?? null, item.lead_id)} hiccuped — retrying shortly (${attempts}/${AUTOPILOT_MAX_ATTEMPTS}).`, tone: "warn" },
+            lastError: outcome.error,
+            activity: {
+              text: `${nameOf(item)} hit a problem — ${outcome.error} Retrying (${attempts}/${AUTOPILOT_MAX_ATTEMPTS}).`,
+              tone: "warn",
+            },
           });
           if (next) mission = next;
         } else {
@@ -494,7 +659,8 @@ export async function processAutopilotTick(input: {
           });
           const next = await updateMission(ownerId, mission, {
             increment: { failed_items: 1 },
-            activity: { text: `Set aside after ${attempts} tries — ${outcome.error}`, tone: "bad" },
+            lastError: outcome.error,
+            activity: { text: `Set aside ${nameOf(item)} after ${attempts} tries — ${outcome.error}`, tone: "bad" },
           });
           if (next) mission = next;
           result.failed += 1;
@@ -513,6 +679,7 @@ export async function processAutopilotTick(input: {
         });
         const next = await updateMission(ownerId, mission, {
           increment: { held_items: 1 },
+          consecutiveFailures: 0,
           activity: { text: outcome.summary, tone: "warn" },
         });
         if (next) mission = next;
@@ -531,6 +698,8 @@ export async function processAutopilotTick(input: {
       });
       const next = await updateMission(ownerId, mission, {
         increment: { completed_items: 1, ...(outcome.repaired ? { auto_repaired_items: 1 } : {}) },
+        consecutiveFailures: 0,
+        lastError: null,
         activity: { text: outcome.summary, tone: "ok" },
       });
       if (next) mission = next;
@@ -538,46 +707,62 @@ export async function processAutopilotTick(input: {
       result.processed += 1;
       if (outcome.repaired) result.autoRepaired += 1;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (isRateLimitFailure(error)) {
-        await requeueAutopilotItem(ownerId, item.id, { error: message });
-        if (remainingClaimed.length > 0) await releaseUnprocessed(ownerId, remainingClaimed);
-        const pausedUntil = coolingDownUntilIso(retryAfterMsFrom(error), Date.now());
-        const cached = await updateMission(ownerId, mission, {
-          status: "cooling_down",
-          pausedUntil,
-          activity: { text: "Free AI providers cooling down — auto-resuming in ~2 min.", tone: "warn" },
-        });
-        if (cached) mission = cached;
-        result.coolingDown = true;
-        result.message = "Free AI providers cooling down — the mission resumes automatically.";
-        return result;
+      const failure = classifyAutopilotFailure(error);
+      const message = failure.reason;
+      if (failure.kind === "rate_limited") {
+        return handleRateLimited(item, message, retryAfterMsFrom(error), remainingClaimed);
+      }
+      if (failure.kind === "billing_auth") {
+        return handleBillingAuth(item, message, remainingClaimed);
       }
 
       const attempts = item.attempts + 1;
-      if (attempts < AUTOPILOT_MAX_ATTEMPTS && !isHumanBlocker(error)) {
+      const decision = autopilotRetryDecision(attempts, failure.kind);
+      if (!decision.terminal) {
         await updateMissionItem(ownerId, item.id, {
           status: "queued",
           attempts,
-          nextRetryAt: nextRetryIso(attempts),
+          nextRetryAt: decision.nextRetryAt,
           processingStartedAt: null,
           lastError: message,
+          step: keepStep(item),
         });
         const next = await updateMission(ownerId, mission, {
-          activity: { text: `Hiccup on ${labelFor(ctx.leads.get(item.lead_id ?? "") ?? null, item.lead_id)} — retrying shortly.`, tone: "warn" },
+          lastError: message,
+          activity: {
+            text: `${nameOf(item)} hit a problem — ${message} Retrying (${attempts}/${AUTOPILOT_MAX_ATTEMPTS}).`,
+            tone: "warn",
+          },
         });
         if (next) mission = next;
+      } else if (failure.kind === "human_blocker") {
+        await updateMissionItem(ownerId, item.id, {
+          status: "held",
+          attempts,
+          processingStartedAt: null,
+          lastError: message,
+          outcome: `Held — ${nameOf(item)}: ${message}`,
+          step: null,
+        });
+        const next = await updateMission(ownerId, mission, {
+          increment: { held_items: 1 },
+          activity: { text: `Held — ${nameOf(item)}: ${message}`, tone: "warn" },
+        });
+        if (next) mission = next;
+        result.held += 1;
       } else {
         await updateMissionItem(ownerId, item.id, {
           status: "failed",
           attempts,
           processingStartedAt: null,
           lastError: message,
-          outcome: `Set aside — ${message}`,
+          outcome: `Set aside after ${attempts} tries — ${message}`,
+          step: null,
         });
         const next = await updateMission(ownerId, mission, {
           increment: { failed_items: 1 },
-          activity: { text: `Set aside ${labelFor(ctx.leads.get(item.lead_id ?? "") ?? null, item.lead_id)} — ${message}`, tone: "bad" },
+          lastError: message,
+          activity: { text: `Set aside ${nameOf(item)} after ${attempts} tries — ${message}`, tone: "bad" },
         });
         if (next) mission = next;
         result.failed += 1;
