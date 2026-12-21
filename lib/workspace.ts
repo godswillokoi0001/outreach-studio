@@ -21,18 +21,6 @@ export interface WorkspaceStatus {
   reason: string | null;
   /** Legacy/optional aliases older responses may carry. */
   canSend?: boolean | null;
-  /** Canonical backend shape (scheduler slice). */
-  canSendGmail?: boolean | null;
-  scopeState?:
-    | "verified"
-    | "missing_scopes"
-    | "unknown_legacy"
-    | "not_connected"
-    | "not_configured"
-    | null;
-  needsReconnect?: boolean | null;
-  reconnectPath?: string | null;
-  reason?: string | null;
   gmailSend?: boolean | null;
   sendPermission?: boolean | null;
 }

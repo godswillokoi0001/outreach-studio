@@ -506,8 +506,8 @@ export default function LeadsPage() {
               >
                 <option value="all">Qualification: All ({allLeads.length})</option>
                 <option value="qualified">Qualified ({bucketCounts.qualified})</option>
-                <option value="needs_review">Needs review ({bucketCounts.needs_review})</option>
-                <option value="not_qualified">Not qualified ({bucketCounts.not_qualified})</option>
+                <option value="needs_review">Needs review ({bucketCounts.needsReview})</option>
+                <option value="not_qualified">Not qualified ({bucketCounts.notQualified})</option>
               </select>
 
               {/* Campaign Filter */}
