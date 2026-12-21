@@ -172,7 +172,7 @@ export function ReviewChatPanel({
         />
         <button
           type="button"
-          className="btn btn-sm btn-primary"
+          className="btn btn-sm btn-primary btn-icon"
           disabled={busy || !input.trim()}
           onClick={() => void ask(input)}
           aria-label="Send question"

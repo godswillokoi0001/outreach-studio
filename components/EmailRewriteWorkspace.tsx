@@ -1100,8 +1100,7 @@ export function EmailRewriteWorkspace({
                 {queueRunning || promotion ? (
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    style={{ height: 36 }}
+                    className="btn"
                     onClick={() => (queueRunning ? stopQueue() : stopPromotion())}
                     title="Stop after the email being processed right now"
                   >
@@ -1113,8 +1112,7 @@ export function EmailRewriteWorkspace({
                     {counts.ready > 0 && (
                       <button
                         type="button"
-                        className="btn btn-sm btn-primary"
-                        style={{ height: 36 }}
+                        className="btn btn-primary"
                         disabled={busy || activeRunning}
                         onClick={() => (void schedule(readyIds, "all"))}
                         title="Saves every ready rewrite, checks it with the Gatekeeper and puts it in the prospect's best send time"
@@ -1135,8 +1133,7 @@ export function EmailRewriteWorkspace({
                     {counts.ready > 0 && (
                       <button
                         type="button"
-                        className="btn btn-sm"
-                        style={{ height: 36 }}
+                        className="btn"
                         disabled={busy || activeRunning}
                         onClick={() => void saveToApproved(readyIds, "all")}
                         title="Saves every ready rewrite and moves it to the Approved tab"
@@ -1418,7 +1415,6 @@ export function EmailRewriteWorkspace({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      style={{ height: 28, fontSize: 12 }}
                       disabled={busy}
                       onClick={() => void removeFromStudio(selectedQueueIds)}
                       title="Removes only these cards from the Studio. The emails stay in Review."
@@ -1435,7 +1431,6 @@ export function EmailRewriteWorkspace({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      style={{ height: 28, fontSize: 12 }}
                       onClick={() => setSelectedQueueIds([])}
                     >
                       Clear selection
@@ -1649,7 +1644,7 @@ export function EmailRewriteWorkspace({
                             {activeRow.versions.length > 1 && (
                               <button
                                 type="button"
-                                className="btn btn-sm btn-ghost"
+                                className="btn btn-sm btn-ghost btn-icon"
                                 onClick={() => setHistoryOpen(true)}
                                 title="Version history"
                                 aria-label="Version history"
@@ -1841,7 +1836,7 @@ export function EmailRewriteWorkspace({
                             <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                               <input
                                 className="input"
-                                style={{ flex: 1, minWidth: 180, height: 34, fontSize: 12.5 }}
+                                style={{ flex: 1, minWidth: 180 }}
                                 placeholder="Optional tweak…"
                                 value={regenInstruction}
                                 onChange={(e) => setRegenInstruction(e.target.value)}

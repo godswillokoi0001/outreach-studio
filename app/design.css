@@ -3652,3 +3652,56 @@ img, svg { vertical-align: middle; }
   input[type="checkbox"] { width: 20px; height: 20px; }
   .row-actions, .row-actions-start, .mobile-row-actions { gap: 8px; }
 }
+
+/* Mixed-control rows: inputs/selects match the buttons beside them. */
+.row:has(> .btn-sm) > .input,
+.row:has(> .btn-sm) > .select,
+.row:has(> .action-split) > .input,
+.row:has(> .action-split) > .select {
+  height: var(--control-h-sm);
+  min-height: var(--control-h-sm);
+}
+.row:has(> .btn:not(.btn-sm)) > .btn-sm:not(.btn-icon) {
+  height: var(--control-h);
+  min-height: var(--control-h);
+  padding: var(--control-pad);
+  font-size: 13px;
+}
+.row > .badge { align-self: center; }
+.row > .select, .row > .input { flex: 0 1 auto; min-width: 0; }
+
+/* Campaign kebab: same square as every other icon button, menu below it. */
+.kebab { position: relative; flex: 0 0 auto; }
+.kebab > summary {
+  width: var(--icon-btn-size);
+  height: var(--icon-btn-size);
+  border-radius: var(--control-radius-sm);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  list-style: none;
+}
+.kebab > summary > svg { display: block; }
+.kebab-menu {
+  top: calc(100% + 6px);
+  right: 0;
+  width: 240px;
+  max-width: calc(100vw - 24px);
+  padding: 6px;
+  border-radius: 10px;
+}
+.kebab-menu > a, .kebab-menu > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.kebab-sep { margin: 5px 4px; }
+@media (pointer: coarse) {
+  .kebab > summary { width: 44px; height: 44px; }
+  .kebab-menu > a, .kebab-menu > button { min-height: 44px; }
+}

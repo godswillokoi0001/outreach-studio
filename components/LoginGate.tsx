@@ -379,7 +379,7 @@ export function LoginGate({
                     />
                     <button
                       type="button"
-                      className="btn btn-ghost btn-sm"
+                      className="btn btn-ghost btn-sm btn-icon"
                       onClick={() => setShowPw((v) => !v)}
                       aria-label={showPw ? "Hide password" : "Show password"}
                       aria-pressed={showPw}

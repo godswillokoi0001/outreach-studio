@@ -655,7 +655,7 @@ export default function SentPage() {
                       onClick={() => setOpen(message)}
                     />
                     {openStats.get(message.id) && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 4, gap: 6 }}>
+                      <div className="mobile-row-actions">
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -668,7 +668,7 @@ export default function SentPage() {
                       </div>
                     )}
                     {message.status === "cancelled" && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                      <div className="mobile-row-actions">
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
@@ -696,7 +696,7 @@ export default function SentPage() {
                       </div>
                     )}
                     {diag && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                      <div className="mobile-row-actions">
                         {isUnfixable ? (
                           <>
                             <button
@@ -715,7 +715,7 @@ export default function SentPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Retry fix & re-run anyway"
                               aria-label={`Retry fix for ${message.business ?? "prospect"}`}
                               disabled={busy !== null}
@@ -736,8 +736,9 @@ export default function SentPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-danger"
+                              className="btn btn-sm btn-danger btn-icon"
                               title="Permanently delete this failed email"
+                              aria-label="Delete this failed email"
                               disabled={busy !== null}
                               onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
                             >
@@ -756,8 +757,9 @@ export default function SentPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-danger"
+                              className="btn btn-sm btn-danger btn-icon"
                               title="Permanently delete this failed email"
+                              aria-label="Delete this failed email"
                               disabled={busy !== null}
                               onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
                             >
@@ -798,7 +800,7 @@ export default function SentPage() {
                         <div className="strong">{message.business ?? "—"}</div>
                         <div className="tiny">{message.lead_email ?? ""}</div>
                       </td>
-                      <td style={{ maxWidth: 340 }}>{message.subject ?? "—"}</td>
+                      <td style={{ maxWidth: 340 }}><div className="truncate" title={message.subject ?? undefined}>{message.subject ?? "—"}</div></td>
                       <td className="tiny">
                         {message.kind === "followup"
                           ? "Follow-up"
@@ -815,7 +817,7 @@ export default function SentPage() {
                           )}
                         </div>
                         {message.status === "cancelled" && (
-                          <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                          <div className="row-actions-start" style={{ marginTop: 8 }}>
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
@@ -852,7 +854,7 @@ export default function SentPage() {
                               {diag.cantBeFixedReason || diag.failureReason}
                             </div>
                             <div className="tiny muted">{diag.recommendedAction}</div>
-                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                            <div className="row-actions-start">
                               {rowUnfixable ? (
                                 <>
                                   <button
@@ -871,7 +873,7 @@ export default function SentPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    className="btn btn-sm btn-ghost"
+                                    className="btn btn-sm btn-ghost btn-icon"
                                     title="Retry fix & re-run anyway"
                                     aria-label={`Retry fix for ${message.business ?? "prospect"}`}
                                     disabled={busy !== null}
@@ -892,8 +894,9 @@ export default function SentPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    className="btn btn-sm btn-danger"
+                                    className="btn btn-sm btn-danger btn-icon"
                                     title="Permanently delete this failed email"
+                                    aria-label="Delete this failed email"
                                     disabled={busy !== null}
                                     onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
                                   >
@@ -912,8 +915,9 @@ export default function SentPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    className="btn btn-sm btn-danger"
+                                    className="btn btn-sm btn-danger btn-icon"
                                     title="Permanently delete this failed email"
+                                    aria-label="Delete this failed email"
                                     disabled={busy !== null}
                                     onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
                                   >
@@ -929,7 +933,7 @@ export default function SentPage() {
                       </td>
                       <td>
                         {openStats.get(message.id) ? (
-                          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <div className="row-actions-start">
                             <span title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel">
                               <Badge tone="ok">
                                 Opened ·{" "}
@@ -942,7 +946,6 @@ export default function SentPage() {
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
-                              style={{ padding: "2px 6px", fontSize: 11.5 }}
                               title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel"
                               disabled={busy !== null}
                               onClick={(e) => {

@@ -146,7 +146,6 @@ export function NarratorControl({ text, onSentenceChange, className }: NarratorC
         <button
           type="button"
           className="btn btn-sm btn-ghost"
-          style={{ height: 26, padding: "0 8px", fontSize: 11.5, gap: 4 }}
           onClick={handlePlay}
           title="Listen to this report"
         >
@@ -160,7 +159,6 @@ export function NarratorControl({ text, onSentenceChange, className }: NarratorC
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            style={{ height: 26, padding: "0 6px", fontSize: 11.5, gap: 4, color: "var(--teal-deep)" }}
             onClick={handlePause}
             title="Pause narration"
           >
@@ -169,8 +167,7 @@ export function NarratorControl({ text, onSentenceChange, className }: NarratorC
           </button>
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
-            style={{ height: 26, padding: "0 6px", fontSize: 11.5 }}
+            className="btn btn-sm btn-ghost btn-icon"
             onClick={handleStop}
             title="Stop narration"
           >
@@ -184,7 +181,6 @@ export function NarratorControl({ text, onSentenceChange, className }: NarratorC
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            style={{ height: 26, padding: "0 6px", fontSize: 11.5, gap: 4 }}
             onClick={handleResume}
             title="Resume narration"
           >
@@ -193,8 +189,7 @@ export function NarratorControl({ text, onSentenceChange, className }: NarratorC
           </button>
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
-            style={{ height: 26, padding: "0 6px", fontSize: 11.5 }}
+            className="btn btn-sm btn-ghost btn-icon"
             onClick={handleStop}
             title="Stop narration"
           >

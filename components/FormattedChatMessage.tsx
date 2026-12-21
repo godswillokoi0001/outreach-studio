@@ -128,7 +128,7 @@ function ChatCodeBlock({
         <button
           type="button"
           onClick={handleCopy}
-          className="chat-copy-btn"
+          className="chat-copy-btn btn-icon"
           aria-label="Copy code"
           title="Copy to clipboard"
         >

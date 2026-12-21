@@ -773,7 +773,7 @@ function ShellInner({ children }: { children: ReactNode }) {
             <>
               <button
                 type="button"
-                className="m-icon-btn m-icon-btn-round"
+                className="m-icon-btn m-icon-btn-round btn-icon"
                 onClick={() => void runSync()}
                 disabled={syncing}
                 aria-label={syncing ? "Syncing replies" : "Sync replies"}
@@ -782,7 +782,7 @@ function ShellInner({ children }: { children: ReactNode }) {
               </button>
               <button
                 type="button"
-                className="m-icon-btn m-icon-btn-round"
+                className="m-icon-btn m-icon-btn-round btn-icon"
                 onClick={() => setMenuOpen(true)}
                 aria-label="Open menu"
                 aria-expanded={menuOpen}
@@ -1017,7 +1017,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                   </div>
                   <button
                     type="button"
-                    className="btn btn-sm btn-ghost"
+                    className="btn btn-sm btn-ghost btn-icon"
                     onClick={() => setDismissedAnnouncementIds((prev) => [...prev, ann.id])}
                     aria-label="Dismiss announcement"
                   >

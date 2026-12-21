@@ -134,7 +134,7 @@ export function FixAndRerunReport({
           {state.done && onDismiss && (
             <button
               type="button"
-              className="btn btn-sm btn-ghost"
+              className="btn btn-sm btn-ghost btn-icon"
               aria-label="Dismiss progress summary"
               onClick={onDismiss}
             >

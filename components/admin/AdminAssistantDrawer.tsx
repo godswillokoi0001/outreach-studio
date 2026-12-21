@@ -236,7 +236,7 @@ export function AdminAssistantDrawer({
           </button>
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
+            className="btn btn-sm btn-ghost btn-icon"
             title="Close assistant"
             aria-label="Close AI Assistant"
             onClick={onClose}

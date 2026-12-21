@@ -2353,7 +2353,7 @@ export function DashboardChat({
               {recent.length > 0 && (
                 <button
                   type="button"
-                  className="btn btn-sm btn-ghost"
+                  className="btn btn-sm btn-ghost btn-icon"
                   onClick={() => setRecent([])}
                   title="Clear history"
                   aria-label="Clear history"
@@ -2651,7 +2651,7 @@ export function DashboardChat({
               </button>
               <button
                 type="button"
-                className="btn btn-sm btn-ghost"
+                className="btn btn-sm btn-ghost btn-icon"
                 onClick={cancelRecording}
                 aria-label="Cancel recording"
                 title="Discard this recording"
@@ -2753,7 +2753,7 @@ export function DashboardChat({
               <div className="chat-input-tools">
                 <button
                   type="button"
-                  className="btn btn-sm btn-ghost"
+                  className="btn btn-sm btn-ghost btn-icon"
                   onClick={() => fileInputRef.current?.click()}
                   title="Attach images (or drop / paste them)"
                   aria-label="Attach images"
@@ -2763,7 +2763,7 @@ export function DashboardChat({
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm btn-ghost"
+                  className="btn btn-sm btn-ghost btn-icon"
                   onClick={() => void startRecording()}
                   title="Record a voice note"
                   aria-label="Record a voice note"

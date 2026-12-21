@@ -68,7 +68,7 @@ export function SlideOverDrawer({
               </div>
               <button
                 type="button"
-                className="icon-btn"
+                className="icon-btn btn-icon"
                 onClick={onClose}
                 aria-label="Close panel"
               >

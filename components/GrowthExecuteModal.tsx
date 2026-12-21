@@ -422,7 +422,7 @@ export function GrowthExecuteModal({
                           </Badge>
                           <button
                             type="button"
-                            className="btn btn-ghost btn-sm"
+                            className="btn btn-ghost btn-sm btn-icon"
                             onClick={() => removeProspect(prospect.id)}
                             title="Remove prospect"
                             aria-label={`Remove ${prospect.business}`}

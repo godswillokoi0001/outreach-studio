@@ -352,7 +352,7 @@ export default function AdminPage() {
             <>
               <button
                 type="button"
-                className="m-icon-btn m-icon-btn-round"
+                className="m-icon-btn m-icon-btn-round btn-icon"
                 onClick={() => setSection("notifications")}
                 aria-label="Admin notifications"
                 style={{ position: "relative" }}
@@ -366,7 +366,7 @@ export default function AdminPage() {
               </button>
               <button
                 type="button"
-                className="m-icon-btn m-icon-btn-round"
+                className="m-icon-btn m-icon-btn-round btn-icon"
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="Open admin menu"
                 aria-expanded={mobileMenuOpen}
@@ -380,7 +380,7 @@ export default function AdminPage() {
         <header className="topbar desktop-only">
           <button
             type="button"
-            className="btn btn-ghost btn-sm menu-btn"
+            className="btn btn-ghost btn-sm menu-btn btn-icon"
             onClick={() => setMobileNavOpen(true)}
             aria-label="Open menu"
           >
@@ -393,7 +393,7 @@ export default function AdminPage() {
           <div style={{ position: "relative" }}>
             <button
               type="button"
-              className="btn btn-sm btn-ghost"
+              className="btn btn-sm btn-ghost btn-icon"
               aria-label="Admin notifications"
               title="Admin notifications"
               onClick={() => {

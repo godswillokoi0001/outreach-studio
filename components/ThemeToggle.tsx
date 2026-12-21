@@ -153,7 +153,7 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
       <button
         ref={triggerRef}
         type="button"
-        className="theme-toggle-btn"
+        className="theme-toggle-btn btn-icon"
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`Theme: ${choice}`}

@@ -137,7 +137,7 @@ export function Modal({
               <h2>{title}</h2>
               <div className="row-end">
                 <button
-                  className="btn btn-ghost btn-sm icon-only"
+                  className="btn btn-ghost btn-sm icon-only btn-icon"
                   onClick={onClose}
                   disabled={closeDisabled}
                   type="button"

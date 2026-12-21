@@ -273,7 +273,7 @@ export function LeadResearchModal({
                 {busy ? "Re-researching…" : "Re-Research & Redraft"}
               </button>
             )}
-            <button type="button" className="btn btn-sm btn-ghost" onClick={onClose} aria-label="Close research details">
+            <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onClose} aria-label="Close research details">
               Close
             </button>
           </div>

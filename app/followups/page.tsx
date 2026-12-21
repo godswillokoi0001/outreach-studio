@@ -606,7 +606,7 @@ export default function FollowupsPage() {
             </Empty>
           ) : (
             <div className="table-wrap">
-              <table className="table" style={{ width: "100%" }}>
+              <table className="table followups-table">
                 <thead>
                   <tr>
                     <th>Prospect</th>
@@ -711,7 +711,7 @@ export default function FollowupsPage() {
                         </td>
 
                         <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                          <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
+                          <div className="row-actions">
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
@@ -758,7 +758,7 @@ export default function FollowupsPage() {
             </Empty>
           ) : (
             <div className="table-wrap">
-              <table className="table" style={{ width: "100%" }}>
+              <table className="table followups-table">
                 <thead>
                   <tr>
                     <th>Prospect</th>
@@ -823,7 +823,7 @@ export default function FollowupsPage() {
             </Empty>
           ) : (
             <div className="table-wrap">
-              <table className="table" style={{ width: "100%" }}>
+              <table className="table followups-table">
                 <thead>
                   <tr>
                     <th>Prospect</th>
@@ -863,7 +863,7 @@ export default function FollowupsPage() {
           </Empty>
         ) : (
           <div className="table-wrap">
-            <table className="table" style={{ width: "100%" }}>
+            <table className="table followups-table">
               <thead>
                 <tr>
                   <th>Prospect</th>
@@ -970,7 +970,7 @@ export default function FollowupsPage() {
               </div>
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm btn-icon"
                 aria-label="Close preview"
                 onClick={() => setSelectedLeadId(null)}
               >

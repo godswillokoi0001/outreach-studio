@@ -212,7 +212,6 @@ function ProspectCard({
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            style={{ height: 26, padding: "0 8px", fontSize: 11.5, gap: 4 }}
             onClick={() => onAskAi(candidate)}
             title="Chat with AI about this prospect's research"
           >
@@ -224,7 +223,6 @@ function ProspectCard({
             className="btn btn-sm btn-ghost"
             onClick={() => setOpen((value) => !value)}
             aria-expanded={open}
-            style={{ height: 26 }}
           >
             <ChevronDown size={13} style={{ transform: open ? "rotate(180deg)" : "none" }} aria-hidden="true" />
             <span>{open ? "Hide" : "Detail"}</span>

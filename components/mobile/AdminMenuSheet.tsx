@@ -74,7 +74,7 @@ export function AdminMenuSheet({
           <span className="m-sheet-title">Admin</span>
           <button
             type="button"
-            className="m-icon-btn"
+            className="m-icon-btn btn-icon"
             style={{ marginLeft: "auto" }}
             onClick={onClose}
             aria-label="Close menu"

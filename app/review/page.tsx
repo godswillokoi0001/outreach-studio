@@ -2824,7 +2824,7 @@ export default function ReviewPage() {
                       onClick={() => openReview(message)}
                     />
                     {isApprovablePreview(message) && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                      <div className="mobile-row-actions">
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
@@ -2837,7 +2837,7 @@ export default function ReviewPage() {
                       </div>
                     )}
                     {message.status === "cancelled" && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                      <div className="mobile-row-actions">
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
@@ -2865,7 +2865,7 @@ export default function ReviewPage() {
                       </div>
                     )}
                     {message.status === "approved" && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                      <div className="mobile-row-actions">
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
@@ -2885,7 +2885,7 @@ export default function ReviewPage() {
                       </div>
                     )}
                     {diagnosis && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                      <div className="mobile-row-actions">
                         {isUnfixable ? (
                           <>
                             <button
@@ -2904,7 +2904,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Retry fix & re-run anyway"
                               aria-label={`Retry fix for ${message.displayName}`}
                               disabled={busy !== null}
@@ -2925,7 +2925,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-danger"
+                              className="btn btn-sm btn-danger btn-icon"
                               title="Permanently delete this failed email"
                               aria-label={`Delete ${message.displayName}`}
                               disabled={busy !== null}
@@ -2950,7 +2950,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-danger"
+                              className="btn btn-sm btn-danger btn-icon"
                               title="Permanently delete this failed email"
                               aria-label={`Delete ${message.displayName}`}
                               disabled={busy !== null}
@@ -2967,7 +2967,7 @@ export default function ReviewPage() {
                       </div>
                     )}
                     {!diagnosis && message.gatekeeper_status === "held" && message.status !== "scheduled" && message.status !== "sent" && (
-                      <div className="row" style={{ paddingLeft: 12, paddingBottom: 6, gap: 6, flexWrap: "wrap" }}>
+                      <div className="mobile-row-actions">
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
@@ -2992,7 +2992,7 @@ export default function ReviewPage() {
               })}
             </div>
             <div className="table-wrap desktop-only">
-              <table>
+              <table className="review-table">
                 <thead>
                   <tr>
                     <th style={{ width: 32 }}>
@@ -3012,7 +3012,7 @@ export default function ReviewPage() {
                     <th style={{ width: "26%" }}>Prospect</th>
                     <th style={{ width: "38%" }}>Subject</th>
                     <th style={{ width: "16%" }}>Status</th>
-                    <th style={{ width: "20%" }}>Actions</th>
+                    <th className="actions-head" style={{ width: "20%" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -3044,6 +3044,7 @@ export default function ReviewPage() {
                         <button
                           type="button"
                           className="review-row-open strong"
+                          title={message.displayName}
                           onClick={(e) => {
                             e.stopPropagation();
                             openReview(message);
@@ -3056,7 +3057,7 @@ export default function ReviewPage() {
                         </div>
                       </td>
                       <td style={{ minWidth: 0 }}>
-                        <div className="truncate">{message.subject ?? "—"}</div>
+                        <div className="truncate" title={message.subject ?? undefined}>{message.subject ?? "—"}</div>
                         {message.status === "scheduled" && message.scheduled_for && (
                           <div className="tiny muted truncate">
                             {scheduleLabel(
@@ -3094,12 +3095,12 @@ export default function ReviewPage() {
                           <Badge tone={plainStatus(message).tone}>{plainStatus(message).text}</Badge>
                         )}
                       </td>
-                      <td onClick={(e) => e.stopPropagation()}>
+                      <td className="actions-cell" onClick={(e) => e.stopPropagation()}>
+                        <div className="row-actions">
                         {isApprovablePreview(message) && (
                           <button
                             type="button"
                             className="btn btn-sm btn-primary"
-                            style={{ marginRight: 4 }}
                             disabled={busy !== null}
                             onClick={() => void approveRow(message)}
                           >
@@ -3113,7 +3114,6 @@ export default function ReviewPage() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-danger"
-                                style={{ marginRight: 4 }}
                                 disabled={busy !== null}
                                 onClick={() =>
                                   void deleteUnfixableFailed([message.id], {
@@ -3127,8 +3127,7 @@ export default function ReviewPage() {
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-ghost"
-                                style={{ marginRight: 4 }}
+                                className="btn btn-sm btn-ghost btn-icon"
                                 title="Retry fix & re-run anyway"
                                 aria-label={`Retry fix for ${message.displayName}`}
                                 disabled={busy !== null}
@@ -3142,7 +3141,6 @@ export default function ReviewPage() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-primary"
-                                style={{ marginRight: 4 }}
                                 disabled={busy !== null}
                                 onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
                               >
@@ -3150,8 +3148,7 @@ export default function ReviewPage() {
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-danger"
-                                style={{ marginRight: 4 }}
+                                className="btn btn-sm btn-danger btn-icon"
                                 title="Permanently delete this failed email"
                                 aria-label={`Delete ${message.displayName}`}
                                 disabled={busy !== null}
@@ -3169,7 +3166,6 @@ export default function ReviewPage() {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-primary"
-                                style={{ marginRight: 4 }}
                                 disabled={busy !== null}
                                 onClick={() => void fixAndRerun([message.id])}
                               >
@@ -3177,8 +3173,7 @@ export default function ReviewPage() {
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-danger"
-                                style={{ marginRight: 4 }}
+                                className="btn btn-sm btn-danger btn-icon"
                                 title="Permanently delete this failed email"
                                 aria-label={`Delete ${message.displayName}`}
                                 disabled={busy !== null}
@@ -3198,7 +3193,6 @@ export default function ReviewPage() {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              style={{ marginRight: 4 }}
                               title="Auto-fix the wording and schedule for the best send time"
                               disabled={busy !== null}
                               onClick={() => void scheduleAll([message.id])}
@@ -3207,8 +3201,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-danger"
-                              style={{ marginRight: 4 }}
+                              className="btn btn-sm btn-danger btn-icon"
                               title="Permanently delete this held email"
                               aria-label={`Delete ${message.displayName}`}
                               disabled={busy !== null}
@@ -3224,7 +3217,7 @@ export default function ReviewPage() {
                         )}
                         <button
                           type="button"
-                          className="btn btn-sm btn-ghost"
+                          className="btn btn-sm btn-ghost btn-icon"
                           title="View research & contact"
                           aria-label={`View research and contact for ${message.displayName}`}
                           onClick={() => {
@@ -3240,7 +3233,7 @@ export default function ReviewPage() {
                         {message.status !== "sent" && message.status !== "sending" && (
                           <button
                             type="button"
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-ghost btn-icon"
                             title="Rewrite this email"
                             aria-label={`Rewrite the email for ${message.displayName}`}
                             onClick={() => launchRewrite([message.id])}
@@ -3252,7 +3245,7 @@ export default function ReviewPage() {
                           <>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Send this queued email now"
                               aria-label={`Send ${message.displayName} now, outside its window`}
                               disabled={busy !== null}
@@ -3262,7 +3255,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Cancel the scheduled send"
                               aria-label={`Cancel the scheduled send for ${message.displayName}`}
                               disabled={busy !== null}
@@ -3276,8 +3269,7 @@ export default function ReviewPage() {
                           <>
                             <button
                               type="button"
-                              className="btn btn-sm btn-primary"
-                              style={{ marginRight: 4 }}
+                              className="btn btn-sm btn-primary btn-icon"
                               title="Send this approved email right now"
                               aria-label={`Send ${message.displayName} now`}
                               disabled={busy !== null || !hasSendableEmail(message.lead_email)}
@@ -3287,7 +3279,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Schedule for the prospect's prime window"
                               aria-label={`Schedule ${message.displayName} for their prime window`}
                               disabled={busy !== null || !hasSendableEmail(message.lead_email)}
@@ -3297,7 +3289,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Move back to Awaiting approval"
                               aria-label={`Move ${message.displayName} back to review`}
                               disabled={busy !== null}
@@ -3312,7 +3304,6 @@ export default function ReviewPage() {
                             <button
                               type="button"
                               className="btn btn-sm btn-primary"
-                              style={{ marginRight: 4 }}
                               disabled={busy !== null}
                               onClick={() => void cancelSchedulesBulk([message.id], { mode: "recover" })}
                             >
@@ -3320,7 +3311,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Send Now"
                               aria-label={`Send ${message.displayName} now`}
                               disabled={busy !== null || !hasSendableEmail(message.lead_email)}
@@ -3330,7 +3321,7 @@ export default function ReviewPage() {
                             </button>
                             <button
                               type="button"
-                              className="btn btn-sm btn-ghost"
+                              className="btn btn-sm btn-ghost btn-icon"
                               title="Re-schedule"
                               aria-label={`Re-schedule ${message.displayName}`}
                               disabled={busy !== null || !hasSendableEmail(message.lead_email)}
@@ -3340,6 +3331,7 @@ export default function ReviewPage() {
                             </button>
                           </>
                         )}
+                        </div>
                       </td>
                     </tr>
                     );

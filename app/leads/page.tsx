@@ -1096,7 +1096,7 @@ export default function LeadsPage() {
                       <div className="row" style={{ gap: 4, flexShrink: 0 }}>
                         <button
                           type="button"
-                          className="btn btn-sm"
+                          className="btn btn-sm btn-icon"
                           aria-label={`View ${lead.business ?? lead.email ?? "prospect"}`}
                           onClick={() => setSelected(lead)}
                           style={{ width: 44, height: 44, padding: 0, justifyContent: "center" }}
@@ -1105,7 +1105,7 @@ export default function LeadsPage() {
                         </button>
                         <button
                           type="button"
-                          className="btn btn-sm btn-danger"
+                          className="btn btn-sm btn-danger btn-icon"
                           aria-label={`Delete ${lead.business ?? lead.email ?? "prospect"}`}
                           disabled={busy === lead.id}
                           onClick={() => void remove(lead)}
@@ -1195,7 +1195,7 @@ export default function LeadsPage() {
                     <th style={{ width: 146 }}>Location</th>
                     <th className="num" style={{ width: 70 }}>Score</th>
                     <th style={{ width: 126 }}>Status</th>
-                    <th style={{ width: 100 }}>Actions</th>
+                    <th className="actions-head" style={{ width: 100 }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1219,7 +1219,7 @@ export default function LeadsPage() {
                         />
                       </td>
                       <td style={{ minWidth: 0 }}>
-                        <div className="strong truncate">{lead.business ?? "—"}</div>
+                        <div className="strong truncate" title={lead.business ?? undefined}>{lead.business ?? "—"}</div>
                         <div className="tiny muted truncate" style={{ marginTop: 2 }}>
                           {[lead.industry, lead.campaign_id ? campaignNames[lead.campaign_id] : "Unassigned"]
                             .filter(Boolean)
@@ -1261,23 +1261,21 @@ export default function LeadsPage() {
                         <Badge tone={statusTone(lead.status)}>{label(lead.status)}</Badge>
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
-                        <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
+                        <div className="row-actions">
                           <button
                             type="button"
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-ghost btn-icon"
                             aria-label={`View ${lead.business ?? lead.email ?? "prospect"}`}
                             onClick={() => setSelected(lead)}
-                            style={{ padding: "4px 6px" }}
                           >
                             <Eye size={14} />
                           </button>
                           <button
                             type="button"
-                            className="btn btn-sm btn-danger"
+                            className="btn btn-sm btn-danger btn-icon"
                             aria-label={`Delete ${lead.business ?? lead.email ?? "prospect"}`}
                             disabled={busy === lead.id}
                             onClick={() => void remove(lead)}
-                            style={{ padding: "4px 6px" }}
                           >
                             <Trash2 size={14} />
                           </button>
@@ -1456,7 +1454,6 @@ function LeadDetail({
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            style={{ height: 26, padding: "0 8px", fontSize: 11.5, gap: 4 }}
             onClick={() => setAskAiOpen(true)}
             title="Chat with AI about this lead's research"
           >

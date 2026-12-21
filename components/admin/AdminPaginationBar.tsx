@@ -81,7 +81,7 @@ export function AdminPaginationBar({
       <div className="row" style={{ gap: 4, alignItems: "center", flexWrap: "wrap" }}>
         <button
           type="button"
-          className="btn btn-sm btn-ghost"
+          className="btn btn-sm btn-ghost btn-icon"
           disabled={safePage <= 1}
           onClick={() => onPageChange(safePage - 1)}
           aria-label="Previous page"
@@ -111,7 +111,7 @@ export function AdminPaginationBar({
 
         <button
           type="button"
-          className="btn btn-sm btn-ghost"
+          className="btn btn-sm btn-ghost btn-icon"
           disabled={safePage >= totalPages}
           onClick={() => onPageChange(safePage + 1)}
           aria-label="Next page"

@@ -62,7 +62,7 @@ export function InlineProgressBar({
             </button>
           ) : null}
           {onDismiss ? (
-            <button type="button" className="btn btn-sm btn-ghost" onClick={onDismiss} aria-label="Dismiss progress">
+            <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onDismiss} aria-label="Dismiss progress">
               Dismiss
             </button>
           ) : null}
