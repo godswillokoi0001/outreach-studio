@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useDialogFocus } from "./ui/useDialogFocus";
 import { CalendarClock, Clock, Loader2 } from "lucide-react";
 import {
   evaluateSendTiming,
@@ -203,6 +204,9 @@ export function SendConfirmModal({
     [split],
   );
 
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus({ open, onClose, panelRef, closeDisabled: busy });
+
   if (!open) return null;
 
   const place =
@@ -233,6 +237,8 @@ export function SendConfirmModal({
       }}
     >
       <div
+        ref={panelRef}
+        tabIndex={-1}
         className="modal"
         role="dialog"
         aria-modal="true"

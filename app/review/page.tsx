@@ -31,6 +31,7 @@ import { ActionSplitButton, MoreActionsMenu } from "@/components/ui/PageActionBa
 import { MobileFeedRow } from "@/components/ui/MobileFeedRow";
 import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
+import { useDialogFocus } from "@/components/ui/useDialogFocus";
 import { InlineProgressBar } from "@/components/ui/InlineProgressBar";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
@@ -471,14 +472,15 @@ export default function ReviewPage() {
     setDrawerMode("rewrite");
   }, []);
 
-  useEffect(() => {
-    if (!drawerMode) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeDrawer();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [drawerMode, closeDrawer]);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  useDialogFocus({
+    open: Boolean(drawerMode),
+    onClose: closeDrawer,
+    panelRef: drawerRef,
+    // While the Studio is rewriting, Back is disabled — Escape and the
+    // backdrop must not do what the button is prevented from doing.
+    closeDisabled: drawerMode === "rewrite" && rewriteBusy,
+  });
 
   const initialMessages = useMemo(
     () => messages.filter((m) => isInitialOutreachMessage(m)),
@@ -3349,7 +3351,9 @@ export default function ReviewPage() {
 
       {drawerMode && (
         <div
-          onClick={closeDrawer}
+          onClick={() => {
+            if (!(drawerMode === "rewrite" && rewriteBusy)) closeDrawer();
+          }}
           style={{
             position: "fixed",
             inset: 0,
@@ -3360,8 +3364,11 @@ export default function ReviewPage() {
           }}
         >
           <aside
+            ref={drawerRef}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
             role="dialog"
+            aria-modal="true"
             aria-label="Email review panel"
             className="review-drawer"
             style={{

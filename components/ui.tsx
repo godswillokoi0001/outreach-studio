@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, Loader2, X } from "lucide-react";
 import { CountUp } from "./motion/CountUp";
+import { useDialogFocus } from "./ui/useDialogFocus";
 
 export function Card({
   id,
@@ -94,73 +95,25 @@ export function Modal({
   title,
   children,
   large,
+  closeDisabled = false,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
   children: ReactNode;
   large?: boolean;
+  /** Work in flight: Escape, backdrop and the close button wait for it. */
+  closeDisabled?: boolean;
 }) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  const restoreRef = useRef<HTMLElement | null>(null);
-  // Callers usually pass an inline closure; keep the latest one without
-  // re-running the focus setup on every parent render.
-  const closeRef = useRef(onClose);
-  useEffect(() => {
-    closeRef.current = onClose;
-  });
-
-  // Keyboard contract for every dialog in the app: Escape closes, Tab stays
-  // inside, and focus returns to the control that opened it.
-  useEffect(() => {
-    if (!open) return undefined;
-    restoreRef.current = document.activeElement as HTMLElement | null;
-    const node = dialogRef.current;
-    const selector =
-      'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
-    const focusables = () => Array.from(node?.querySelectorAll<HTMLElement>(selector) ?? []);
-    (focusables()[0] ?? node)?.focus();
-
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        closeRef.current();
-        return;
-      }
-      if (event.key !== "Tab") return;
-      const items = focusables();
-      if (items.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const first = items[0];
-      const last = items[items.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || !node?.contains(active))) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    const overflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-
-    return () => {
-      document.removeEventListener("keydown", onKey, true);
-      document.body.style.overflow = overflow;
-      restoreRef.current?.focus?.();
-    };
-  }, [open]);
+  useDialogFocus({ open, onClose, panelRef: dialogRef, closeDisabled });
 
   return (
     <AnimatePresence>
       {open && (
         <motion.div
           className="modal-backdrop"
-          onClick={onClose}
+          onClick={() => { if (!closeDisabled) onClose(); }}
           role="presentation"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
@@ -186,6 +139,7 @@ export function Modal({
                 <button
                   className="btn btn-ghost btn-sm icon-only"
                   onClick={onClose}
+                  disabled={closeDisabled}
                   type="button"
                   aria-label="Close dialog"
                   title="Close"

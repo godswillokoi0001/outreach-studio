@@ -311,7 +311,7 @@ export function GatekeeperCheckpoint({
       : `${intentLabel === "Send" ? "Sending" : "Scheduling"} ${total} email${total === 1 ? "" : "s"}`;
 
   return (
-    <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0}>
+    <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0} closeDisabled={busy !== null}>
       <div className="stack" style={{ gap: 14 }}>
         {error && <Banner tone="bad">{error}</Banner>}
 

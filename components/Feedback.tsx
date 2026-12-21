@@ -153,11 +153,16 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!request) return undefined;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") settle(false);
-      if (event.key === "Enter") settle(true);
+      // Capture + stop: a confirm is the innermost layer, so Escape must
+      // answer it — not close the drawer or menu underneath it.
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        settle(false);
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [request, settle]);
 
   return (
@@ -246,14 +251,19 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                 </div>
                 {request.message ? <p className="confirm-message">{request.message}</p> : null}
                 <div className="confirm-actions">
-                  <button type="button" className="btn" onClick={() => settle(false)}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => settle(false)}
+                    autoFocus={request.tone === "bad"}
+                  >
                     {request.cancelLabel ?? "Cancel"}
                   </button>
                   <button
                     type="button"
                     className={`btn ${request.tone === "bad" ? "btn-danger" : "btn-primary"}`}
                     onClick={() => settle(true)}
-                    autoFocus
+                    autoFocus={request.tone !== "bad"}
                   >
                     {request.confirmLabel ?? "Confirm"}
                   </button>

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, type ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
+import { useDialogFocus } from "./useDialogFocus";
 import { ArrowLeft, X } from "lucide-react";
 
 /**
@@ -22,25 +23,16 @@ export function MobileSheet({
   footer?: ReactNode;
   backLabel?: string;
 }) {
-  useEffect(() => {
-    if (!open) return undefined;
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.body.style.overflow = previous;
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open, onClose]);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus({ open, onClose, panelRef });
 
   if (!open) return null;
 
   return (
     <div className="m-sheet-backdrop" role="presentation" onClick={onClose}>
       <div
+        ref={panelRef}
+        tabIndex={-1}
         className="m-sheet"
         role="dialog"
         aria-modal="true"

@@ -5,6 +5,7 @@ import { Loader2, RefreshCw } from "lucide-react";
 import type { Lead, ReResearchResponse, ResearchResult, VerifiedSiteIssue } from "@/lib/types";
 import { errorMessage } from "@/lib/client";
 import { prospectDisplayName } from "@/lib/review-queue";
+import { useDialogFocus } from "./ui/useDialogFocus";
 
 /**
  * "View Research & Contact" panel.
@@ -153,6 +154,8 @@ export function LeadResearchModal({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const stepTimer = useRef<number | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus({ open: true, onClose, panelRef, closeDisabled: busy });
 
   useEffect(() => {
     return () => {
@@ -208,7 +211,7 @@ export function LeadResearchModal({
   return (
     <div
       role="presentation"
-      onClick={onClose}
+      onClick={() => { if (!busy) onClose(); }}
       style={{
         position: "fixed",
         inset: 0,
@@ -221,6 +224,8 @@ export function LeadResearchModal({
       }}
     >
       <div
+        ref={panelRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="Lead research and contact"
