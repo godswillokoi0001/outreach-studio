@@ -8,6 +8,7 @@ import {
 import { verifyEmailSmtp } from "./email-verification/smtpVerify";
 import { verifyOrRecoverRealEmail, type VerifyLeadLike } from "./email-verification/verifyAndRecover";
 import { normalizeEmail } from "./columns";
+import { assessResearchCompleteness } from "./research-completeness";
 
 /**
  * Bulk Verify contacts (2026-12-21 blocker): after research, hundreds of
@@ -55,6 +56,11 @@ async function persistVerified(ownerId: string, lead: Record<string, unknown>, e
   const research = (lead.research && typeof lead.research === "object" ? { ...(lead.research as Record<string, unknown>) } : {}) as Record<string, unknown>;
   research.contact_verification_status = "Verified";
   research.contact_verified_at = now;
+  if (Array.isArray(research.missing_data)) {
+    research.missing_data = research.missing_data.filter(
+      (item) => !/contact|email verification|verified email/i.test(String(item)),
+    );
+  }
   const patch: Record<string, unknown> = {
     email,
     email_norm: normalizeEmail(email) ?? email,
@@ -65,9 +71,16 @@ async function persistVerified(ownerId: string, lead: Record<string, unknown>, e
     research,
     updated_at: now,
   };
-  // A needs_contact lead whose research already ran goes back to researched
-  // so Qualify can score it; other statuses are left alone.
-  if (String(lead.status ?? "") === "needs_contact") patch.status = "researched";
+  // Verified must land in the next honest pipeline stage. Previously only
+  // needs_contact moved, so verified needs_research/new/queued leads stayed
+  // stranded even when their stored research was complete.
+  const status = String(lead.status ?? "");
+  if (["needs_contact", "needs_research", "new", "queued_research", "researched"].includes(status)) {
+    const hasResearch = Boolean(lead.research && typeof lead.research === "object");
+    const complete = hasResearch && assessResearchCompleteness({ research: research as never }).complete;
+    patch.status = complete ? "researched" : hasResearch ? "needs_research" : "queued_research";
+    patch.research_ok = complete;
+  }
   const { error } = await db().from("leads").update(patch as never).eq("id", String(lead.id)).eq("owner_id", ownerId);
   if (error) throw new Error(`Could not save verification for ${String(lead.business ?? lead.id)}: ${error.message}`);
 }

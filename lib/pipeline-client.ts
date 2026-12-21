@@ -39,6 +39,7 @@ import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData, sa
 import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import type { ComposedEmail } from "./compose";
 import { composeDuplicateSkips, composeQueueDiagnostics, selectComposeQueue } from "./compose-batch";
+import { hasStoredQualificationScore, qualifyQueueDiagnostics, selectQualifyQueue } from "./qualify-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
@@ -282,17 +283,52 @@ export async function runQualifyBatch(
     buildLiveKnowledgeDigest(uid),
   ]);
   const campaignMap = new Map<string, Campaign>(campaigns.map((c) => [c.id, c]));
+  const minScoreForLead = (lead: Lead) => {
+    const campaign = lead.campaign_id ? campaignMap.get(lead.campaign_id) : undefined;
+    return campaign?.config.min_score ?? settings.min_score ?? DEFAULT_CAMPAIGN_MIN_SCORE;
+  };
+  const diagnostics = qualifyQueueDiagnostics({ leads: allLeads, campaignId, minScoreForLead });
   const scoped = scopeLeadsByCampaign(allLeads, campaignId);
-  // Email gate: qualification only runs for verified addresses.
-  const queue = scoped.filter((l) => l.status === "researched" && hasVerifiedEmail(l));
-  const batch = queue.slice(0, limit);
   const details: string[] = [];
   const errors: string[] = [];
   let processed = 0;
+  let promoted = 0;
+  let belowMinimum = 0;
+  let needsResearch = 0;
+
+  // Repair stranded passes first: a stored score at/above the current
+  // minimum should already be qualified; no model call is needed.
+  const strandedPasses = scoped.filter(
+    (lead) =>
+      lead.status === "researched" &&
+      hasVerifiedEmail(lead) &&
+      hasStoredQualificationScore(lead) &&
+      (lead.score ?? 0) >= minScoreForLead(lead),
+  );
+  for (const lead of strandedPasses.slice(0, limit)) {
+    await updateLeadFields(uid, lead.id, { status: "qualified" });
+    promoted += 1;
+    processed += 1;
+    details.push(`${lead.business ?? lead.email ?? "Prospect"}: ${lead.score}/100 (qualified)`);
+  }
+
+  const queue = selectQualifyQueue({
+    leads: allLeads,
+    campaignId,
+    minScoreForLead,
+    limit: Number.MAX_SAFE_INTEGER,
+  });
+  const batch = queue.slice(0, Math.max(0, limit - promoted));
 
   for (let i = 0; i < batch.length; i++) {
-    const lead = batch[i];
+    const queued = batch[i];
     try {
+      // List reads omit heavy research. Qualify must load the full row;
+      // passing the list row made every lead look research-less and sent
+      // newly verified prospects to needs_research without scoring.
+      const lead = queued.research
+        ? queued
+        : (await getLeadDetail(uid, queued.id).catch(() => null)) ?? queued;
       const campaign = lead.campaign_id ? campaignMap.get(lead.campaign_id) : undefined;
       const cfg = campaign?.config ?? {
         services: ["Website redesign"],
@@ -310,7 +346,7 @@ export async function runQualifyBatch(
         identity: "company",
         extra_instructions: "",
       };
-      const minScore = cfg.min_score ?? settings.min_score ?? DEFAULT_CAMPAIGN_MIN_SCORE;
+      const minScore = minScoreForLead(lead);
       const { qualification } = await authedPost<{ qualification: QualificationResult }>(
         "/api/ai/qualify",
         {
@@ -322,11 +358,7 @@ export async function runQualifyBatch(
           model: settings.model,
         },
       );
-      // Infrastructure/research failure => needs_research with the previous
-      // score kept; below the campaign minimum is researched, not
-      // disqualified. Only evidence-based not_qualified disqualifies.
       const nextStatus = statusAfterQualification(qualification, minScore);
-
       await updateLeadFields(uid, lead.id, {
         score: qualification.score ?? lead.score ?? null,
         priority: qualification.category,
@@ -338,14 +370,17 @@ export async function runQualifyBatch(
         category: qualification.category,
       });
       processed += 1;
+      if (nextStatus === "qualified") promoted += 1;
+      else if (nextStatus === "needs_research") needsResearch += 1;
+      else if (nextStatus === "researched") belowMinimum += 1;
       details.push(
         qualification.score === null || qualification.score === undefined
           ? `${lead.business ?? lead.email ?? "Prospect"}: not scored (${nextStatus})`
-          : `${lead.business ?? lead.email ?? "Prospect"}: ${qualification.score}/100 (${nextStatus})`,
+          : `${lead.business ?? lead.email ?? "Prospect"}: ${qualification.score}/100 (${nextStatus === "researched" ? `below minimum ${minScore}` : nextStatus})`,
       );
       if (i < batch.length - 1) await sleep(900);
     } catch (err) {
-      errors.push(`${lead.business ?? lead.email ?? lead.id}: ${errorMessage(err)}`);
+      errors.push(`${queued.business ?? queued.email ?? queued.id}: ${errorMessage(err)}`);
       if (isQuotaError(err)) break;
     }
   }
@@ -354,11 +389,17 @@ export async function runQualifyBatch(
     await writeAuditLog(uid, "qualify_batch", "campaign", campaignId ?? "all", { processed });
   }
 
+  const remaining = Math.max(0, queue.length - batch.length) +
+    Math.max(0, strandedPasses.length - Math.min(limit, strandedPasses.length));
+  const outcome = processed
+    ? `Scored/promoted ${processed}: ${promoted} qualified, ${belowMinimum} below minimum, ${needsResearch} need more research.`
+    : "No new prospects qualified.";
   return {
     processed,
-    remaining: Math.max(0, queue.length - batch.length),
+    remaining,
     details,
     errors,
+    info: `${outcome} ${diagnostics.summary}`,
   };
 }
 

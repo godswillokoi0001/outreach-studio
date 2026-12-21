@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -30,6 +30,7 @@ import { campaignCanRunBatches } from "@/lib/campaign-status";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import { DEFAULT_CRITERIA, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
 import { countLeadBuckets } from "@/lib/lead-counts";
+import { qualifyQueueDiagnostics } from "@/lib/qualify-batch";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
 import { authedPost, errorMessage } from "@/lib/client";
 import { buildLiveKnowledgeDigest, runComposeBatch } from "@/lib/pipeline-client";
@@ -604,7 +605,8 @@ export default function ResearchPage() {
   const discoverReady = Boolean(
     criteria.industry.trim() || criteria.focus.trim() || criteria.services.length > 0 || geoSummary(geo),
   );
-  const activeCounts = useMemo(() => {
+  const activeMinScore = active?.config.min_score ?? 75;
+  const activeCounts = (() => {
     const campLeads = leads.filter((l) => l.campaign_id === campaignId);
     const buckets = countLeadBuckets(campLeads);
     return {
@@ -615,8 +617,13 @@ export default function ResearchPage() {
       qualified: buckets.qualified,
       verifiedEmail: buckets.verifiedEmail,
       needsContact: buckets.needsContact,
+      qualifyDiagnostics: qualifyQueueDiagnostics({
+        leads: campLeads,
+        campaignId,
+        minScoreForLead: () => activeMinScore,
+      }),
     };
-  }, [leads, campaignId]);
+  })();
 
   const discover = async () => {
     if (busy !== null) return;
@@ -1015,6 +1022,9 @@ export default function ResearchPage() {
                 {!campaignCanRunBatches(active?.status)
                   ? ` This campaign is ${label(active?.status ?? "")}, so batches are disabled until it is approved${active?.status === "paused" ? " or resumed" : ""}.`
                   : ""}
+              </p>
+              <p className="hint" style={{ marginBottom: 10 }} role="status">
+                {activeCounts.qualifyDiagnostics.summary} Write only drafts qualified prospects without a live first email; already drafted/scheduled prospects are skipped as duplicates.
               </p>
               {activeCounts.needsContact > 0 && (
                 <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
