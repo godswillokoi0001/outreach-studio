@@ -21,6 +21,13 @@ import {
   type VerifyLeadLike,
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
+import {
+  assessEntityMatch,
+  emailCompanyDomain,
+  inferLeadWebsite,
+  partitionIssuesByVerification,
+} from "./research-evidence";
+import { assessResearchCompleteness } from "./research-completeness";
 import type { Lead, ResearchResult } from "./types";
 
 export type MicroResearchStatus = "verified" | "limited_public_info";
@@ -39,28 +46,17 @@ export interface MicroResearchOutcome {
   hookCandidates: string[];
   /** Verified, quotable mission/craft facts for the warm opening line. */
   appreciationHooks: string[];
+  /** Hooks with the exact page words they came from, for provenance. */
+  appreciationHookEvidence: { hook: string; exactQuote: string }[];
   summary: string;
   confidence: number;
+  /** When the site was checked (ISO timestamp). */
+  checkedAt: string;
+  /** True when the checked site does not plausibly belong to this lead. */
+  entityMismatch: boolean;
+  entityMismatchReason: string | null;
 }
 
-const FREEMAIL_DOMAINS = new Set([
-  "gmail.com",
-  "googlemail.com",
-  "yahoo.com",
-  "yahoo.co.uk",
-  "outlook.com",
-  "hotmail.com",
-  "live.com",
-  "icloud.com",
-  "me.com",
-  "aol.com",
-  "protonmail.com",
-  "proton.me",
-  "gmx.com",
-  "mail.com",
-  "yandex.com",
-  "zoho.com",
-]);
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -90,12 +86,7 @@ export function isStaleResearch(lead: Pick<Lead, "research" | "research_at">): b
 }
 
 export function domainFromEmail(email?: string | null): string | null {
-  const clean = (email ?? "").trim().toLowerCase();
-  const at = clean.lastIndexOf("@");
-  if (at <= 0) return null;
-  const domain = clean.slice(at + 1).replace(/[^a-z0-9.-]/g, "");
-  if (!domain.includes(".") || FREEMAIL_DOMAINS.has(domain)) return null;
-  return domain;
+  return emailCompanyDomain(email);
 }
 
 /**
@@ -103,19 +94,7 @@ export function domainFromEmail(email?: string | null): string | null {
  * company domain of a work email. Freemail domains are never inspected.
  */
 export function resolveLeadWebsite(lead: Pick<Lead, "website" | "email">): string | null {
-  const raw = (lead.website ?? "").trim();
-  if (raw) {
-    try {
-      const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-      const parsed = new URL(withScheme);
-      if (!parsed.hostname.includes(".")) return null;
-      return parsed.toString();
-    } catch {
-      return null;
-    }
-  }
-  const domain = domainFromEmail(lead.email);
-  return domain ? `https://${domain}` : null;
+  return inferLeadWebsite(lead);
 }
 
 function decodeEntities(value: string): string {
@@ -273,8 +252,17 @@ export function isVisitorSlogan(text: string): boolean {
   return VISITOR_SLOGAN_RE.test(String(text ?? ""));
 }
 
-export function extractAppreciationHooks(html: string, parsed: ParsedSite): string[] {
-  const hooks: string[] = [];
+export interface AppreciationHookEvidence {
+  hook: string;
+  /** Exact words from the page the hook was derived from (never paraphrased). */
+  exactQuote: string;
+}
+
+export function extractAppreciationHooksWithEvidence(
+  html: string,
+  parsed: ParsedSite,
+): AppreciationHookEvidence[] {
+  const hooks: AppreciationHookEvidence[] = [];
   const seen = new Set<string>();
   const push = (value: string) => {
     const text = toPlainObservation(value);
@@ -282,7 +270,7 @@ export function extractAppreciationHooks(html: string, parsed: ParsedSite): stri
     const key = text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     if (seen.has(key)) return;
     seen.add(key);
-    hooks.push(text);
+    hooks.push({ hook: text, exactQuote: decodeEntities(value).replace(/\s+/g, " ").trim() });
   };
 
   // 1) The meta description is written for humans; the <title> is written for
@@ -293,7 +281,14 @@ export function extractAppreciationHooks(html: string, parsed: ParsedSite): stri
 
   // 2) The H1, only when it is a real observation rather than an SEO/policy
   //    page name.
-  if (parsed.heading) push(headingObservation(parsed.heading));
+  if (parsed.heading) {
+    const observation = headingObservation(parsed.heading);
+    if (observation) {
+      const before = hooks.length;
+      push(observation);
+      if (hooks.length > before) hooks[hooks.length - 1].exactQuote = parsed.heading;
+    }
+  }
 
   // 3) Section headings that describe what they actually do.
   for (const match of (html ?? "").matchAll(/<h[23][^>]*>([\s\S]{0,200}?)<\/h[23]>/gi)) {
@@ -301,7 +296,12 @@ export function extractAppreciationHooks(html: string, parsed: ParsedSite): stri
       .replace(/\s+/g, " ")
       .trim();
     if (text.length < 4 || /^(?:menu|home|contact|login|search)$/i.test(text)) continue;
-    push(headingObservation(text));
+    const observation = headingObservation(text);
+    if (observation) {
+      const before = hooks.length;
+      push(observation);
+      if (hooks.length > before) hooks[hooks.length - 1].exactQuote = text;
+    }
     if (hooks.length >= 5) break;
   }
 
@@ -319,6 +319,10 @@ export function extractAppreciationHooks(html: string, parsed: ParsedSite): stri
   }
 
   return hooks.slice(0, 6);
+}
+
+export function extractAppreciationHooks(html: string, parsed: ParsedSite): string[] {
+  return extractAppreciationHooksWithEvidence(html, parsed).map((item) => item.hook);
 }
 
 export interface MicroResearchInput {
@@ -408,6 +412,7 @@ export async function inspectInternalPages(input: {
  */
 export async function microResearchSite(input: MicroResearchInput): Promise<MicroResearchOutcome> {
   const nowYear = input.nowYear ?? new Date().getFullYear();
+  const checkedAt = new Date().toISOString();
   const website = resolveLeadWebsite({ website: input.website ?? null, email: input.email ?? null });
 
   if (!website) {
@@ -424,9 +429,13 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       auditEvidence: [],
       hookCandidates: [],
       appreciationHooks: [],
+      appreciationHookEvidence: [],
       summary:
         "No public website was available for this prospect, so no website observations were made. Write an honest, respectful note without inventing site flaws.",
       confidence: 30,
+      checkedAt,
+      entityMismatch: false,
+      entityMismatchReason: null,
     };
   }
 
@@ -473,8 +482,12 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       auditEvidence: [],
       hookCandidates: [],
       appreciationHooks: [],
+      appreciationHookEvidence: [],
       summary: `The prospect's website (${website}) could not be reached during a live check (HTTP ${httpStatus || "no response"}). Use only public directory facts; do not claim anything about the site.`,
       confidence: 35,
+      checkedAt,
+      entityMismatch: false,
+      entityMismatchReason: null,
     };
   }
 
@@ -502,6 +515,9 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       evidence_type: "dom_visible",
       issue: `Broken internal page (${new URL(page.url).pathname})`,
       proof: `${page.url} returned HTTP ${page.status || "no response"} during a live check.`,
+      source_url: page.url,
+      checked_at: checkedAt,
+      verification: "verified",
     });
   }
   if (internalPages.some((page) => page.ok)) {
@@ -530,6 +546,9 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       evidence_type: "dom_visible",
       issue: "No HTTPS on the public site",
       proof: `${finalUrl} responded over http:// during a live check.`,
+      source_url: finalUrl,
+      checked_at: checkedAt,
+      verification: "verified",
     });
   }
   if (!parsed.hasViewport) {
@@ -543,6 +562,9 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       evidence_type: "dom_visible",
       issue: "Missing mobile viewport",
       proof: "Live HTML contained no viewport meta tag.",
+      source_url: finalUrl,
+      checked_at: checkedAt,
+      verification: "verified",
     });
   }
   if (parsed.copyrightYear && parsed.copyrightYear < nowYear - 1) {
@@ -556,6 +578,10 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       evidence_type: "dom_visible",
       issue: `Outdated copyright (${parsed.copyrightYear})`,
       proof: `Footer shows © ${parsed.copyrightYear}.`,
+      source_url: finalUrl,
+      checked_at: checkedAt,
+      exact_quote: `© ${parsed.copyrightYear}`,
+      verification: "verified",
     });
   }
   if (!parsed.hasPrimaryCta) {
@@ -569,6 +595,9 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
       evidence_type: "dom_visible",
       issue: "No obvious primary CTA",
       proof: "Landing page visible text had no booking/quote/consultation CTA.",
+      source_url: finalUrl,
+      checked_at: checkedAt,
+      verification: "verified",
     });
   }
   if (!parsed.hasContactLink) {
@@ -580,7 +609,8 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
     });
   }
 
-  const appreciationHooks = extractAppreciationHooks(html, parsed);
+  const appreciationHookEvidence = extractAppreciationHooksWithEvidence(html, parsed);
+  const appreciationHooks = appreciationHookEvidence.map((item) => item.hook);
 
   const hookCandidates: string[] = [];
   if (parsed.heading && !isJunkTitle(parsed.heading) && parsed.heading.length >= 8) {
@@ -593,8 +623,20 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
     hookCandidates.push(`Verified site observation: ${auditEvidence[0].issue.toLowerCase()}.`);
   }
 
+  const entity = assessEntityMatch({
+    business: input.business,
+    email: input.email,
+    siteUrl: finalUrl,
+    siteTitle: parsed.title,
+    siteHeading: parsed.heading,
+    siteText: visibleText(html).slice(0, 6_000),
+  });
+  const entityMismatch = entity.status === "mismatch";
+
   return {
-    status: "verified",
+    // A reachable site that belongs to somebody else is not verified
+    // research for this lead, however clean the fetch was.
+    status: entityMismatch ? "limited_public_info" : "verified",
     reachable: true,
     httpStatus,
     finalUrl,
@@ -606,6 +648,7 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
     auditEvidence,
     hookCandidates,
     appreciationHooks,
+    appreciationHookEvidence,
     summary:
       [
         parsed.description && !isPolicyPageText(parsed.description)
@@ -618,7 +661,10 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
         .filter(Boolean)
         .join(" ")
         .slice(0, 600) || `Live site verified at ${finalUrl}.`,
-    confidence: auditEvidence.length > 0 ? 78 : 62,
+    confidence: entityMismatch ? 30 : auditEvidence.length > 0 ? 78 : 62,
+    checkedAt,
+    entityMismatch,
+    entityMismatchReason: entityMismatch ? entity.reason : null,
   };
 }
 
@@ -652,8 +698,11 @@ export function mergeMicroResearch(
       : "reachable";
 
   // Two distinct buckets: warm appreciation material never doubles as a problem.
-  const verifiedIssues: NonNullable<ResearchResult["verified_site_issues"]> = [
+  // Issues without a real source URL + timestamp (legacy records, model
+  // observations) are downgraded to needs-check, never labelled verified.
+  const allIssues: NonNullable<ResearchResult["verified_site_issues"]> = [
     ...(base.verified_site_issues ?? []),
+    ...(base.unverified_site_issues ?? []),
     ...outcome.auditEvidence.map((e) => ({
       category:
         e.evidence_type === "broken_link"
@@ -672,10 +721,24 @@ export function mergeMicroResearch(
               ? ("vision_screenshot" as const)
               : ("dom_verified" as const),
       proof: e.proof,
+      source_url: e.source_url,
+      checked_at: e.checked_at,
+      exact_quote: e.exact_quote,
+      verification: e.verification,
     })),
-  ].slice(0, 8);
+  ];
+  const deduped = Array.from(
+    new Map(allIssues.map((issue) => [`${issue.category}:${issue.issue.toLowerCase()}`, issue])).values(),
+  );
+  const partitioned = partitionIssuesByVerification(
+    outcome.entityMismatch
+      ? deduped.map((issue) => ({ ...issue, verification: "unverified" as const }))
+      : deduped,
+  );
+  const verifiedIssues = partitioned.verified.slice(0, 8);
+  const unverifiedIssues = partitioned.unverified.slice(0, 8);
 
-  return {
+  const merged: ResearchResult = {
     ...base,
     business_name_confirmed: base.business_name_confirmed || Boolean(lead.business),
     industry: base.industry || lead.industry || "",
@@ -684,12 +747,29 @@ export function mergeMicroResearch(
     website_facts: Array.from(new Set([...(base.website_facts ?? []), ...outcome.websiteFacts])).slice(0, 12),
     findings: [...(base.findings ?? []), ...outcome.findings].slice(0, 10),
     verified_site_issues: verifiedIssues,
+    unverified_site_issues: unverifiedIssues,
+    entity_mismatch: outcome.entityMismatch,
+    entity_mismatch_reason: outcome.entityMismatchReason,
     opportunity_findings: verifiedIssues,
     appreciation_hooks: Array.from(
       new Set([...(base.appreciation_hooks ?? []), ...outcome.appreciationHooks]),
     )
       .filter((hook) => !isVisitorSlogan(hook))
       .slice(0, 6),
+    provenance: [
+      ...(base.provenance ?? []),
+      ...(outcome.entityMismatch
+        ? []
+        : outcome.appreciationHookEvidence.map((item) => ({
+            field: "appreciation_hook" as const,
+            value: item.hook,
+            source_url: outcome.finalUrl,
+            source_type: "official_site" as const,
+            exact_quote: item.exactQuote,
+            confidence: "verified" as const,
+            checked_at: outcome.checkedAt,
+          }))),
+    ].slice(0, 24),
     personalized_hook_candidates: Array.from(
       new Set([...(base.personalized_hook_candidates ?? []), ...outcome.hookCandidates]),
     ).slice(0, 6),
@@ -704,9 +784,17 @@ export function mergeMicroResearch(
         : "Lead with a specific observation about their business, not generic praise."),
     confidence: Math.max(base.confidence ?? 0, outcome.confidence),
     insufficient_data: outcome.status === "limited_public_info",
-    research_status: outcome.status,
+    research_status: "limited_public_info",
     notes: [base.notes, outcome.summary].filter(Boolean).join("\n").slice(0, 1_500),
-    checked_at: new Date().toISOString(),
+    checked_at: outcome.checkedAt,
+  };
+  // "Verified" is earned by completeness + sourced evidence + entity match,
+  // never by the fetch merely succeeding.
+  const completeness = assessResearchCompleteness({ research: merged, researchAt: outcome.checkedAt });
+  return {
+    ...merged,
+    research_status: completeness.complete ? "verified" : "limited_public_info",
+    missing_data: completeness.complete ? [] : completeness.missing,
   };
 }
 
@@ -767,21 +855,27 @@ export async function ensureLeadMicroResearch(
     return activeLead;
   }
   const research = mergeMicroResearch(activeLead.research, outcome, activeLead);
+  const researchOk = research.research_status === "verified";
   const client = supabaseServer;
   if (client && options?.persist !== false) {
     try {
-      await client
+      const { error } = await client
         .from("leads")
         .update({
           research,
-          research_at: new Date().toISOString(),
-          research_ok: outcome.status === "verified",
+          research_at: outcome.checkedAt,
+          research_ok: researchOk,
         } as never)
         .eq("id", activeLead.id)
         .eq("owner_id", ownerId);
-    } catch {
-      /* mirror table or offline: the enriched record is still used for this draft */
+      if (error) {
+        console.error(`[micro-research] Failed to persist research for lead ${activeLead.id}: ${error.message}`);
+      }
+    } catch (err) {
+      console.error(
+        `[micro-research] Failed to persist research for lead ${activeLead.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
-  return { ...activeLead, research, research_at: new Date().toISOString(), research_ok: outcome.status === "verified" };
+  return { ...activeLead, research, research_at: outcome.checkedAt, research_ok: researchOk };
 }

@@ -5141,7 +5141,7 @@ test("email drafting still runs exactly ONE LLM call when the deterministic gate
       awareness_level: "problem_aware",
       recommended_template_id: "T1",
       personalized_hook_candidates: ["booking page takes six taps"],
-      verified_facts: [{ fact: "Six taps to book on mobile", source: "site check" }],
+      verified_facts: [{ fact: "Six taps to book on mobile", source: "https://harbordental.com/" }],
       website_facts: ["No viewport meta tag"],
       verified_site_issues: [
         {
@@ -5150,6 +5150,8 @@ test("email drafting still runs exactly ONE LLM call when the deterministic gate
           fix: "Add a viewport meta tag",
           evidence_type: "dom_verified",
           proof: "Live HTML had no viewport meta tag.",
+          source_url: "https://harbordental.com/",
+          checked_at: new Date().toISOString(),
         },
         {
           category: "layout_visual",
@@ -5157,6 +5159,8 @@ test("email drafting still runs exactly ONE LLM call when the deterministic gate
           fix: "Shorten the booking path",
           evidence_type: "dom_verified",
           proof: "Booking flow measured at six taps from the hero.",
+          source_url: "https://harbordental.com/",
+          checked_at: new Date().toISOString(),
         },
       ],
       audit_evidence: [
@@ -5164,6 +5168,8 @@ test("email drafting still runs exactly ONE LLM call when the deterministic gate
           evidence_type: "dom_visible",
           issue: "No mobile viewport",
           proof: "Live HTML had no viewport meta tag.",
+          source_url: "https://harbordental.com/",
+          checked_at: new Date().toISOString(),
         },
       ],
       research_status: "verified",
@@ -6490,6 +6496,8 @@ test("anti-hallucination gate drops issues without concrete proof", () => {
     fix: "Add About, Services and Contact links",
     evidence_type: "dom_verified" as const,
     proof: 'Only <a href="/">Home</a> found in the header',
+    source_url: "https://addicksumc.com/",
+    checked_at: "2026-11-28T12:00:00.000Z",
   };
   const blankProof = { ...proven, proof: "   " };
   const incomplete = { ...proven, issue: "Navbar inspection", proof: "Screenshot capture incomplete" };
@@ -6585,12 +6593,23 @@ test("micro-research keeps appreciation hooks and opportunity findings in separa
       websiteFacts: [],
       findings: [],
       auditEvidence: [
-        { evidence_type: "dom_visible", issue: "Missing mobile viewport", proof: "Live HTML had no viewport meta tag." },
+        {
+          evidence_type: "dom_visible",
+          issue: "Missing mobile viewport",
+          proof: "Live HTML had no viewport meta tag.",
+          source_url: "https://gracechurch-austin.org/",
+          checked_at: "2026-11-28T12:00:00.000Z",
+          verification: "verified",
+        },
       ],
       hookCandidates: [],
       appreciationHooks: hooks,
+      appreciationHookEvidence: hooks.map((hook) => ({ hook, exactQuote: hook })),
       summary: "Grace Church serves East Austin families.",
       confidence: 72,
+      checkedAt: "2026-11-28T12:00:00.000Z",
+      entityMismatch: false,
+      entityMismatchReason: null,
     },
     { business: "Grace Church", industry: "Church", location: "Austin" },
   );
@@ -6796,6 +6815,12 @@ test("compose and rewrite re-run deep research instead of recycling a stale sing
       proof: "No viewport meta tag in the HTML",
     },
   ];
+  for (const freshIssue of freshIssues) {
+    Object.assign(freshIssue, {
+      source_url: "https://addicksumc.com/",
+      checked_at: new Date(now).toISOString(),
+    });
+  }
   const freshResearch = {
     ...staleResearch,
     summary: "Addicks UMC shows an expired Fall Festival flyer, a Home-only navbar and a cramped layout.",
@@ -6805,6 +6830,8 @@ test("compose and rewrite re-run deep research instead of recycling a stale sing
       evidence_type: "dom_visible" as const,
       issue: issue.issue,
       proof: issue.proof,
+      source_url: "https://addicksumc.com/",
+      checked_at: new Date(now).toISOString(),
     })),
     verified_site_issues: freshIssues,
     opportunity_findings: freshIssues,
@@ -9665,6 +9692,8 @@ test("rewrite proof receipt cites the strongest live proof and the verified name
           fix: "Increase size",
           evidence_type: "dom_verified",
           proof: "button font is 11px",
+          source_url: "https://gracechurch.org/",
+          checked_at: "2026-11-30T12:00:00.000Z",
         },
         {
           category: "performance_mobile",
@@ -9673,6 +9702,8 @@ test("rewrite proof receipt cites the strongest live proof and the verified name
           fix: "Rebuild the nav",
           evidence_type: "lighthouse",
           proof: "tap targets are 18px",
+          source_url: "https://gracechurch.org/",
+          checked_at: "2026-11-30T12:00:00.000Z",
         },
       ],
     },

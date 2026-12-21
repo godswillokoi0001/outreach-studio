@@ -30,6 +30,14 @@ export interface AuditEvidenceItem {
   proof: string;
   /** Major findings are visitor-facing breakage; minor ones are polish notes. */
   severity?: "major" | "minor";
+  /** Page that was actually checked. Without it the item is not verified. */
+  source_url?: string;
+  /** When the source page was checked (ISO timestamp). */
+  checked_at?: string;
+  /** Exact words copied from the source page, when the proof quotes it. */
+  exact_quote?: string;
+  /** "unverified" = model/vision observation or missing provenance: needs check. */
+  verification?: "verified" | "unverified";
 }
 
 /** A single verified website issue with category, description, fix, and concrete proof. */
@@ -41,6 +49,14 @@ export interface VerifiedSiteIssue {
   proof: string;
   /** Major = a visitor sees a broken/cluttered experience; minor = nitpick. */
   severity?: "major" | "minor";
+  /** Page that was actually checked. Without it the issue is not verified. */
+  source_url?: string;
+  /** When the source page was checked (ISO timestamp). */
+  checked_at?: string;
+  /** Exact words copied from the source page, when the proof quotes it. */
+  exact_quote?: string;
+  /** "unverified" = model/vision observation or missing provenance: needs check. */
+  verification?: "verified" | "unverified";
 }
 
 export interface ResearchProvenance {
@@ -50,6 +66,8 @@ export interface ResearchProvenance {
   source_type: "official_site" | "subpage" | "web_search" | "dom_audit" | "lighthouse";
   exact_quote: string;
   confidence: "verified" | "uncertain";
+  /** When the source was checked (ISO timestamp), when known. */
+  checked_at?: string;
 }
 
 export interface ResearchResult {
@@ -80,6 +98,14 @@ export interface ResearchResult {
   socials?: { platform: string; url: string; verification_status?: string }[];
   contact_source_urls?: { channel: string; value: string; sourceUrl: string }[];
   verified_site_issues?: VerifiedSiteIssue[];
+  /**
+   * Issues that could not be verified (model/vision observations, or no real
+   * source URL/timestamp). Kept visible as needs-check; never cited as proof.
+   */
+  unverified_site_issues?: VerifiedSiteIssue[];
+  /** True when the researched site does not plausibly belong to this lead. */
+  entity_mismatch?: boolean;
+  entity_mismatch_reason?: string | null;
   /**
    * Verified, quotable facts about the prospect's mission, community and craft.
    * Used for the warm God-Level opening line — never for fault-finding.
@@ -526,4 +552,8 @@ export interface ReResearchResponse {
   manual_research_reason?: string | null;
   appreciation_hooks?: string[];
   decision_maker?: { name: string; role: string } | null;
+  /** Set when research/redraft persistence failed; success is never faked. */
+  persistence_error?: string | null;
+  /** Set when the redraft itself failed, with the reason. */
+  redraft_error?: string | null;
 }

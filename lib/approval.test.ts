@@ -24,7 +24,7 @@ const completeResearch = {
   website_status: "reachable",
   insufficient_data: false,
   checked_at: "2026-12-20T10:00:00.000Z",
-  verified_facts: [{ fact: "Runs a food bank", source: "https://example.org/about" }],
+  verified_facts: [{ fact: "Runs a food bank", source: "https://gracechurch.org/about" }],
 };
 const lead = { research: completeResearch, research_at: completeResearch.checked_at, research_ok: true };
 

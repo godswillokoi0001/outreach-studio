@@ -45,13 +45,89 @@ function LinkRow({ label, href, text }: { label: string; href: string | null; te
   );
 }
 
-/** Only issues with real proof are ever shown — no guesses, no placeholders. */
-function groundedIssues(research: ResearchResult | null): VerifiedSiteIssue[] {
-  return (research?.verified_site_issues ?? [])
-    .filter((issue) => issue && issue.issue?.trim() && issue.fix?.trim() && issue.proof?.trim())
-    .sort((a, b) =>
-      a.severity === b.severity ? 0 : a.severity === "major" ? -1 : 1,
-    );
+function bySeverity(a: VerifiedSiteIssue, b: VerifiedSiteIssue): number {
+  return a.severity === b.severity ? 0 : a.severity === "major" ? -1 : 1;
+}
+
+function hasProof(issue: VerifiedSiteIssue): boolean {
+  return Boolean(issue && issue.issue?.trim() && issue.fix?.trim() && issue.proof?.trim());
+}
+
+/** Verified = real source page + checked-at timestamp behind the proof. */
+function isVerified(issue: VerifiedSiteIssue): boolean {
+  return Boolean(
+    issue.verification !== "unverified" &&
+      issue.source_url?.trim() &&
+      issue.checked_at &&
+      !Number.isNaN(Date.parse(issue.checked_at)),
+  );
+}
+
+function verifiedIssues(research: ResearchResult | null): VerifiedSiteIssue[] {
+  return (research?.verified_site_issues ?? []).filter(hasProof).filter(isVerified).sort(bySeverity);
+}
+
+/** Needs-check findings stay visible, honestly labelled — never as proof. */
+function unverifiedIssues(research: ResearchResult | null): VerifiedSiteIssue[] {
+  const legacy = (research?.verified_site_issues ?? []).filter(hasProof).filter((i) => !isVerified(i));
+  return [...legacy, ...(research?.unverified_site_issues ?? []).filter(hasProof)].sort(bySeverity);
+}
+
+function IssueCard({ issue, verified }: { issue: VerifiedSiteIssue; verified: boolean }) {
+  const source = safeHref(issue.source_url);
+  return (
+    <div
+      style={{
+        border: "1px solid var(--line-soft)",
+        borderRadius: 8,
+        padding: "8px 10px",
+        background: "var(--surface-2)",
+        opacity: verified ? 1 : 0.85,
+      }}
+    >
+      <div className="tiny" style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4, flexWrap: "wrap" }}>
+        <span
+          className="badge"
+          style={{
+            fontWeight: 700,
+            ...(issue.severity === "major"
+              ? { background: "#fde2e1", color: "#8a1c17" }
+              : { background: "#eef1f5", color: "#4a5568" }),
+          }}
+        >
+          {issue.severity === "major" ? "MAJOR" : "MINOR"}
+        </span>
+        <span className="badge">{issue.category.replace(/_/g, " ")}</span>
+        <span className="badge">{issue.evidence_type.replace(/_/g, " ")}</span>
+        {!verified && <span className="badge badge-warn">needs check</span>}
+      </div>
+      <div style={{ fontSize: 13, fontWeight: 600 }}>{issue.issue}</div>
+      <div className="tiny" style={{ marginTop: 3 }}>
+        <strong>Fix:</strong> {issue.fix}
+      </div>
+      <div className="tiny" style={{ marginTop: 2, opacity: 0.85 }}>
+        <strong>Proof:</strong> {issue.proof}
+      </div>
+      {issue.exact_quote && (
+        <div className="tiny" style={{ marginTop: 2, opacity: 0.85 }}>
+          <strong>Exact quote:</strong> “{issue.exact_quote}”
+        </div>
+      )}
+      <div className="tiny" style={{ marginTop: 2, opacity: 0.75 }}>
+        {source ? (
+          <>
+            Source:{" "}
+            <a href={source} target="_blank" rel="noopener noreferrer">
+              {hostOf(issue.source_url)}
+            </a>
+            {issue.checked_at ? ` · checked ${new Date(issue.checked_at).toLocaleDateString()}` : ""}
+          </>
+        ) : (
+          "No source page recorded — not verified."
+        )}
+      </div>
+    </div>
+  );
 }
 
 const STEPS = [
@@ -74,6 +150,7 @@ export function LeadResearchModal({
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const stepTimer = useRef<number | null>(null);
 
   useEffect(() => {
@@ -96,6 +173,14 @@ export function LeadResearchModal({
       const result = await onReResearch(lead);
       setReResearched(result.research);
       setStep(2);
+      const notices = [
+        result.persistence_error ? `Research was not saved: ${result.persistence_error}` : null,
+        result.redraft_error ? `Email was not redrafted: ${result.redraft_error}` : null,
+        result.needs_manual_research && result.manual_research_reason
+          ? result.manual_research_reason
+          : null,
+      ].filter(Boolean);
+      setNotice(notices.length > 0 ? notices.join(" ") : null);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -111,7 +196,8 @@ export function LeadResearchModal({
   const tier = research?.tier ?? lead.score_reason?.tier;
   const emailType = research?.email_type;
   const socials = research?.socials ?? [];
-  const issues = groundedIssues(research);
+  const issues = verifiedIssues(research);
+  const needsCheck = unverifiedIssues(research);
   const sources = research?.contact_source_urls ?? [];
   const websiteHref = safeHref(lead.website);
   const phoneHref = lead.phone ? `tel:${lead.phone.replace(/[^\d+]/g, "")}` : null;
@@ -205,6 +291,12 @@ export function LeadResearchModal({
           </div>
         )}
 
+        {notice && (
+          <div className="card" style={{ marginTop: 12, padding: 12 }} aria-live="polite">
+            <div className="tiny">{notice}</div>
+          </div>
+        )}
+
         <div className="card" style={{ marginTop: 14, padding: 12 }}>
           <div className="strong" style={{ marginBottom: 8 }}>Contact</div>
           <div className="stack" style={{ gap: 4 }}>
@@ -245,41 +337,16 @@ export function LeadResearchModal({
             {tier ? ` · Tier ${tier}` : ""}
           </div>
 
+          {research?.entity_mismatch && (
+            <div className="tiny" style={{ marginBottom: 8, color: "var(--bad, #d1453b)" }}>
+              {research.entity_mismatch_reason ??
+                "The researched site does not plausibly belong to this lead — check the website on the record."}
+            </div>
+          )}
           {issues.length > 0 ? (
             <div className="stack" style={{ gap: 8 }}>
               {issues.map((issue, index) => (
-                <div
-                  key={`${issue.category}-${index}`}
-                  style={{
-                    border: "1px solid var(--line-soft)",
-                    borderRadius: 8,
-                    padding: "8px 10px",
-                    background: "var(--surface-2)",
-                  }}
-                >
-                  <div className="tiny" style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
-                    <span
-                      className="badge"
-                      style={{
-                        fontWeight: 700,
-                        ...(issue.severity === "major"
-                          ? { background: "#fde2e1", color: "#8a1c17" }
-                          : { background: "#eef1f5", color: "#4a5568" }),
-                      }}
-                    >
-                      {issue.severity === "major" ? "MAJOR" : "MINOR"}
-                    </span>
-                    <span className="badge">{issue.category.replace(/_/g, " ")}</span>
-                    <span className="badge">{issue.evidence_type.replace(/_/g, " ")}</span>
-                  </div>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>{issue.issue}</div>
-                  <div className="tiny" style={{ marginTop: 3 }}>
-                    <strong>Fix:</strong> {issue.fix}
-                  </div>
-                  <div className="tiny" style={{ marginTop: 2, opacity: 0.85 }}>
-                    <strong>Proof:</strong> {issue.proof}
-                  </div>
-                </div>
+                <IssueCard key={`${issue.category}-${index}`} issue={issue} verified />
               ))}
             </div>
           ) : (
@@ -289,6 +356,27 @@ export function LeadResearchModal({
                 : "No verifiable issue was found on the live site — nothing is invented to fill the gap."}
             </div>
           )}
+
+          {needsCheck.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <div className="strong" style={{ marginBottom: 4 }}>Needs check (not verified)</div>
+              <div className="tiny" style={{ marginBottom: 8 }}>
+                These observations have no checked source page behind them yet, so they are not
+                used as proof in emails.
+              </div>
+              <div className="stack" style={{ gap: 8 }}>
+                {needsCheck.map((issue, index) => (
+                  <IssueCard key={`unverified-${issue.category}-${index}`} issue={issue} verified={false} />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {research?.missing_data?.length ? (
+            <div className="tiny" style={{ marginTop: 10 }}>
+              <strong>Still missing:</strong> {research.missing_data.join(" · ")}
+            </div>
+          ) : null}
 
           {(mobileShot || desktopShot) && (
             <div className="row" style={{ gap: 10, marginTop: 10, flexWrap: "wrap" }}>

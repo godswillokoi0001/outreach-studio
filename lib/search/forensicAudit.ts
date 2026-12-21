@@ -3,6 +3,7 @@ import { normalizeWebsite } from "@/lib/columns";
 import { LLMGateway } from "@/lib/llm/gateway";
 import { isFetchableUrl } from "@/lib/outreach-utils";
 import type { AuditEvidenceItem } from "@/lib/types";
+import { stampEvidence } from "@/lib/research-evidence";
 import { checkMobilePageSpeed, type PageSpeedMetrics } from "./pagespeed";
 import { getCachedSearchEnrichment, setCachedSearchEnrichment } from "./quotaAndCache";
 import { decodeHtmlEntities } from "./siteInspector";
@@ -280,6 +281,8 @@ function parseDataUrlBase64(dataUrl: string): { mimeType: string; dataBase64: st
 }
 
 function buildDeterministicAuditEvidence(input: {
+  sourceUrl: string;
+  checkedAt: string;
   isHttps: boolean;
   failureKind: ForensicAuditResult["failureKind"];
   httpStatus: number;
@@ -308,6 +311,7 @@ function buildDeterministicAuditEvidence(input: {
       issue: `Header/navigation link "${first.label}" leads to HTTP ${first.status}.`,
       evidence_type: "broken_link",
       proof: `${first.url} -> HTTP ${first.status}`,
+      source_url: first.url,
     });
   }
 
@@ -317,6 +321,7 @@ function buildDeterministicAuditEvidence(input: {
       issue: `Visible page copy still contains unfinished placeholder text ("${input.dom.visiblePlaceholders[0]}").`,
       evidence_type: "dom_visible",
       proof: `Visible DOM matched "${input.dom.visiblePlaceholders[0]}"`,
+      exact_quote: input.dom.visiblePlaceholders[0],
     });
   }
 
@@ -375,7 +380,10 @@ function buildDeterministicAuditEvidence(input: {
 
   const trimmed = sortBySeverity(items)
     .filter((item) => item.issue.trim() && item.proof.trim())
-    .slice(0, 8);
+    .slice(0, 8)
+    .map((item) =>
+      stampEvidence(item, { sourceUrl: input.sourceUrl, checkedAt: input.checkedAt }),
+    );
   const majorCount = trimmed.filter((item) => item.severity === "major").length;
   const mobileHealthy = !input.lighthouse || input.lighthouse.mobileScore >= 80;
   const siteLooksSolid =
@@ -416,7 +424,7 @@ export async function runForensicWebsiteAudit(
   const url = rawUrl ? normalizeWebsite(rawUrl) : null;
   if (!url || !isFetchableUrl(url)) return null;
 
-  const cacheKey = `forensic:v1:${url.toLowerCase().replace(/\/+$/, "")}`;
+  const cacheKey = `forensic:v2:${url.toLowerCase().replace(/\/+$/, "")}`;
   if (!options?.bypassCache) {
     const cached = await getCachedSearchEnrichment<ForensicAuditResult>(cacheKey);
     if (cached) return cached;
@@ -485,14 +493,19 @@ export async function runForensicWebsiteAudit(
         copyrightYear: null,
       };
 
+  const checkedAt = new Date().toISOString();
   const visualIssues: AuditEvidenceItem[] = html
-    ? inspectVisualAndStructuralMess(html)
+    ? inspectVisualAndStructuralMess(html, { sourceUrl: finalUrl, checkedAt })
         .map((issue) => ({
           issue: issue.issue,
           severity: issue.severity ?? "minor",
           evidence_type:
             issue.evidence_type === "date_check" ? "dom_visible" : (issue.evidence_type as AuditEvidenceItem["evidence_type"]),
           proof: issue.proof,
+          source_url: issue.source_url,
+          checked_at: issue.checked_at,
+          exact_quote: issue.exact_quote,
+          verification: issue.verification,
         }))
         .filter((issue) => issue.proof.trim())
     : [];
@@ -509,6 +522,9 @@ export async function runForensicWebsiteAudit(
               severity: issue.severity ?? "major",
               evidence_type: "broken_link" as const,
               proof: issue.proof,
+              source_url: issue.source_url,
+              checked_at: issue.checked_at,
+              verification: issue.verification,
             })),
           )
           .catch(() => [])
@@ -517,6 +533,8 @@ export async function runForensicWebsiteAudit(
   ]);
 
   const deterministic = buildDeterministicAuditEvidence({
+    sourceUrl: finalUrl,
+    checkedAt,
     isHttps,
     failureKind,
     httpStatus,
@@ -599,7 +617,19 @@ RULES:
                       ["lighthouse", "broken_link", "dom_visible", "vision_screenshot"].includes(x.evidence_type),
                   ),
               )
-              .map((x) => ({ ...x, severity: x.severity === "major" ? "major" : "minor" }) as AuditEvidenceItem)
+              .map(
+                (x) =>
+                  ({
+                    ...x,
+                    severity: x.severity === "major" ? "major" : "minor",
+                    // A vision model's reading of a screenshot is an
+                    // observation to check, not verified proof: its proof
+                    // text can be invented even when the page URL is real.
+                    source_url: finalUrl,
+                    checked_at: checkedAt,
+                    verification: "unverified",
+                  }) as AuditEvidenceItem,
+              )
               .slice(0, 3)
           : [];
 
@@ -645,7 +675,7 @@ RULES:
     auditEvidence,
     siteLooksSolid,
     overallVerdict,
-    checkedAt: new Date().toISOString(),
+    checkedAt,
   };
 
   await setCachedSearchEnrichment(cacheKey, "site", result);

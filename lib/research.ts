@@ -8,7 +8,18 @@ import {
   type VerifyLeadLike,
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
-import { analyseSiteHtml, extractAppreciationHooks, isStaleResearch } from "./micro-research";
+import {
+  analyseSiteHtml,
+  extractAppreciationHooksWithEvidence,
+  isStaleResearch,
+} from "./micro-research";
+import {
+  assessEntityMatch,
+  inferLeadWebsite,
+  isVerifiedEvidence,
+  partitionIssuesByVerification,
+  stampEvidence,
+} from "./research-evidence";
 import { supabaseServer } from "./supabase-server";
 import { assessResearchCompleteness } from "./research-completeness";
 import { stripOversizedInlineImages } from "./data-write";
@@ -281,6 +292,12 @@ export function filterGroundedSiteIssues(issues: VerifiedSiteIssue[] | null | un
       fix,
       evidence_type: issue.evidence_type,
       proof,
+      source_url: issue.source_url,
+      checked_at: issue.checked_at,
+      exact_quote: issue.exact_quote,
+      // No real source URL + timestamp (or an explicit model/vision marker)
+      // means needs-check, however confident the proof text sounds.
+      verification: isVerifiedEvidence(issue) ? "verified" : "unverified",
       // Findings without an explicit severity default by materiality: broken
       // navigation, stale events and layout breakage are visitor-facing majors.
       severity:
@@ -291,6 +308,13 @@ export function filterGroundedSiteIssues(issues: VerifiedSiteIssue[] | null | un
     });
   }
   return sortIssuesMajorFirst(grounded);
+}
+
+/** Only issues with real source provenance may be cited as verified. */
+export function verifiedOnlyIssues(
+  issues: VerifiedSiteIssue[] | null | undefined,
+): VerifiedSiteIssue[] {
+  return filterGroundedSiteIssues(issues).filter((issue) => issue.verification === "verified");
 }
 
 /** Major issues always lead both the modal and the compose/rewrite prompt. */
@@ -318,7 +342,7 @@ const CATEGORY_PRIORITY: VerifiedSiteIssue["category"][] = [
 export function strongestVerifiedIssue(
   issues: VerifiedSiteIssue[] | null | undefined,
 ): VerifiedSiteIssue | null {
-  const grounded = filterGroundedSiteIssues(issues);
+  const grounded = verifiedOnlyIssues(issues);
   if (grounded.length === 0) return null;
   return [...grounded].sort((a, b) => {
     // A MAJOR flaw always outranks a minor CTA tweak, then category priority,
@@ -351,8 +375,8 @@ export function researchNeedsDeepRefresh(
   const checked = Date.parse(lead.research_at ?? research.checked_at ?? "");
   if (!Number.isFinite(checked) || now - checked > DRAFT_RESEARCH_MAX_AGE_MS) return true;
 
-  const issues = research.verified_site_issues ?? [];
-  const evidence = research.audit_evidence ?? [];
+  const issues = verifiedOnlyIssues(research.verified_site_issues ?? []);
+  const evidence = (research.audit_evidence ?? []).filter((item) => isVerifiedEvidence(item));
   if (issues.length === 0 || evidence.length === 0) return true;
 
   const hasObviousSignal = issues.some((issue) =>
@@ -512,7 +536,7 @@ export async function ensureFreshResearchForDraft(
       ...lead,
       research: cached.research,
       research_at: new Date(now).toISOString(),
-      research_ok: cached.research.research_status === "verified",
+      research_ok: assessResearchCompleteness({ research: cached.research }).complete,
     };
   }
 
@@ -536,7 +560,7 @@ export async function ensureFreshResearchForDraft(
 
     deepRefreshCache.set(cacheKey, { at: now, research });
     const stamp = new Date(now).toISOString();
-    const researchOk = research.research_status === "verified";
+    const researchOk = assessResearchCompleteness({ research, researchAt: stamp }).complete;
 
     if (options?.persist !== false && supabaseServer) {
       try {
@@ -544,13 +568,20 @@ export async function ensureFreshResearchForDraft(
         // is dropped before the row is written so Postgres never accumulates
         // multi-megabyte strings that every later read has to transfer.
         const storable = stripOversizedInlineImages(research);
-        await supabaseServer
+        const { error: persistError } = await supabaseServer
           .from("leads")
           .update({ research: storable, research_at: stamp, research_ok: researchOk } as never)
           .eq("id", lead.id)
           .eq("owner_id", ownerId);
-      } catch {
-        /* mirror table or offline: the fresh record still grounds this draft */
+        if (persistError) {
+          console.error(
+            `[research] Failed to persist refreshed research for lead ${lead.id}: ${persistError.message}`,
+          );
+        }
+      } catch (err) {
+        console.error(
+          `[research] Failed to persist refreshed research for lead ${lead.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 
@@ -563,7 +594,7 @@ export async function ensureFreshResearchForDraft(
 
 /** Only grounded findings are allowed to steer the redrafted email. */
 export function buildVerifiedIssuesPromptBlock(issues: VerifiedSiteIssue[] | null | undefined): string {
-  const grounded = filterGroundedSiteIssues(issues);
+  const grounded = verifiedOnlyIssues(issues);
   if (grounded.length === 0) return "";
   return sortIssuesMajorFirst(grounded)
     .slice(0, 6)
@@ -572,6 +603,7 @@ export function buildVerifiedIssuesPromptBlock(issues: VerifiedSiteIssue[] | nul
         `${index + 1}. [${(issue.severity ?? "major").toUpperCase()} · ${issue.category}] ${issue.issue}`,
         `   Fix: ${issue.fix}`,
         `   Proof: ${issue.proof}`,
+        `   Source: ${issue.source_url} (checked ${issue.checked_at})`,
       ].join("\n"),
     )
     .join("\n");
@@ -584,8 +616,8 @@ export function buildVerifiedIssuesPromptBlock(issues: VerifiedSiteIssue[] | nul
 export function inspectNavigationStructure(
   html: string,
   baseUrl: string,
+  checkedAt: string = new Date().toISOString(),
 ): { navIssues: VerifiedSiteIssue[]; navHtml: string } {
-  void baseUrl;
   const issues: VerifiedSiteIssue[] = [];
   const headers: string[] = html.match(/<header[\s\S]*?<\/header>/gi) ?? [];
   const navs: string[] = html.match(/<nav[\s\S]*?<\/nav>/gi) ?? [];
@@ -609,6 +641,7 @@ export function inspectNavigationStructure(
       fix: "Add real navigation links (About, Services, Contact) with accessible dropdowns where needed",
       evidence_type: "dom_verified",
       proof: `Only one nav link found: "${labels[0]}" in ${navHtml.slice(0, 160).replace(/\s+/g, " ")}`,
+      exact_quote: labels[0],
     });
   }
 
@@ -640,7 +673,10 @@ export function inspectNavigationStructure(
     });
   }
 
-  return { navIssues: issues, navHtml };
+  return {
+    navIssues: issues.map((issue) => stampEvidence(issue, { sourceUrl: baseUrl, checkedAt })),
+    navHtml,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -650,11 +686,11 @@ export function inspectNavigationStructure(
 export function inspectLayoutAndVisuals(
   html: string,
   baseUrl: string,
+  checkedAt: string = new Date().toISOString(),
 ): {
   visualIssues: VerifiedSiteIssue[];
   layoutInfo: { bodyFontSize: string; containerMaxWidth: string | null; hasHeroCTA: boolean; hasViewport: boolean };
 } {
-  void baseUrl;
   const issues: VerifiedSiteIssue[] = [];
   let bodyFontSize = "unknown";
   let containerMaxWidth: string | null = null;
@@ -725,7 +761,10 @@ export function inspectLayoutAndVisuals(
     });
   }
 
-  return { visualIssues: issues, layoutInfo: { bodyFontSize, containerMaxWidth, hasHeroCTA: heroHasCta, hasViewport } };
+  return {
+    visualIssues: issues.map((issue) => stampEvidence(issue, { sourceUrl: baseUrl, checkedAt })),
+    layoutInfo: { bodyFontSize, containerMaxWidth, hasHeroCTA: heroHasCta, hasViewport },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -740,6 +779,7 @@ const MONTHS = [
 export function detectOutdatedSiteContent(
   html: string,
   currentDate: Date,
+  sourceUrl?: string | null,
 ): { outdatedIssues: VerifiedSiteIssue[]; copyrightYear: number | null } {
   const issues: VerifiedSiteIssue[] = [];
   const text = stripHtml(html);
@@ -754,6 +794,7 @@ export function detectOutdatedSiteContent(
       fix: `Update the footer to © ${currentDate.getFullYear()}`,
       evidence_type: "date_check",
       proof: `Footer reads © ${copyrightYear}; today is ${currentDate.toISOString().slice(0, 10)}`,
+      exact_quote: `© ${copyrightYear}`,
     });
   }
 
@@ -781,10 +822,18 @@ export function detectOutdatedSiteContent(
       fix: "Remove or archive the expired event and feature what is actually happening now",
       evidence_type: "date_check",
       proof: `"${sentence.slice(0, 160)}" is dated ${eventDate.toISOString().slice(0, 10)}, before today`,
+      exact_quote: sentence.slice(0, 300),
     });
   }
 
-  return { outdatedIssues: filterGroundedSiteIssues(issues), copyrightYear };
+  return {
+    outdatedIssues: filterGroundedSiteIssues(
+      issues.map((issue) =>
+        stampEvidence(issue, { sourceUrl, checkedAt: currentDate.toISOString() }),
+      ),
+    ),
+    copyrightYear,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -827,6 +876,10 @@ function forensicIssuesToVerified(
       evidence_type: evidenceType,
       proof: item.proof,
       severity: item.severity ?? "major",
+      source_url: item.source_url,
+      checked_at: item.checked_at,
+      exact_quote: item.exact_quote,
+      verification: item.verification,
     };
   });
 }
@@ -845,15 +898,23 @@ export async function runDeepLeadResearch(
   desktopScreenshotUrl: string | null;
 }> {
   const currentDate = new Date();
-  const website = lead.website ?? (lead.email ? `https://${lead.email.split("@")[1]}` : null);
+  const checkedAt = currentDate.toISOString();
+  // Freemail domains are never inferred as the prospect's website: a
+  // gmail.com lead must not get Gmail audited as if it were their site.
+  const website = inferLeadWebsite(lead);
 
+  const cachedHasProvenance =
+    !lead.research?.verified_site_issues?.length ||
+    lead.research.verified_site_issues.every((issue) => isVerifiedEvidence(issue));
   if (
     !options?.forceRefresh &&
     lead.research &&
     lead.research.research_status !== "limited_public_info" &&
+    !lead.research.entity_mismatch &&
+    cachedHasProvenance &&
     !isStaleResearch(lead)
   ) {
-    const cachedIssues = filterGroundedSiteIssues(lead.research.verified_site_issues ?? []);
+    const cachedIssues = verifiedOnlyIssues(lead.research.verified_site_issues ?? []);
     return {
       research: lead.research,
       issues: cachedIssues,
@@ -879,14 +940,17 @@ export async function runDeepLeadResearch(
   ]);
 
   const html = snapshot?.html ?? "";
-  const navAudit = html ? inspectNavigationStructure(html, snapshot?.url ?? "") : { navIssues: [], navHtml: "" };
+  const sourceUrl = snapshot?.finalUrl ?? website ?? "";
+  const navAudit = html ? inspectNavigationStructure(html, sourceUrl, checkedAt) : { navIssues: [], navHtml: "" };
   const layoutAudit = html
-    ? inspectLayoutAndVisuals(html, snapshot?.url ?? "")
+    ? inspectLayoutAndVisuals(html, sourceUrl, checkedAt)
     : { visualIssues: [], layoutInfo: { bodyFontSize: "unknown", containerMaxWidth: null, hasHeroCTA: false, hasViewport: false } };
-  const dateAudit = detectOutdatedSiteContent(html, currentDate);
+  const dateAudit = detectOutdatedSiteContent(html, currentDate, sourceUrl);
   // Deterministic messy-UI inspection runs even when PageSpeed/Vision are
   // unavailable: no LLM quota is involved.
-  const visualAudit = html ? inspectVisualAndStructuralMess(html, { today: currentDate }) : [];
+  const visualAudit = html
+    ? inspectVisualAndStructuralMess(html, { today: currentDate, sourceUrl, checkedAt })
+    : [];
   const brokenImages = html
     ? await checkBrokenImagesParallel(snapshot?.finalUrl ?? website ?? "", html, 5).catch(() => [])
     : [];
@@ -894,14 +958,32 @@ export async function runDeepLeadResearch(
   const mobileScreenshotUrl = forensic?.mobileScreenshotUrl ?? null;
   const desktopScreenshotUrl = desktopMetrics?.screenshotDataUrl ?? null;
 
-  const issues = filterGroundedSiteIssues([
+  const entity = snapshot?.reachable
+    ? assessEntityMatch({
+        business: lead.business,
+        email: lead.email,
+        siteUrl: sourceUrl,
+        siteTitle: snapshot.title,
+        siteHeading: snapshot.signals.h1,
+        siteText: snapshot.text,
+      })
+    : { status: "unknown" as const, reason: "Site was not reachable, so entity match could not be checked." };
+  const entityMismatch = entity.status === "mismatch";
+
+  const allIssues = filterGroundedSiteIssues([
     ...forensicIssuesToVerified(forensic?.auditEvidence ?? []),
     ...navAudit.navIssues,
     ...layoutAudit.visualIssues,
     ...dateAudit.outdatedIssues,
     ...visualAudit,
     ...brokenImages,
-  ]);
+  ]).map((issue) =>
+    // Findings about the wrong organisation are never verified for this
+    // lead; they stay visible as needs-check with the mismatch flagged.
+    entityMismatch ? { ...issue, verification: "unverified" as const } : issue,
+  );
+  const { verified: issues, unverified: unverifiedIssues } =
+    partitionIssuesByVerification(allIssues);
 
   const websiteFacts: string[] = [];
   if (snapshot) {
@@ -933,7 +1015,7 @@ export async function runDeepLeadResearch(
     evidence: issue.proof,
   }));
 
-  const auditEvidence: AuditEvidenceItem[] = issues.map((issue) => ({
+  const auditEvidence: AuditEvidenceItem[] = allIssues.map((issue) => ({
     evidence_type:
       issue.evidence_type === "vision_screenshot"
         ? "vision_screenshot"
@@ -945,11 +1027,17 @@ export async function runDeepLeadResearch(
     issue: issue.issue,
     proof: issue.proof,
     severity: issue.severity ?? "major",
+    source_url: issue.source_url,
+    checked_at: issue.checked_at,
+    exact_quote: issue.exact_quote,
+    verification: issue.verification,
   }));
 
   // Provisional only: "verified" is finalised from evidence completeness in
-  // researchLeadIndependent, never from merely finding (or not finding) issues.
-  const researchStatus = snapshot?.reachable ? "verified" : "limited_public_info";
+  // runIndependentProspectResearch, never from merely reaching a site, and
+  // never when the site does not plausibly belong to this lead.
+  const researchStatus =
+    snapshot?.reachable && !entityMismatch ? "verified" : "limited_public_info";
 
   const research: ResearchResult = {
     business_name_confirmed: Boolean(lead.business),
@@ -957,8 +1045,9 @@ export async function runDeepLeadResearch(
     contact_name_verified: lead.contact_name_verified ?? false,
     contact_name_evidence: lead.contact_name_evidence ?? null,
     industry: lead.industry ?? lead.research?.industry ?? "",
-    summary:
-      issues.length > 0
+    summary: entityMismatch
+      ? entity.reason
+      : issues.length > 0
         ? `${lead.business ?? "This prospect"}'s live site shows ${issues.length} verifiable issue${
             issues.length === 1 ? "" : "s"
           }: ${issues
@@ -968,7 +1057,10 @@ export async function runDeepLeadResearch(
         : lead.research?.summary || "No publicly verifiable website issue was found on the live site.",
     website_status: snapshot?.reachable ? "reachable" : website ? "unreachable" : "no_site_known",
     website_facts: websiteFacts,
-    verified_facts: issues.map((issue) => ({ fact: `${issue.issue} (${issue.proof})`, source: website ?? "" })),
+    verified_facts: issues.map((issue) => ({
+      fact: `${issue.issue} (${issue.proof})`,
+      source: issue.source_url ?? "",
+    })),
     findings,
     inferences: [],
     opportunities: lead.research?.opportunities ?? [],
@@ -985,18 +1077,22 @@ export async function runDeepLeadResearch(
       };
       return `${framing[strongest.category]}: ${strongest.issue}`;
     })(),
-    confidence: issues.length >= 3 ? 82 : issues.length > 0 ? 72 : 45,
-    insufficient_data: issues.length === 0 && !snapshot?.reachable,
+    confidence: entityMismatch ? 25 : issues.length >= 3 ? 82 : issues.length > 0 ? 72 : 45,
+    insufficient_data: entityMismatch || (issues.length === 0 && !snapshot?.reachable),
     notes: [lead.research?.notes, issues.map((issue) => issue.proof).join("\n")]
       .filter(Boolean)
       .join("\n")
       .slice(0, 1_500),
-    checked_at: new Date().toISOString(),
+    checked_at: checkedAt,
     research_status: researchStatus,
+    entity_mismatch: entityMismatch,
+    entity_mismatch_reason: entityMismatch ? entity.reason : null,
+    missing_data: entityMismatch ? [entity.reason] : lead.research?.missing_data,
     audit_evidence: auditEvidence,
     mobile_screenshot_url: mobileScreenshotUrl,
     desktop_screenshot_url: desktopScreenshotUrl,
     verified_site_issues: issues,
+    unverified_site_issues: unverifiedIssues,
     personalized_hook_candidates: issues.slice(0, 3).map((issue) => `${issue.category}: ${issue.issue.slice(0, 90)}`),
     technical_signals: snapshot
       ? {
@@ -1073,11 +1169,20 @@ async function inspectKeyPages(
 const ROLE_WORDS =
   "Pastor|Lead Pastor|Senior Pastor|Associate Pastor|Reverend|Rev\\.?|Father|Founder|Co-Founder|Owner|Director|Head of School|Principal|CEO|President";
 
+export interface DecisionMakerEvidence {
+  name: string;
+  role: string;
+  /** The exact page the name was found on (not just the homepage). */
+  source_url: string;
+  /** Exact words from that page containing the role and name. */
+  exact_quote: string;
+}
+
 /** Real founder/owner/pastor name verified from page copy — never invented. */
-export function extractDecisionMaker(
+export function extractDecisionMakerWithEvidence(
   pages: { url: string; html: string }[],
   companyName?: string | null,
-): { name: string; role: string } | null {
+): DecisionMakerEvidence | null {
   // The regex can only see capitalised words, so "Pastor Lewis Directions Adams"
   // (a nav link and the church's own name glued to a person) matches it. Every
   // candidate is truncated to the clean human part before it is accepted.
@@ -1091,16 +1196,26 @@ export function extractDecisionMaker(
       const name = cleanName((match[1] ?? "").trim());
       if (!name) continue;
       const role = (match[0] ?? "").replace(match[1] ?? "", "").replace(/[,\s]+$/, "").trim();
-      if (/^[A-Z]/.test(name)) return { name, role };
+      if (/^[A-Z]/.test(name)) {
+        return { name, role, source_url: page.url, exact_quote: (match[0] ?? "").trim() };
+      }
     }
     for (const match of text.matchAll(new RegExp(nameFirst.source, "g"))) {
       const name = cleanName((match[1] ?? "").trim());
       if (!name) continue;
       const role = (match[2] ?? "").trim();
-      return { name, role };
+      return { name, role, source_url: page.url, exact_quote: (match[0] ?? "").trim() };
     }
   }
   return null;
+}
+
+export function extractDecisionMaker(
+  pages: { url: string; html: string }[],
+  companyName?: string | null,
+): { name: string; role: string } | null {
+  const found = extractDecisionMakerWithEvidence(pages, companyName);
+  return found ? { name: found.name, role: found.role } : null;
 }
 
 export interface IndependentResearchOutcome {
@@ -1141,45 +1256,60 @@ export async function runIndependentProspectResearch(
     ? await options.deep(lead)
     : await runDeepLeadResearch(lead, { forceRefresh: options?.forceFresh !== false });
 
-  const website = normalizeWebsite(lead.website ?? "");
+  const website = inferLeadWebsite(lead);
+  const entityMismatch = deep.research.entity_mismatch === true;
   const injected = options?.pages;
   const homepageHtml = website && injected === undefined ? (await fetchSite(website))?.html ?? undefined : undefined;
   const pages = injected ?? (website ? await inspectKeyPages(website, homepageHtml) : []);
 
-  const hooks = new Set<string>(deep.research.appreciation_hooks ?? []);
+  const stamp = new Date(options?.now ?? Date.now()).toISOString();
+  // Hooks carried over from a previous record have no page-level provenance
+  // in this run, and hooks from a mismatched site belong to somebody else:
+  // neither may be presented as verified evidence for this lead.
+  const hooks = new Set<string>(entityMismatch ? [] : (deep.research.appreciation_hooks ?? []));
   const provenance: ResearchProvenance[] = [];
   for (const hook of deep.research.appreciation_hooks ?? []) {
+    if (entityMismatch) continue;
     provenance.push({
       field: "appreciation_hook",
       value: hook,
       source_url: website ?? "",
       source_type: "official_site",
-      exact_quote: hook,
-      confidence: website ? "verified" : "uncertain",
+      exact_quote: "",
+      confidence: "uncertain",
     });
   }
-  for (const page of pages) {
-    for (const hook of extractAppreciationHooks(page.html, analyseSiteHtml(page.html))) {
-      hooks.add(hook);
-      provenance.push({
-        field: "appreciation_hook",
-        value: hook,
-        source_url: page.url,
-        source_type: page.url === website ? "official_site" : "subpage",
-        exact_quote: hook,
-        confidence: "verified",
-      });
+  if (!entityMismatch) {
+    for (const page of pages) {
+      for (const item of extractAppreciationHooksWithEvidence(page.html, analyseSiteHtml(page.html))) {
+        hooks.add(item.hook);
+        provenance.push({
+          field: "appreciation_hook",
+          value: item.hook,
+          source_url: page.url,
+          source_type: page.url === website ? "official_site" : "subpage",
+          exact_quote: item.exactQuote,
+          confidence: "verified",
+          checked_at: stamp,
+        });
+      }
     }
   }
-  let decisionMaker = extractDecisionMaker(pages, lead.business);
-  if (decisionMaker) {
+  const decisionMakerEvidence = entityMismatch
+    ? null
+    : extractDecisionMakerWithEvidence(pages, lead.business);
+  let decisionMaker: { name: string; role: string } | null = decisionMakerEvidence
+    ? { name: decisionMakerEvidence.name, role: decisionMakerEvidence.role }
+    : null;
+  if (decisionMakerEvidence) {
     provenance.push({
       field: "decision_maker",
-      value: `${decisionMaker.name}${decisionMaker.role ? ` — ${decisionMaker.role}` : ""}`,
-              source_url: website ?? "",
-        source_type: "official_site",
-        exact_quote: `${decisionMaker.role ?? ""} ${decisionMaker.name}`.trim(),
+      value: `${decisionMakerEvidence.name}${decisionMakerEvidence.role ? ` — ${decisionMakerEvidence.role}` : ""}`,
+      source_url: decisionMakerEvidence.source_url,
+      source_type: decisionMakerEvidence.source_url === website ? "official_site" : "subpage",
+      exact_quote: decisionMakerEvidence.exact_quote,
       confidence: "verified",
+      checked_at: stamp,
     });
   }
   let webSearchUsed = false;
@@ -1211,6 +1341,7 @@ export async function runIndependentProspectResearch(
             source_type: "web_search",
             exact_quote: snippet.slice(0, 300),
             confidence: "verified",
+            checked_at: stamp,
           });
         }
         if (!decisionMaker) {
@@ -1225,6 +1356,7 @@ export async function runIndependentProspectResearch(
               source_type: "web_search",
               exact_quote: snippet.slice(0, 300),
               confidence: "verified",
+              checked_at: stamp,
             });
           }
         }
@@ -1234,23 +1366,32 @@ export async function runIndependentProspectResearch(
     }
   }
 
-  const issues = filterGroundedSiteIssues(deep.issues);
-  for (const issue of issues) {
+  const issues = verifiedOnlyIssues(deep.issues);
+  const unverifiedIssues = partitionIssuesByVerification([
+    ...filterGroundedSiteIssues(deep.issues),
+    ...(deep.research.unverified_site_issues ?? []),
+  ]).unverified;
+  for (const issue of [...issues, ...unverifiedIssues]) {
     provenance.push({
       field: "verified_issue",
       value: `${issue.category}: ${issue.issue}`,
-      source_url: website ?? "",
+      source_url: issue.source_url ?? "",
       source_type: issue.evidence_type === "lighthouse" ? "lighthouse" : "dom_audit",
-      exact_quote: issue.proof,
-      confidence: "verified",
+      // Only words actually copied from the page are an exact quote; a
+      // measurement or paraphrase must not be dressed up as one.
+      exact_quote: issue.exact_quote ?? "",
+      confidence: issue.verification === "verified" ? "verified" : "uncertain",
+      checked_at: issue.checked_at,
     });
   }
   const appreciationHooks = Array.from(hooks).slice(0, 6);
   const needsManualResearch = appreciationHooks.length === 0 && issues.length === 0;
-  const manualResearchReason = needsManualResearch
-    ? `No verifiable public facts were found for ${lead.business ?? "this prospect"} — the site was unreachable or too thin and public search returned nothing usable. Verify a hook manually before drafting.`
-    : null;
-  const stamp = new Date(options?.now ?? Date.now()).toISOString();
+  const manualResearchReason = needsManualResearch && entityMismatch
+    ? (deep.research.entity_mismatch_reason ??
+      "The researched site does not plausibly belong to this lead. Check the website on the record before drafting.")
+    : needsManualResearch
+      ? `No verifiable public facts were found for ${lead.business ?? "this prospect"} — the site was unreachable or too thin and public search returned nothing usable. Verify a hook manually before drafting.`
+      : null;
 
   const draftResearch: ResearchResult = {
     ...deep.research,
@@ -1266,6 +1407,8 @@ export async function runIndependentProspectResearch(
       ]),
     ).slice(0, 6),
     provenance: provenance.slice(0, 24),
+    verified_site_issues: issues,
+    unverified_site_issues: unverifiedIssues,
     research_status: "limited_public_info",
     checked_at: stamp,
     missing_data: needsManualResearch
@@ -1492,9 +1635,13 @@ ${(inspected.textSummary || "").slice(0, 2_500)}`
         lead.website ? "The stored URL could not be fetched." : "No website URL is stored for this prospect."
       }`;
 
+  // Only snippets that plausibly belong to this lead may ground the model.
+  const entitySearchResults = (searchRes?.results ?? []).filter((r) =>
+    snippetMatchesEntity({ url: r.url, text: `${r.title} ${r.snippet}` }, lead),
+  );
   const searchBlock =
-    searchRes && searchRes.results.length > 0
-      ? `\nLIVE WEB SEARCH CONTEXT:\n${searchRes.results
+    entitySearchResults.length > 0
+      ? `\nLIVE WEB SEARCH CONTEXT:\n${entitySearchResults
           .slice(0, 5)
           .map((r, idx) => `[${idx + 1}] ${r.title} (${r.url}) — ${r.snippet}`)
           .join("\n")}`
@@ -1534,16 +1681,30 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
 
   const killSwitch = Boolean(result.kill_switch_triggered);
   const clampedScore = killSwitch ? 0 : Math.max(0, Math.min(100, Number(result.score ?? result.confidence ?? 0)));
-  const mergedIssues = filterGroundedSiteIssues([
-    ...deep.issues,
-    ...filterGroundedSiteIssues(result.verified_site_issues ?? []),
-  ]);
+  // The model adds scoring and narrative; verified proof always comes from
+  // the deterministic pipeline. A model-only issue has no checked source
+  // page behind it, so it is kept visible as needs-check, never verified.
+  const verifiedIssues = verifiedOnlyIssues(deep.issues);
+  const modelOnlyIssues = filterGroundedSiteIssues(result.verified_site_issues ?? [])
+    .filter(
+      (modelIssue) =>
+        !verifiedIssues.some(
+          (known) =>
+            known.category === modelIssue.category &&
+            known.issue.toLowerCase() === modelIssue.issue.toLowerCase(),
+        ),
+    )
+    .map((issue) => ({ ...issue, verification: "unverified" as const }));
+  const unverifiedIssues = partitionIssuesByVerification([
+    ...(deep.research.unverified_site_issues ?? []),
+    ...modelOnlyIssues,
+  ]).unverified;
 
-  return {
+  const merged: ResearchResult = {
     ...result,
     ...deep.research,
-    // The model adds scoring and narrative; verified proof always comes from the pipeline.
-    verified_site_issues: mergedIssues,
+    verified_site_issues: verifiedIssues,
+    unverified_site_issues: unverifiedIssues,
     audit_evidence: deep.research.audit_evidence,
     mobile_screenshot_url: deep.mobileScreenshotUrl,
     desktop_screenshot_url: deep.desktopScreenshotUrl,
@@ -1553,5 +1714,16 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
     tier: killSwitch ? "DISQUALIFIED" : clampedScore >= 80 ? "A" : clampedScore >= 65 ? "B" : clampedScore >= 50 ? "C" : "DISQUALIFIED",
     checked_at: new Date().toISOString(),
     technical_signals: deep.research.technical_signals,
+  };
+  const completeness = assessResearchCompleteness({
+    research: merged,
+    researchAt: merged.checked_at,
+  });
+  return {
+    ...merged,
+    research_status: completeness.complete ? "verified" : "limited_public_info",
+    missing_data: completeness.complete
+      ? []
+      : Array.from(new Set([...(merged.missing_data ?? []), ...completeness.missing])),
   };
 }

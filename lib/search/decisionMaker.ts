@@ -16,6 +16,7 @@
 import { sanitizeContactName } from "../contact-name";
 import { supabaseServer } from "../supabase-server";
 import { WebSearchService } from "./webSearch";
+import { emailCompanyDomain } from "../research-evidence";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                              */
@@ -176,21 +177,6 @@ const GENERIC_NAME_TOKENS = new Set([
   "the",
 ]);
 
-const FREEMAIL_DOMAINS = new Set([
-  "gmail.com",
-  "googlemail.com",
-  "yahoo.com",
-  "yahoo.co.uk",
-  "outlook.com",
-  "hotmail.com",
-  "live.com",
-  "icloud.com",
-  "me.com",
-  "aol.com",
-  "protonmail.com",
-  "proton.me",
-]);
-
 const ORG_STOPWORDS = new Set(["the", "of", "and", "for", "at", "in", "on", "to", "a", "an", "our", "your"]);
 
 /* ------------------------------------------------------------------ */
@@ -239,11 +225,8 @@ function normaliseWebsite(raw: string | null | undefined): string {
 }
 
 function websiteFromEmail(email: string | null | undefined): string {
-  const at = String(email ?? "").lastIndexOf("@");
-  if (at <= 0) return "";
-  const domain = String(email).slice(at + 1).trim().toLowerCase();
-  if (!domain.includes(".") || FREEMAIL_DOMAINS.has(domain)) return "";
-  return `https://${domain}`;
+  const domain = emailCompanyDomain(email);
+  return domain ? `https://${domain}` : "";
 }
 
 function wordTokens(value: string | null | undefined): string[] {

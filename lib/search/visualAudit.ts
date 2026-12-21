@@ -1,4 +1,5 @@
 import type { VerifiedSiteIssue } from "@/lib/types";
+import { stampEvidence } from "@/lib/research-evidence";
 
 /**
  * Deterministic messy-UI inspection. Zero LLM calls: every finding is derived
@@ -27,7 +28,7 @@ function cleanText(chunk: string): string {
  */
 export function inspectVisualAndStructuralMess(
   html: string,
-  options?: { today?: Date },
+  options?: { today?: Date; sourceUrl?: string | null; checkedAt?: string },
 ): VerifiedSiteIssue[] {
   if (!html || !html.trim()) return [];
   const today = options?.today ?? new Date();
@@ -181,6 +182,7 @@ export function inspectVisualAndStructuralMess(
       fix: "Remove or archive expired promotions and feature current information",
       evidence_type: "date_check",
       proof: `Visible page text reads “…${context}…” (current year ${currentYear})`,
+      exact_quote: context, 
     });
   }
 
@@ -251,7 +253,10 @@ export function inspectVisualAndStructuralMess(
   }
 
   void lower;
-  return sortBySeverity(issues);
+  const checkedAt = options?.checkedAt ?? today.toISOString();
+  return sortBySeverity(
+    issues.map((issue) => stampEvidence(issue, { sourceUrl: options?.sourceUrl, checkedAt })),
+  );
 }
 
 /** Major first, then minor; stable within a severity. */
@@ -323,6 +328,9 @@ export async function checkBrokenImagesParallel(
       fix: "Restore the missing image or replace it with a real, compressed photo",
       evidence_type: "http_status",
       proof: `${broken.url} -> HTTP ${broken.status}`,
+      source_url: broken.url,
+      checked_at: new Date().toISOString(),
+      verification: "verified" as const,
     },
   ];
 }

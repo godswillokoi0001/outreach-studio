@@ -39,10 +39,12 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       { ownerId: user.ownerId, forceFresh: true },
     );
 
-    // Persist the refreshed research (proof included) on the owner's lead row.
+    // Persist the refreshed research (proof included) on the owner's lead
+    // row. A failed save is reported, never dressed up as success.
+    let persistenceError: string | null = null;
     if (supabaseServer) {
       try {
-        await supabaseServer
+        const { error } = await supabaseServer
           .from("leads")
           .update({
             research: deep.research,
@@ -52,13 +54,20 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
           } as never)
           .eq("id", id)
           .eq("owner_id", user.ownerId);
-      } catch {
-        /* a mirror table without research columns must not block the redraft */
+        if (error) persistenceError = error.message;
+      } catch (err) {
+        persistenceError = err instanceof Error ? err.message : String(err);
       }
+      if (persistenceError) {
+        console.error(`[re-research] Failed to persist research for lead ${id}: ${persistenceError}`);
+      }
+    } else {
+      persistenceError = "The workspace database is not configured, so the research was not saved.";
     }
 
     let subject: string | null = null;
     let bodyText: string | null = null;
+    let redraftError: string | null = null;
 
     // Refuse-trash rule: no verified facts means no draft, never filler.
     if (!deep.needsManualResearch && body.messageId && body.campaign && body.settings) {
@@ -76,7 +85,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
         bodyText = composed.body;
 
         if (supabaseServer) {
-          await supabaseServer
+          const { error } = await supabaseServer
             .from("messages")
             .update({
               subject: composed.subject.slice(0, 200),
@@ -87,9 +96,19 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
             } as never)
             .eq("id", body.messageId)
             .eq("owner_id", user.ownerId);
+          if (error) {
+            // The draft exists but was not saved: do not claim a redraft.
+            redraftError = `Redraft was not saved: ${error.message}`;
+            subject = null;
+            bodyText = null;
+          }
+        } else {
+          redraftError = "The workspace database is not configured, so the redraft was not saved.";
+          subject = null;
+          bodyText = null;
         }
-      } catch {
-        // Research is still valid and persisted; the UI reports "not redrafted".
+      } catch (err) {
+        redraftError = err instanceof Error ? err.message : String(err);
         subject = null;
         bodyText = null;
       }
@@ -105,6 +124,8 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       manual_research_reason: deep.manualResearchReason,
       appreciation_hooks: deep.appreciationHooks,
       decision_maker: deep.decisionMaker,
+      persistence_error: persistenceError,
+      redraft_error: redraftError,
     };
     return NextResponse.json(response);
   } catch (err) {

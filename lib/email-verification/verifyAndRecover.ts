@@ -24,6 +24,7 @@ import { normalizeEmailGreeting } from "../outreach-utils";
 import { normalizeEmail as normalizeEmailColumn } from "../columns";
 import { getLeadBouncedEmails } from "../send-failure";
 import { supabaseServer } from "../supabase-server";
+import { isFreemailDomain } from "../research-evidence";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                              */
@@ -121,28 +122,6 @@ const JUNK_DOMAINS = new Set([
 
 const ROLE_OFFICE = new Set(["office", "church", "parish", "info", "contact", "hello", "admin", "enquiries", "inquiries", "staff", "team"]);
 const ROLE_PASTORAL = new Set(["pastor", "rev", "reverend", "father", "deacon", "elder", "ministry"]);
-const FREE_MAIL = new Set([
-  "gmail.com",
-  "googlemail.com",
-  "yahoo.com",
-  "ymail.com",
-  "rocketmail.com",
-  "outlook.com",
-  "hotmail.com",
-  "live.com",
-  "msn.com",
-  "icloud.com",
-  "me.com",
-  "mac.com",
-  "aol.com",
-  "proton.me",
-  "protonmail.com",
-  "pm.me",
-  "comcast.net",
-  "att.net",
-  "sbcglobal.net",
-  "verizon.net",
-]);
 
 const VERIFIED_SOURCES = ["hunter", "apollo", "snov", "tomba", "cufinder", "getprospect", "bytemine", "zerobounce", "millionverifier", "abstract", "verified_api"];
 
@@ -188,7 +167,7 @@ export function isGuessedAddress(email: string, source?: string | null): boolean
 }
 
 function isFreeMail(email: string): boolean {
-  return FREE_MAIL.has((email.split("@")[1] ?? "").toLowerCase());
+  return isFreemailDomain(email);
 }
 
 /* ------------------------------------------------------------------ */
@@ -206,7 +185,7 @@ export async function lookupMx(email: string, options: { skipDns?: boolean } = {
   const clean = sanitizeAddress(email);
   const domain = clean.split("@")[1] ?? "";
   if (!domain) return { ok: false, records: [], reason: "No email domain" };
-  if (options.skipDns || FREE_MAIL.has(domain)) return { ok: true, records: [domain] };
+  if (options.skipDns || isFreemailDomain(domain)) return { ok: true, records: [domain] };
   const check = await verifyEmailDeliverability(email).catch(() => null);
   if (!check) return { ok: false, records: [], reason: "DNS lookup failed" };
   const records = (check.mxRecords ?? []).map((value) => String(value).trim()).filter(Boolean);

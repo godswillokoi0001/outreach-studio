@@ -103,6 +103,8 @@ const VERIFIED_RESEARCH = {
       fix: "Add a viewport meta tag",
       evidence_type: "dom_verified",
       proof: "Live HTML had no viewport meta tag.",
+      source_url: "https://harbordental.com/",
+      checked_at: NOW,
     },
     {
       category: "layout_visual",
@@ -110,10 +112,18 @@ const VERIFIED_RESEARCH = {
       fix: "Shorten the booking path",
       evidence_type: "dom_verified",
       proof: "Booking flow measured at six taps from the hero.",
+      source_url: "https://harbordental.com/",
+      checked_at: NOW,
     },
   ],
   audit_evidence: [
-    { evidence_type: "dom_visible", issue: "No mobile viewport", proof: "Live HTML had no viewport meta tag." },
+    {
+      evidence_type: "dom_visible",
+      issue: "No mobile viewport",
+      proof: "Live HTML had no viewport meta tag.",
+      source_url: "https://harbordental.com/",
+      checked_at: NOW,
+    },
   ],
 } as unknown as ResearchResult;
 

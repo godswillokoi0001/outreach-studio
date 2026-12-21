@@ -4,6 +4,8 @@
  * is not, by itself, verification.
  */
 
+import { isRealSourceUrl, isVerifiedEvidence } from "./research-evidence";
+
 export interface ResearchLike {
   summary?: string | null;
   website_status?: string | null;
@@ -12,7 +14,14 @@ export interface ResearchLike {
   research_status?: string | null;
   missing_data?: string[] | null;
   verified_facts?: { fact?: string; source?: string }[] | null;
-  provenance?: { source_url?: string; exact_quote?: string }[] | null;
+  provenance?: { source_url?: string; exact_quote?: string; confidence?: string; checked_at?: string }[] | null;
+  verified_site_issues?: {
+    source_url?: string;
+    checked_at?: string;
+    verification?: string;
+  }[] | null;
+  entity_mismatch?: boolean | null;
+  entity_mismatch_reason?: string | null;
   appreciation_hooks?: string[] | null;
   website_facts?: string[] | null;
   contact_verification_status?: string | null;
@@ -43,9 +52,27 @@ export function assessResearchCompleteness(input: {
   if (r.needs_manual_research) missing.push("manual research (flagged as needed)");
   const declaredMissing = (r.missing_data ?? []).map((m) => String(m).trim()).filter(Boolean);
   for (const m of declaredMissing) missing.push(m);
+  if (r.entity_mismatch) {
+    missing.push(
+      String(r.entity_mismatch_reason ?? "").trim() ||
+        "entity match (researched site does not plausibly belong to this lead)",
+    );
+  }
+  // Evidence only counts when it points at a real source page. A fact whose
+  // "source" is prose, an empty string or a freemail page is not sourced,
+  // and uncertain provenance never verifies anything.
   const hasEvidence =
-    (r.verified_facts ?? []).some((f) => String(f?.fact ?? "").trim() && String(f?.source ?? "").trim()) ||
-    (r.provenance ?? []).some((p) => String(p?.source_url ?? "").trim() && String(p?.exact_quote ?? "").trim());
+    (r.verified_facts ?? []).some(
+      (f) => String(f?.fact ?? "").trim() && isRealSourceUrl(f?.source),
+    ) ||
+    (r.provenance ?? []).some(
+      (p) =>
+        p?.confidence === "verified" &&
+        isRealSourceUrl(p?.source_url) &&
+        (String(p?.exact_quote ?? "").trim() ||
+          (p?.checked_at && !Number.isNaN(Date.parse(p.checked_at)))),
+    ) ||
+    (r.verified_site_issues ?? []).some((issue) => isVerifiedEvidence(issue));
   if (!hasEvidence) missing.push("sourced evidence (verified fact or provenance with source URL)");
   if (r.contact_verification_status === "Needs Contact Verification") {
     missing.push("contact verification");
