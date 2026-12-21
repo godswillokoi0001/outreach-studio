@@ -2,6 +2,7 @@ import { b64url } from "./crypto";
 import { formatOutboundEmailMime } from "./email-mime";
 import { evaluateGreetingName, safeGreeting, sanitizeContactName } from "./contact-name";
 import { isVerifiedSent } from "./send-counts";
+import { countLeadBuckets } from "./lead-counts";
 import type {
   AuditLog,
   Campaign,
@@ -473,12 +474,10 @@ export function computeDashboardStats(input: {
     byStatus[lead.status] = (byStatus[lead.status] ?? 0) + 1;
   }
 
-  const researched = input.leads.filter((l) => Boolean(l.research_at)).length;
-  const qualified = input.leads.filter((l) =>
-    ["qualified", "email_generated", "approved", "sent", "replied", "converted", "followup_pending"].includes(
-      l.status,
-    ),
-  ).length;
+  // One shared definition (lib/lead-counts): buckets partition all leads.
+  const buckets = countLeadBuckets(input.leads);
+  const researched = buckets.researched;
+  const qualified = buckets.qualified;
   const disqualified = byStatus.disqualified ?? 0;
 
   const emails = {
@@ -567,13 +566,10 @@ export function computeAnalyticsMetrics(input: {
   replies: Reply[];
 }) {
   const realReplies = input.replies.filter(isNonBounceReply);
+  const buckets = countLeadBuckets(input.leads);
   const funnel: Record<string, number> = {
-    researched: input.leads.filter((l) => Boolean(l.research_at)).length,
-    qualified: input.leads.filter((l) =>
-      ["qualified", "email_generated", "approved", "sent", "replied", "converted", "followup_pending"].includes(
-        l.status,
-      ),
-    ).length,
+    researched: buckets.researched,
+    qualified: buckets.qualified,
     converted: input.leads.filter((l) => l.status === "converted").length,
   };
 

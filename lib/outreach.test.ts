@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mapHeaders, normalizeEmail, normalizeWebsite } from "./columns";
+import { countLeadBuckets, leadQualificationBucket } from "./lead-counts";
 import {
   buildRawEmail,
   checkSendWindow,
@@ -332,4 +333,30 @@ test("sanitizeAgentContents never slices mid-functionCall pair and wraps non-obj
   const full = sanitizeAgentContents(history, 10);
   assert.equal(full.length, 5);
   assert.deepEqual(full[2].parts[0].functionResponse?.response, { result: ["a", "b"] });
+});
+
+test("lead buckets partition every lead exactly once (live count defect 2026-12-21)", () => {
+  const lead = (status: string, category?: string, research_at: string | null = null) =>
+    ({ status, score_reason: category ? { category } : null, research_at }) as never;
+  // Disqualified with a stale high category is NOT qualified.
+  assert.equal(leadQualificationBucket(lead("disqualified", "high")), "not_qualified");
+  // Progressed lead with stale not_qualified category stays qualified.
+  assert.equal(leadQualificationBucket(lead("email_generated", "not_qualified")), "qualified");
+  assert.equal(leadQualificationBucket(lead("qualified")), "qualified");
+  assert.equal(leadQualificationBucket(lead("new", "not_qualified")), "not_qualified");
+  assert.equal(leadQualificationBucket(lead("needs_research", "needs_research")), "needs_review");
+  assert.equal(leadQualificationBucket(lead("queued_research")), "needs_review");
+  const counts = countLeadBuckets([
+    lead("qualified", "high", "2026-12-20T00:00:00Z"),
+    lead("sent"),
+    lead("disqualified", "high"),
+    lead("new"),
+    lead("needs_research", "low", "2026-12-20T00:00:00Z"),
+  ]);
+  assert.equal(counts.total, 5);
+  assert.equal(counts.qualified + counts.notQualified + counts.needsReview, counts.total);
+  assert.equal(counts.qualified, 2);
+  assert.equal(counts.notQualified, 1);
+  assert.equal(counts.needsReview, 2);
+  assert.equal(counts.researched, 2);
 });
