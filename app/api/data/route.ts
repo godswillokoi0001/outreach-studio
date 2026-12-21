@@ -328,10 +328,17 @@ export async function POST(req: NextRequest) {
     };
 
     if (Array.isArray(body.ops)) {
+      // Bounded and explicit: a malformed operation must fail loudly instead
+      // of being skipped while the caller reports success.
+      if (body.ops.length > 500) {
+        throw new AuthError("Too many operations in one batch (maximum 500).", 400);
+      }
       let droppedColumns: string[] = [];
       for (const op of body.ops) {
-        const id = typeof op?.id === "string" ? op.id : "";
-        if (!id) continue;
+        const id = typeof op?.id === "string" ? op.id.trim() : "";
+        if (!id || (op.type !== "delete" && op.type !== "upsert")) {
+          throw new AuthError("A batch operation is missing its record id or type.", 400);
+        }
         if (op.type === "delete") {
           await assertOwnership(table, id, user.ownerId);
           await deleteRow(table, id, user.ownerId);

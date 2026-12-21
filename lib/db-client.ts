@@ -1,6 +1,7 @@
 "use client";
 
 import { getAccessToken } from "./auth";
+import { batchFailureError, planBatchCommits, type BatchOperation } from "./batch-plan";
 
 /**
  * The app's data access layer, backed by Supabase through the authenticated
@@ -437,34 +438,43 @@ export interface WriteBatch {
 
 export function writeBatch(_database: unknown): WriteBatch {
   void _database;
-  const ops: { type: "upsert" | "delete"; id: string; values: Record<string, unknown> }[] = [];
-  let table: string | null = null;
-
-  const track = (ref: DocumentReference) => {
-    if (table === null) table = ref.table;
-    return table === ref.table;
-  };
+  const ops: BatchOperation[] = [];
 
   return {
     set(ref, values) {
-      if (!track(ref)) throw new Error("A batch cannot mix tables.");
-      ops.push({ type: "upsert", id: ref.id, values: encodeValues(values) });
+      ops.push({ type: "upsert", table: ref.table, id: ref.id, values: encodeValues(values) });
     },
     update(ref, values) {
-      if (!track(ref)) throw new Error("A batch cannot mix tables.");
-      ops.push({ type: "upsert", id: ref.id, values: encodeValues(values) });
+      ops.push({ type: "upsert", table: ref.table, id: ref.id, values: encodeValues(values) });
     },
     delete(ref) {
-      if (!track(ref)) throw new Error("A batch cannot mix tables.");
-      ops.push({ type: "delete", id: ref.id, values: {} });
+      ops.push({ type: "delete", table: ref.table, id: ref.id, values: {} });
     },
     async commit() {
-      if (table === null || ops.length === 0) return;
-      await api(`/api/data?table=${encodeURIComponent(table)}`, {
-        method: "POST",
-        body: JSON.stringify({ ops }),
-      });
-      invalidateDataCache(table);
+      if (ops.length === 0) return;
+      // A batch may span tables (deleting a prospect touches messages,
+      // replies, lead events and the lead). The endpoint applies one table
+      // per request, so commit ordered same-table runs in queue order:
+      // children queued before their parent are still removed first.
+      const commits = planBatchCommits(ops);
+      const touched = new Set<string>();
+      let applied = 0;
+      try {
+        for (const commit of commits) {
+          touched.add(commit.table);
+          await api(`/api/data?table=${encodeURIComponent(commit.table)}`, {
+            method: "POST",
+            body: JSON.stringify({ ops: commit.ops }),
+          });
+          applied += commit.ops.length;
+        }
+      } catch (err) {
+        throw batchFailureError(applied, ops.length, err);
+      } finally {
+        // Even a partly applied batch changed rows; never serve the cache
+        // from before it.
+        for (const table of touched) invalidateDataCache(table);
+      }
     },
   };
 }

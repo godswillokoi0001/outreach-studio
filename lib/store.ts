@@ -1382,35 +1382,23 @@ export async function updateLeadFields(
 }
 
 export async function deleteLeadCascade(uid: string, leadId: string): Promise<void> {
-  const path = `users/${uid}/leads/${leadId}`;
-  try {
-    // Every child row is removed in the same batch as the lead, so a foreign
-    // key can never silently block the delete (messages include follow-ups and
-    // reply records; leadEvents holds the audit trail).
-    const batch = writeBatch(db);
-    const [msgs, reps, evts] = await Promise.all([
-      getDocs(query(collection(db, `users/${uid}/messages`), where("ownerId", "==", uid))),
-      getDocs(query(collection(db, `users/${uid}/replies`), where("ownerId", "==", uid))),
-      getDocs(query(collection(db, `users/${uid}/leadEvents`), where("ownerId", "==", uid))),
-    ]);
-    for (const m of msgs.docs) {
-      if (m.data().lead_id === leadId) batch.delete(m.ref);
-    }
-    for (const r of reps.docs) {
-      if (r.data().lead_id === leadId) batch.delete(r.ref);
-    }
-    for (const e of evts.docs) {
-      if (e.data().lead_id === leadId) batch.delete(e.ref);
-    }
-    batch.delete(doc(db, "users", uid, "leads", leadId));
-    await batch.commit();
-    await writeAuditLog(uid, "lead_deleted", "lead", leadId);
-  } catch (err) {
-    handleDataError(err, OperationType.DELETE, path);
-    // The caller must know the delete failed instead of reloading the list and
-    // pretending the prospect vanished.
-    throw err instanceof Error ? err : new Error("Could not delete this prospect. Please try again.");
+  void uid; // The server scopes the delete to the verified session owner.
+  const cleanId = String(leadId ?? "").trim();
+  if (!cleanId) throw new Error("Could not delete this prospect: no prospect was selected.");
+  // One server operation removes scheduled follow-ups, emails, replies and
+  // history before the lead itself. The old client cascade queued several
+  // tables into a single-table batch ("A batch cannot mix tables.") and
+  // never removed scheduled follow-ups at all. Failures arrive with the
+  // server's reason and are rethrown untouched so the UI can show them.
+  const res = await authedPost<{ ok?: boolean }>("/api/leads/delete", { leadId: cleanId });
+  if (!res?.ok) {
+    throw new Error("Could not delete this prospect. Please refresh the list and try again.");
   }
+  invalidateDataCache("leads");
+  invalidateDataCache("messages");
+  invalidateDataCache("replies");
+  invalidateDataCache("lead_events");
+  invalidateDataCache("email_opens");
 }
 
 // ---------------------------------------------------------------------------
