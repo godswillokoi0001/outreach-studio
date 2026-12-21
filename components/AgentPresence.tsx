@@ -203,6 +203,18 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
         let lastTrailAt = 0;
 
         settleRef.current = resolve;
+        // Watchdog: in a hidden/background tab requestAnimationFrame may
+        // never fire, which used to hang this promise (and the cursor)
+        // forever. The timer lands the cursor on the real target instead.
+        const watchdog = window.setTimeout(() => {
+          if (settleRef.current !== resolve) return;
+          if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+          settleRef.current = null;
+          posRef.current = { x: targetX, y: targetY };
+          if (mounted.current) { setPos(posRef.current); setTrail([]); }
+          resolve();
+        }, duration + 400);
 
         const frame = (now: number) => {
           const progress = Math.min(1, (now - startedAt) / duration);
@@ -226,6 +238,7 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
 
           rafRef.current = null;
           settleRef.current = null;
+          window.clearTimeout(watchdog);
           setTrail([]);
           resolve();
         };
@@ -273,7 +286,12 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
       // Publish the label at call time, not when the glide ends, so a slower
       // animation can never overwrite the result of the step it was showing.
       if (options?.label) narrate(options.label);
-      const el = document.querySelector<HTMLElement>(selector);
+      let el = document.querySelector<HTMLElement>(selector);
+      for (let attempt = 0; !el && attempt < 8; attempt += 1) {
+        await sleep(180);
+        if (!mounted.current || !enabledRef.current) return;
+        el = document.querySelector<HTMLElement>(selector);
+      }
       if (!el) {
         setPlaced(true);
         setPos({ x: posRef.current.x, y: posRef.current.y });

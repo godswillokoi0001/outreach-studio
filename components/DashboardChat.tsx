@@ -69,6 +69,20 @@ import {
 } from "@/lib/agent-meta";
 import { authedPost, errorMessage } from "@/lib/client";
 import { runWithAutoRetry } from "@/lib/resilience/client-runner";
+import {
+  AGENT_AI_TURN_TIMEOUT_MS,
+  AGENT_BATCH_CHUNK_TIMEOUT_MS,
+  AGENT_HEARTBEAT_MS,
+  AGENT_SUMMARY_TIMEOUT_MS,
+  AGENT_TOOL_TIMEOUT_MS,
+  checkpointIsInterrupted,
+  heartbeatLabel,
+  isStuck,
+  parseCheckpoint,
+  stuckLabel,
+  withDeadline,
+  type AgentRunCheckpoint,
+} from "@/lib/agent-reliability";
 import { MAX_PROCESS_ATTEMPTS, isRetryableProcessError } from "@/lib/resilience/policy";
 import { readWorkspaceToken as getWorkspaceAccessToken } from "@/lib/workspace-token";
 import { getSettings, saveSettings } from "@/lib/store";
@@ -214,6 +228,7 @@ const DOCK_MODE_KEY = "agent-operator-dock-mode";
 const CONV_KEY = "agent-operator-conversations";
 const ACTIVE_KEY = "agent-operator-active";
 const DRAFT_KEY = "agent-operator-draft";
+const CHECKPOINT_KEY = "agent-operator-run-checkpoint";
 const RECENT_LIMIT = 40;
 const DEVELOPER_MODE_KEY = "os:developer-mode";
 
@@ -593,6 +608,28 @@ export function DashboardChat({
   const knowledgeRef = useRef<string>("");
   const pathnameRef = useRef(pathname);
   const cancelledRef = useRef(false);
+  const runAbortRef = useRef<AbortController | null>(null);
+  const phaseRef = useRef("Working");
+  const lastProgressRef = useRef(0);
+  const checkpointRef = useRef<AgentRunCheckpoint | null>(null);
+  const [interruptedRun, setInterruptedRun] = useState<AgentRunCheckpoint | null>(null);
+
+  const noteProgress = (phase: string, stepsDone?: number) => {
+    phaseRef.current = phase;
+    lastProgressRef.current = nowEpochMs();
+    const cp = checkpointRef.current;
+    if (cp) {
+      cp.phase = phase;
+      cp.lastProgressAt = lastProgressRef.current;
+      if (stepsDone !== undefined) cp.stepsDone = stepsDone;
+      try { window.localStorage.setItem(userScopedKey(CHECKPOINT_KEY, user.uid), JSON.stringify(cp)); } catch { /* storage unavailable */ }
+    }
+  };
+  const stopRun = () => {
+    cancelledRef.current = true;
+    runAbortRef.current?.abort();
+    narrate("Stopping — cancelling the current step.");
+  };
   // Bulk jobs pause between chunks; Stop still wins through cancelledRef.
   const batchPauseRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -847,6 +884,37 @@ export function DashboardChat({
     const id = window.setInterval(() => setElapsed((value) => value + 1), 1000);
     return () => window.clearInterval(id);
   }, [busy]);
+
+  // Heartbeat: every 5s publish the real phase + time since last real
+  // progress. Long AI/tool calls used to freeze the label and cursor with
+  // no sign of life; now the status (and cursor label) keep telling the
+  // truth, and a stuck phase says so instead of pretending.
+  useEffect(() => {
+    if (!busy) return undefined;
+    if (!lastProgressRef.current) lastProgressRef.current = nowEpochMs();
+    const id = window.setInterval(() => {
+      const phase = phaseRef.current;
+      const label = isStuck(lastProgressRef.current, nowEpochMs())
+        ? stuckLabel(phase, lastProgressRef.current, nowEpochMs())
+        : heartbeatLabel(phase, lastProgressRef.current, nowEpochMs());
+      setStatusLabel(label);
+      narrate(label.slice(0, 110));
+    }, AGENT_HEARTBEAT_MS);
+    return () => window.clearInterval(id);
+  }, [busy, narrate]);
+
+  // Resume after reload: a checkpoint with no live run means the previous
+  // run was interrupted (reload/close/crash). Offer Continue; never
+  // auto-replay actions that may already have happened.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const cp = parseCheckpoint(window.localStorage.getItem(userScopedKey(CHECKPOINT_KEY, user.uid)));
+        if (checkpointIsInterrupted(cp, false, nowEpochMs())) setInterruptedRun(cp);
+      } catch { /* storage unavailable */ }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [user.uid]);
 
   const finalizeActiveSession = (overrideId?: string | null) => {
     const targetId = overrideId ?? activeIdRef.current;
@@ -1142,13 +1210,16 @@ export function DashboardChat({
             instruction: effectivePlan.instruction,
             chunkSize: effectivePlan.chunkSize,
           },
-          { retryTransient: false },
+          { retryTransient: false, timeoutMs: AGENT_BATCH_CHUNK_TIMEOUT_MS, signal: runAbortRef.current?.signal },
         ),
       shouldStop: () => cancelledRef.current,
       shouldPause: () => batchPauseRef.current,
       onProgress: (progress) => {
         const line = operatorBatchProgressLine(plan, progress);
+        noteProgress(line, progress.done);
         setStatusLabel(line);
+        // Cursor moves on real chunk progress, not on a fake animation.
+        void presence.moveTo("[data-agent-page]", { label: line.slice(0, 80), click: false, dwellMs: 120 });
         patchStep(assistantMsgId, stepId, {
           summary: line,
           paused: progress.state === "paused",
@@ -1212,7 +1283,12 @@ export function DashboardChat({
       }
 
       setStatusLabel(round === 0 ? "Thinking…" : "Reviewing results…");
-      const summary = await buildQuickWorkspaceSummary(user.uid);
+      noteProgress(round === 0 ? "Thinking…" : "Reviewing results…", round);
+      const summary = await withDeadline(
+        buildQuickWorkspaceSummary(user.uid),
+        AGENT_SUMMARY_TIMEOUT_MS,
+        "Reading the workspace",
+      ).catch(() => "");
       // One flat 8-attempt budget: a 429/timeout/empty reply rotates provider
       // automatically and never dumps "click Retry" after a single blip.
       const rawTurn = await runWithAutoRetry({
@@ -1240,7 +1316,7 @@ export function DashboardChat({
                 memory: buildMemoryDigest(conversationsRef.current, recent, activeIdRef.current),
               },
             },
-            { retryTransient: false },
+            { retryTransient: false, timeoutMs: AGENT_AI_TURN_TIMEOUT_MS, signal: runAbortRef.current?.signal },
           ),
       });
 
@@ -1298,6 +1374,7 @@ export function DashboardChat({
         const toolName = fc.name ?? "unknown_tool";
         const stepId = makeLocalId("step");
         const label = describeToolCall(toolName, fc.args);
+        noteProgress(label);
         setStatusLabel(label);
         const routeArg = typeof fc.args?.route === "string" ? fc.args.route : null;
         void presence.moveTo(routeArg ? `[data-agent-nav="${routeArg}"]` : "[data-agent-page]", {
@@ -1330,12 +1407,12 @@ export function DashboardChat({
               summary: "Skipped",
               data: { ok: false, skipped: true, error: guard.reason },
             }
-          : await executeAgentTool(toolName, fc.args, toolEnv);
+          : await withDeadline(executeAgentTool(toolName, fc.args, toolEnv), AGENT_TOOL_TIMEOUT_MS, label);
         // One honest retry for transient failures — never for a missing Google session.
         while (!guard.skip && !res.ok && !res.needsWorkspace && attempts < 2 && !cancelledRef.current) {
           attempts += 1;
           await wait(700);
-          res = await executeAgentTool(toolName, fc.args, toolEnv);
+          res = await withDeadline(executeAgentTool(toolName, fc.args, toolEnv), AGENT_TOOL_TIMEOUT_MS, label);
         }
         if (!guard.skip) {
           if (res.ok) {
@@ -1701,6 +1778,14 @@ export function DashboardChat({
         );
       }
     }
+    cancelledRef.current = false;
+    runAbortRef.current = new AbortController();
+    checkpointRef.current = {
+      prompt: clean, phase: "Preparing workspace context…",
+      startedAt: nowEpochMs(), lastProgressAt: nowEpochMs(), stepsDone: 0,
+    };
+    setInterruptedRun(null);
+    noteProgress("Preparing workspace context…", 0);
     setBusy(true);
     setStatusLabel("Preparing workspace context…");
     narrate("Reading your request and the current workspace…");
@@ -1768,6 +1853,8 @@ export function DashboardChat({
         text: m.text || "I ran into an error while handling that request.",
       }));
     } finally {
+      checkpointRef.current = null;
+      try { window.localStorage.removeItem(userScopedKey(CHECKPOINT_KEY, user.uid)); } catch { /* storage unavailable */ }
       setStatusLabel(null);
       setBusy(false);
     }
@@ -1998,9 +2085,7 @@ export function DashboardChat({
         <button
           type="button"
           className="btn btn-sm"
-          onClick={() => {
-            cancelledRef.current = true;
-          }}
+          onClick={stopRun}
         >
           <Square size={11} />
           <span>Stop</span>
@@ -2594,6 +2679,31 @@ export function DashboardChat({
           </div>
         )}
 
+        {!busy && interruptedRun && (
+          <div className="chat-working" role="status">
+            <span>
+              Previous run was interrupted during “{interruptedRun.phase}” ({interruptedRun.stepsDone} step
+              {interruptedRun.stepsDone === 1 ? "" : "s"} done). Nothing was replayed automatically.
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => void sendPrompt(`Continue the interrupted task: ${interruptedRun.prompt}`)}
+            >
+              Continue
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => {
+                setInterruptedRun(null);
+                try { window.localStorage.removeItem(userScopedKey(CHECKPOINT_KEY, user.uid)); } catch { /* storage unavailable */ }
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {busy && statusLabel && (
           <div className="chat-working">
             <span className="busy-dot" aria-hidden="true" />
@@ -2784,9 +2894,7 @@ export function DashboardChat({
                 <button
                   type="button"
                   className="btn btn-sm btn-danger"
-                  onClick={() => {
-                    cancelledRef.current = true;
-                  }}
+                  onClick={stopRun}
                 >
                   <Square size={11} />
                   <span>Stop</span>

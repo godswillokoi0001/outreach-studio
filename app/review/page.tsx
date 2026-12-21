@@ -45,6 +45,7 @@ import {
 } from "@/components/GatekeeperCheckpoint";
 import { gatekeeperCardLabel } from "@/lib/gatekeeper/label";
 import { AutopilotMissionStrip } from "@/components/AutopilotMissionStrip";
+import { MISSION_TICK_TIMEOUT_MS } from "@/lib/agent-reliability";
 import type { AutopilotGoal, AutopilotMission } from "@/lib/autopilot/types";
 import { autopilotPollingMode, missionIsActive } from "@/lib/autopilot/plan";
 import { ReviewChatPanel } from "@/components/ReviewChatPanel";
@@ -2042,10 +2043,11 @@ export default function ReviewPage() {
       if (typeof document !== "undefined" && document.hidden) return;
       autopilotTick.current = true;
       try {
+        // Watchdog: one hung tick must never block the driver forever.
         const result = await authedPost<{ ok?: boolean; error?: string; paused?: boolean }>(
           "/api/autopilot/tick",
           { missionId, maxItems: 1 },
-          { silent: true },
+          { silent: true, timeoutMs: MISSION_TICK_TIMEOUT_MS },
         );
         if (cancelled) return;
         if (result?.ok === false && result.error) {
@@ -2068,10 +2070,17 @@ export default function ReviewPage() {
     };
     const first = window.setTimeout(() => void run(), 800);
     const timer = window.setInterval(() => void run(), 8_000);
+    // Resume immediately when the tab becomes visible or the network
+    // returns, instead of waiting for the next interval after a hang.
+    const wake = () => { if (!document.hidden) void run(); };
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", wake);
     return () => {
       cancelled = true;
       window.clearTimeout(first);
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", wake);
     };
   }, [autopilotMode, autopilotMissionId, refreshAutopilot]);
 

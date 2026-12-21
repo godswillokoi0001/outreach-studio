@@ -90,6 +90,8 @@ export async function authedPost<T>(
     silent?: boolean;
     /** Per-request deadline owned by the caller (Studio queue items). */
     signal?: AbortSignal;
+    /** Hard deadline: abort the fetch instead of hanging forever. */
+    timeoutMs?: number;
   },
 ): Promise<T> {
   const sessionToken = await getAccessToken();
@@ -138,14 +140,29 @@ export async function authedPost<T>(
   void rotateAiProvider;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const res = await fetch(path, {
-      method: "POST",
-      headers,
-      body: serialized,
-      cache: "no-store",
-      credentials: "same-origin",
-      signal: options?.signal,
-    });
+    const deadline = options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined;
+    const signal = deadline && options?.signal
+      ? AbortSignal.any([deadline, options.signal])
+      : deadline ?? options?.signal;
+    let res: Response;
+    try {
+      res = await fetch(path, {
+        method: "POST",
+        headers,
+        body: serialized,
+        cache: "no-store",
+        credentials: "same-origin",
+        signal,
+      });
+    } catch (err) {
+      if (deadline?.aborted && !options?.signal?.aborted) {
+        throw Object.assign(
+          new Error(`Request to ${path} timed out after ${Math.round((options?.timeoutMs ?? 0) / 1000)}s.`),
+          { status: 408, retryable: true },
+        );
+      }
+      throw err;
+    }
 
     const contentType = res.headers.get("content-type") ?? "";
     const text = await res.text();
