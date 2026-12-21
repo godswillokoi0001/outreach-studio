@@ -514,14 +514,19 @@ export function computeDashboardStats(input: {
     sentFollowups: verifiedSent.filter((m) => m.kind === "followup").length,
     sentReplies: verifiedSent.filter((m) => m.kind === "reply").length,
     failed: input.messages.filter((m) => m.status === "failed").length,
+    held: input.messages.filter((m) => m.gatekeeper_status === "held" || m.gatekeeper_status === "blocked").length,
   };
 
   const realReplies = input.replies.filter(isNonBounceReply);
   const replyByType: Record<string, number> = {};
   let positive = 0;
+  let positiveUnhandled = 0;
   for (const r of realReplies) {
     replyByType[r.classification] = (replyByType[r.classification] ?? 0) + 1;
-    if (POSITIVE_CLASSES.has(r.classification)) positive += 1;
+    if (POSITIVE_CLASSES.has(r.classification)) {
+      positive += 1;
+      if (!r.handled) positiveUnhandled += 1;
+    }
   }
 
   const followupsDue = findFollowupCandidatesFromData({
@@ -587,11 +592,13 @@ export function computeDashboardStats(input: {
       researched,
       qualified,
       disqualified,
+      needsContact: byStatus.needs_contact ?? 0,
     },
     emails,
     replies: {
       total: realReplies.length,
       positive,
+      positiveUnhandled,
       byType: replyByType,
     },
     followupsDue,
@@ -670,8 +677,11 @@ export function computeAnalyticsMetrics(input: {
       status: c.status,
       leads: campLeads.length,
       sent: campMsgs.length,
-      replies: campReplies.length,
-      positive: campReplies.filter((r) => POSITIVE_CLASSES.has(r.classification)).length,
+      // Distinct replied leads, so reply rate can never exceed 100%.
+      replies: new Set(campReplies.map((r) => r.lead_id)).size,
+      positive: new Set(
+        campReplies.filter((r) => POSITIVE_CLASSES.has(r.classification)).map((r) => r.lead_id),
+      ).size,
     };
   });
 
@@ -690,11 +700,16 @@ export function computeAnalyticsMetrics(input: {
     .slice(0, 15);
 
   const angleMap = new Map<string, { sent: number; replied: number }>();
+  const angleLeadSeen = new Set<string>();
   for (const m of input.messages) {
-    if (!isVerifiedSent(m) || !m.angle) continue;
+    if (!isVerifiedSent(m) || !m.angle || !isInitialOutreachMessage(m)) continue;
     const row = angleMap.get(m.angle) ?? { sent: 0, replied: 0 };
     row.sent += 1;
-    if (replyLeadIds.has(m.lead_id)) row.replied += 1;
+    const key = `${m.angle}:${m.lead_id}`;
+    if (m.lead_id && replyLeadIds.has(m.lead_id) && !angleLeadSeen.has(key)) {
+      angleLeadSeen.add(key);
+      row.replied += 1;
+    }
     angleMap.set(m.angle, row);
   }
   const angles = Array.from(angleMap.entries())

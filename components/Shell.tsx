@@ -196,6 +196,8 @@ function ShellInner({ children }: { children: ReactNode }) {
   // Completion of the onboarding form is the only requirement. A password is an
   // optional account extra (Settings → Set password) and must never gate the app.
   const [onboardingDone, setOnboardingDone] = useState(() => user.onboardingStatus === "completed");
+  const [onboardingError, setOnboardingError] = useState(false);
+  const [onboardingRetry, setOnboardingRetry] = useState(0);
   const [dismissedAnnouncementIds, setDismissedAnnouncementIds] = useState<string[]>([]);
   const uid = user?.uid ?? "";
 
@@ -240,12 +242,15 @@ function ShellInner({ children }: { children: ReactNode }) {
       })
       .catch(() => {
         if (!active) return;
+        // Unknown is not incomplete: show a recoverable error instead of
+        // trapping the user on a loader forever.
+        setOnboardingError(true);
         setOnboardingChecked(true);
       });
     return () => {
       active = false;
     };
-  }, [uid, user, isOnboardingRoute, router]);
+  }, [uid, user, isOnboardingRoute, router, onboardingRetry]);
 
   useEffect(() => {
     const onDone = () => {
@@ -585,7 +590,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
   const displayName = user.displayName || user.email || "Signed in";
   const currentSection = NAV.flatMap((group) => group.items).find((item) =>
-    item.href === "/" ? pathname === "/" : pathname.startsWith(item.href),
+    item.href === "/" ? pathname === "/" : (pathname === item.href || pathname.startsWith(`${item.href}/`)),
   );
 
   // Concise phone header titles: one or two words, never a breadcrumb.
@@ -637,14 +642,28 @@ function ShellInner({ children }: { children: ReactNode }) {
     );
   }
 
+  // The admin console owns its own shell and is never behind onboarding.
+  if (pathname.startsWith("/admin")) {
+    return <>{children}</>;
+  }
+
+  if (onboardingError && !onboardingDone && !isOnboardingRoute) {
+    return (
+      <main className="page" style={{ maxWidth: 520, margin: "10vh auto", padding: 24 }}>
+        <h1 style={{ fontSize: 22 }}>We could not check your setup</h1>
+        <p className="hint">Your account and data are safe. This is a loading problem, not a sign that setup is unfinished.</p>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 16 }}>
+          <button type="button" className="btn btn-primary" onClick={() => { setOnboardingError(false); setOnboardingChecked(false); setOnboardingRetry((n) => n + 1); }}>Try again</button>
+          <button type="button" className="btn" onClick={() => router.replace("/onboarding")}>Open setup</button>
+          <button type="button" className="btn btn-ghost" onClick={() => void signOut()}>Sign out</button>
+        </div>
+      </main>
+    );
+  }
+
   // Never flash dashboard chrome or chatbot before onboarding status is verified for new sign-ups.
   if (!onboardingChecked || !onboardingDone) {
     return <BrandLoader fullScreen />;
-  }
-
-  // The admin console owns its own shell and bottom navigation.
-  if (pathname.startsWith("/admin")) {
-    return <>{children}</>;
   }
 
   return (

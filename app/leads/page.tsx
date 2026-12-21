@@ -15,6 +15,8 @@ import { errorMessage } from "@/lib/client";
 import { normalizeEmail } from "@/lib/columns";
 import { isLeadMissingVerifiedContact } from "@/lib/search/contactGate";
 import { NarratorControl } from "@/components/NarratorControl";
+import { BulkVerifyContacts } from "@/components/BulkVerifyContacts";
+import { countEmailGate } from "@/lib/email-gate";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import {
   createLead,
@@ -137,6 +139,18 @@ export default function LeadsPage() {
 
   const unverifiedLeads = useMemo(
     () => allLeads.filter((l) => isLeadMissingVerifiedContact(l).needsVerification),
+    [allLeads],
+  );
+  // Deletion is only for contacts that cannot be fixed by verification:
+  // no email, placeholder, invalid format, or do-not-contact. Merely
+  // unverified prospects are kept for Verify contacts.
+  const invalidContactLeads = useMemo(
+    () =>
+      allLeads.filter((l) =>
+        isLeadMissingVerifiedContact(l).reasons.some((r) =>
+          /No email|Placeholder|Invalid email|do-not-contact/.test(r),
+        ),
+      ),
     [allLeads],
   );
 
@@ -485,14 +499,14 @@ export default function LeadsPage() {
 
   const cleanUnverified = async () => {
     const ok = await confirmDialog({
-      title: `Delete ${unverifiedLeads.length} unverified prospect${unverifiedLeads.length === 1 ? "" : "s"}?`,
+      title: `Delete ${invalidContactLeads.length} invalid-contact prospect${invalidContactLeads.length === 1 ? "" : "s"}?`,
       message:
-        "Removes prospects with missing or placeholder contact details. Verified prospects are not touched. This cannot be undone.",
-      confirmLabel: "Delete unverified prospects",
+        "Removes only prospects with no email, a placeholder/invalid address, or do-not-contact status. Merely unverified prospects are kept for Verify contacts, and verified prospects are not touched. This cannot be undone.",
+      confirmLabel: "Delete invalid-contact prospects",
       tone: "bad",
     });
     if (!ok) return;
-    const targets = [...unverifiedLeads];
+    const targets = [...invalidContactLeads];
     setBusy("clean_unverified");
     setNotice(null);
     setDeleteProgress({ done: 0, total: targets.length });
@@ -556,15 +570,15 @@ export default function LeadsPage() {
           </Link>
         }
         more={
-          unverifiedLeads.length > 0
+          invalidContactLeads.length > 0
             ? [
                 {
                   label:
                     busy === "clean_unverified"
-                      ? `Deleting… ${deleteProgress?.done ?? 0} of ${deleteProgress?.total ?? unverifiedLeads.length}`
-                      : "Delete unverified prospects",
+                      ? `Deleting… ${deleteProgress?.done ?? 0} of ${deleteProgress?.total ?? invalidContactLeads.length}`
+                      : "Delete invalid-contact prospects",
                   section: "List maintenance",
-                  hint: String(unverifiedLeads.length),
+                  hint: String(invalidContactLeads.length),
                   tone: "danger" as const,
                   disabled: busy !== null,
                   onSelect: () => void cleanUnverified(),
@@ -677,6 +691,13 @@ export default function LeadsPage() {
                   Needs verification ({unverifiedLeads.length})
                 </button>
               )}
+              <BulkVerifyContacts
+                compact
+                needsContact={countEmailGate(allLeads).needsContact}
+                campaignId={campaignFilter !== "all" && campaignFilter !== "unassigned" ? campaignFilter : null}
+                disabled={busy !== null}
+                onDone={async () => { const leads = await listLeads(user.uid); setAllLeads(leads); }}
+              />
             </div>
 
             {/* Advanced Filters Drawer */}
@@ -1166,7 +1187,10 @@ export default function LeadsPage() {
                       </td>
                       <td style={{ minWidth: 0 }}>
                         {isLeadMissingVerifiedContact(lead).needsVerification ? (
-                          <Badge tone="warn">Verify contact</Badge>
+                          <>
+                            <div className="truncate" style={{ fontSize: 12.8 }} title={lead.email ?? undefined}>{lead.email ?? lead.contact_name ?? "No email found"}</div>
+                            <div style={{ marginTop: 3 }}><Badge tone="warn">Verify contact</Badge></div>
+                          </>
                         ) : (
                           <>
                             <div className="truncate" style={{ fontSize: 12.8 }}>
@@ -1237,6 +1261,11 @@ export default function LeadsPage() {
         onSave={async (patch) => (selected ? update(selected.id, patch) : "No prospect is open.")}
         onMove={async (campaignId) => (selected ? moveTo([selected.id], campaignId) : "No prospect is open.")}
         onDelete={() => selected && void remove(selected)}
+        onVerified={async () => {
+          const leads = await listLeads(user.uid);
+          setAllLeads(leads);
+          if (selected) setSelected(leads.find((l) => l.id === selected.id) ?? selected);
+        }}
       />
 
       <Modal open={addOpen} onClose={() => { if (busy !== "create") setAddOpen(false); }} title="Add a prospect">
@@ -1346,6 +1375,7 @@ function LeadDetail({
   onSave,
   onMove,
   onDelete,
+  onVerified,
 }: {
   ownerId: string;
   lead: Lead | null;
@@ -1355,6 +1385,7 @@ function LeadDetail({
   onSave: (patch: { manual_research?: string | null; status?: LeadStatus; action?: "requeue" }) => Promise<string | null>;
   onMove: (campaignId: string | null) => Promise<string | null>;
   onDelete: () => void;
+  onVerified: () => Promise<void>;
 }) {
   const [hydratedLead, setHydratedLead] = useState<Lead | null>(lead);
   const [manualOverride, setManualOverride] = useState<string | null>(null);
@@ -1476,7 +1507,7 @@ function LeadDetail({
           )}
           {activeLead.research?.mx_verified && <Badge tone="ok">MX verified</Badge>}
           {isLeadMissingVerifiedContact(activeLead).needsVerification && (
-            <Badge tone="warn">Verify contact</Badge>
+            <BulkVerifyContacts compact needsContact={1} leadIds={[activeLead.id]} onDone={onVerified} />
           )}
         </dd>
         <dt>Phone</dt>

@@ -290,7 +290,7 @@ export default function AnalyticsPage() {
             </Card>
 
             <div className="grid grid-2">
-              <Card title="By industry" sub="Contacted means at least one email sent">
+              <Card title="By industry (top 15)" sub="Contacted means at least one initial email sent; replied counts distinct prospects">
                 {data.industries.length === 0 ? (
                   <EmptyState title="No industry data yet">
                     Results by industry will appear after your first sends.
@@ -310,7 +310,7 @@ export default function AnalyticsPage() {
                 )}
               </Card>
 
-              <Card title="By approach" sub="Which approaches got replies">
+              <Card title="By approach (top 15)" sub="Each prospect counts once, under their initial email approach">
                 {data.angles.length === 0 ? (
                   <EmptyState
                     title="No emails sent yet"

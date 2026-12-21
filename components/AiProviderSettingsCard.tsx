@@ -285,6 +285,11 @@ export function AiProviderSettingsCard() {
         receipt: GatewayReceipt;
         reply: string;
       }>("/api/account/ai-provider", { action: "test_active" });
+      if (!res.verified) {
+        setError(`${res.providerLabel} did not verify. Check the key/model and test again.`);
+        toast.error("Model check failed", `${res.providerLabel} did not verify.`);
+        return;
+      }
       setActiveProof({
         providerLabel: res.providerLabel,
         receipt: res.receipt,

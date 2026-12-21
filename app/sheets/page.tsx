@@ -473,11 +473,12 @@ export default function SheetsPage() {
                   className="select"
                   style={{ width: 380, maxWidth: "100%" }}
                   value={writeCampaign}
+                  disabled={busy !== null}
                   onChange={(e) => setWriteCampaign(e.target.value)}
                 >
                   <option value="">Select a campaign…</option>
                   {campaigns.map((campaign) => (
-                    <option key={campaign.id} value={campaign.id}>
+                    <option key={campaign.id} value={campaign.id} disabled={!campaign.sheet_source}>
                       {campaign.name}
                       {campaign.sheet_source ? "" : " (not linked to a sheet)"}
                     </option>

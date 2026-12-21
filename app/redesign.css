@@ -292,8 +292,8 @@ html[data-theme="dark"] .btn-primary { color: #0c0f0e; }
   border-radius: var(--radius-sm);
 }
 @media (pointer: coarse) {
-  .btn, .btn-sm { min-height: 40px; }
-  .btn-icon { width: 40px; height: 40px; min-height: 40px; }
+  .btn, .btn-sm { min-height: 44px; }
+  .btn-icon { width: 44px; height: 44px; min-height: 44px; }
 }
 
 /* Split button: one joined control, hairline divider, no double seam */
@@ -376,7 +376,7 @@ html[data-theme="dark"] .btn-primary { color: #0c0f0e; }
   color: var(--accent-ink);
   border-color: transparent;
 }
-@media (pointer: coarse) { .tab, .segmented .btn, .mobile-safe-tab { min-height: 38px; } }
+@media (pointer: coarse) { .tab, .segmented .btn, .mobile-safe-tab { min-height: 44px; } }
 
 /* Settings side nav: quiet list, clear current section */
 .settings-nav a, .settings-nav button {
@@ -799,7 +799,7 @@ body .action-menu-item:disabled { opacity: .45; }
 body .page { padding-bottom: 104px; }
 body .operator-fab { right: 20px; bottom: 20px; z-index: 42; }
 body .pager { padding-right: 64px; }
-@media (max-width: 760px) { body .page { padding-bottom: 128px; } body .pager { padding-right: 0; } }
+@media (max-width: 760px) { body .page { padding-bottom: calc(128px + env(safe-area-inset-bottom)); } body .pager { padding-right: 0; } }
 
 /* Dashboard: even stat rows, honest chart, filled hero meta */
 body .stat { display: flex; flex-direction: column; gap: 4px; height: 100%; }

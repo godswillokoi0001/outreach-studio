@@ -393,8 +393,8 @@ export default function FollowupsPage() {
       await loadView(true);
     } catch (err) {
       const message = errorMessage(err);
-      setDueError(message);
-      toast({ tone: "bad", title: "Send failed", message });
+      // Row failure only: never wire this to the bulk due-send Retry.
+      toast({ tone: "bad", title: "Follow-up not sent", message: `${message} Use Send now on that row to retry only it.` });
     } finally {
       setBusyAction(null);
     }

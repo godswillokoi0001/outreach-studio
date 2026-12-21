@@ -103,13 +103,19 @@ export default function CampaignsPage() {
   const [createResumable, setCreateResumable] = useState(false);
 
   // "Open Campaign →" links (toasts, prospect research) select that campaign.
+  const deepLinkHandled = useRef(false);
   useEffect(() => {
-    if (typeof window === "undefined" || campaigns.length === 0) return;
+    if (deepLinkHandled.current || typeof window === "undefined" || campaigns.length === 0) return;
     const requested = new URLSearchParams(window.location.search).get("campaign");
-    if (requested && requested !== selectedId && campaigns.some((c) => c.id === requested)) {
+    if (requested && campaigns.some((c) => c.id === requested)) {
+      deepLinkHandled.current = true;
       setSelectedId(requested);
+      // Consume the param so manually selecting another campaign sticks.
+      const url = new URL(window.location.href);
+      url.searchParams.delete("campaign");
+      window.history.replaceState(null, "", url.toString());
     }
-  }, [campaigns, selectedId, setSelectedId]);
+  }, [campaigns, setSelectedId]);
 
   const reload = useCallback(async (force = false) => {
     if (force) {

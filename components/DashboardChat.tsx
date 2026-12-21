@@ -657,8 +657,8 @@ export function DashboardChat({
     cancelledRef.current = true;
     runAbortRef.current?.abort();
     setStopping(true);
-    setStatusLabel("Stopping — cancelling the current step…");
-    narrate("Stopping — cancelling the current step. Anything already completed stays saved.");
+    setStatusLabel("Stopping after the current step…");
+    narrate("Stopping after the current step. Anything already completed stays saved.");
   };
   /** Reset/open/clear: abort in-flight work and invalidate its generation. */
   const abortRunForReset = useCallback(() => {

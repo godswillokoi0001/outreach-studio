@@ -931,6 +931,47 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
 
   const huntSummary = { pagesChecked, sitemapChecked, webSearched };
 
+  // A "guessed" role address (info@, office@) that is actually published on
+  // the prospect's own site / exact-entity page is verified evidence, not a
+  // guess. Previously it was filtered out of the hunt results, so hundreds
+  // of needs-contact leads could never verify.
+  const publishedCurrent = previousEmail
+    ? evidence.find(
+        (item) => sanitizeAddress(item.email) === previousEmail && !excludedSet.has(previousEmail),
+      )
+    : undefined;
+  if (publishedCurrent && previousEmail) {
+    const mx = await lookupMx(previousEmail, { skipDns: input.skipDns === true });
+    if (mx.ok) {
+      const verdict = input.mailboxVerifier
+        ? await input.mailboxVerifier(previousEmail).catch(() => "unknown" as MailboxVerdict)
+        : await verifyMailboxWithApi(previousEmail);
+      if (verdict !== "invalid") {
+        const persisted = persist
+          ? await persistRecoveredEmail({
+              lead,
+              previousEmail,
+              email: previousEmail,
+              source: sourceFor(publishedCurrent.via === "public_web_exact" ? "public_web_exact" : "live_site"),
+              evidenceUrl: publishedCurrent.url,
+            })
+          : { messagesUpdated: 0, greetingUpdated: false };
+        return {
+          ok: true,
+          email: previousEmail,
+          previousEmail,
+          recovered: false,
+          source: publishedCurrent.via === "public_web_exact" ? "public_web_exact" : "live_site",
+          evidenceUrl: publishedCurrent.url,
+          reason: "Current address is published by the prospect and has live mail servers.",
+          messagesUpdated: persisted.messagesUpdated,
+          greetingUpdated: persisted.greetingUpdated,
+          huntSummary,
+        };
+      }
+    }
+  }
+
   const ranked = rankEmailCandidates(evidence, {
     contactName: lead.contact_name ?? null,
     role: lead.role ?? null,

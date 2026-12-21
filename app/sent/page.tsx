@@ -171,6 +171,10 @@ export default function SentPage() {
 
   /** Take a sent email out of the sent list and put it back in review. */
   const revertToReview = async (message: SentRow) => {
+    if (!(message.status === "sent" && message.gmail_id)) {
+      toast.info("Only a confirmed sent email can go back to review", "Failed, bounced or cancelled emails keep their history here; fix or reschedule them instead.");
+      return;
+    }
     const ok = await confirmDialog({
       title: "Send this email back to review?",
       message:
@@ -372,7 +376,8 @@ export default function SentPage() {
       toast.success("Sent now", res.info);
       if (open && open.id === id) setOpen(null);
     } catch (err) {
-      setError(errorMessage(err));
+      await reload().catch(() => undefined);
+      setError(`${errorMessage(err)} The list has been refreshed to show its current state.`);
     } finally {
       setBusy(null);
     }
@@ -400,7 +405,8 @@ export default function SentPage() {
       }
       if (open && open.id === id) setOpen(null);
     } catch (err) {
-      setError(errorMessage(err));
+      await reload().catch(() => undefined);
+      setError(`${errorMessage(err)} The list has been refreshed to show its current state.`);
     } finally {
       setBusy(null);
     }
@@ -408,6 +414,15 @@ export default function SentPage() {
 
   const fixAndRerun = async (ids: string[]) => {
     if (ids.length === 0) return;
+    if (ids.length > 1) {
+      const ok = await confirmDialog({
+        title: `Fix and resend ${ids.length} failed emails?`,
+        message: "Each address is re-verified and wording repaired before resending. Anything that still cannot pass Gatekeeper stays held and is not sent.",
+        confirmLabel: `Fix and resend ${ids.length}`,
+        tone: "info",
+      });
+      if (!ok) return;
+    }
     fixStopRef.current = false;
     const businessById: Record<string, string> = {};
     for (const row of rows) {

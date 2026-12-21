@@ -684,7 +684,7 @@ export default function ReviewPage() {
       scheduled: sendable.filter((m) => m.status === "scheduled").length,
       sent: inCampaign.filter((m) => isVerifiedSent(m)).length,
       rejected: inCampaign.filter(
-        (m) => m.status === "cancelled" || m.status === "failed" || m.status === "bounced",
+        (m) => m.status === "cancelled" || m.status === "failed",
       ).length,
       missingEmail: inCampaign.filter(
         (m) => !hasSendableEmail(m.lead_email) && m.status !== "sent",
@@ -1023,7 +1023,7 @@ export default function ReviewPage() {
       setError(errorMessage(err));
       return;
     }
-    gate([message.id], "schedule", approvePassed);
+    gate([message.id], "approve", approvePassed);
   };
 
   /**
@@ -1624,7 +1624,7 @@ export default function ReviewPage() {
 
   const repackScheduled = async () => {
     const unsentCount = messages.filter(
-      (m) => m.status === "scheduled" && !m.gmail_id && (!campaign || m.campaign_id === campaign),
+      (m) => m.status === "scheduled" && !m.gmail_id,
     ).length;
     if (unsentCount === 0) {
       toast.info("Nothing to tighten", "There are no unsent scheduled emails right now.");
@@ -1632,7 +1632,7 @@ export default function ReviewPage() {
     }
     const ok = await confirmDialog({
       title: "Re-pack scheduled queue to 1-min gaps?",
-      message: `Tightens ${unsentCount} unsent scheduled email${unsentCount === 1 ? "" : "s"} into exact 1-minute intervals starting 1 minute from now (overflowing past ${dailyCap}/day onto the next day). Anything already sent is skipped.`,
+      message: `Tightens ${unsentCount} unsent scheduled email${campaign ? " across ALL campaigns (not just the selected one)" : ""} — email${unsentCount === 1 ? "" : "s"} into exact 1-minute intervals starting 1 minute from now (overflowing past ${dailyCap}/day onto the next day). Anything already sent is skipped.`,
       confirmLabel: `Re-pack ${unsentCount} Email${unsentCount === 1 ? "" : "s"}`,
     });
     if (!ok) return;
@@ -1953,6 +1953,13 @@ export default function ReviewPage() {
    * failed rows with no recorded attempt and rows held by the Gatekeeper.
    */
   const autoFixFailed = async () => {
+    const ok = await confirmDialog({
+      title: "Fix failed emails in all campaigns?",
+      message: "This repairs and re-queues failed emails across every campaign, not just the selected one. Anything that still cannot pass Gatekeeper stays held for a person.",
+      confirmLabel: "Fix all failed",
+      tone: "info",
+    });
+    if (!ok) return;
     setBusy("auto_fix_failed");
     setError(null);
     setNotice(null);
@@ -2069,14 +2076,14 @@ export default function ReviewPage() {
 
   /** Clear the whole rejected/failed pile in one confirmed action. */
   const removeRejected = async () => {
-    const ids = rows
+    const ids = inCampaign
       .filter((m) => m.status === "cancelled" || m.status === "failed")
       .map((m) => m.id);
     if (ids.length === 0) return;
     const ok = await confirmDialog({
       title: `Delete ${ids.length} rejected and failed email${ids.length === 1 ? "" : "s"}?`,
       message:
-        "These records are deleted from your account and their open history with them. Prospects stay in Leads, and nothing is sent. This cannot be undone.",
+        `${campaign ? "Only emails in the selected campaign are deleted. " : "Emails in all campaigns are deleted. "}These records and their open history are removed. Prospects stay in Leads, and nothing is sent. This cannot be undone.`,
       confirmLabel: "Delete them",
       tone: "bad",
     });
@@ -2214,6 +2221,18 @@ export default function ReviewPage() {
 
   const startAutopilot = async (goal: AutopilotGoal) => {
     if (autopilotBusy) return;
+    const scopeLabel = selectedIds.length > 0
+      ? `the ${selectedIds.length} selected email${selectedIds.length === 1 ? "" : "s"}`
+      : campaign
+        ? "all waiting emails in the selected campaign"
+        : "all waiting emails in every campaign";
+    const proceed = await confirmDialog({
+      title: "Start autopilot?",
+      message: `Autopilot will work on ${scopeLabel}. Gatekeeper still decides what can be approved or scheduled; held emails stay held.`,
+      confirmLabel: "Start autopilot",
+      tone: "info",
+    });
+    if (!proceed) return;
     setAutopilotBusy(true);
     setError(null);
     setAutopilotError(null);
@@ -2446,7 +2465,7 @@ export default function ReviewPage() {
           }
           more={[
             {
-              label: "Fix & approve all waiting",
+              label: selectedIds.length > 0 ? `Fix & approve selected (${selectedIds.length})` : "Fix & approve all waiting",
               section: "Automate",
               icon: <Sparkles size={14} aria-hidden="true" />,
               hint: "checked first",
@@ -2454,14 +2473,14 @@ export default function ReviewPage() {
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: "Fix, approve and schedule all",
+              label: selectedIds.length > 0 ? `Fix, approve and schedule selected (${selectedIds.length})` : "Fix, approve and schedule all",
               section: "Automate",
               icon: <Sparkles size={14} aria-hidden="true" />,
               onSelect: () => void startAutopilot("full_to_scheduled"),
               disabled: autopilotBusy || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
-              label: "Research & rewrite all waiting",
+              label: selectedIds.length > 0 ? `Research & rewrite selected (${selectedIds.length})` : "Research & rewrite all waiting",
               section: "Automate",
               icon: <Sparkles size={14} aria-hidden="true" />,
               hint: "in review",
@@ -2574,7 +2593,7 @@ export default function ReviewPage() {
               disabled: counts.approved === 0 || busy !== null,
             },
             {
-              label: "Fix failed emails",
+              label: "Fix failed emails (all campaigns)",
               section: "Manage",
               icon: <Wrench size={14} aria-hidden="true" />,
               onSelect: () => void autoFixFailed(),
@@ -2624,7 +2643,7 @@ export default function ReviewPage() {
 
       <div className="stack">
         {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
-        {notice && <Banner tone="ok">{notice}</Banner>}
+        {notice && <Banner tone="info">{notice}</Banner>}
 
         {autopilotMission &&
           autopilotDismissedId !== autopilotMission.id &&

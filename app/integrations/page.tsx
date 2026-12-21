@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useAuth } from "@/components/AuthProvider";
-import { useToast } from "@/components/Feedback";
+import { confirmDialog, useToast } from "@/components/Feedback";
 import { Badge, Banner, Card } from "@/components/ui";
 import { getAccessToken } from "@/lib/auth";
 import { getProviderMeta, type UserAiKeyPublic, type UserAiSettings } from "@/lib/llm/types";
@@ -152,12 +152,19 @@ export default function IntegrationsPage() {
   };
 
   const disconnect = async () => {
+    const ok = await confirmDialog({
+      title: "Disconnect Google?",
+      message: "Gmail sending and Google Sheets access will stop until you reconnect. Your Knowrevo data, drafts and history stay in your account.",
+      confirmLabel: "Disconnect Google",
+      tone: "bad",
+    });
+    if (!ok) return;
     setBusy("disconnect");
     setNote(null);
     try {
       await disconnectWorkspace();
       await loadStatus();
-      setNote({ tone: "ok", text: "Google disconnected. Stored access has been removed from this browser." });
+      setNote({ tone: "ok", text: "Google disconnected. Stored Gmail and Sheets access has been removed." });
       toast.success("Google disconnected", "Gmail and Sheets access was removed. Connect again any time.");
     } catch (err) {
       setNote({ tone: "bad", text: errorMessage(err) });

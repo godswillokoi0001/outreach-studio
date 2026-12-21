@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { BatchRunner } from "@/components/Runner";
+import { BulkVerifyContacts } from "@/components/BulkVerifyContacts";
 import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
 import { Badge, Banner, Card, EmptyState, ErrorBanner, LoadingState } from "@/components/ui";
@@ -66,7 +67,7 @@ function ContactRow({
   label: fieldLabel,
   value,
   href,
-  confidence,
+  confidence: _confidence,
   sourceUrl,
   verificationStatus,
   dateFound,
@@ -81,7 +82,7 @@ function ContactRow({
   dateFound?: string;
 }) {
   const isFound = Boolean(value && value !== NOT_FOUND);
-  const status: VerificationStatus = verificationStatus ?? (isFound ? (confidence === "high" ? "Verified" : "Unverified") : "Not found");
+  const status: VerificationStatus = verificationStatus ?? (isFound ? "Unverified" : "Not found");
 
   return (
     <div className="prospect-contact-row" data-missing={isFound ? "false" : "true"}>
@@ -877,7 +878,7 @@ export default function ResearchPage() {
   const runComposeFromMenu = async () => {
     if (!campaignId || busy !== null || researchBatch) return;
     const proceed = await confirmDialog({
-      title: "Write emails for qualified prospects?",
+      title: "Write next 2 emails for qualified prospects?",
       message: "Drafts are written from your knowledge base and land in Email review. Nothing is sent without your approval.",
       confirmLabel: "Write emails",
       tone: "info",
@@ -1008,11 +1009,22 @@ export default function ResearchPage() {
               </div>
               <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>2 · Run in order</div>
               <p className="hint" style={{ marginBottom: 10 }}>
-                Research first, then qualify, then write emails. You can stop after any step and continue later.
+                Research first, verify contacts, then qualify, then write emails. Verified contacts are what unlock Qualify and Write. You can stop after any step and continue later.
                 {!campaignCanRunBatches(active?.status)
                   ? ` This campaign is ${label(active?.status ?? "")}, so batches are disabled until it is approved${active?.status === "paused" ? " or resumed" : ""}.`
                   : ""}
               </p>
+              {activeCounts.needsContact > 0 && (
+                <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+                  <BulkVerifyContacts
+                    needsContact={activeCounts.needsContact}
+                    campaignId={campaignId}
+                    disabled={busy !== null || researchBatch !== null}
+                    onDone={() => reload(true)}
+                  />
+                  <span className="hint">2 · Verify contacts before qualifying — unverified prospects cannot be scored or written to.</span>
+                </div>
+              )}
               <PageActionBar
                 primary={
                   <ActionSplitButton
@@ -1046,7 +1058,7 @@ export default function ResearchPage() {
                   <BatchRunner
                     type="qualify"
                     campaignId={campaignId}
-                    label="2 · Qualify"
+                    label="3 · Qualify"
                     limit={3}
                     disabled={busy !== null || researchBatch !== null || !campaignCanRunBatches(active?.status)}
                     onDone={() => reload(true)}
@@ -1054,13 +1066,13 @@ export default function ResearchPage() {
                 }
                 more={[
                   {
-                    label: busy === "compose" ? "3 · Writing emails…" : "3 · Write emails",
+                    label: busy === "compose" ? "4 · Writing emails…" : "4 · Write next 2 emails",
                     section: "Next steps",
                     hint: "Qualified only",
                     onSelect: () => void runComposeFromMenu(),
                     disabled: busy !== null || researchBatch !== null || !campaignCanRunBatches(active?.status),
                   },
-                  { label: "4 · Review and send", section: "Next steps", onSelect: () => router.push("/review") },
+                  { label: "5 · Review and send", section: "Next steps", onSelect: () => router.push("/review") },
                 ]}
               />
               {resumableJob && !researchBatch && (

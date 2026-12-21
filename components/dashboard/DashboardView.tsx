@@ -116,7 +116,7 @@ export function DashboardView({
   const derived = useMemo(() => {
     const pending = data.emails.pending;
     const queued = data.leads.byStatus.queued_research ?? 0;
-    const freshAccount = data.leads.total === 0 && data.campaigns.length === 0;
+    const freshAccount = data.leads.total === 0 && data.campaigns.length === 0 && data.emails.sent === 0 && data.emails.pending === 0 && data.replies.total === 0;
     const replyRate = cappedRate(data.replies.total, data.emails.sent);
     // Unique opens intersected with verified sends in the bundle; capped
     // here too so the rate can never render above 100%.
@@ -162,8 +162,8 @@ export function DashboardView({
 
     // ---- Campaigns ------------------------------------------------------------
     const campaigns = data.campaigns.map((campaign) => {
-      const progress = campaign.leads ? Math.round((campaign.sent / campaign.leads) * 100) : 0;
-      const needsAttention = campaign.status === "paused" || (campaign.leads > 0 && campaign.sent === 0);
+      const progress = campaign.leads ? Math.min(100, Math.round((campaign.sent / campaign.leads) * 100)) : 0;
+      const needsAttention = campaign.status === "paused" || (campaign.status === "running" && campaign.leads > 0 && campaign.sent === 0 && campaign.pending === 0);
       return { ...campaign, progress, needsAttention };
     });
     const activeCampaigns = data.campaignTotals?.active ?? campaigns.filter((campaign) => campaign.status === "running").length;
@@ -208,15 +208,24 @@ export function DashboardView({
         icon: "followup",
       });
     }
-    if (data.replies.positive > 0) {
+    if ((data.replies.positiveUnhandled ?? data.replies.positive) > 0) {
       attention.push({
         href: "/conversations",
         title: "Interested replies",
-        detail: "Prospects who replied with interest.",
-        count: data.replies.positive,
+        detail: "Prospects who replied with interest and are not handled yet.",
+        count: data.replies.positiveUnhandled ?? data.replies.positive,
         tone: "info",
         icon: "reply",
       });
+    }
+    if ((data.emails.held ?? 0) > 0) {
+      attention.push({ href: "/review", title: "Held by Gatekeeper", detail: "Emails that need fixes before they can be approved.", count: data.emails.held ?? 0, tone: "warn", icon: "review" });
+    }
+    if (data.emails.failed > 0) {
+      attention.push({ href: "/sent", title: "Failed sends", detail: "Emails that could not be delivered.", count: data.emails.failed, tone: "warn", icon: "review" });
+    }
+    if ((data.leads.needsContact ?? 0) > 0) {
+      attention.push({ href: "/research", title: "Contacts to verify", detail: "Prospects blocked until a verified email is found.", count: data.leads.needsContact ?? 0, tone: "warn", icon: "research" });
     }
     if (queued > 0) {
       attention.push({
@@ -546,7 +555,7 @@ export function DashboardView({
                           >
                             <span
                               className="db-chart-bar"
-                              style={{ height: `${Math.max(2, (day.sent / derived.maxDay) * 100)}%` }}
+                              style={{ height: day.sent === 0 ? "0%" : `${Math.max(2, (day.sent / derived.maxDay) * 100)}%` }}
                             />
                             <span
                               className="db-chart-mark"
@@ -617,7 +626,7 @@ export function DashboardView({
                 <ul className="db-camps">
                   {derived.campaigns.map((campaign) => (
                     <li key={campaign.id}>
-                      <Link className="db-camp" href="/campaigns">
+                      <Link className="db-camp" href={`/campaigns?campaign=${campaign.id}`}>
                         <span className="db-camp-name">
                           <span className="db-status" data-tone={statusTone(campaign.status)} aria-hidden="true" />
                           {campaign.name}

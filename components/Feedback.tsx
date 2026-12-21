@@ -124,11 +124,19 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener(TOAST_EVENT, onToast);
   }, [push]);
 
+  const confirmQueue = useRef<ConfirmRequest[]>([]);
   const confirm = useCallback(
     (input: ConfirmInput) =>
       new Promise<boolean>((resolve) => {
         seq.current += 1;
-        setRequest({ ...input, id: seq.current, resolve });
+        const next = { ...input, id: seq.current, resolve };
+        setRequest((current) => {
+          if (current) {
+            confirmQueue.current.push(next);
+            return current;
+          }
+          return next;
+        });
       }),
     [],
   );
@@ -137,7 +145,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
     (value: boolean) => {
       setRequest((current) => {
         current?.resolve(value);
-        return null;
+        return confirmQueue.current.shift() ?? null;
       });
     },
     [],
@@ -230,7 +238,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                 className="modal confirm-modal"
                 role="alertdialog"
                 aria-modal="true"
-                aria-label={request.title}
+                aria-label={request.title} aria-describedby={request.message ? "confirm-message" : undefined}
                 onClick={(event) => event.stopPropagation()}
                 initial={{ opacity: 0, y: 16, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -249,7 +257,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                   </span>
                   <h2>{request.title}</h2>
                 </div>
-                {request.message ? <p className="confirm-message">{request.message}</p> : null}
+                {request.message ? <p className="confirm-message" id="confirm-message">{request.message}</p> : null}
                 <div className="confirm-actions">
                   <button
                     type="button"

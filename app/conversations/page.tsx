@@ -151,6 +151,17 @@ export default function ConversationsPage() {
       setSubjects((current) => {
         const next = { ...current };
         for (const reply of replyList) {
+          if (next[reply.id]) continue;
+          try {
+            const stored = window.localStorage.getItem(`os:reply-subject:${user.uid}:${reply.id}`);
+            if (stored) next[reply.id] = stored;
+          } catch { /* ignore */ }
+        }
+        return next;
+      });
+      setSubjects((current) => {
+        const next = { ...current };
+        for (const reply of replyList) {
           if (next[reply.id]?.trim()) continue;
           const stored = byId.get(replyDraftMessageId(reply.id));
           if (stored?.status === "draft" && stored.subject) next[reply.id] = stored.subject;
@@ -441,6 +452,13 @@ export default function ConversationsPage() {
       // Only claim "saved" when the browser write actually succeeded.
       setDraftStatus((current) => ({ ...current, [replyId]: stored ? "saved" : "failed" }));
     }, 450);
+  };
+
+  const changeSubject = (replyId: string, value: string) => {
+    setSubjects((current) => ({ ...current, [replyId]: value }));
+    try {
+      window.localStorage.setItem(`os:reply-subject:${user.uid}:${replyId}`, value);
+    } catch { /* browser storage unavailable; Save draft still persists server-side */ }
   };
 
   const saveDraft = async (reply: ReplyRow) => {
@@ -784,7 +802,7 @@ export default function ConversationsPage() {
 
                   {reply.summary && <p style={{ fontSize: 13 }}>{reply.summary}</p>}
                   <p className="quote" style={{ marginBottom: 10 }}>
-                    {stripTrackingPixels(reply.body ?? reply.snippet ?? "").slice(0, 600) || "(no readable body)"}
+                    {stripTrackingPixels(reply.body ?? reply.snippet ?? "") || "(no readable body)"}
                   </p>
 
                   {cleanNextStep(reply.recommended_action ?? "") ? (
@@ -849,9 +867,8 @@ export default function ConversationsPage() {
                         className="input"
                         aria-label="Reply subject"
                         value={subjects[reply.id] ?? suggestedSubject(reply)}
-                        onChange={(event) =>
-                          setSubjects((current) => ({ ...current, [reply.id]: event.target.value }))
-                        }
+                        disabled={actionBusy}
+                        onChange={(event) => changeSubject(reply.id, event.target.value)}
                         placeholder="Subject line"
                       />
                       <button
@@ -874,7 +891,7 @@ export default function ConversationsPage() {
                             type="button"
                             disabled={actionBusy}
                             title="Use this subject"
-                            onClick={() => setSubjects((current) => ({ ...current, [reply.id]: idea }))}
+                            onClick={() => changeSubject(reply.id, idea)}
                           >
                             {idea}
                           </button>
@@ -886,6 +903,7 @@ export default function ConversationsPage() {
                       kind="reply"
                       minHeight={120}
                       value={drafts[reply.id] ?? reply.draft_reply ?? ""}
+                      readOnly={actionBusy}
                       onChange={(value) => changeDraft(reply.id, value)}
                       placeholder="Write your answer…"
                     />

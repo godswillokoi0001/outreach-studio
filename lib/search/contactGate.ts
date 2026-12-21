@@ -160,6 +160,9 @@ export function validateOperatorAddLead(
 export function isLeadMissingVerifiedContact(lead: {
   business?: string | null;
   email?: string | null;
+  email_norm?: string | null;
+  email_verified?: boolean | null;
+  do_not_contact?: boolean | null;
   phone?: string | null;
   website?: string | null;
   location?: string | null;
@@ -170,35 +173,20 @@ export function isLeadMissingVerifiedContact(lead: {
     mx_verified?: boolean;
   } | null;
 }): { needsVerification: boolean; reasons: string[] } {
+  // One definition with lib/email-gate.ts: verified means email_verified
+  // evidence, never merely a syntactically valid address, a phone, or a
+  // social link. Missing business/website/location alone never flags (or
+  // deletes) a prospect.
+  if (lead.email_verified === true && !lead.do_not_contact) {
+    return { needsVerification: false, reasons: [] };
+  }
   const reasons: string[] = [];
-  const email = String(lead.email ?? "").trim().toLowerCase();
-  const phone = String(lead.phone ?? "").trim();
+  const email = String(lead.email_norm ?? lead.email ?? "").trim().toLowerCase();
   const hasValidEmailSyntax = Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email));
-  const isPlaceholder = Boolean(email && isPlaceholderOrSyntheticEmail(email));
-  const hasPhone = phone.replace(/\D/g, "").length >= 7;
-  const hasResearchSocial = Boolean(
-    Array.isArray(lead.research?.socials) && lead.research!.socials.length > 0,
-  );
-  const notesLower = String(lead.notes ?? "").toLowerCase();
-  const hasNoteSocial = /https?:\/\/(?:www\.)?(?:linkedin|facebook|instagram|twitter|x)\.com\//i.test(notesLower);
-
-  if (isPlaceholder) {
-    reasons.push(`Placeholder email (${email})`);
-  } else if (email && !hasValidEmailSyntax) {
-    reasons.push(`Invalid email format (${email})`);
-  }
-  if (!hasValidEmailSyntax && !hasPhone && !hasResearchSocial && !hasNoteSocial) {
-    reasons.push("Missing verified email, phone, or social link");
-  }
-  if (!String(lead.business ?? "").trim()) {
-    reasons.push("Missing business name");
-  }
-  if (!String(lead.website ?? "").trim() && !String(lead.location ?? "").trim()) {
-    reasons.push("Missing website and location");
-  }
-
-  return {
-    needsVerification: reasons.length > 0,
-    reasons,
-  };
+  if (lead.do_not_contact) reasons.push("Marked do-not-contact (bounced before)");
+  if (!email) reasons.push("No email address found");
+  else if (isPlaceholderOrSyntheticEmail(email)) reasons.push(`Placeholder email (${email})`);
+  else if (!hasValidEmailSyntax) reasons.push(`Invalid email format (${email})`);
+  else reasons.push("Email not verified yet (SMTP/MX and published-address evidence)");
+  return { needsVerification: reasons.length > 0, reasons };
 }

@@ -1286,7 +1286,7 @@ export default function SettingsPage() {
           <ul className="tiny muted" style={{ paddingLeft: 16, margin: 0, lineHeight: 1.7 }}>
             <li>Delete a prospect and its emails from the Leads page. The deletion is recorded in the activity log.</li>
             <li>Delete rejected and failed emails in Email Review, clear sent history, and delete replies in Conversations.</li>
-            <li>Google access is removed when you disconnect in Integrations or sign out.</li>
+            <li>Google access is removed when you disconnect in Integrations. Signing out only ends this session; the stored Google connection stays until you disconnect it.</li>
             <li>Campaign history and activity records stay available for your own records until you clear them.</li>
           </ul>
         </Card>

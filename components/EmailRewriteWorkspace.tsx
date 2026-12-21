@@ -166,6 +166,7 @@ export function EmailRewriteWorkspace({
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [noticesOpen, setNoticesOpen] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editSubject, setEditSubject] = useState("");
   const [editBody, setEditBody] = useState("");
   const [regenOpen, setRegenOpen] = useState(false);
@@ -352,6 +353,14 @@ export function EmailRewriteWorkspace({
     if (filteredRows.length === 0) return null;
     return filteredRows.find((r) => r.messageId === activeMessageId) ?? filteredRows[0];
   }, [filteredRows, activeMessageId]);
+
+  useEffect(() => {
+    if (editing && editingMessageId && activeRow?.messageId !== editingMessageId) {
+      setEditing(false);
+      setEditingMessageId(null);
+      toast.info("Edit closed", "The email changed, so the unsaved edit was closed instead of saving onto a different email.");
+    }
+  }, [editing, editingMessageId, activeRow?.messageId, toast]);
 
   const readyIds = useMemo(
     () => rows.filter((r) => r.ready).map((r) => r.messageId),
@@ -811,6 +820,10 @@ export function EmailRewriteWorkspace({
 
   /** Save to Approved (single or all ready) — auto-fixes until it passes. */
   const saveToApproved = async (ids: string[], kind: "one" | "all") => {
+    if (editing && ids.length > 1) {
+      toast.info("Finish your edit first", "Save or cancel the open edit before using Schedule/Save all, so it is not silently discarded.");
+      return;
+    }
     void kind;
     await promote(
       ids,
@@ -823,6 +836,10 @@ export function EmailRewriteWorkspace({
 
   /** Schedule (single or all ready) — auto-fixes until it passes, then schedules. */
   const schedule = async (ids: string[], kind: "one" | "all") => {
+    if (editing && ids.length > 1) {
+      toast.info("Finish your edit first", "Save or cancel the open edit before using Schedule/Save all, so it is not silently discarded.");
+      return;
+    }
     void kind;
     await promote(
       ids,
@@ -939,7 +956,11 @@ export function EmailRewriteWorkspace({
   };
 
   const saveEdit = async () => {
-    if (!activeRow) return;
+    if (!activeRow || editingMessageId !== activeRow.messageId) {
+      toast.info("Edit closed", "That edit belonged to a different email and was not saved.");
+      setEditing(false);
+      return;
+    }
     setBusyAction(`edit:${activeRow.messageId}`);
     setError(null);
     try {
@@ -1756,6 +1777,7 @@ export function EmailRewriteWorkspace({
                                 onClick={() => {
                                   setEditSubject(activeRow.rewrittenSubject);
                                   setEditBody(activeRow.rewrittenBody);
+                                  setEditingMessageId(activeRow.messageId);
                                   setEditing(true);
                                 }}
                               >

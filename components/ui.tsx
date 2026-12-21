@@ -43,8 +43,6 @@ export function Stat({ label, value, note, accent }: { label: string; value: Rea
   return (
     <motion.div
       className={`stat${accent ? " accent" : ""}`}
-      whileHover={{ y: -3 }}
-      whileTap={{ scale: 0.995 }}
       transition={{ type: "spring", stiffness: 340, damping: 24 }}
     >
       <div className="stat-label">{label}</div>
@@ -83,7 +81,7 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 
 export function Banner({ tone, children }: { tone?: string; children: ReactNode }) {
   return (
-    <div className="banner" data-tone={tone} role="status">
+    <div className="banner" data-tone={tone} role={tone === "bad" ? "alert" : "status"}>
       <div>{children}</div>
     </div>
   );
