@@ -463,6 +463,40 @@ export async function fixAndRerunFailedMessages(input: {
       continue;
     }
 
+    // Spam-filter/policy block: the sender is the problem, not the address.
+    // Never auto-retry the same sender/content — that deepens the block.
+    if (existingDiagnosis.failureCategory === "spam_blocked") {
+      const diagnosis: SendFailureDiagnosis = {
+        ...existingDiagnosis,
+        cantBeFixed: true,
+        cantBeFixedReason:
+          existingDiagnosis.cantBeFixedReason ??
+          "Spam-filter blocked: suppressed from auto-retry so the same sender/content is never resent.",
+      };
+      await deps.markFailed({ ownerId: input.ownerId, message, diagnosis });
+      cantBeFixedIds.push(message.id);
+      stillFailedItems.push({
+        id: message.id,
+        failureCategory: diagnosis.failureCategory,
+        failureReason: diagnosis.failureReason,
+        recommendedAction: diagnosis.recommendedAction,
+        cantBeFixed: true,
+        cantBeFixedReason: diagnosis.cantBeFixedReason,
+      });
+      receipts.push({
+        id: message.id,
+        leadId: lead.id,
+        business: businessName,
+        outcome: "cant_be_fixed",
+        recipientEmail: message.to_email ?? lead.email ?? null,
+        fixesApplied: [],
+        cantBeFixed: true,
+        reason: diagnosis.failureReason,
+        recommendedAction: diagnosis.recommendedAction,
+      });
+      continue;
+    }
+
     // 1. Collect ALL known bounced/dead emails so we NEVER try them again.
     const currentEmail = (message.to_email || lead.email || "").trim().toLowerCase();
     const looksLikeBouncedCurrent =

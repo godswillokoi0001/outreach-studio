@@ -5051,12 +5051,15 @@ test("placeholder stripping can never leave an empty greeting in a draft", () =>
   assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, null, false).startsWith("Hi there,"), true);
   assert.equal(normalizeEmailGreeting("Hi N/A,\n\nBody.", null, null, false).startsWith("Hi there,"), true);
   assert.equal(normalizeEmailGreeting("Hi Church Office,\n\nBody.", null, "Church Office", false).startsWith("Hi there,"), true);
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor", false).startsWith("Hi Pastor,"), true);
+  // A role title alone is a placeholder, never a greeting.
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor", false).startsWith("Hi there,"), true);
+  assert.equal(normalizeEmailGreeting("Hi Senior Pastor,\n\nBody.", null, "Senior Pastor", false, "Grace Church").startsWith("Hello Grace Church team,"), true);
   // An unverified name must never reach the greeting, even with a pastoral role.
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hi Pastor,"), true);
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hi there,"), true);
   // Verified: title + single first name is the only named greeting allowed.
   assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", true).startsWith("Hi Pastor Dana,"), true);
-  assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, false), "Hi Dana,\n\nBody.");
+  assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, false), "Hi there,\n\nBody.");
+  assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, true), "Hi Dana,\n\nBody.");
 
   assert.equal(isUsableContactName("jbw2xmu5GVR"), false);
   assert.equal(isUsableContactName("Church Office"), false);
@@ -9845,7 +9848,7 @@ ${GK_SENDER}`,
   const nameReasons = nameResult.checks.filter((check) => !check.passed).map((check) => check.reason ?? "");
   assert.ok(nameReasons.some((reason) => /Couldn't confirm "Shane"/.test(reason)));
   assert.ok(nameResult.fix?.body, "a ready-to-apply greeting fix is generated");
-  assert.match(nameResult.fix!.body, /^Hi there,/);
+  assert.match(nameResult.fix!.body, /^Hello Grace Community Church team,/);
 
   const copyResult = results[4]!;
   const copyReasons = copyResult.checks.filter((check) => !check.passed).map((check) => check.reason ?? "");
@@ -12190,7 +12193,8 @@ test("Decision-maker greeting: verified pastor, founder, and safe church fallbac
     }),
     "Hi Sarah,",
   );
-  // No verified name: a pastoral inbox still gets a respectful, accurate line.
+  // No verified name: never a role placeholder, even for a pastoral inbox —
+  // greet the church team instead.
   assert.equal(
     resolveAppropriateGreeting({
       contactName: null,
@@ -12198,9 +12202,8 @@ test("Decision-maker greeting: verified pastor, founder, and safe church fallbac
       business: "Grace Church",
       email: "pastor@gracechurch.org",
     }),
-    "Hi Pastor,",
+    "Hello Grace Church team,",
   );
-  // A generic church inbox never gets a fake pastor title or a fake name.
   assert.equal(
     resolveAppropriateGreeting({
       contactName: null,
@@ -12208,7 +12211,7 @@ test("Decision-maker greeting: verified pastor, founder, and safe church fallbac
       business: "Grace Church",
       email: "office@gracechurch.org",
     }),
-    "Hi there,",
+    "Hello Grace Church team,",
   );
   // Polluted scraped text is cut to the one clean human word.
   assert.equal(

@@ -262,7 +262,7 @@ function stage1(input: ProtocolInput): { stage: ProtocolStage; body: string } {
   }
 
   const greetingName = greetingNameOf(body);
-  const generic = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName);
+  const generic = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName) || /\bteam$/i.test(greetingName);
 
   if (greetingName && !generic) {
     const verdict = evaluateGreetingName({

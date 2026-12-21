@@ -10,6 +10,7 @@
 import type { Lead, Message, ResearchResult } from "./types";
 
 export type FailureCategory =
+  | "spam_blocked"
   | "invalid_email"
   | "protocol_or_copy"
   | "gmail_auth"
@@ -63,6 +64,20 @@ const COPY_OR_PROTOCOL_ERROR_RE =
 const PERMANENT_UNFIXABLE_RE =
   /no valid replacement(?: email)?(?: exists| was found)|already replied or opted out|opted out or (?:was )?marked do not contact|missing prospect record/i;
 
+/**
+ * Receiver spam/policy rejection (550 5.7.1, "message blocked", content
+ * filter, blocklist, sender-authentication failure). This is about the
+ * SENDER's reputation/authentication, not the recipient address: resending
+ * the same content from the same sender makes it worse, so these rows are
+ * suppressed from every auto-retry path.
+ */
+export const SPAM_BLOCKED_RE =
+  /\b(?:spam|junk mail|content filter|message (?:was )?(?:blocked|rejected)|blocked (?:by|due to|for)|policy (?:rejection|violation)|blocklist|blacklist|denylist|sender (?:reputation|authentication)|authentication (?:failed|failure)|spf (?:fail|failed)|dkim (?:fail|failed)|dmarc (?:fail|failed|policy)|550[\s-]?5\.7\.\d|5\.7\.1|unsolicited|bulk mail)\b/i;
+
+export function isSpamBlockedFailure(error: unknown): boolean {
+  return SPAM_BLOCKED_RE.test(cleanLine(error));
+}
+
 function unwrapTransientInterruptWrapper(text: string): string {
   const m = text.match(/^Temporary Gmail delivery interruption \((.+)\)\.?$/i);
   return m?.[1]?.trim() || text;
@@ -79,6 +94,7 @@ export function isFailureUnfixable(
       : null;
   if (report?.cantBeFixed === true) return true;
   if (report?.failureCategory === "suppressed_or_replied") return true;
+  if (report?.failureCategory === "spam_blocked") return true;
   const combined = [
     typeof report?.cantBeFixedReason === "string" ? report.cantBeFixedReason : "",
     typeof report?.failureReason === "string" ? report.failureReason : "",
@@ -92,7 +108,7 @@ export function isFailureUnfixable(
     email: message.to_email || leadEmail,
     isBounce: message.status === "bounced",
   });
-  return diag.failureCategory === "suppressed_or_replied";
+  return diag.failureCategory === "suppressed_or_replied" || diag.failureCategory === "spam_blocked";
 }
 
 /**
@@ -123,6 +139,24 @@ export function classifySendFailure(
       failureCategory: "suppressed_or_replied",
       failureReason: "Prospect already replied or opted out.",
       recommendedAction: "Do not resend — archive or review conversation.",
+      ...(bouncedEmail ? { bouncedEmail } : {}),
+      ...(bouncedEmails.length ? { bouncedEmails } : {}),
+    };
+  }
+
+  // 1b. Spam-filter / policy block at the receiver. Checked before the
+  // invalid-address branch: a 550 spam rejection also says "rejected", but
+  // the address may be perfectly valid — the sender is the problem.
+  if (SPAM_BLOCKED_RE.test(rawDetail)) {
+    return {
+      failureCategory: "spam_blocked",
+      failureReason:
+        "Blocked by the receiver's spam filter — this is a sender reputation/authentication problem, not a bad address. Do not resend the same email from the same sender.",
+      recommendedAction:
+        "Do not retry. Check SPF, DKIM and DMARC for the sending domain and the sender's reputation, fix authentication first, and only then write a fresh email.",
+      cantBeFixed: true,
+      cantBeFixedReason:
+        "Spam-filter blocked: suppressed from auto-retry so the same sender/content is never resent.",
       ...(bouncedEmail ? { bouncedEmail } : {}),
       ...(bouncedEmails.length ? { bouncedEmails } : {}),
     };
@@ -257,6 +291,8 @@ export function readFailureDiagnosisFromMessage(
   const inferredUnfixable =
     report?.cantBeFixed === true ||
     category === "suppressed_or_replied" ||
+    category === "spam_blocked" ||
+    SPAM_BLOCKED_RE.test([message.last_send_error ?? "", message.error ?? ""].join(" ")) ||
     PERMANENT_UNFIXABLE_RE.test(
       [reason, message.last_send_error ?? "", message.error ?? ""].filter(Boolean).join(" "),
     );
@@ -272,7 +308,8 @@ export function readFailureDiagnosisFromMessage(
     : undefined;
 
   if (
-    (category === "invalid_email" ||
+    (category === "spam_blocked" ||
+      category === "invalid_email" ||
       category === "protocol_or_copy" ||
       category === "gmail_auth" ||
       category === "transient_send" ||
@@ -280,6 +317,18 @@ export function readFailureDiagnosisFromMessage(
     reason &&
     action
   ) {
+    // Self-heal legacy rows stored before spam blocks had their own category.
+    if (
+      category !== "spam_blocked" &&
+      SPAM_BLOCKED_RE.test([message.last_send_error ?? "", message.error ?? ""].join(" "))
+    ) {
+      return classifySendFailure(message.last_send_error || message.error, {
+        email: message.to_email || leadEmail,
+        bouncedEmail,
+        bouncedEmails,
+        isBounce: message.status === "bounced",
+      });
+    }
     // Self-heal legacy rows that misclassified copy/bridge errors as transient_send.
     if (category === "transient_send" && COPY_OR_PROTOCOL_ERROR_RE.test(reason)) {
       const cleanedCopyReason = unwrapTransientInterruptWrapper(reason);

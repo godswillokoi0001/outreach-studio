@@ -19,7 +19,7 @@ import { Badge, Banner, EmptyState, ErrorBanner, LoadingState, Modal, Stat } fro
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
 import { useDialogFocus } from "@/components/ui/useDialogFocus";
-import { toast } from "@/components/Feedback";
+import { confirmDialog, toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
 import { stripTrackingPixels } from "@/lib/email-format";
 import { processDueScheduledSends } from "@/lib/pipeline-client";
@@ -56,6 +56,9 @@ type ActiveRow = AutoFollowUpActiveRow & {
 type FollowUpsView = Omit<AutoFollowUpsViewPayload, "active"> & {
   active: ActiveRow[];
   automation?: FollowUpAutomation | null;
+  /** Stop also cancels sibling lead rows that share the same inbox. */
+  stoppedLeadCount?: number;
+  cancelledFollowUpCount?: number;
 };
 
 const DEFAULT_LOCAL_SETTINGS: AutoFollowUpSettings = {
@@ -247,12 +250,26 @@ export default function FollowupsPage() {
     row: AutoFollowUpActiveRow,
   ) {
     const label = prospectDisplayName({ business: row.business, contactName: row.contactName, email: row.email });
-    if (action === "stop" && !window.confirm(`Stop all follow-ups for ${label}? They will not be emailed again.`)) {
-      return;
-    }
-    if (action === "cancel" && !window.confirm(`Cancel ${row.nextFollowUpNumber} of ${row.maxFollowUps} for ${label}? Later steps stay scheduled.`)) {
-      return;
-    }
+    // In-app confirm, never window.confirm: native dialogs are silently
+    // suppressed (returning false) in embedded/automated browsers, which made
+    // Stop/Cancel look completely unresponsive — no dialog, no effect.
+    const confirmed = await confirmDialog(
+      action === "stop"
+        ? {
+            title: `Stop all follow-ups for ${label}?`,
+            message:
+              "Every pending follow-up to this inbox is cancelled, including duplicate prospect records for the same email address. They will not be emailed again.",
+            confirmLabel: "Stop follow-ups",
+            tone: "bad",
+          }
+        : {
+            title: `Cancel step ${row.nextFollowUpNumber} of ${row.maxFollowUps} for ${label}?`,
+            message: "This step will not send. Later steps stay scheduled.",
+            confirmLabel: "Cancel step",
+            tone: "bad",
+          },
+    );
+    if (!confirmed) return;
     setBusyLeadId(row.leadId);
     try {
       const next = await authedPost<FollowUpsView>("/api/follow-ups", {
@@ -268,6 +285,10 @@ export default function FollowupsPage() {
       toast({
         tone: "ok",
         title: action === "cancel" ? "Step cancelled" : "Follow-ups stopped for this prospect",
+        message:
+          action === "stop" && (next.cancelledFollowUpCount ?? 0) > 1
+            ? `${next.cancelledFollowUpCount} pending follow-ups cancelled across ${next.stoppedLeadCount ?? 1} prospect record${(next.stoppedLeadCount ?? 1) === 1 ? "" : "s"} for this inbox.`
+            : undefined,
       });
     } catch (err) {
       toast({ tone: "bad", title: "Could not update follow-up", message: errorMessage(err) });
@@ -693,7 +714,7 @@ export default function FollowupsPage() {
                               onClick={() => void handleAction("cancel", row)}
                             >
                               <X size={12} aria-hidden="true" />
-                              Cancel step
+                              {isBusy ? "Working…" : "Cancel step"}
                             </button>
                             <button
                               type="button"
@@ -704,7 +725,7 @@ export default function FollowupsPage() {
                               aria-label="Stop all follow-ups for this prospect"
                             >
                               <Square size={12} aria-hidden="true" />
-                              Stop
+                              {isBusy ? "Stopping…" : "Stop"}
                             </button>
                           </div>
                         </td>

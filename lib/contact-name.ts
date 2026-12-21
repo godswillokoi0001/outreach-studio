@@ -11,7 +11,8 @@
 export type ContactNameProblem =
   | "too_many_words"
   | "blacklisted_token"
-  | "polluted_name_mixed_with_org";
+  | "polluted_name_mixed_with_org"
+  | "role_placeholder";
 
 /** Words that are never part of a human's name: nav, UI, org or role nouns. */
 export const NAME_BLOCKLIST: ReadonlySet<string> = new Set([
@@ -46,6 +47,33 @@ export function nameTokens(raw: string | null | undefined): string[] {
 
 function isTitleToken(token: string): boolean {
   return TITLES.has(token.replace(/\./g, ""));
+}
+
+/**
+ * Words that describe a job or a mailbox, never a person. A greeting made
+ * only of these ("Hi Senior Pastor,", "Hi Church Office,", "Hi Pastor,") is a
+ * placeholder scraped from a staff page, not personalization.
+ */
+const ROLE_PLACEHOLDER_TOKENS = new Set([
+  "senior", "associate", "assistant", "executive", "lead", "head", "chief",
+  "pastor", "pastoral", "reverend", "rev", "minister", "ministry", "elder",
+  "deacon", "bishop", "priest", "father", "rabbi", "imam", "chaplain",
+  "church", "office", "admin", "administrator", "staff", "team", "info",
+  "contact", "welcome", "director", "manager", "coordinator", "secretary",
+  "principal", "founder", "owner", "president", "ceo", "dr", "doctor",
+  "professor", "prof", "mr", "mrs", "ms", "miss", "sister", "brother",
+]);
+
+/** True when every word is a role/mailbox word: no person is being greeted. */
+export function isRoleOnlyGreetingName(raw: string | null | undefined): boolean {
+  const tokens = nameTokens(raw);
+  return tokens.length > 0 && tokens.every((token) => ROLE_PLACEHOLDER_TOKENS.has(token.replace(/\./g, "")));
+}
+
+/** "Hello <Church> team" / "Hi team": a neutral greeting, always allowed. */
+export function isTeamGreetingName(raw: string | null | undefined): boolean {
+  const tokens = nameTokens(raw);
+  return tokens.length >= 1 && tokens.length <= 7 && tokens[tokens.length - 1] === "team";
 }
 
 export function isBlockedNameToken(token: string): boolean {
@@ -138,7 +166,8 @@ export interface GreetingNameVerdict {
 /**
  * Decide whether a greeting line's name is acceptable.
  *
- * Allowed: "there", "Pastor", "Patel", "Pastor Lewis", "Dr. Patel".
+ * Allowed: "there", "<Church> team", "Patel", "Pastor Lewis", "Dr. Patel".
+ * Rejected: role-only placeholders ("Pastor", "Senior Pastor", "Church Office").
  * Rejected: three or more words, any nav/org noun, or the company name glued on.
  */
 export function evaluateGreetingName(input: {
@@ -153,6 +182,14 @@ export function evaluateGreetingName(input: {
   if (tokens.length === 0) return { ok: true, problem: null, token: null, suggested };
   if (/^(there|team|all|friends|again)$/.test(tokens.join(" "))) {
     return { ok: true, problem: null, token: null, suggested };
+  }
+  // "Hello Fairview Presbyterian Church team," greets the organisation, not a
+  // scraped person, so org words inside it are expected and allowed.
+  if (isTeamGreetingName(input.greetingName)) {
+    return { ok: true, problem: null, token: null, suggested };
+  }
+  if (isRoleOnlyGreetingName(input.greetingName)) {
+    return { ok: false, problem: "role_placeholder", token: tokens.join(" "), suggested };
   }
 
   if (tokens.length > MAX_GREETING_NAME_TOKENS) {
@@ -194,11 +231,16 @@ export function safeGreeting(input: {
   const clean = sanitizeContactName(input.contactName, { companyName: input.companyName }).name;
   const first = clean ? clean.split(/\s+/)[0] ?? "" : "";
 
-  if (first && input.verified !== false) {
+  if (first && input.verified === true) {
     return title ? `Hi ${title} ${first},` : `Hi ${first},`;
   }
-  // A role title is public and safe even when the name is not verified.
-  if (title) return `Hi ${title},`;
+  // No verified person: never greet a job title ("Hi Pastor,", "Hi Senior
+  // Pastor,", "Hi Church Office,"). Greet the organisation's team instead,
+  // or fall back to the neutral greeting when no clean org name is known.
+  const org = String(input.companyName ?? "").replace(/\s+/g, " ").trim().replace(/[,!]+$/, "");
+  if (org && org.length <= 34 && !isRoleOnlyGreetingName(org)) {
+    return `Hello ${org} team,`;
+  }
   return "Hi there,";
 }
 
@@ -206,6 +248,9 @@ export function safeGreeting(input: {
 export function describeGreetingProblem(verdict: GreetingNameVerdict, greetingName: string): string {
   if (verdict.problem === "too_many_words") {
     return `The greeting "${greetingName}" has more than ${MAX_GREETING_NAME_TOKENS} name words, which is scraped navigation text, not a person's name.`;
+  }
+  if (verdict.problem === "role_placeholder") {
+    return `The greeting "${greetingName}" is a job title, not a verified person's name.`;
   }
   if (verdict.problem === "polluted_name_mixed_with_org") {
     return `The greeting "${greetingName}" mixes their organisation's name into the person's name.`;

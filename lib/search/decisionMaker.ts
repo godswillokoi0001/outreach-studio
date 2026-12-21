@@ -709,12 +709,6 @@ const CLERGY_TITLE_RE =
 
 const DOCTOR_TITLE_RE = /\b(?:dr|doctor|dds|dmd|md|phd|professor|prof)\b/i;
 
-const CHURCH_ORG_RE =
-  /\b(?:church|chapel|parish|congregation|catholic|baptist|presbyterian|lutheran|methodist|anglican|episcopal|pentecostal|evangelical|ministry|ministries|assemblies\s+of\s+god|diocese|synagogue|mosque)\b/i;
-
-const PASTORAL_INBOX_RE =
-  /^(?:pastor|seniorpastor|senior\.pastor|leadpastor|lead\.pastor|rev|reverend|minister|clergy|father|priest|vicar|rabbi|imam)/i;
-
 export interface GreetingInput {
   contactName?: string | null;
   /** `contact_title` from the lead record. */
@@ -732,8 +726,8 @@ export interface GreetingInput {
  *   verified clergy   → "Hi Pastor Lewis,"
  *   verified doctor   → "Hi Dr. Patel,"
  *   verified person   → "Hi Sarah,"
- *   unknown + pastor@ → "Hi Pastor,"
- *   unknown otherwise → "Hi there,"
+ *   unknown person    → "Hello <Church> team," (never a role placeholder)
+ *   unknown org too   → "Hi there,"
  */
 export function resolveAppropriateGreeting(input: GreetingInput): string {
   const business = String(input.business ?? "").trim();
@@ -754,14 +748,9 @@ export function resolveAppropriateGreeting(input: GreetingInput): string {
     return `Hi ${searchSafeFirst(first)},`;
   }
 
-  const email = String(input.email ?? "").trim().toLowerCase();
-  const localPart = email.includes("@") ? email.slice(0, email.lastIndexOf("@")) : "";
-  const isChurch =
-    input.isChurch ??
-    (CHURCH_ORG_RE.test(business) ||
-      CHURCH_ORG_RE.test(hostOf(input.email ? websiteFromEmail(input.email) : "")));
-
-  if (isChurch && PASTORAL_INBOX_RE.test(localPart)) return "Hi Pastor,";
+  // No verified person: never greet a job title ("Hi Pastor,") just because
+  // the inbox looks pastoral. Greet the organisation's team, else neutral.
+  if (business && business.length <= 34) return `Hello ${business} team,`;
   return "Hi there,";
 }
 

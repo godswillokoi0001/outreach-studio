@@ -846,6 +846,7 @@ function sanitizeComposedDraft(
     greeting?.contactName,
     greeting?.role,
     greeting?.contact_name_verified,
+    leadContext?.companyName,
   );
   // The AI's own "Best,\nGodswill" plus the signature's "Godswill Okoi" is the
   // duplicate prospects see. Keep exactly the configured display name once.

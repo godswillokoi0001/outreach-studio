@@ -37,7 +37,7 @@ import {
 import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData, sanitizeId } from "./outreach-utils";
 import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import type { ComposedEmail } from "./compose";
-import { selectComposeQueue } from "./compose-batch";
+import { composeDuplicateSkips, selectComposeQueue } from "./compose-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
@@ -375,6 +375,10 @@ export async function runComposeBatch(
   const details: string[] = [];
   const errors: string[] = [];
   let processed = 0;
+
+  for (const skip of composeDuplicateSkips({ leads: allLeads, messages, campaignId })) {
+    details.push(skip.reason);
+  }
 
   // First, retry saving any draft that was generated earlier but failed to save.
   const recovered = await flushPreservedDrafts(uid).catch(() => 0);
