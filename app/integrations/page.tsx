@@ -20,7 +20,7 @@ import { Badge, Banner, Card } from "@/components/ui";
 import { getAccessToken } from "@/lib/auth";
 import { getProviderMeta, type UserAiKeyPublic, type UserAiSettings } from "@/lib/llm/types";
 import { authedPost, errorMessage } from "@/lib/client";
-import { workspaceStatus, type WorkspaceStatus } from "@/lib/workspace";
+import { EMPTY_WORKSPACE_STATUS, workspaceStatus, type WorkspaceStatus } from "@/lib/workspace";
 
 export default function IntegrationsPage() {
   const params = useSearchParams();
@@ -75,7 +75,7 @@ export default function IntegrationsPage() {
         if (active) setStatus(next);
       },
       () => {
-        if (active) setStatus({ configured: false, connected: false, email: null });
+        if (active) setStatus({ ...EMPTY_WORKSPACE_STATUS });
       },
     );
     return () => {

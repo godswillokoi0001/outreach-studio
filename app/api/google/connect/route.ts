@@ -3,6 +3,7 @@ import { handleApiError } from "@/lib/api-helpers";
 import { verifyRequest } from "@/lib/server-auth";
 import {
   STATE_COOKIE,
+  GOOGLE_SCOPES,
   consentUrl,
   oauthClient,
   oauthConfigured,
@@ -33,7 +34,14 @@ export async function POST(req: NextRequest) {
     const nonce = randomId("oauth");
     const state = await sealRecord({ uid: user.id, email: user.email, nonce, redirectUri, at: Date.now() });
 
-    const res = NextResponse.json({ url: consentUrl(client, redirectUri, state), configured: true });
+    // prompt=consent in the consent URL forces a fresh grant, so this same
+    // endpoint is the reconnect flow for a connection missing gmail.send.
+    const res = NextResponse.json({
+      url: consentUrl(client, redirectUri, state),
+      configured: true,
+      scopesRequested: GOOGLE_SCOPES,
+      reconnect: true,
+    });
     res.cookies.set({
       name: STATE_COOKIE,
       value: nonce,

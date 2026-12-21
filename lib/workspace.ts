@@ -9,9 +9,32 @@ export interface WorkspaceStatus {
   /** The server holds a refresh token for this user. */
   connected: boolean;
   email: string | null;
+  /** Granted OAuth scopes (server-verified). Connected alone never implies send access. */
+  scopes: string[];
+  missingScopes: string[];
+  canSendGmail: boolean;
+  canReadGmail: boolean;
+  canUseSheets: boolean;
+  scopeState: "verified" | "missing_scopes" | "unknown_legacy" | "not_connected" | "not_configured";
+  needsReconnect: boolean;
+  reconnectPath: string;
+  reason: string | null;
 }
 
-const EMPTY_STATUS: WorkspaceStatus = { configured: false, connected: false, email: null };
+export const EMPTY_WORKSPACE_STATUS: WorkspaceStatus = {
+  configured: false,
+  connected: false,
+  email: null,
+  scopes: [],
+  missingScopes: [],
+  canSendGmail: false,
+  canReadGmail: false,
+  canUseSheets: false,
+  scopeState: "not_configured",
+  needsReconnect: false,
+  reconnectPath: "/integrations",
+  reason: null,
+};
 
 async function post<T>(path: string, method: "POST" | "DELETE" = "POST"): Promise<T> {
   const sessionToken = await getAccessToken();
@@ -42,12 +65,9 @@ export async function ensureWorkspaceToken(force = false): Promise<boolean> {
 
   inFlight = (async () => {
     try {
-      const result = await post<{
-        connected: boolean;
-        configured: boolean;
-        accessToken?: string;
-        expiresIn?: number;
-      }>("/api/google/token");
+      const result = await post<
+        WorkspaceStatus & { accessToken?: string; expiresIn?: number }
+      >("/api/google/token");
       if (result.connected && result.accessToken) {
         writeWorkspaceToken(result.accessToken, result.expiresIn ?? 3600);
         return true;
@@ -67,7 +87,7 @@ export async function workspaceStatus(): Promise<WorkspaceStatus> {
   try {
     return await post<WorkspaceStatus>("/api/google/status");
   } catch {
-    return { ...EMPTY_STATUS };
+    return { ...EMPTY_WORKSPACE_STATUS };
   }
 }
 

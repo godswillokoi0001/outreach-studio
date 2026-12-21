@@ -9,7 +9,7 @@
 
 import { fromB64url, randomId } from "./crypto";
 import { buildOutgoingEmailHtml, buildOutgoingEmailText, normalizeEmailTemplate } from "./email-template";
-import { openRecord, refreshAccessToken, type RefreshRecord } from "./google-oauth";
+import { GMAIL_SEND_SCOPE, openRecord, refreshAccessToken, type RefreshRecord } from "./google-oauth";
 import { enforceSingleCanonicalSignOff } from "./outreach-rules";
 
 import {
@@ -147,7 +147,7 @@ export async function saveGoogleConnection(input: {
     } as never,
     { onConflict: "owner_id" },
   );
-  if (error) console.warn("[scheduler] could not save Google connection:", error.message);
+  if (error) throw new Error(`Could not save Google connection: ${error.message}`);
 }
 
 /**
@@ -173,7 +173,7 @@ export async function loadGoogleConnectionEmail(ownerId: string): Promise<string
 export async function deleteGoogleConnection(ownerId: string): Promise<void> {
   const client = requireClient();
   const { error } = await client.from("google_connections").delete().eq("owner_id", ownerId);
-  if (error) console.warn("[scheduler] could not delete Google connection:", error.message);
+  if (error) throw new Error(`Could not delete Google connection: ${error.message}`);
 }
 
 export async function loadGoogleAccessToken(ownerId: string): Promise<string | null> {
@@ -187,7 +187,17 @@ export async function loadGoogleAccessToken(ownerId: string): Promise<string | n
   if (!sealed) return null;
   const record = await openRecord<RefreshRecord>(sealed);
   if (!record?.refreshToken) return null;
-  const { accessToken } = await refreshAccessToken(record.refreshToken);
+  if (Array.isArray(record.scopes) && !record.scopes.includes(GMAIL_SEND_SCOPE)) {
+    throw new Error(
+      "Gmail cannot send because this Google connection was granted without send permission. Reconnect Gmail and Sheets from Settings -> Integrations.",
+    );
+  }
+  const { accessToken, scopes } = await refreshAccessToken(record.refreshToken);
+  if (scopes && !scopes.includes(GMAIL_SEND_SCOPE)) {
+    throw new Error(
+      "Gmail cannot send because this Google connection was granted without send permission. Reconnect Gmail and Sheets from Settings -> Integrations.",
+    );
+  }
   return accessToken;
 }
 

@@ -48,10 +48,12 @@ export async function GET(req: NextRequest) {
       uid: state.uid,
       email: result.email || state.email,
       refreshToken: result.refreshToken,
+      scopes: result.scopes,
     });
 
     // Mirror the sealed token server-side so scheduled sends can run while
     // nobody is signed in. The browser cookie stays the primary copy.
+    let mirrorError: string | null = null;
     try {
       const ownerId = await resolveOwnerId(state.uid, result.email || state.email);
       await saveGoogleConnection({
@@ -61,10 +63,27 @@ export async function GET(req: NextRequest) {
         sealedToken: sealed,
       });
     } catch (err) {
+      mirrorError = err instanceof Error ? err.message : String(err);
       console.warn("[google/callback] could not persist the scheduled-send connection:", err);
     }
 
-    const res = NextResponse.redirect(new URL("/integrations?google=connected", url.origin));
+    const redirect = new URL("/integrations", url.origin);
+    if (mirrorError) {
+      redirect.searchParams.set("google", "error");
+      redirect.searchParams.set(
+        "reason",
+        "Google connected in this browser, but saving it for scheduled sends failed. Reconnect Gmail and Sheets to retry.",
+      );
+    } else {
+      redirect.searchParams.set("google", "connected");
+      if (result.missingScopes.length > 0) {
+        redirect.searchParams.set(
+          "reason",
+          `Connected, but Google did not grant: ${result.missingScopes.join(", ")}. Reconnect and allow every permission.`,
+        );
+      }
+    }
+    const res = NextResponse.redirect(redirect);
     res.cookies.set({
       name: TOKEN_COOKIE,
       value: sealed,

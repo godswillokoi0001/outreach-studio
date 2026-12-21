@@ -26,6 +26,12 @@ import { snapFollowupToPrimeWindow, staggerGapMinutes } from "../scheduler-plan"
 import { isVerifiedSent } from "../send-counts";
 import { getSupabaseSettingsServer, supabaseServer } from "../supabase-server";
 import {
+  googleConnectionStatus,
+  openRecord,
+  type GoogleConnectionStatus,
+  type RefreshRecord,
+} from "../google-oauth";
+import {
   DEFAULT_SETTINGS,
   isInitialOutreachMessage,
   type Campaign,
@@ -1266,6 +1272,12 @@ export interface AutoFollowUpActiveRow {
   nextFollowUpNumber: number;
   nextMessageId: string;
   scheduledFor: string | null;
+  /** When the parent/initial email was sent — the anchor for the delay. */
+  parentSentAt: string | null;
+  /** Configured delay for this step, in days after the previous send. */
+  delayDays: number | null;
+  /** Human anchor, e.g. "3 days after the initial email was sent". */
+  delayAnchorLabel: string;
   scheduleReason: string | null;
   paused: boolean;
   subject: string;
@@ -1323,8 +1335,24 @@ export interface AutoFollowUpFailedRow {
   failedAt: string | null;
 }
 
+export interface FollowUpAutomationState {
+  state:
+    | "live"
+    | "paused_disabled"
+    | "blocked_gmail_scope"
+    | "blocked_gmail_disconnected"
+    | "settings_unavailable"
+    | "unknown";
+  canSend: boolean;
+  reason: string | null;
+  reconnectPath: string;
+  gmail: GoogleConnectionStatus | null;
+}
+
 export interface AutoFollowUpsViewPayload {
   settings: AutoFollowUpSettings;
+  /** Truthful automation state: never "live" when Gmail cannot send. */
+  automation: FollowUpAutomationState;
   stats: {
     activeCount: number;
     completedCount: number;
@@ -1337,10 +1365,106 @@ export interface AutoFollowUpsViewPayload {
   failed: AutoFollowUpFailedRow[];
 }
 
+export function followUpAutomationState(input: {
+  settings: AutoFollowUpSettings;
+  gmail: GoogleConnectionStatus | null;
+}): FollowUpAutomationState {
+  const { settings, gmail } = input;
+  if (settings.settingsUnavailable) {
+    return {
+      state: "settings_unavailable",
+      canSend: false,
+      reason: "Follow-up settings could not be read, so automatic follow-ups are paused.",
+      reconnectPath: "/integrations",
+      gmail,
+    };
+  }
+  if (!settings.autoFollowUpEnabled) {
+    return {
+      state: "paused_disabled",
+      canSend: false,
+      reason: "Automatic follow-ups are turned off.",
+      reconnectPath: "/integrations",
+      gmail,
+    };
+  }
+  if (!gmail || !gmail.connected) {
+    return {
+      state: "blocked_gmail_disconnected",
+      canSend: false,
+      reason: "Gmail is not connected, so follow-ups cannot send. Reconnect Gmail and Sheets from Settings -> Integrations.",
+      reconnectPath: "/integrations",
+      gmail,
+    };
+  }
+  if (!gmail.canSendGmail) {
+    return {
+      state: "blocked_gmail_scope",
+      canSend: false,
+      reason:
+        gmail.reason ??
+        "Gmail cannot send because this Google connection was granted without send permission. Reconnect Gmail and Sheets from Settings -> Integrations.",
+      reconnectPath: "/integrations",
+      gmail,
+    };
+  }
+  return { state: "live", canSend: true, reason: null, reconnectPath: "/integrations", gmail };
+}
+
+async function loadGmailConnectionStatus(ownerId: string): Promise<GoogleConnectionStatus | null> {
+  if (!supabaseServer) return null;
+  try {
+    const { data, error } = await supabaseServer
+      .from("google_connections")
+      .select("email, sealed_token")
+      .eq("owner_id", ownerId)
+      .maybeSingle();
+    if (error || !data) {
+      return googleConnectionStatus({ configured: true, connected: false, scopes: null });
+    }
+    const row = data as { email?: string | null; sealed_token?: string | null };
+    const record = row.sealed_token ? await openRecord<RefreshRecord>(row.sealed_token) : null;
+    if (!record?.refreshToken) {
+      return googleConnectionStatus({ configured: true, connected: false, scopes: null });
+    }
+    return googleConnectionStatus({
+      configured: true,
+      connected: true,
+      email: record.email || row.email || null,
+      scopes: Array.isArray(record.scopes) ? record.scopes : null,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function followUpDelayAnchorLabel(input: {
+  step: number;
+  delayDays: number | null;
+  parentSentAt: string | null;
+}): string {
+  const days = input.delayDays;
+  const dayText = days === null ? "Scheduled" : `${days} day${days === 1 ? "" : "s"}`;
+  const anchor =
+    input.step <= 1
+      ? "after the initial email was sent"
+      : "after the previous follow-up was sent";
+  const date = input.parentSentAt ? new Date(input.parentSentAt) : null;
+  const dateText =
+    date && !Number.isNaN(date.getTime())
+      ? ` (${date.toISOString().slice(0, 10)})`
+      : "";
+  return `${dayText} ${anchor}${dateText}`;
+}
+
 export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollowUpsViewPayload> {
   if (!supabaseServer) {
     return {
-      settings: { ...DEFAULT_AUTO_FOLLOWUP_SETTINGS },
+      settings: { ...FAIL_CLOSED_AUTO_FOLLOWUP_SETTINGS },
+      automation: followUpAutomationState({
+        settings: FAIL_CLOSED_AUTO_FOLLOWUP_SETTINGS,
+        gmail: null,
+      }),
       stats: { activeCount: 0, completedCount: 0, stoppedCount: 0, failedCount: 0 },
       active: [],
       completed: [],
@@ -1642,6 +1766,19 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
       nextFollowUpNumber: nextFu.followup_step,
       nextMessageId: nextFu.id,
       scheduledFor: nextFu.scheduled_for ?? null,
+      parentSentAt:
+        (nextFu.followup_step <= 1
+          ? leadInitials.find((m) => m.status === "sent")?.sent_at
+          : sentFollowUps[sentFollowUps.length - 1]?.sent_at) ?? null,
+      delayDays: autoSettings.cadenceDays[nextFu.followup_step - 1] ?? null,
+      delayAnchorLabel: followUpDelayAnchorLabel({
+        step: nextFu.followup_step,
+        delayDays: autoSettings.cadenceDays[nextFu.followup_step - 1] ?? null,
+        parentSentAt:
+          (nextFu.followup_step <= 1
+            ? leadInitials.find((m) => m.status === "sent")?.sent_at
+            : sentFollowUps[sentFollowUps.length - 1]?.sent_at) ?? null,
+      }),
       scheduleReason: nextFu.schedule_reason ?? null,
       paused: false,
       subject: nextFu.subject || buildSameThreadSubject(leadInitials[0]?.subject),
@@ -1659,8 +1796,10 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
   stopped.sort((a, b) => (b.stoppedAt ?? "").localeCompare(a.stoppedAt ?? ""));
   failed.sort((a, b) => (b.failedAt ?? "").localeCompare(a.failedAt ?? ""));
 
+  const gmail = await loadGmailConnectionStatus(ownerId);
   return {
     settings: autoSettings,
+    automation: followUpAutomationState({ settings: autoSettings, gmail }),
     stats: {
       activeCount: active.length,
       completedCount: completed.length,

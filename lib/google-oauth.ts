@@ -33,6 +33,107 @@ export interface RefreshRecord {
   uid: string;
   email: string;
   refreshToken: string;
+  /** Scopes Google actually granted, recorded at exchange/verification. */
+  scopes?: string[];
+}
+
+export const GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send";
+export const GMAIL_READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+export const SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets";
+export const REQUIRED_GOOGLE_SCOPES = [GMAIL_SEND_SCOPE, GMAIL_READ_SCOPE, SHEETS_SCOPE] as const;
+
+export type GoogleScopeState =
+  | "verified"
+  | "missing_scopes"
+  | "unknown_legacy"
+  | "not_connected"
+  | "not_configured";
+
+/**
+ * Shared connection-status shape (mirrored in lib/workspace.ts for the UI).
+ * `connected` alone never implies Gmail can send: `canSendGmail` is the
+ * truthful capability, derived from granted scopes.
+ */
+export interface GoogleConnectionStatus {
+  configured: boolean;
+  connected: boolean;
+  email: string | null;
+  scopes: string[];
+  missingScopes: string[];
+  canSendGmail: boolean;
+  canReadGmail: boolean;
+  canUseSheets: boolean;
+  scopeState: GoogleScopeState;
+  needsReconnect: boolean;
+  reconnectPath: string;
+  reason: string | null;
+}
+
+export function googleConnectionStatus(input: {
+  configured: boolean;
+  connected: boolean;
+  email?: string | null;
+  scopes?: string[] | null;
+}): GoogleConnectionStatus {
+  const scopes = Array.from(new Set((input.scopes ?? []).filter(Boolean)));
+  const known = input.scopes !== null && input.scopes !== undefined;
+  const missingScopes = known
+    ? REQUIRED_GOOGLE_SCOPES.filter((scope) => !scopes.includes(scope))
+    : [...REQUIRED_GOOGLE_SCOPES];
+  const canSendGmail = input.connected && scopes.includes(GMAIL_SEND_SCOPE);
+  const scopeState: GoogleScopeState = !input.configured
+    ? "not_configured"
+    : !input.connected
+      ? "not_connected"
+      : !known
+        ? "unknown_legacy"
+        : missingScopes.length > 0
+          ? "missing_scopes"
+          : "verified";
+  return {
+    configured: input.configured,
+    connected: input.connected,
+    email: input.connected ? input.email ?? null : null,
+    scopes,
+    missingScopes: [...missingScopes],
+    canSendGmail,
+    canReadGmail: input.connected && scopes.includes(GMAIL_READ_SCOPE),
+    canUseSheets: input.connected && scopes.includes(SHEETS_SCOPE),
+    scopeState,
+    needsReconnect: input.connected && scopeState !== "verified",
+    reconnectPath: "/integrations",
+    reason:
+      scopeState === "missing_scopes" && !canSendGmail
+        ? "Gmail cannot send because this Google connection was granted without send permission. Reconnect Gmail and Sheets from Settings -> Integrations and allow Gmail send access."
+        : scopeState === "unknown_legacy"
+          ? "This Google connection predates scope recording, so Gmail send permission could not be confirmed. Reconnect Gmail and Sheets from Settings -> Integrations to verify it."
+          : scopeState === "missing_scopes"
+            ? `This Google connection is missing permission: ${missingScopes.join(", ")}. Reconnect Gmail and Sheets from Settings -> Integrations.`
+            : null,
+  };
+}
+
+export function parseGrantedScopes(scope: string | string[] | null | undefined): string[] {
+  if (Array.isArray(scope)) return Array.from(new Set(scope.filter(Boolean)));
+  return Array.from(new Set(String(scope ?? "").split(/\s+/).filter(Boolean)));
+}
+
+/** Verify granted scopes for a live access token via Google tokeninfo. */
+export async function verifyGrantedScopes(
+  accessToken: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<string[] | null> {
+  try {
+    const res = await fetchFn(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+      { cache: "no-store", signal: AbortSignal.timeout(10_000) },
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as { scope?: string };
+    return parseGrantedScopes(json.scope);
+  } catch {
+    return null;
+  }
 }
 
 export function oauthClient(): OAuthClient | null {
@@ -85,6 +186,7 @@ export function consentUrl(client: OAuthClient, redirectUri: string, state: stri
 interface TokenResponse {
   access_token?: string;
   refresh_token?: string;
+  scope?: string;
   expires_in?: number;
   id_token?: string;
   error?: string;
@@ -125,8 +227,27 @@ export async function exchangeCode(code: string, redirectUri: string) {
       "Google did not return a refresh token. Remove this app's access at myaccount.google.com/permissions and connect again.",
     );
   }
+  // Verify granted scopes on exchange: a granular-consent grant without
+  // gmail.send must never be stored as a working Gmail connection.
+  let scopes = parseGrantedScopes(json.scope);
+  if (scopes.length === 0) {
+    scopes = (await verifyGrantedScopes(json.access_token)) ?? [];
+  }
+  const status = googleConnectionStatus({ configured: true, connected: true, scopes });
+  if (!status.canSendGmail) {
+    throw new Error(
+      "Google connection was granted without Gmail send permission, so it was not saved. Reconnect Gmail and Sheets and allow Gmail send access on Google's consent screen.",
+    );
+  }
   const email = await emailForToken(json.access_token);
-  return { refreshToken: json.refresh_token, accessToken: json.access_token, expiresIn: json.expires_in ?? 3600, email };
+  return {
+    refreshToken: json.refresh_token,
+    accessToken: json.access_token,
+    expiresIn: json.expires_in ?? 3600,
+    email,
+    scopes,
+    missingScopes: status.missingScopes,
+  };
 }
 
 export async function emailForToken(accessToken: string): Promise<string> {
@@ -143,7 +264,9 @@ export async function emailForToken(accessToken: string): Promise<string> {
   }
 }
 
-export async function refreshAccessToken(refreshToken: string): Promise<{ accessToken: string; expiresIn: number }> {
+export async function refreshAccessToken(
+  refreshToken: string,
+): Promise<{ accessToken: string; expiresIn: number; scopes: string[] | null }> {
   const client = oauthClient();
   if (!client) throw new Error("Google OAuth client is not configured on the server.");
   const json = await tokenRequest({
@@ -153,7 +276,11 @@ export async function refreshAccessToken(refreshToken: string): Promise<{ access
     grant_type: "refresh_token",
   });
   if (!json.access_token) throw new Error("Google did not return an access token.");
-  return { accessToken: json.access_token, expiresIn: json.expires_in ?? 3600 };
+  return {
+    accessToken: json.access_token,
+    expiresIn: json.expires_in ?? 3600,
+    scopes: json.scope ? parseGrantedScopes(json.scope) : null,
+  };
 }
 
 export async function sealRecord(record: object): Promise<string> {
