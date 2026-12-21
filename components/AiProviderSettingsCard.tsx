@@ -67,7 +67,7 @@ export function AiProviderSettingsCard() {
   const [refreshErrorByKey, setRefreshErrorByKey] = useState<Record<string, string>>({});
   const [customKeyModelByKey, setCustomKeyModelByKey] = useState<Record<string, string>>({});
 
-  // Live Proof Receipt from "Test Active Model"
+  // Live Proof Receipt from "Test model"
   const [activeProof, setActiveProof] = useState<{
     providerLabel: string;
     receipt: GatewayReceipt;
@@ -191,7 +191,7 @@ export function AiProviderSettingsCard() {
       setTestedModels(mappedModels);
       setSelectedModelInput(res.recommendedModel || mappedModels[0]?.id || "");
       setVerifyBanner(
-        `Verified ${res.providerLabel} key (${mappedModels.length} models · ${res.probe.ms}ms). Pick your exact model and click Save Key.${res.warning ? ` Note: ${res.warning}` : ""}`,
+        `Key verified: ${res.providerLabel}, ${mappedModels.length} models available. Pick a model, then save the key.${res.warning ? ` Note: ${res.warning}` : ""}`,
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -218,7 +218,7 @@ export function AiProviderSettingsCard() {
         models: testedModels.length > 0 ? testedModels : meta.defaultModels,
       },
       "save_key",
-      "Personal API key encrypted & activated",
+      "Key saved and active",
     );
 
     if (updated) {
@@ -234,8 +234,8 @@ export function AiProviderSettingsCard() {
   const handleDeletePersonalKey = async (id: string, label: string) => {
     const ok = await confirmDialog({
       title: `Delete your ${label} key?`,
-      message: "Your encrypted key will be permanently deleted from the server vault. If no other key remains, your account returns to Managed Free Engine.",
-      confirmLabel: "Delete key permanently",
+      message: "The saved key is permanently deleted. If no other key remains, your account goes back to the built-in AI.",
+      confirmLabel: "Delete key",
       tone: "bad",
     });
     if (!ok) return;
@@ -261,7 +261,7 @@ export function AiProviderSettingsCard() {
       }
       setState(json);
       setActiveProof(null);
-      toast.success("Key deleted permanently");
+      toast.success("Key deleted");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -285,12 +285,12 @@ export function AiProviderSettingsCard() {
         receipt: res.receipt,
         reply: res.reply,
       });
-      toast.success("Active model verified", `${res.providerLabel} · ${res.receipt.actualModel} (${res.receipt.latencyMs}ms)`);
+      toast.success("Model check passed", `${res.providerLabel} · ${res.receipt.actualModel} (${res.receipt.latencyMs}ms)`);
       void loadState();
     } catch (err) {
       const msg = errorMessage(err);
       setError(msg);
-      toast.error("Active model check failed", msg);
+      toast.error("Model check failed", msg);
     } finally {
       setBusy(null);
     }
@@ -298,7 +298,7 @@ export function AiProviderSettingsCard() {
 
   if (loading) {
     return (
-      <Card title="AI Engine & Model Routing" sub="Loading active mode and keys…">
+      <Card title="AI engine" sub="Loading…">
         <div className="row tiny muted" style={{ gap: 8 }}>
           <Loader2 size={14} className="spin" /> Loading AI engine settings…
         </div>
@@ -322,13 +322,13 @@ export function AiProviderSettingsCard() {
 
   return (
     <Card
-      title="AI Engine & API Key Mode"
-      sub="Switch cleanly between Managed Free Engine auto-routing or your own strict Bring-Your-Own-Key (BYOK) configuration."
+      title="AI engine"
+      sub="Use the built-in AI, or connect your own provider key. Your key is stored encrypted and sent only to that provider."
       actions={
         <Badge tone={mode === "byok" && activeKey ? "ok" : "info"}>
           {mode === "byok" && activeKey
-            ? `BYOK: ${getProviderMeta(activeKey.provider).label} · ${settings?.activeModel || activeKey.models[0]?.id}`
-            : "Managed Free Engine (Auto)"}
+            ? `Your key · ${getProviderMeta(activeKey.provider).label} · ${settings?.activeModel || activeKey.models[0]?.id}`
+            : "Built-in AI"}
         </Badge>
       }
     >
@@ -344,25 +344,28 @@ export function AiProviderSettingsCard() {
               void postAction(
                 { action: "set_mode", mode: "system_auto" },
                 "mode_auto",
-                "Saved — Using Managed Auto Engine",
+                "Built-in AI is active",
               )
             }
+            aria-pressed={mode === "system_auto"}
             style={{
               textAlign: "left",
               padding: 14,
-              borderRadius: 10,
-              border: `1.5px solid ${mode === "system_auto" ? "var(--teal-deep, #0f766e)" : "var(--line)"}`,
-              background: mode === "system_auto" ? "var(--accent-soft, rgba(15,118,110,0.08))" : "var(--surface)",
+              borderRadius: "var(--radius)",
+              border: `1px solid ${mode === "system_auto" ? "var(--accent)" : "var(--line)"}`,
+              background: mode === "system_auto" ? "var(--accent-soft)" : "var(--surface)",
               cursor: "pointer",
+              color: "var(--ink)",
+              font: "inherit",
             }}
           >
             <div className="row" style={{ gap: 8, marginBottom: 4 }}>
-              <Zap size={15} style={{ color: "var(--teal-deep)" }} />
-              <span className="strong" style={{ fontSize: 13.5 }}>Auto (Managed Free Engine)</span>
+              <Zap size={15} style={{ color: "var(--accent)" }} aria-hidden="true" />
+              <span className="strong" style={{ fontSize: 13.5 }}>Built-in AI</span>
               {mode === "system_auto" && <Badge tone="ok">Active</Badge>}
             </div>
             <div className="tiny muted">
-              Zero setup. Routes automatically across healthy free-tier keys with silent rate-limit failover.
+              No setup. Picks a working provider automatically and switches if one is busy or unavailable.
             </div>
           </button>
 
@@ -373,28 +376,31 @@ export function AiProviderSettingsCard() {
               void postAction(
                 { action: "set_mode", mode: "byok" },
                 "mode_byok",
-                "Saved — Using your own API key (BYOK)",
+                "Your own key is active",
               )
             }
+            aria-pressed={mode === "byok"}
             style={{
               textAlign: "left",
               padding: 14,
-              borderRadius: 10,
-              border: `1.5px solid ${mode === "byok" ? "var(--teal-deep, #0f766e)" : "var(--line)"}`,
-              background: mode === "byok" ? "var(--accent-soft, rgba(15,118,110,0.08))" : "var(--surface)",
+              borderRadius: "var(--radius)",
+              border: `1px solid ${mode === "byok" ? "var(--accent)" : "var(--line)"}`,
+              background: mode === "byok" ? "var(--accent-soft)" : "var(--surface)",
               cursor: keys.length === 0 ? "not-allowed" : "pointer",
               opacity: keys.length === 0 ? 0.65 : 1,
+              color: "var(--ink)",
+              font: "inherit",
             }}
           >
             <div className="row" style={{ gap: 8, marginBottom: 4 }}>
               <KeyRound size={15} />
-              <span className="strong" style={{ fontSize: 13.5 }}>Use My Own API Key (BYOK)</span>
+              <span className="strong" style={{ fontSize: 13.5 }}>Your own key</span>
               {mode === "byok" && <Badge tone="ok">Active</Badge>}
             </div>
             <div className="tiny muted">
               {keys.length > 0
-                ? "Strict isolation: every AI call executes only on your chosen saved key and exact model."
-                : "Save an API key below to unlock Bring-Your-Own-Key mode."}
+                ? "Every AI call uses only the key and model you choose below. Nothing switches silently."
+                : "Add a key below to use your own provider."}
             </div>
           </button>
         </div>
@@ -402,17 +408,17 @@ export function AiProviderSettingsCard() {
         {/* Mandatory "Test Active Model" Live Verification Proof */}
         <div
           style={{
-            padding: 12,
-            borderRadius: 10,
+            padding: 14,
+            borderRadius: "var(--radius)",
             border: "1px solid var(--line)",
-            background: "var(--surface)",
+            background: "var(--surface-2)",
           }}
         >
           <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <div>
-              <div className="strong" style={{ fontSize: 13 }}>Verify Active AI Execution</div>
+              <div className="strong" style={{ fontSize: 13.5 }}>Test the active model</div>
               <div className="tiny muted">
-                Runs a real server-side probe through the unified gateway and shows the exact provider and model that answered.
+                Sends one real request and shows which provider and model answered.
               </div>
             </div>
             <button
@@ -432,10 +438,13 @@ export function AiProviderSettingsCard() {
                 <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                   <CheckCircle2 size={14} />
                   <strong>
-                    Verified: Answered by {activeProof.providerLabel} / {activeProof.receipt.actualModel} in {activeProof.receipt.latencyMs}ms
+                    Answered by {activeProof.providerLabel} · {activeProof.receipt.actualModel} in {activeProof.receipt.latencyMs}ms
                   </strong>
                   <span className="tiny">
-                    (Mode: {activeProof.receipt.requestedMode} · Fallback hops: {activeProof.receipt.fallbackHops} · Reply: &ldquo;{activeProof.reply}&rdquo;)
+                    Reply: &ldquo;{activeProof.reply}&rdquo;
+                    {activeProof.receipt.fallbackHops > 0
+                      ? ` · switched provider ${activeProof.receipt.fallbackHops} time${activeProof.receipt.fallbackHops === 1 ? "" : "s"}`
+                      : ""}
                   </span>
                 </div>
               </Banner>
@@ -446,7 +455,7 @@ export function AiProviderSettingsCard() {
         {/* Saved Personal Keys & Exact Model Selector */}
         {keys.length > 0 && (
           <div className="stack" style={{ gap: 10 }}>
-            <div className="strong" style={{ fontSize: 13 }}>Saved Personal Keys &amp; Exact Model</div>
+            <div className="strong" style={{ fontSize: 13.5 }}>Your saved keys</div>
             {keys.map((k) => {
               const meta = getProviderMeta(k.provider);
               const isSelected = mode === "byok" && activeKey?.id === k.id;
@@ -460,10 +469,10 @@ export function AiProviderSettingsCard() {
                 <div
                   key={k.id}
                   style={{
-                    padding: 12,
-                    borderRadius: 10,
-                    border: `1px solid ${isSelected ? "var(--teal-deep)" : "var(--line)"}`,
-                    background: "var(--surface)",
+                    padding: 14,
+                    borderRadius: "var(--radius)",
+                    border: `1px solid ${isSelected ? "var(--accent)" : "var(--line)"}`,
+                    background: isSelected ? "var(--accent-soft)" : "var(--surface)",
                   }}
                 >
                   <div className="row" style={{ justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
@@ -475,7 +484,7 @@ export function AiProviderSettingsCard() {
                         {isSelected && <Badge tone="ok">Active</Badge>}
                       </div>
                       {k.lastError && (
-                        <div className="tiny" style={{ color: "#b91c1c", marginTop: 3 }}>
+                        <div className="tiny" style={{ color: "var(--bad)", marginTop: 3 }}>
                           Last error: {k.lastError}
                         </div>
                       )}
@@ -541,18 +550,18 @@ export function AiProviderSettingsCard() {
                             )
                           }
                         >
-                          Use This Key
+                          Use this key
                         </button>
                       )}
 
                       <button
                         type="button"
-                        className="btn btn-sm btn-ghost"
+                        className="btn btn-sm btn-danger"
                         disabled={busy !== null}
                         onClick={() => void handleDeletePersonalKey(k.id, meta.label)}
-                        title="Delete this key (BYOK keys are optional; Auto keeps working)"
                       >
-                        <Trash2 size={13} />
+                        <Trash2 size={13} aria-hidden="true" />
+                        Delete
                       </button>
                     </div>
                   </div>
@@ -561,8 +570,8 @@ export function AiProviderSettingsCard() {
                   <div className="row" style={{ gap: 8, marginTop: 8, alignItems: "center", flexWrap: "wrap" }}>
                     <input
                       className="input"
-                      style={{ maxWidth: 260, fontSize: 12, padding: "5px 9px" }}
-                      placeholder="Or type a custom model ID…"
+                      style={{ maxWidth: 260 }}
+                      placeholder="Or type a model ID…"
                       aria-label={`Custom model ID for ${meta.label}`}
                       value={customKeyModelByKey[k.id] ?? ""}
                       onChange={(e) =>
@@ -588,7 +597,7 @@ export function AiProviderSettingsCard() {
                           });
                         }}
                       >
-                        Use Model ID
+                        Use model ID
                       </button>
                     )}
                     <span className="tiny muted">
@@ -601,8 +610,8 @@ export function AiProviderSettingsCard() {
                       className="row"
                       style={{
                         marginTop: 8,
-                        padding: "6px 10px",
-                        borderRadius: 8,
+                        padding: "8px 12px",
+                        borderRadius: "var(--radius-sm)",
                         background: "var(--bad-soft)",
                         color: "var(--bad)",
                         justifyContent: "space-between",
@@ -627,13 +636,13 @@ export function AiProviderSettingsCard() {
             {/* Explicit Fallback Warning Checkbox (OFF by default) */}
             <div
               style={{
-                padding: 12,
-                borderRadius: 10,
+                padding: 14,
+                borderRadius: "var(--radius)",
                 border: "1px solid var(--line)",
-                background: "var(--surface)",
+                background: "var(--surface-2)",
               }}
             >
-              <label className="row" style={{ gap: 8, cursor: "pointer", alignItems: "flex-start" }}>
+              <label className="row" style={{ gap: 10, cursor: "pointer", alignItems: "flex-start" }}>
                 <input
                   type="checkbox"
                   checked={Boolean(settings?.fallbackToSystemAuto)}
@@ -643,20 +652,20 @@ export function AiProviderSettingsCard() {
                       { action: "set_fallback", fallbackToSystemAuto: e.target.checked },
                       "toggle_fallback",
                       e.target.checked
-                        ? "Fallback to Managed Free Engine enabled"
-                        : "Strict BYOK isolation restored",
+                        ? "Fallback to built-in AI is on"
+                        : "Only your key will be used",
                     )
                   }
                   style={{ marginTop: 3 }}
                 />
                 <div>
                   <div className="strong" style={{ fontSize: 13 }}>
-                    Fall back to Managed Free Engine if my personal key fails or hits rate limits
+                    Fall back to the built-in AI if my key fails or hits its limit
                   </div>
                   <div className="tiny muted row" style={{ gap: 4, marginTop: 2 }}>
                     <AlertTriangle size={12} />
                     <span>
-                      Off by default so your chosen BYOK model never silently switches unless you opt in.
+                      Off by default, so your chosen model never switches silently.
                     </span>
                   </div>
                 </div>
@@ -670,20 +679,20 @@ export function AiProviderSettingsCard() {
           onSubmit={(e) => void handleSavePersonalKey(e)}
           className="stack"
           style={{
-            gap: 10,
-            padding: 14,
-            borderRadius: 10,
+            gap: 12,
+            padding: 16,
+            borderRadius: "var(--radius)",
             border: "1px solid var(--line)",
-            background: "var(--surface)",
+            background: "var(--surface-2)",
           }}
         >
           <div className="row" style={{ gap: 6, alignItems: "center" }}>
             <KeyRound size={14} />
-            <span className="strong" style={{ fontSize: 13.5 }}>Connect New API Key (BYOK)</span>
+            <span className="strong" style={{ fontSize: 13.5 }}>Add a key</span>
           </div>
 
           <div className="grid grid-2" style={{ gap: 10 }}>
-            <Field label="AI Provider">
+            <Field label="Provider">
               <select
                 className="select"
                 value={provider}
@@ -712,20 +721,20 @@ export function AiProviderSettingsCard() {
               </select>
             </Field>
 
-            <Field label="API Key" hint="Encrypted on server with AES-256-GCM. Never exposed back to the browser.">
+            <Field label="API key" hint="Stored encrypted. It is never shown again after you save it.">
               <input
                 className="input"
                 type="password"
                 autoComplete="off"
                 value={apiKeyInput}
                 onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="Paste your API key (AIza..., nvapi-..., gsk_..., sk-...)..."
+                placeholder="Paste your API key"
               />
             </Field>
           </div>
 
           {provider === "cloudflare" && (
-            <Field label="Cloudflare Account ID" hint="Required by Cloudflare Workers AI.">
+            <Field label="Cloudflare account ID" hint="Required by Cloudflare Workers AI.">
               <input
                 className="input"
                 type="text"
@@ -737,7 +746,7 @@ export function AiProviderSettingsCard() {
           )}
 
           {(provider === "custom" || provider === "zai") && (
-            <Field label="API Base URL" hint="Public https:// endpoint URL.">
+            <Field label="API base URL" hint="A public https:// address.">
               <input
                 className="input"
                 type="url"
@@ -755,7 +764,7 @@ export function AiProviderSettingsCard() {
                 checked={freeTierOnly}
                 onChange={(e) => setFreeTierOnly(e.target.checked)}
               />
-              <span>Show free-tier `:free` OpenRouter models only</span>
+              <span>Show free OpenRouter models only</span>
             </label>
           )}
 
@@ -767,7 +776,7 @@ export function AiProviderSettingsCard() {
               onClick={() => void handleVerifyAndLoadModels()}
             >
               {busy === "verify_key" ? <Loader2 size={12} className="spin" /> : <Cpu size={12} />}
-              Verify &amp; Load Models
+              Verify and load models
             </button>
 
             <button
@@ -776,7 +785,7 @@ export function AiProviderSettingsCard() {
               disabled={!apiKeyInput.trim() || busy !== null}
             >
               {busy === "save_key" ? <Loader2 size={12} className="spin" /> : <ShieldCheck size={12} />}
-              Save Key &amp; Switch to BYOK
+              Save key and use it
             </button>
           </div>
 
@@ -784,7 +793,7 @@ export function AiProviderSettingsCard() {
 
           {(modelChoices.length > 0 || customModelInput) && (
             <div className="grid grid-2" style={{ gap: 10 }}>
-              <Field label="Exact Model">
+              <Field label="Model">
                 <select
                   className="select"
                   value={selectedModelInput}
@@ -797,13 +806,13 @@ export function AiProviderSettingsCard() {
                   ))}
                 </select>
               </Field>
-              <Field label="Or Custom Model ID (optional)">
+              <Field label="Or a model ID (optional)">
                 <input
                   className="input"
                   type="text"
                   value={customModelInput}
                   onChange={(e) => setCustomModelInput(e.target.value)}
-                  placeholder="Overrides dropdown if filled"
+                  placeholder="Overrides the list if filled"
                 />
               </Field>
             </div>
@@ -813,16 +822,16 @@ export function AiProviderSettingsCard() {
         {/* Recent User Execution Receipts */}
         {state && state.recentLogs.length > 0 && (
           <div className="stack" style={{ gap: 6 }}>
-            <div className="strong tiny muted">Recent AI Execution Receipts (Account)</div>
-            <div style={{ overflowX: "auto" }}>
-              <table className="table" style={{ width: "100%", fontSize: 12 }}>
+            <div className="strong" style={{ fontSize: 13.5 }}>Recent AI activity</div>
+            <div className="table-wrap">
+              <table className="table">
                 <thead>
                   <tr>
                     <th>Feature</th>
-                    <th>Seat</th>
-                    <th>Provider &amp; Model</th>
-                    <th>Hops</th>
-                    <th>Latency</th>
+                    <th>Type</th>
+                    <th>Provider and model</th>
+                    <th>Switches</th>
+                    <th>Time</th>
                     <th>Status</th>
                   </tr>
                 </thead>

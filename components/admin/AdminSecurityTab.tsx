@@ -279,9 +279,9 @@ export function AdminSecurityTab({
     <div className="stack" style={{ gap: 16 }}>
       <AdminAuthPolicyCard isSuperAdmin={isSuperAdmin} />
 
-      {/* Current Admin Session & Authentication Summary */}
+      {/* Your session & Authentication Summary */}
       <Card
-        title="Current Admin Session"
+        title="Your session"
         sub="Isolated administrator session signed with TOTP 2FA verification (12-hour idle expiry)."
         actions={
           <div className="row" style={{ gap: 8 }}>
@@ -323,10 +323,10 @@ export function AdminSecurityTab({
         </div>
       </Card>
 
-      {/* Two-Factor Authentication & Backup Codes */}
+      {/* Two-factor authentication */}
       <div className="grid grid-2" style={{ gap: 16 }}>
         <Card
-          title="Two-Factor Authentication & Backup Codes"
+          title="Two-factor authentication"
           sub="Manage your authenticator app QR pairing and single-use emergency backup codes."
         >
           <div className="stack" style={{ gap: 12 }}>
@@ -355,7 +355,7 @@ export function AdminSecurityTab({
               <div
                 style={{
                   padding: 12,
-                  borderRadius: 10,
+                  borderRadius: "var(--radius)",
                   border: "1px solid var(--line)",
                   background: "var(--surface-2)",
                 }}
@@ -378,7 +378,7 @@ export function AdminSecurityTab({
                       key={c}
                       style={{
                         padding: "4px 8px",
-                        borderRadius: 6,
+                        borderRadius: "var(--radius-sm)",
                         background: "var(--surface)",
                         border: "1px solid var(--line)",
                         textAlign: "center",
@@ -418,7 +418,7 @@ export function AdminSecurityTab({
                 onSubmit={confirmRotate2fa}
                 style={{
                   padding: 12,
-                  borderRadius: 10,
+                  borderRadius: "var(--radius)",
                   border: "1px solid var(--line)",
                   background: "var(--surface-2)",
                 }}
@@ -427,7 +427,7 @@ export function AdminSecurityTab({
                 <div className="tiny strong">Scan New QR Code &amp; Confirm</div>
                 {rotateSetup.qrDataUrl && (
                   <div style={{ display: "flex", justifyContent: "center" }}>
-                    <div style={{ padding: 8, background: "#fff", borderRadius: 10, border: "1px solid var(--line)" }}>
+                    <div style={{ padding: 8, background: "#fff", borderRadius: "var(--radius)", border: "1px solid var(--line)" }}>
                       {/* eslint-disable-next-line @next/next/no-img-element -- local QR data URL */}
                       <img src={rotateSetup.qrDataUrl} alt="New 2FA QR Code" width={160} height={160} />
                     </div>
@@ -461,7 +461,7 @@ export function AdminSecurityTab({
 
         {/* Change Own Password */}
         <Card
-          title="Administrator Password"
+          title="Your password"
           sub="Passwords require at least 10 characters and are hashed with scrypt."
         >
           <form onSubmit={changeOwnPassword} className="stack" style={{ gap: 10 }}>
@@ -508,7 +508,7 @@ export function AdminSecurityTab({
       {/* Super Admin Accounts & Permissions */}
       {isSuperAdmin ? (
         <Card
-          title="Administrator Accounts & Permissions"
+          title="Administrator accounts & Permissions"
           sub="Add, suspend, promote, or reset 2FA/passwords on dedicated admin accounts. Requires re-authentication."
           actions={
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
@@ -520,7 +520,7 @@ export function AdminSecurityTab({
             <BrandLoader />
           ) : (
             <div className="table-wrap">
-              <table>
+              <table className="table">
                 <thead>
                   <tr>
                     <th>Admin</th>
@@ -542,7 +542,7 @@ export function AdminSecurityTab({
                         </td>
                         <td>
                           <select
-                            className="input"
+                            className="select"
                             disabled={isSelf}
                             value={acc.role}
                             onChange={(e) =>
@@ -621,7 +621,7 @@ export function AdminSecurityTab({
           )}
         </Card>
       ) : (
-        <Card title="Administrator Access Policy" sub="Role capabilities in Knowrevo Platform Administration">
+        <Card title="What each role can do" sub="Role capabilities in Knowrevo Platform Administration">
           <Banner tone="info">
             <div className="row tiny" style={{ gap: 8 }}>
               <Shield size={14} />
@@ -634,7 +634,7 @@ export function AdminSecurityTab({
         </Card>
       )}
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Dedicated Admin Account">
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create admin account">
         <form
           onSubmit={async (e) => {
             e.preventDefault();
@@ -673,7 +673,7 @@ export function AdminSecurityTab({
           </Field>
           <Field label="Role">
             <select
-              className="input"
+              className="select"
               value={newRole}
               onChange={(e) => setNewRole(e.target.value as AdminRole)}
             >

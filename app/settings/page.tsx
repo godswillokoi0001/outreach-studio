@@ -8,7 +8,7 @@ import { BookOpen, Camera, KeyRound, RotateCcw, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { PasswordStrengthInput } from "@/components/PasswordStrengthInput";
 import { UserAvatar } from "@/components/UserAvatar";
-import { Banner, Card, Empty, Field, Stat, Toggle } from "@/components/ui";
+import { Badge, Banner, Card, Empty, Field, Stat, Toggle } from "@/components/ui";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { evaluatePasswordStrength } from "@/lib/password-policy";
@@ -34,6 +34,42 @@ import {
 } from "@/lib/operator-memory";
 
 const DEVELOPER_MODE_KEY = "os:developer-mode";
+
+/** Grouped side navigation. Order matches the cards on the page. */
+const SETTINGS_NAV: { group: string; items: { id: string; label: string }[] }[] = [
+  {
+    group: "Account",
+    items: [
+      { id: "profile", label: "Profile" },
+      { id: "sign-in", label: "Sign-in" },
+      { id: "google", label: "Google connection" },
+    ],
+  },
+  {
+    group: "Email",
+    items: [
+      { id: "sender", label: "Sender identity" },
+      { id: "footer", label: "Footer and signature" },
+      { id: "sending", label: "Sending rules" },
+      { id: "suppression", label: "Suppression list" },
+    ],
+  },
+  {
+    group: "Workspace",
+    items: [
+      { id: "ai-engine", label: "AI engine" },
+      { id: "operator", label: "Operator" },
+      { id: "knowledge-base", label: "Knowledge base" },
+    ],
+  },
+  {
+    group: "Data",
+    items: [
+      { id: "data", label: "Your data" },
+      { id: "danger-zone", label: "Danger zone" },
+    ],
+  },
+];
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -109,6 +145,9 @@ export default function SettingsPage() {
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const developerMode = useSyncExternalStore(subscribeDeveloperMode, readDeveloperMode, () => false);
   const [form, setForm] = useState<Settings>(DEFAULT_SETTINGS);
+  // Last saved snapshot: drives the sticky save bar and Discard.
+  const [savedForm, setSavedForm] = useState<Settings | null>(null);
+  const [activeSection, setActiveSection] = useState("profile");
   const [suppressions, setSuppressions] = useState<Suppression[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -138,7 +177,10 @@ export default function SettingsPage() {
     void (async () => {
       try {
         const settings = await getSettings(user.uid);
-        if (active) setForm(settings);
+        if (active) {
+          setForm(settings);
+          setSavedForm(settings);
+        }
       } catch (err) {
         if (active) setFailure(errorMessage(err));
       }
@@ -228,6 +270,7 @@ export default function SettingsPage() {
     try {
       const saved = await saveSettings(user.uid, form);
       setForm(saved);
+      setSavedForm(saved);
       toast.success("Settings saved", "Your sending rules are in effect.");
     } catch (err) {
       const message = errorMessage(err);
@@ -380,28 +423,70 @@ export default function SettingsPage() {
     }
   };
 
+  // Highlight the section currently in view in the side navigation.
+  useEffect(() => {
+    const ids = SETTINGS_NAV.flatMap((group) => group.items.map((item) => item.id));
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) setActiveSection(entry.target.id);
+        }
+      },
+      { rootMargin: "-80px 0px -70% 0px" },
+    );
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el) observer.observe(el);
+    }
+    return () => observer.disconnect();
+  }, [loading]);
+
+  const dirty = savedForm !== null && JSON.stringify(form) !== JSON.stringify(savedForm);
+
   return (
     <main className="page">
+      <style>{`
+        .st-layout{display:grid;grid-template-columns:208px minmax(0,1fr);gap:28px;align-items:start}
+        .st-nav{position:sticky;top:76px;display:flex;flex-direction:column;gap:2px}
+        .st-nav-group{font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);padding:14px 10px 4px}
+        .st-nav-group:first-child{padding-top:2px}
+        .st-nav a{display:flex;align-items:center;min-height:34px;padding:6px 10px;border-radius:var(--radius-sm);font-size:13.5px;font-weight:500;color:var(--ink-2);text-decoration:none}
+        .st-nav a:hover{background:var(--surface-sunken);color:var(--ink)}
+        .st-nav a[aria-current="true"]{background:var(--accent-soft);color:var(--accent-ink);font-weight:650}
+        .st-savebar{position:sticky;bottom:16px;z-index:40;display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px;padding:12px 16px;background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--radius-lg);box-shadow:var(--shadow-menu)}
+        @media(max-width:900px){
+          .st-layout{grid-template-columns:minmax(0,1fr);gap:14px}
+          .st-nav{position:static;flex-direction:row;overflow-x:auto;scrollbar-width:none;padding-bottom:8px;border-bottom:1px solid var(--line)}
+          .st-nav::-webkit-scrollbar{display:none}
+          .st-nav-group{display:none}
+          .st-nav a{flex:0 0 auto;white-space:nowrap}
+          .st-savebar{bottom:84px}
+        }
+      `}</style>
       <WorkspaceHeader
         eyebrow="Setup"
         title="Settings"
-        summary="Profile, sign-in, sending identity, limits and compliance. Every rule here is enforced before a Gmail dispatch."
+        summary="Your profile, sending identity and the rules every email follows."
       />
 
-      <nav className="settings-nav" aria-label="Settings sections">
-        <a href="#profile">Profile</a>
-        <a href="#sign-in">Sign-in</a>
-        <a href="#google">Google</a>
-        <a href="#sender">Sender</a>
-        <a href="#footer">Footer</a>
-        <a href="#ai-engine">AI engine</a>
-        <a href="#operator">Operator</a>
-        <a href="#sending">Sending rules</a>
-        <a href="#suppression">Suppression</a>
-        <a href="#knowledge-base">Knowledge base</a>
-        <a href="#data">Data</a>
-        <a href="#activity">Activity</a>
-      </nav>
+      <div className="st-layout">
+        <nav className="st-nav settings-nav" aria-label="Settings sections">
+          {SETTINGS_NAV.map((group) => (
+            <div key={group.group} style={{ display: "contents" }}>
+              <div className="st-nav-group" aria-hidden="true">{group.group}</div>
+              {group.items.map((item) => (
+                <a
+                  key={item.id}
+                  href={`#${item.id}`}
+                  aria-current={activeSection === item.id ? "true" : undefined}
+                  onClick={() => setActiveSection(item.id)}
+                >
+                  {item.label}
+                </a>
+              ))}
+            </div>
+          ))}
+        </nav>
 
       <div className="stack">
         {failure && <Banner tone="bad">{failure}</Banner>}
@@ -502,9 +587,20 @@ export default function SettingsPage() {
           id="google"
           title="Google connection"
           sub="Gmail sending and Sheets access. Managed in full on the Integrations page."
+          actions={
+            !workspaceToken ? (
+              <Badge tone="warn">Not connected</Badge>
+            ) : workspaceCanSend === false ? (
+              <Badge tone="bad">Gmail cannot send</Badge>
+            ) : workspaceCanSend === true ? (
+              <Badge tone="ok">Connected · can send</Badge>
+            ) : (
+              <Badge tone="warn">Send permission not verified</Badge>
+            )
+          }
         >
           <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <span className="tiny">
+            <span style={{ fontSize: 13.5 }}>
               {!workspaceToken
                 ? "Not connected — approved emails cannot be sent."
                 : workspaceCanSend === false
@@ -568,13 +664,13 @@ export default function SettingsPage() {
 
         <Card
           id="footer"
-          title="Email footer & signature"
-          sub="One footer and template, applied to every email you send — initial outreach, follow-ups and replies."
+          title="Footer and signature"
+          sub="Applied to every email you send: first outreach, follow-ups and replies."
         >
           <div className="stack" style={{ gap: 10 }}>
             <div>
               <div className="label" style={{ marginBottom: 6 }}>Signature template</div>
-              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <div className="segmented" role="group" aria-label="Signature template">
                 {EMAIL_TEMPLATE_OPTIONS.map((option) => (
                   <button
                     key={option.id}
@@ -606,17 +702,10 @@ export default function SettingsPage() {
               />
             </Field>
             <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-              <span className="tiny">
+              <span className="tiny muted">
                 {form.email_footer.length.toLocaleString()} / 4,000 characters · added at send time
               </span>
-              <button
-                className="btn btn-primary btn-sm"
-                onClick={() => void save()}
-                disabled={busy}
-                type="button"
-              >
-                {busy ? "Saving…" : "Save footer"}
-              </button>
+              {dirty && <span className="tiny">Unsaved — use Save settings below.</span>}
             </div>
             {form.email_footer.trim() && (
               <div>
@@ -651,7 +740,7 @@ export default function SettingsPage() {
         <Card
           id="operator"
           title="Operator"
-          sub="How the assistant behaves in your workspace."
+          sub="How the assistant behaves in your workspace, and what it remembers."
         >
           <Toggle
             checked={developerMode}
@@ -659,23 +748,12 @@ export default function SettingsPage() {
             label="Developer mode"
             hint="Adds a Developer option to the operator's mode switch for diagnosing problems and proposing fixes. Leave it off for day-to-day outreach."
           />
-        </Card>
-
-        <Card
-          title="Operator memory"
-          sub="Every conversation, message and action the operator remembers. It is saved in your account, so it follows you to any computer."
-          actions={
-            <button
-              className="btn btn-sm btn-danger"
-              type="button"
-              onClick={() => void clearMemory()}
-              disabled={clearingMemory || !memoryStats || memoryStats.count === 0}
-            >
-              <Trash2 size={12} aria-hidden="true" />
-              <span>{clearingMemory ? "Clearing…" : "Clear all memory"}</span>
-            </button>
-          }
-        >
+          <div className="divider" />
+          <div className="strong" style={{ fontSize: 13.5, marginBottom: 4 }}>Memory</div>
+          <p className="tiny muted" style={{ margin: "0 0 12px", lineHeight: 1.55 }}>
+            Conversations and actions the operator remembers. Saved in your account, so it follows
+            you to any computer. Clear it in the danger zone below.
+          </p>
           <div className="grid grid-3">
             <Stat label="Conversations remembered" value={memoryStats ? memoryStats.count : "—"} />
             <Stat label="Space used" value={memoryStats ? formatBytes(memoryStats.bytes) : "—"} />
@@ -687,22 +765,22 @@ export default function SettingsPage() {
             />
           </div>
           {memoryError ? (
-            <p className="tiny" style={{ marginTop: 10 }}>
+            <p className="tiny" style={{ marginTop: 10, color: "var(--bad)" }}>
               Memory could not be read: {memoryError}
             </p>
           ) : (
-            <p className="tiny" style={{ marginTop: 10 }}>
+            <p className="tiny muted" style={{ marginTop: 10 }}>
               {memoryStats && memoryStats.count > 0
-                ? "The operator uses this memory to pick up earlier work. Clearing it deletes every saved conversation and action log from your account — this cannot be undone."
-                : "No conversations are remembered yet. As you work with the operator, its conversations and actions are saved here."}
+                ? "The operator uses this memory to pick up earlier work."
+                : "Nothing remembered yet. As you work with the operator, its conversations and actions are saved here."}
             </p>
           )}
         </Card>
 
         <Card
           id="sending"
-          title="Sending controls"
-          sub="Conservatively enforced to stay inside Gmail limits and anti-spam expectations."
+          title="Sending rules"
+          sub="Limits and hours that keep sending inside Gmail rules. Enforced before every send."
         >
           <div className="grid grid-3">
             <Field label="Most emails per day" hint="Across all campaigns. Default 200; 1–500 allowed.">
@@ -759,7 +837,7 @@ export default function SettingsPage() {
             </Field>
             <div className="field">
               <span className="label" id="settings-send-days-label">Sending days</span>
-              <div className="row" role="group" aria-labelledby="settings-send-days-label" style={{ gap: 6, flexWrap: "wrap" }}>
+              <div className="segmented" role="group" aria-labelledby="settings-send-days-label">
                 {SEND_DAY_OPTIONS.map((day) => {
                   const selected = parseSendDays(form.send_days).includes(day.value);
                   return (
@@ -844,38 +922,33 @@ export default function SettingsPage() {
               </div>
             )}
           </div>
-          <div className="row">
-            <button
-              className="btn btn-primary"
-              onClick={() => void save()}
-              disabled={busy}
-              type="button"
-            >
-              {busy ? "Saving…" : "Save settings"}
-            </button>
-            <span className="tiny">Sending outside configured hours is refused automatically.</span>
-          </div>
+          <p className="tiny muted" style={{ margin: 0 }}>
+            Emails are never sent outside these hours or on days you have not picked.
+            {dirty ? " Unsaved changes are waiting in the save bar below." : ""}
+          </p>
         </Card>
 
         <Card id="suppression" title="Suppression list" sub="Contacts who must never be emailed again, including automatic opt-outs.">
-          <div className="row" style={{ marginBottom: 12 }}>
-            <input
-              className="input"
-              style={{ maxWidth: 280 }}
-              placeholder="email@example.com"
-              aria-label="Email address to suppress"
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-            />
-            <input
-              className="input"
-              style={{ maxWidth: 280 }}
-              placeholder="Reason (optional)"
-              aria-label="Reason for suppressing (optional)"
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-            />
+          <div className="row" style={{ marginBottom: 12, alignItems: "flex-end", flexWrap: "wrap", gap: 10 }}>
+            <Field label="Email address">
+              <input
+                className="input"
+                style={{ width: 280, maxWidth: "100%" }}
+                placeholder="email@example.com"
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </Field>
+            <Field label="Reason (optional)">
+              <input
+                className="input"
+                style={{ width: 280, maxWidth: "100%" }}
+                placeholder="Asked to stop"
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+              />
+            </Field>
             <button className="btn" onClick={() => void block()} type="button">
               Suppress address
             </button>
@@ -920,81 +993,115 @@ export default function SettingsPage() {
 
         <Card
           id="knowledge-base"
-          title="Knowledge Base & Onboarding Profile"
-          sub="Your structured business Knowledge Base powers Growth Advisor, Analyse, Prospect Research, and Outreach."
+          title="Knowledge base"
+          sub="What the AI knows about your business. Used by research, scoring, email writing and the Growth Advisor."
         >
-          <p className="tiny" style={{ margin: "0 0 12px", lineHeight: 1.55 }}>
-            Your answers and Knowledge Base sections are stored privately under your Google account in Supabase. You can
-            edit individual sections anytime, re-run the onboarding questionnaire, or permanently delete all profile and
-            Knowledge Base data on request.
-          </p>
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <Link href="/knowledge" className="btn btn-primary btn-sm">
               <BookOpen size={13} />
-              Open Knowledge Base
+              Open knowledge base
             </Link>
             <Link href="/onboarding" className="btn btn-sm">
               <RotateCcw size={13} />
-              Re-run onboarding questions
+              Re-run setup questions
             </Link>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={async () => {
+          </div>
+        </Card>
+
+        <Card
+          id="data"
+          title="Your data"
+          sub="Stored privately under your account. Only you can read or change it."
+        >
+          <ul className="tiny muted" style={{ paddingLeft: 16, margin: 0, lineHeight: 1.7 }}>
+            <li>Delete a prospect and its emails from the Leads page. The deletion is recorded in the activity log.</li>
+            <li>Delete rejected and failed emails in Email Review, clear sent history, and delete replies in Conversations.</li>
+            <li>Google access is removed when you disconnect in Integrations or sign out.</li>
+            <li>Campaign history and activity records stay available for your own records until you clear them.</li>
+          </ul>
+        </Card>
+
+        <section
+          id="danger-zone"
+          aria-label="Danger zone"
+          style={{
+            border: "1px solid color-mix(in srgb, var(--bad) 35%, var(--line))",
+            background: "var(--bad-soft)",
+            borderRadius: "var(--radius-lg)",
+            padding: 20,
+            scrollMarginTop: 76,
+          }}
+        >
+          <h2 className="card-title" style={{ color: "var(--bad)" }}>Danger zone</h2>
+          <p className="card-sub" style={{ marginBottom: 6 }}>
+            Permanent actions. Each one asks you to confirm first, and none can be undone.
+          </p>
+          {[
+            {
+              title: "Clear operator memory",
+              body: "Deletes every saved conversation, message and action log. The operator will not remember any of it.",
+              label: clearingMemory ? "Clearing…" : "Clear memory",
+              disabled: clearingMemory || !memoryStats || memoryStats.count === 0,
+              onClick: () => void clearMemory(),
+            },
+            {
+              title: "Delete profile and knowledge base",
+              body: "Deletes your setup answers, knowledge sections, version history, notes, uploaded documents and Growth Advisor profile. Leads and emails are not touched.",
+              label: "Delete profile and knowledge",
+              disabled: false,
+              onClick: async () => {
                 const ok = await confirmDialog({
-                  title: "Delete all profile & Knowledge Base data?",
+                  title: "Delete all profile and knowledge base data?",
                   message:
-                    "This permanently deletes your saved onboarding answers, structured Knowledge Base sections, version history, custom notes, uploaded documents, and Growth Advisor profile.",
+                    "This permanently deletes your saved setup answers, knowledge sections, version history, custom notes, uploaded documents, and Growth Advisor profile.",
                   confirmLabel: "Delete all data",
                   tone: "bad",
                 });
                 if (!ok) return;
                 try {
                   await deleteAllUserProfileAndKnowledgeData(user.uid);
-                  toast.success("Profile & Knowledge Base deleted", "Your workspace knowledge has been wiped.");
+                  toast.success("Profile and knowledge base deleted", "Your workspace knowledge has been wiped.");
                 } catch (err) {
                   toast.error("Could not delete data", errorMessage(err));
                 }
+              },
+            },
+            {
+              title: "Clear activity log",
+              body: "Removes audit records of pipeline activity, automated runs, imports and sends. Leads, campaigns, messages and analysis are never touched.",
+              label: "Clear activity",
+              disabled: false,
+              onClick: () => setClearActivityOpen(true),
+            },
+          ].map((row, index) => (
+            <div
+              key={row.title}
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 16,
+                flexWrap: "wrap",
+                padding: "14px 0",
+                borderTop: index === 0 ? "none" : "1px solid color-mix(in srgb, var(--bad) 18%, var(--line))",
               }}
             >
-              <Trash2 size={13} />
-              Delete profile &amp; Knowledge Base
-            </button>
-          </div>
-        </Card>
-
-        <Card
-          id="data"
-          title="Data"
-          sub="Settings and your AI key live in your database (Supabase) behind your Google sign-in. Pipeline records live in Supabase under the same account."
-        >
-          <ul className="tiny" style={{ paddingLeft: 16 }}>
-            <li>Delete a prospect and its emails from the Leads page; the deletion is recorded in the audit log.</li>
-            <li>Delete rejected and failed emails from Email review, clear the open history from Sent emails, and delete reply records from Conversations.</li>
-            <li>Google Workspace access tokens stay strictly in memory and clear automatically when you sign out.</li>
-            <li>Campaign history and audit entries remain available for your own records.</li>
-          </ul>
-        </Card>
-
-        <Card
-          id="activity"
-          title="Recent activity log"
-          sub="Audit trail entries recorded across your workspace. Clearing logs does not delete leads, campaigns, or analysis results."
-          actions={
-            <button
-              className="btn btn-sm btn-ghost"
-              onClick={() => setClearActivityOpen(true)}
-              type="button"
-            >
-              <Trash2 size={13} aria-hidden="true" />
-              Clear activity
-            </button>
-          }
-        >
-          <p className="tiny" style={{ margin: 0, lineHeight: 1.5 }}>
-            Audit records track pipeline activity, automated runs, imports, and message sends. You can clear all activity or remove logs older than 7 or 30 days at any time. Your prospects, campaigns, messages, and analysis results will never be touched.
-          </p>
-        </Card>
+              <div style={{ flex: "1 1 320px", minWidth: 0 }}>
+                <div className="strong" style={{ fontSize: 13.5 }}>{row.title}</div>
+                <div className="tiny muted" style={{ lineHeight: 1.55 }}>{row.body}</div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={row.disabled}
+                onClick={() => void row.onClick()}
+              >
+                <Trash2 size={12} aria-hidden="true" />
+                {row.label}
+              </button>
+            </div>
+          ))}
+        </section>
 
         <ClearActivityModal
           open={clearActivityOpen}
@@ -1002,6 +1109,32 @@ export default function SettingsPage() {
           uid={user.uid}
           onCleared={() => {}}
         />
+
+        {dirty && (
+          <div className="st-savebar" role="status">
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>Unsaved changes</span>
+            <span className="tiny muted">Sender, footer and sending rules save together.</span>
+            <span style={{ marginLeft: "auto", display: "inline-flex", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={busy}
+                onClick={() => savedForm && setForm(savedForm)}
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={busy}
+                onClick={() => void save()}
+              >
+                {busy ? "Saving…" : "Save settings"}
+              </button>
+            </span>
+          </div>
+        )}
+      </div>
       </div>
     </main>
   );

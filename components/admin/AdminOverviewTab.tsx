@@ -205,7 +205,7 @@ export function AdminOverviewTab({
         <>
           {/* Alerts */}
           {data.health.alerts.length > 0 && (
-            <Card title="Unusual Activity & System Alerts" sub="Automated monitoring across usage spikes and failures">
+            <Card title="Unusual activity and alerts" sub="Automated monitoring across usage spikes and failures">
               <div className="stack" style={{ gap: 8 }}>
                 {data.health.alerts.map((al) => (
                   <Banner key={al.id} tone={al.severity === "high" ? "bad" : "warn"}>
@@ -237,7 +237,7 @@ export function AdminOverviewTab({
 
           <div className="grid grid-2" style={{ gap: 16 }}>
             {/* 14-day AI Activity Chart */}
-            <Card title="Daily AI Requests (Last 14 Days)" sub="Platform + personal usage combined">
+            <Card title="AI requests per day (14 days)" sub="Platform + personal usage combined">
               <div className="wk-chart" style={{ height: 110 }}>
                 {data.chartSeries.map((day) => (
                   <div
@@ -256,17 +256,17 @@ export function AdminOverviewTab({
             </Card>
 
             {/* System Health */}
-            <Card title="System Health & Provider Status" sub="Measured response latency and API error rates">
+            <Card title="System and provider health" sub="Measured response latency and API error rates">
               <div className="grid grid-3" style={{ gap: 10, marginBottom: 12 }}>
-                <div style={{ padding: 10, borderRadius: 8, background: "var(--surface-2)", border: "1px solid var(--line-soft)" }}>
-                  <div className="tiny muted">API Error Rate</div>
+                <div style={{ padding: 10, borderRadius: "var(--radius-sm)", background: "var(--surface-2)", border: "1px solid var(--line-soft)" }}>
+                  <div className="tiny muted">Error rate</div>
                   <div className="strong" style={{ fontSize: 18 }}>{data.health.errorRatePct}%</div>
                 </div>
-                <div style={{ padding: 10, borderRadius: 8, background: "var(--surface-2)", border: "1px solid var(--line-soft)" }}>
+                <div style={{ padding: 10, borderRadius: "var(--radius-sm)", background: "var(--surface-2)", border: "1px solid var(--line-soft)" }}>
                   <div className="tiny muted">Avg Latency</div>
                   <div className="strong" style={{ fontSize: 18 }}>{data.health.avgLatencyMs}ms</div>
                 </div>
-                <div style={{ padding: 10, borderRadius: 8, background: "var(--surface-2)", border: "1px solid var(--line-soft)" }}>
+                <div style={{ padding: 10, borderRadius: "var(--radius-sm)", background: "var(--surface-2)", border: "1px solid var(--line-soft)" }}>
                   <div className="tiny muted">Failed Jobs</div>
                   <div className="strong" style={{ fontSize: 18 }}>{data.health.failedJobsCount}</div>
                 </div>
@@ -282,7 +282,7 @@ export function AdminOverviewTab({
                       style={{
                         justifyContent: "space-between",
                         padding: "6px 10px",
-                        borderRadius: 8,
+                        borderRadius: "var(--radius-sm)",
                         border: "1px solid var(--line-soft)",
                         fontSize: 12.5,
                       }}
@@ -308,9 +308,9 @@ export function AdminOverviewTab({
             <AdminDbHealthSummaryCard />
           </div>
 
-          {/* Live Platform Activity Feed */}
+          {/* Recent activity */}
           <Card
-            title="Live Platform Activity Feed"
+            title="Recent activity"
             sub="Filter, sort, paginate, or clear user activity feed display logs"
             actions={
               <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -325,7 +325,7 @@ export function AdminOverviewTab({
                   }}
                 />
                 <select
-                  className="input"
+                  className="select"
                   style={{ width: 155 }}
                   value={actionFilter}
                   onChange={(e) => {
@@ -341,7 +341,7 @@ export function AdminOverviewTab({
                   ))}
                 </select>
                 <select
-                  className="input"
+                  className="select"
                   aria-label="Sort activity feed"
                   style={{ width: "auto" }}
                   value={feedSort}
@@ -426,8 +426,8 @@ export function AdminOverviewTab({
 
           <AdminClearConfirmModal
             open={clearModalOpen}
-            title="Clear Platform Activity Feed"
-            description="Clears historical user activity display rows in the feed log only. User leads, campaigns, Knowledge Base items, analyses, and Admin Audit Logs are untouched."
+            title="Clear activity"
+            description="Clears historical user activity display rows in the feed log only. User leads, campaigns, Knowledge Base items, analyses, and Audit logs are untouched."
             range={clearRange}
             previewCount={clearPreviewCount}
             loadingPreview={loadingPreview}

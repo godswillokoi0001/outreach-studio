@@ -162,7 +162,7 @@ export default function SheetsPage() {
       <WorkspaceHeader
         eyebrow="Setup"
         title="Google Sheets"
-        summary="Import prospects from a spreadsheet and write campaign status back without touching your data."
+        summary="Import prospects from a spreadsheet, and write campaign statuses back. Your other columns are never touched."
         secondary={
           <Link className="btn btn-sm" href="/integrations">
             Google connection
@@ -184,19 +184,22 @@ export default function SheetsPage() {
 
         <Card
           title="1. Choose a spreadsheet"
-          sub="Paste the full Google Sheets link. Your signed-in Google account must have access."
+          sub="Paste the full link to the spreadsheet."
         >
-          <div className="row">
-            <input
-              className="input"
-              style={{ flex: 1, minWidth: "min(280px, 100%)" }}
-              aria-label="Google Sheets link"
-              placeholder="https://docs.google.com/spreadsheets/d/..."
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-            />
+          <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", gap: 10 }}>
+            <div style={{ flex: 1, minWidth: "min(280px, 100%)" }}>
+              <Field label="Spreadsheet link" hint="The Google account you connected must have access to it.">
+                <input
+                  className="input"
+                  placeholder="https://docs.google.com/spreadsheets/d/..."
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                />
+              </Field>
+            </div>
             <button
               className="btn btn-primary"
+              style={{ marginBottom: 22 }}
               onClick={() => void load("tabs")}
               disabled={!url || busy !== null}
               type="button"
@@ -213,11 +216,11 @@ export default function SheetsPage() {
 
         {sheet && (
           <Card title="2. Pick a worksheet" sub={sheet.title}>
-            <div className="row" style={{ marginBottom: 12 }}>
+            <div className="row" style={{ marginBottom: 12, alignItems: "flex-end", flexWrap: "wrap", gap: 10 }}>
+              <Field label="Worksheet">
               <select
                 className="select"
-                style={{ maxWidth: 320 }}
-                aria-label="Worksheet"
+                style={{ width: 320, maxWidth: "100%" }}
                 value={tab}
                 onChange={(e) => {
                   setTab(e.target.value);
@@ -230,6 +233,7 @@ export default function SheetsPage() {
                   </option>
                 ))}
               </select>
+              </Field>
               <button
                 className="btn"
                 onClick={() => void load("preview")}
@@ -253,19 +257,38 @@ export default function SheetsPage() {
         {preview && (
           <Card
             title="3. Review the mapping"
-            sub="Column names are matched automatically. Empty columns are ignored."
+            sub="Columns are matched by name. Anything not mapped is ignored on import."
           >
             {preview.headers.length === 0 ? (
               <Empty title="That worksheet is empty" />
             ) : (
               <>
-                <div className="row" style={{ marginBottom: 12 }}>
+                <div
+                  className="grid grid-2"
+                  style={{ gap: "0 28px", marginBottom: 16 }}
+                  aria-label="Column mapping"
+                >
                   {LEAD_FIELDS.map((field) => {
                     const index = preview.mapping?.[field] ?? -1;
                     return (
-                      <span key={field} className="badge" data-tone={index >= 0 ? "ok" : undefined}>
-                        {field.replace("_", " ")}: {index >= 0 ? preview.headers[index] : "—"}
-                      </span>
+                      <div
+                        key={field}
+                        className="row"
+                        style={{
+                          justifyContent: "space-between",
+                          gap: 12,
+                          padding: "8px 0",
+                          borderBottom: "1px solid var(--line-soft)",
+                          fontSize: 13.5,
+                        }}
+                      >
+                        <span style={{ textTransform: "capitalize" }}>{field.replace("_", " ")}</span>
+                        {index >= 0 ? (
+                          <span className="strong">{preview.headers[index]}</span>
+                        ) : (
+                          <span className="muted">Not mapped</span>
+                        )}
+                      </div>
                     );
                   })}
                 </div>
@@ -288,7 +311,7 @@ export default function SheetsPage() {
                     <BrandLoader />
                   </div>
                 )}
-                <div className="row">
+                <div className="row" style={{ alignItems: "flex-start", flexWrap: "wrap", gap: 14 }}>
                   <Field label="How many prospects to import" hint={`1–500. This worksheet has ${preview.totalRows} data rows.`}>
                     <input
                       className="input"
@@ -300,7 +323,7 @@ export default function SheetsPage() {
                       style={{ width: 120 }}
                     />
                   </Field>
-                  <div style={{ paddingTop: 20 }}>
+                  <div style={{ paddingTop: 24 }}>
                     <button
                       className="btn btn-primary"
                       onClick={() => void runImport()}
@@ -312,10 +335,10 @@ export default function SheetsPage() {
                         : `Import up to ${Math.min(limit || 0, preview.totalRows)} prospects`}
                     </button>
                   </div>
-                  <div style={{ paddingTop: 20 }} className="tiny">
-                    Leaves the spreadsheet untouched. Existing email addresses are skipped, so outreach is never
-                    duplicated.
-                  </div>
+                  <p className="tiny muted" style={{ margin: 0, paddingTop: 30, maxWidth: 380, lineHeight: 1.55 }}>
+                    The spreadsheet is not changed. Addresses already in Knowrevo are skipped, so
+                    nobody is contacted twice.
+                  </p>
                 </div>
               </>
             )}
@@ -327,40 +350,66 @@ export default function SheetsPage() {
           sub="Adds or updates a Status column for prospects in a campaign. Other columns are never modified."
         >
           {campaigns.some((c) => c.sheet_source) && (
-            <p className="tiny muted" style={{ margin: "0 0 10px" }}>
-              Linked to a sheet:{" "}
+            <div style={{ marginBottom: 14 }}>
               {campaigns
                 .filter((c) => c.sheet_source)
-                .map((c) => `${c.name} (campaign updated ${new Date(c.updated_at).toLocaleString()})`)
-                .join(" · ")}
-              . Write-back time is not recorded yet, so no last-sync time is shown.
-            </p>
+                .map((c) => (
+                  <div
+                    key={c.id}
+                    className="row"
+                    style={{
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "8px 0",
+                      borderBottom: "1px solid var(--line-soft)",
+                      fontSize: 13.5,
+                    }}
+                  >
+                    <span className="strong">{c.name}</span>
+                    <span className="tiny muted">
+                      Linked to a sheet · campaign updated {new Date(c.updated_at).toLocaleString()}
+                    </span>
+                  </div>
+                ))}
+              <p className="tiny muted" style={{ margin: "8px 0 0" }}>
+                The time of the last write-back is not recorded, so no sync time is shown. Writing
+                again is safe: it updates the same Status column.
+              </p>
+            </div>
           )}
-          <div className="row">
-            <select
-              className="select"
-              style={{ maxWidth: 380 }}
-              aria-label="Campaign to write statuses for"
-              value={writeCampaign}
-              onChange={(e) => setWriteCampaign(e.target.value)}
-            >
-              <option value="">Select a campaign…</option>
-              {campaigns.map((campaign) => (
-                <option key={campaign.id} value={campaign.id}>
-                  {campaign.name}
-                  {campaign.sheet_source ? "" : " (not linked to a sheet)"}
-                </option>
-              ))}
-            </select>
-            <button
-              className="btn"
-              onClick={() => void writeback()}
-              disabled={!writeCampaign || busy !== null}
-              type="button"
-            >
-              {busy === "writeback" ? "Writing…" : "Write statuses"}
-            </button>
-          </div>
+          {campaigns.length === 0 ? (
+            <Empty title="No campaigns yet">
+              Import prospects above, or create a campaign, then come back to write statuses.
+            </Empty>
+          ) : (
+            <div className="row" style={{ alignItems: "flex-end", flexWrap: "wrap", gap: 10 }}>
+              <Field label="Campaign">
+                <select
+                  className="select"
+                  style={{ width: 380, maxWidth: "100%" }}
+                  value={writeCampaign}
+                  onChange={(e) => setWriteCampaign(e.target.value)}
+                >
+                  <option value="">Select a campaign…</option>
+                  {campaigns.map((campaign) => (
+                    <option key={campaign.id} value={campaign.id}>
+                      {campaign.name}
+                      {campaign.sheet_source ? "" : " (not linked to a sheet)"}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <button
+                className="btn btn-primary"
+                onClick={() => void writeback()}
+                disabled={!writeCampaign || busy !== null}
+                type="button"
+              >
+                {busy === "writeback" ? "Writing…" : "Write statuses"}
+              </button>
+            </div>
+          )}
           {busy === "writeback" && (
             <div style={{ marginTop: 12 }}>
               <BrandLoader />

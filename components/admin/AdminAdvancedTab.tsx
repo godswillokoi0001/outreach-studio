@@ -129,7 +129,7 @@ export function AdminAdvancedTab({
 
       {section === "accounts" && isSuperAdmin && (
         <Card
-          title="Administrator Accounts"
+          title="Administrator accounts"
           sub="Only Super Admins can create, suspend, or reset other administrator accounts."
           actions={
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setCreateOpen(true)}>
@@ -141,14 +141,14 @@ export function AdminAdvancedTab({
             <BrandLoader />
           ) : (
             <div className="table-wrap">
-              <table>
+              <table className="table">
                 <thead>
                   <tr>
                     <th>Admin</th>
                     <th>Role</th>
                     <th>Status</th>
                     <th>2FA</th>
-                    <th>Last Sign In</th>
+                    <th>Last sign-in</th>
                     <th style={{ textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
@@ -250,7 +250,7 @@ export function AdminAdvancedTab({
 
       {section === "checks" && <AdminSystemCheckTab role={role} sessionToken={sessionToken} />}
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Administrator Account">
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create administrator account">
         <form
           className="stack"
           style={{ gap: 12 }}
@@ -294,7 +294,7 @@ export function AdminAdvancedTab({
           </Field>
           <Field label="Role">
             <select
-              className="input"
+              className="select"
               value={newRole}
               onChange={(e) => setNewRole(e.target.value as AdminRole)}
             >

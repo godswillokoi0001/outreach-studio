@@ -121,7 +121,7 @@ export function Admin2faGate({
       >
         <main style={{ width: "100%", maxWidth: 540 }}>
           <Card
-            title="Save Your One-Time Backup Codes"
+            title="Save your backup codes"
             sub="Each code works once if you ever lose access to your authenticator app. They will not be shown again."
             actions={<Badge tone="warn">Store Securely</Badge>}
           >
@@ -132,7 +132,7 @@ export function Admin2faGate({
                   gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
                   gap: 8,
                   padding: 14,
-                  borderRadius: 10,
+                  borderRadius: "var(--radius)",
                   border: "1px solid var(--line)",
                   background: "var(--surface-2)",
                   fontFamily: "var(--mono)",
@@ -144,7 +144,7 @@ export function Admin2faGate({
                     key={bCode}
                     style={{
                       padding: "6px 10px",
-                      borderRadius: 6,
+                      borderRadius: "var(--radius-sm)",
                       background: "var(--surface)",
                       border: "1px solid var(--line)",
                       textAlign: "center",
@@ -217,7 +217,7 @@ export function Admin2faGate({
               <div
                 style={{
                   padding: 14,
-                  borderRadius: 10,
+                  borderRadius: "var(--radius)",
                   border: "1px solid var(--line)",
                   background: "var(--surface-2)",
                 }}
@@ -237,7 +237,7 @@ export function Admin2faGate({
                     <div
                       style={{
                         padding: 10,
-                        borderRadius: 12,
+                        borderRadius: "var(--radius-lg)",
                         background: "#ffffff",
                         border: "1px solid var(--line)",
                       }}
@@ -257,7 +257,7 @@ export function Admin2faGate({
                 <div
                   style={{
                     padding: 10,
-                    borderRadius: 8,
+                    borderRadius: "var(--radius-sm)",
                     background: "var(--surface)",
                     border: "1px solid var(--line)",
                     fontFamily: "var(--mono)",
@@ -433,7 +433,7 @@ export function AdminReauthModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} title="Re-authenticate for Sensitive Action">
+    <Modal open={open} onClose={onClose} title="Confirm it is you">
       <form onSubmit={handleSubmit} className="stack" style={{ gap: 12 }}>
         <Banner tone="warn">
           <div className="row tiny" style={{ gap: 8 }}>
@@ -465,7 +465,7 @@ export function AdminReauthModal({
             />
           </Field>
         ) : (
-          <Field label="Current Administrator Password">
+          <Field label="Current Your password">
             <input
               className="input"
               type="password"

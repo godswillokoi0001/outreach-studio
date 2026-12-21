@@ -181,7 +181,7 @@ export function AdminCleanupTab({
             <strong>Live-Data Protection Guaranteed:</strong> Cleanup ONLY targets expired tokens,
             stale search cache, temp/failed fallback snapshots, aged finished jobs, orphaned drafts,
             and aged AI logs. Active sessions, user accounts, live leads, campaigns, Knowledge Base
-            documents, analyses, personal/platform API keys, and Admin Audit Logs are{" "}
+            documents, analyses, personal/platform API keys, and Audit logs are{" "}
             <strong>never modified or deleted</strong>. A restore-point snapshot is saved automatically
             before every deletion.
           </div>
@@ -189,14 +189,14 @@ export function AdminCleanupTab({
       </Banner>
 
       <Card
-        title="Safe Database Maintenance & Cleanup"
+        title="Database cleanup"
         sub="Scan first to review exact counts and estimated space to be freed before confirming."
         actions={
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <label className="row tiny muted" style={{ gap: 6 }}>
               <span>Retention:</span>
               <select
-                className="input"
+                className="select"
                 aria-label="Retention days"
                 value={retentionDays}
                 onChange={(e) => setRetentionDays(Number(e.target.value))}
@@ -337,7 +337,7 @@ export function AdminCleanupTab({
 
       {canExecute && (
         <Card
-          title="Optional Auto-Cleanup Schedule"
+          title="Automatic cleanup schedule"
           sub="When enabled, stale items past retention are eligible for automated maintenance runs (never touching live user data or audit logs)."
         >
           <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "center" }}>
@@ -352,7 +352,7 @@ export function AdminCleanupTab({
               <span>Enable automatic safe cleanup</span>
             </label>
             <select
-              className="input"
+              className="select"
               style={{ width: "auto" }}
               value={schedule.intervalDays}
               onChange={(e) =>
@@ -364,7 +364,7 @@ export function AdminCleanupTab({
               <option value={30}>Monthly</option>
             </select>
             <select
-              className="input"
+              className="select"
               style={{ width: "auto" }}
               value={schedule.retentionDays}
               onChange={(e) =>
@@ -380,7 +380,7 @@ export function AdminCleanupTab({
       )}
 
       {history.length > 0 && (
-        <Card title="Cleanup Run History" sub="Recent maintenance reports and restore-point snapshots">
+        <Card title="Cleanup history" sub="Recent maintenance reports and restore-point snapshots">
           <div className="stack" style={{ gap: 8 }}>
             {history.slice(0, 10).map((h) => (
               <div
@@ -389,7 +389,7 @@ export function AdminCleanupTab({
                 style={{
                   justifyContent: "space-between",
                   padding: "8px 12px",
-                  borderRadius: 8,
+                  borderRadius: "var(--radius-sm)",
                   border: "1px solid var(--line)",
                   background: "var(--surface)",
                 }}
@@ -412,7 +412,7 @@ export function AdminCleanupTab({
       <Modal
         open={confirmOpen}
         onClose={() => setConfirmOpen(false)}
-        title="Confirm Safe Database Cleanup"
+        title="Confirm cleanup"
       >
         <div className="stack" style={{ gap: 12 }}>
           <Banner tone="warn">

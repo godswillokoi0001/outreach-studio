@@ -604,7 +604,7 @@ export function ApiKeyAnalyticsDrawer({
                     <span>{bar.label} window</span>
                     <span>{bar.used} / {bar.limit} ({pct}%)</span>
                   </div>
-                  <div style={{ height: 6, borderRadius: 4, background: "var(--line)", overflow: "hidden", marginTop: 3 }}>
+                  <div style={{ height: 6, borderRadius: "var(--radius-sm)", background: "var(--line)", overflow: "hidden", marginTop: 3 }}>
                     <div style={{ height: "100%", width: `${pct}%`, background: pct >= 85 ? "var(--warn)" : "var(--teal-deep)" }} />
                   </div>
                 </div>
@@ -656,7 +656,7 @@ export function ApiKeyAnalyticsDrawer({
                   <span>Quota consumed</span>
                   <span>{Math.min(100, Math.round((state.quota.used / state.quota.limit) * 100))}%</span>
                 </div>
-                <div style={{ height: 6, borderRadius: 4, background: "var(--line)", overflow: "hidden", marginTop: 3 }}>
+                <div style={{ height: 6, borderRadius: "var(--radius-sm)", background: "var(--line)", overflow: "hidden", marginTop: 3 }}>
                   <div
                     style={{
                       height: "100%",

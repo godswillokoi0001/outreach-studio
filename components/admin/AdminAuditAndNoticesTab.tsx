@@ -146,7 +146,7 @@ export function AdminAuditAndNoticesTab({
       await loadAudit();
     } catch (err) {
       if (err instanceof AdminClientError && err.code === "ADMIN_REAUTH_REQUIRED" && onNeedReauth) {
-        onNeedReauth(`Clear ${clearPreviewCount ?? 0} Admin Audit Log entries`, (t) =>
+        onNeedReauth(`Clear ${clearPreviewCount ?? 0} Audit log entries`, (t) =>
           executeClearLogs(t),
         );
         return;
@@ -220,7 +220,7 @@ export function AdminAuditAndNoticesTab({
 
       {showAnnouncements && (
         <Card
-          title="User Announcements"
+          title="Announcements"
           sub="Send clean, targeted notices to all users or specific onboarding cohorts."
         >
           {canPublish ? (
@@ -237,7 +237,7 @@ export function AdminAuditAndNoticesTab({
                 <div className="grid grid-2" style={{ gap: 8 }}>
                   <Field label="Audience">
                     <select
-                      className="input"
+                      className="select"
                       value={targetGroup}
                       onChange={(e) =>
                         setTargetGroup(e.target.value as PlatformAnnouncement["targetGroup"])
@@ -250,7 +250,7 @@ export function AdminAuditAndNoticesTab({
                   </Field>
                   <Field label="Tone">
                     <select
-                      className="input"
+                      className="select"
                       value={tone}
                       onChange={(e) => setTone(e.target.value as "info" | "warn" | "ok")}
                     >
@@ -282,14 +282,14 @@ export function AdminAuditAndNoticesTab({
               <div className="stack" style={{ gap: 8 }}>
                 <div className="strong tiny">Active Announcements</div>
                 {activeAnnouncements.length === 0 ? (
-                  <Empty title="No active user announcements" />
+                  <Empty title="No active announcements" />
                 ) : (
                   activeAnnouncements.map((a) => (
                     <div
                       key={a.id}
                       style={{
                         padding: 10,
-                        borderRadius: 8,
+                        borderRadius: "var(--radius-sm)",
                         border: "1px solid var(--line)",
                         background: "var(--surface)",
                       }}
@@ -328,7 +328,7 @@ export function AdminAuditAndNoticesTab({
                 Support role can view active announcements but cannot publish or remove them.
               </Banner>
               {activeAnnouncements.length === 0 ? (
-                <Empty title="No active user announcements" />
+                <Empty title="No active announcements" />
               ) : (
                 activeAnnouncements.map((a) => (
                   <div
@@ -352,7 +352,7 @@ export function AdminAuditAndNoticesTab({
 
       {showAudit && (
         <Card
-          title="Admin Audit Log"
+          title="Audit log"
           sub="Searchable security & administrative log. Clear operations are restricted to Super Admin with 2FA re-auth and leave a permanent record."
           actions={
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -380,7 +380,7 @@ export function AdminAuditAndNoticesTab({
               </div>
 
               <select
-                className="input"
+                className="select"
                 aria-label="Filter by admin role"
                 value={roleFilter}
                 onChange={(e) => {
@@ -396,7 +396,7 @@ export function AdminAuditAndNoticesTab({
               </select>
 
               <select
-                className="input"
+                className="select"
                 aria-label="Sort audit entries"
                 value={sort}
                 onChange={(e) => {
@@ -503,7 +503,7 @@ export function AdminAuditAndNoticesTab({
       {isSuperAdmin && (
         <AdminClearConfirmModal
           open={clearModalOpen}
-          title="Clear Admin Audit Log"
+          title="Clear Audit log"
           description="Only Super Admins can clear non-permanent audit log entries. Re-authentication is required, and a permanent unclearable audit entry will record this clear action."
           range={clearRange}
           previewCount={clearPreviewCount}

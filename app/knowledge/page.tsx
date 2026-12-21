@@ -423,7 +423,7 @@ export default function KnowledgePage() {
       <WorkspaceHeader
         eyebrow="Strategy"
         title="Knowledge base"
-        summary="The only source of truth for your business: offers, prices, proof, tone and rules."
+        summary="Your offers, prices, proof, tone and rules. The AI writes from this and nothing else."
         primary={
           <button
             type="button"
@@ -432,7 +432,7 @@ export default function KnowledgePage() {
             aria-expanded={addingSecOpen}
           >
             <Plus size={13} aria-hidden="true" />
-            {addingSecOpen ? "Close new section" : "Add section"}
+            {addingSecOpen ? "Close" : "Add section"}
           </button>
         }
         secondary={
@@ -463,11 +463,12 @@ export default function KnowledgePage() {
               <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                 <div className="tiny">
                   <AlertTriangle size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                  <strong>Incomplete details marked &ldquo;Not provided&rdquo;:</strong>{" "}
-                  {structuredKb.missingGaps.slice(0, 4).join(" · ")}. Fill them in below for sharper AI outputs.
+                  <strong>Some sections are incomplete:</strong>{" "}
+                  {structuredKb.missingGaps.slice(0, 4).join(" · ")}. Fill them in below so the AI
+                  does not have to guess.
                 </div>
                 <Link href="/onboarding" className="btn btn-sm">
-                  Complete onboarding questions
+                  Answer setup questions
                 </Link>
               </div>
             </Banner>
@@ -475,7 +476,7 @@ export default function KnowledgePage() {
 
           {/* Add New Section Form */}
           {addingSecOpen && (
-            <Card title="Add Knowledge Base section" sub="Custom sections are automatically synced into your AI prompt.">
+            <Card title="Add a section" sub="Sections you add here are used by every AI feature, like the rest of the knowledge base.">
               <div className="stack" style={{ gap: 10 }}>
                 <Field label="Section title">
                   <input
@@ -487,11 +488,11 @@ export default function KnowledgePage() {
                 </Field>
                 <Field label="Content">
                   <textarea
-                    className="input"
+                    className="textarea"
                     rows={4}
                     value={newSecContent}
                     onChange={(e) => setNewSecContent(e.target.value)}
-                    placeholder="Write factual details the AI should follow..."
+                    placeholder="Write the facts the AI should follow."
                   />
                 </Field>
                 <div className="row" style={{ gap: 8 }}>
@@ -514,8 +515,8 @@ export default function KnowledgePage() {
           {/* Structured Knowledge Base Sections */}
           {structuredKb && structuredKb.sections.length > 0 && (
             <Card
-              title="Structured Knowledge Base"
-              sub="Edit any section directly or click Regenerate with AI to review a side-by-side rewrite without losing your text."
+              title="Sections"
+              sub="Edit a section yourself, or ask for a rewrite and compare it with your current text before accepting."
             >
               <div className="stack" style={{ gap: 12 }}>
                 {structuredKb.sections.map((sec) => {
@@ -527,10 +528,10 @@ export default function KnowledgePage() {
                     <div
                       key={sec.id}
                       style={{
-                        border: `1px solid ${hasMissing ? "var(--warn, #d97706)" : "var(--line)"}`,
-                        borderRadius: 10,
-                        padding: 14,
-                        background: "var(--surface)",
+                        border: `1px solid ${hasMissing ? "color-mix(in srgb, var(--warn) 45%, var(--line))" : "var(--line)"}`,
+                        borderRadius: "var(--radius)",
+                        padding: 16,
+                        background: "var(--surface-2)",
                       }}
                     >
                       <div
@@ -570,15 +571,15 @@ export default function KnowledgePage() {
                                 ) : (
                                   <RotateCcw size={12} style={{ color: "var(--teal-deep)" }} />
                                 )}
-                                {regeneratingSecId === sec.id ? "Drafting…" : "Regenerate with AI"}
+                                {regeneratingSecId === sec.id ? "Drafting…" : "Rewrite with AI"}
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-sm btn-ghost"
+                                className="btn btn-sm btn-danger"
                                 onClick={() => void handleDeleteSection(sec)}
-                                title="Remove section"
                               >
-                                <Trash2 size={12} />
+                                <Trash2 size={12} aria-hidden="true" />
+                                Remove
                               </button>
                             </>
                           )}
@@ -588,8 +589,9 @@ export default function KnowledgePage() {
                       {isEditing ? (
                         <div className="stack" style={{ gap: 8 }}>
                           <textarea
-                            className="input"
+                            className="textarea"
                             rows={5}
+                            aria-label={`Edit ${sec.title}`}
                             value={editingSecContent}
                             onChange={(e) => setEditingSecContent(e.target.value)}
                           />
@@ -616,10 +618,10 @@ export default function KnowledgePage() {
                           <div className="grid grid-2" style={{ gap: 10 }}>
                             <div
                               style={{
-                                padding: 10,
-                                borderRadius: 8,
+                                padding: 12,
+                                borderRadius: "var(--radius-sm)",
                                 border: "1px solid var(--line)",
-                                background: "var(--surface-2)",
+                                background: "var(--surface)",
                               }}
                             >
                               <div className="tiny strong muted" style={{ marginBottom: 4 }}>Current text</div>
@@ -627,13 +629,13 @@ export default function KnowledgePage() {
                             </div>
                             <div
                               style={{
-                                padding: 10,
-                                borderRadius: 8,
-                                border: "1px solid var(--teal-deep)",
-                                background: "var(--surface)",
+                                padding: 12,
+                                borderRadius: "var(--radius-sm)",
+                                border: "1px solid var(--accent)",
+                                background: "var(--accent-soft)",
                               }}
                             >
-                              <div className="tiny strong" style={{ color: "var(--teal-deep)", marginBottom: 4 }}>
+                              <div className="tiny strong" style={{ color: "var(--accent-ink)", marginBottom: 4 }}>
                                 Suggested rewrite
                               </div>
                               <div className="tiny" style={{ whiteSpace: "pre-wrap", lineHeight: 1.5 }}>{proposal.suggested}</div>
@@ -655,12 +657,12 @@ export default function KnowledgePage() {
                               onClick={() => setRewriteProposal(null)}
                             >
                               <X size={12} />
-                              Reject &amp; keep mine
+                              Keep mine
                             </button>
                           </div>
                         </div>
                       ) : (
-                        <div className="tiny" style={{ whiteSpace: "pre-wrap", lineHeight: 1.55, color: "var(--ink)" }}>
+                        <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.6, fontSize: 13.5, color: "var(--ink-2)" }}>
                           {sec.content}
                         </div>
                       )}
@@ -675,11 +677,11 @@ export default function KnowledgePage() {
             <Banner tone="warn">
               <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                 <span>
-                  <strong>Start here.</strong> Complete the guided onboarding questions or paste everything the AI should
-                  know about your business into the master box below.
+                  <strong>Start here.</strong> Answer the setup questions, or write everything the AI
+                  should know about your business in the box below.
                 </span>
                 <Link href="/onboarding" className="btn btn-primary btn-sm">
-                  Start onboarding wizard
+                  Answer setup questions
                 </Link>
               </div>
             </Banner>
@@ -687,11 +689,11 @@ export default function KnowledgePage() {
 
           <Card
             title="Master knowledge"
-            sub="The main input. Used on every research, qualification and email run."
+            sub="The main input, used on every research, scoring and email run."
             actions={
               <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                 <Link href="/onboarding?restart=1" className="btn btn-sm">
-                  Re-run Quick Setup
+                  Re-run setup questions
                 </Link>
                 <button
                   className="btn btn-primary btn-sm"
@@ -705,8 +707,9 @@ export default function KnowledgePage() {
             }
           >
             <textarea
-              className="input"
-              style={{ minHeight: 320, fontFamily: "var(--mono, ui-monospace), monospace", fontSize: 13 }}
+              className="textarea"
+              aria-label="Master knowledge"
+              style={{ minHeight: 320, fontSize: 13.5 }}
               value={master}
               onChange={(event) => setMaster(event.target.value)}
               placeholder={`Example:
@@ -719,18 +722,16 @@ Tone: Calm, direct, no hype, short sentences. Never use the word "revolutionary"
 Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
             />
             <div className="row" style={{ marginTop: 8 }}>
-              <span className="tiny">
-                {master.length.toLocaleString()} characters · no practical limit (up to ~700k per entry)
-              </span>
+              <span className="tiny muted">{master.length.toLocaleString()} characters</span>
               <div className="row-end">
-                {dirty ? <span className="tiny">Unsaved changes</span> : <span className="tiny">All changes saved</span>}
+                {dirty ? <Badge tone="warn">Unsaved changes</Badge> : <Badge tone="ok">Saved</Badge>}
               </div>
             </div>
           </Card>
 
           <Card
-            title="Sources & files"
-            sub="Upload PDFs, text files and web pages, or paste any amount of text. Everything here is read alongside your master knowledge."
+            title="Sources and files"
+            sub="Web pages, documents and pasted text, read alongside your master knowledge."
           >
             <input
               ref={fileInputRef}
@@ -791,7 +792,7 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
               </Field>
               <Field label="Type">
                 <select
-                  className="input"
+                  className="select"
                   value={kind}
                   onChange={(e) => setKind(e.target.value as KnowledgeSource["kind"])}
                 >
@@ -812,7 +813,7 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
             ) : (
               <Field label="Text">
                 <textarea
-                  className="input"
+                  className="textarea"
                   style={{ minHeight: 140, lineHeight: 1.55 }}
                   value={sourceText}
                   onChange={(e) => setSourceText(e.target.value)}
@@ -854,7 +855,7 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
                         </div>
                       </div>
                       <button
-                        className="btn btn-sm btn-ghost"
+                        className="btn btn-sm btn-danger"
                         onClick={() => void removeSource(source.id)}
                         type="button"
                       >
@@ -882,7 +883,7 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
               </Field>
               <Field label="Content">
                 <textarea
-                  className="input"
+                  className="textarea"
                   style={{ minHeight: 130 }}
                   value={entryBody}
                   onChange={(e) => setEntryBody(e.target.value)}
@@ -940,7 +941,7 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
                         Edit
                       </button>
                       <button
-                        className="btn btn-sm btn-ghost"
+                        className="btn btn-sm btn-danger"
                         onClick={() => void removeEntry(entry.id)}
                         type="button"
                       >
@@ -955,26 +956,36 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
         </div>
       )}
 
-      <Card
-        title="Danger zone"
-        sub="Permanent deletion. This cannot be undone."
+      <section
+        aria-label="Danger zone"
+        style={{
+          border: "1px solid color-mix(in srgb, var(--bad) 35%, var(--line))",
+          background: "var(--bad-soft)",
+          borderRadius: "var(--radius-lg)",
+          padding: 20,
+          marginTop: 16,
+        }}
       >
-        <div className="row" style={{ justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
-          <span className="tiny muted" style={{ maxWidth: 560 }}>
-            Delete every Knowledge Base section, note, source and version. Your leads, campaigns and
-            emails are not touched.
+        <h2 className="card-title" style={{ color: "var(--bad)" }}>Danger zone</h2>
+        <div
+          className="row"
+          style={{ justifyContent: "space-between", gap: 16, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}
+        >
+          <span className="tiny muted" style={{ maxWidth: 560, lineHeight: 1.55 }}>
+            Delete every section, note, source and saved version, plus your setup answers. Your
+            leads, campaigns and emails are not touched. This cannot be undone.
           </span>
           <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleDeleteAllData()}>
             <Trash2 size={12} aria-hidden="true" />
-            Delete all Knowledge Base data
+            Delete all knowledge base data
           </button>
         </div>
-      </Card>
+      </section>
 
       <Modal
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
-        title="Knowledge Base Version History"
+        title="Version history"
         large
       >
         <div className="stack" style={{ gap: 10 }}>
@@ -985,8 +996,8 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
               <div
                 key={ver.id}
                 style={{
-                  padding: 12,
-                  borderRadius: 10,
+                  padding: 14,
+                  borderRadius: "var(--radius)",
                   border: "1px solid var(--line)",
                   background: idx === 0 ? "var(--surface-2)" : "var(--surface)",
                 }}
@@ -1007,7 +1018,7 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
                       onClick={() => void handleRestoreVersion(ver)}
                     >
                       <RotateCcw size={12} />
-                      Restore this version
+                      Restore
                     </button>
                   )}
                 </div>
