@@ -17,10 +17,9 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { BatchRunner } from "@/components/Runner";
-import { BrandLoader } from "@/components/BrandLoader";
 import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
-import { Badge, Banner, Card, EmptyState, ErrorBanner } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner, LoadingState } from "@/components/ui";
 import { ActionSplitButton, PageActionBar } from "@/components/ui/PageActionBar";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
@@ -98,29 +97,7 @@ function ContactRow({
       ) : (
         <span className="prospect-contact-value muted">{NOT_FOUND}</span>
       )}
-      <span
-        className="tiny"
-        style={{
-          padding: "1px 6px",
-          borderRadius: 4,
-          fontSize: 12,
-          fontWeight: 600,
-          background:
-            status === "Verified"
-              ? "rgba(22, 101, 52, 0.12)"
-              : status === "Unverified"
-                ? "rgba(202, 138, 4, 0.12)"
-                : "rgba(100, 116, 139, 0.12)",
-          color:
-            status === "Verified"
-              ? "var(--teal-deep, #15803d)"
-              : status === "Unverified"
-                ? "var(--warn)"
-                : "var(--muted)",
-        }}
-      >
-        {status}
-      </span>
+      <Badge tone={status === "Verified" ? "ok" : status === "Unverified" ? "warn" : undefined}>{status}</Badge>
       {isFound && sourceUrl ? (
         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
           <a className="prospect-source-link" href={sourceUrl} target="_blank" rel="noreferrer" title={`Source: ${sourceUrl}${dateFound ? ` · Found ${dateFound}` : ""}`}>
@@ -191,7 +168,7 @@ function ProspectCard({
             </Badge>
           </div>
           <div className="prospect-meta">
-            {candidate.industry ? <Badge>{candidate.industry}</Badge> : null}
+            {candidate.industry ? <span className="tiny muted">{candidate.industry}</span> : null}
             {candidate.location ? (
               <span className="tiny">
                 <MapPin size={11} aria-hidden="true" /> {candidate.location}
@@ -213,7 +190,7 @@ function ProspectCard({
             type="button"
             className="btn btn-sm btn-ghost"
             onClick={() => onAskAi(candidate)}
-            title="Chat with AI about this prospect's research"
+            title="Ask AI about this prospect's research"
           >
             <Bot size={13} aria-hidden="true" />
             Ask AI
@@ -225,7 +202,7 @@ function ProspectCard({
             aria-expanded={open}
           >
             <ChevronDown size={13} style={{ transform: open ? "rotate(180deg)" : "none" }} aria-hidden="true" />
-            <span>{open ? "Hide" : "Detail"}</span>
+            <span>{open ? "Hide details" : "Details"}</span>
           </button>
         </div>
       </div>
@@ -238,16 +215,21 @@ function ProspectCard({
           style={{
             margin: "8px 0 10px",
             padding: "8px 12px",
-            borderRadius: 6,
-            background: verdict === "qualified" ? "rgba(22, 101, 52, 0.05)" : verdict === "uncertain" ? "rgba(202, 138, 4, 0.05)" : "rgba(220, 38, 38, 0.05)",
-            border: `1px solid ${verdict === "qualified" ? "rgba(22, 101, 52, 0.2)" : verdict === "uncertain" ? "rgba(202, 138, 4, 0.2)" : "rgba(220, 38, 38, 0.2)"}`,
+            borderRadius: 10,
+            background:
+              verdict === "qualified" ? "var(--ok-soft)" : verdict === "uncertain" ? "var(--warn-soft)" : "var(--bad-soft)",
+            border: "1px solid var(--line)",
           }}
         >
           <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-            <span className="tiny strong" style={{ textTransform: "uppercase", letterSpacing: "0.06em" }}>
-              Qualification Review: {verdict === "qualified" ? "Meets Criteria" : verdict === "uncertain" ? "Needs Review / Borderline" : "Disqualified"}
+            <span className="tiny strong">
+              {verdict === "qualified"
+                ? "Meets your criteria"
+                : verdict === "uncertain"
+                  ? "Borderline — needs your review"
+                  : "Does not meet your criteria"}
             </span>
-            <span className="tiny muted">Strict evidence evaluation</span>
+            <span className="tiny muted">Judged on evidence only</span>
           </div>
 
           {review.criteria && review.criteria.length > 0 && (
@@ -258,7 +240,7 @@ function ProspectCard({
                   style={{
                     padding: "4px 8px",
                     borderRadius: 4,
-                    background: "var(--surface, #fff)",
+                    background: "var(--surface)",
                     border: "1px solid var(--line)",
                     fontSize: 12,
                   }}
@@ -268,8 +250,7 @@ function ProspectCard({
                     <span
                       style={{
                         fontSize: 11.5,
-                        fontWeight: 700,
-                        textTransform: "uppercase",
+                        fontWeight: 650,
                         color: c.status === "met" ? "var(--ok)" : c.status === "not_met" ? "var(--bad)" : "var(--warn)",
                       }}
                     >
@@ -284,14 +265,14 @@ function ProspectCard({
 
           {review.weaknesses_and_risks && review.weaknesses_and_risks.length > 0 && (
             <div style={{ marginTop: 6, fontSize: 12, color: "var(--ink-2)" }}>
-              <span className="strong" style={{ color: "var(--bad)" }}>Risks / Weaknesses: </span>
+              <span className="strong">Risks: </span>
               {review.weaknesses_and_risks.join("; ")}
             </div>
           )}
 
           {review.missing_information && review.missing_information.length > 0 && (
             <div style={{ marginTop: 4, fontSize: 12, color: "var(--muted)" }}>
-              <span className="strong">Missing info: </span>
+              <span className="strong">Missing: </span>
               {review.missing_information.join("; ")}
             </div>
           )}
@@ -309,7 +290,7 @@ function ProspectCard({
           ))}
         </div>
       ) : (
-        <p className="tiny muted">No verifiable weaknesses were found in the search results.</p>
+        <p className="tiny muted">No verifiable problems were found in the search results.</p>
       )}
 
       {open ? (
@@ -319,7 +300,7 @@ function ProspectCard({
               style={{
                 padding: "8px 10px",
                 borderRadius: 6,
-                background: "var(--surface-sunken, rgba(0,0,0,0.03))",
+                background: "var(--surface-sunken)",
                 fontSize: 11.5,
                 lineHeight: 1.45,
                 marginBottom: 10,
@@ -330,7 +311,7 @@ function ProspectCard({
           )}
 
           <div className="prospect-section">
-            <div className="prospect-section-title">Contact details (Evidence & Verification)</div>
+            <div className="prospect-section-title">Contact details</div>
             <div className="prospect-contacts">
               <ContactRow
                 icon={<Building2 size={12} />}
@@ -430,13 +411,13 @@ function ProspectCard({
           <div className="prospect-section">
             <div className="prospect-section-title">How we can help</div>
             {candidate.how_we_help.length === 0 ? (
-              <p className="tiny muted">No service match yet — the knowledge base has no services to map these issues to.</p>
+              <p className="tiny muted">No service match yet. Add services to your knowledge base to map problems to offers.</p>
             ) : (
               <ul className="prospect-help">
                 {candidate.how_we_help.map((help, index) => (
                   <li key={`${help.service}-${index}`}>
                     <span className="prospect-help-service">{help.service}</span>
-                    {help.issue ? <span className="prospect-help-issue">fixes: {help.issue}</span> : null}
+                    {help.issue ? <span className="prospect-help-issue">for: {help.issue}</span> : null}
                     {help.angle ? <span className="prospect-help-angle">{help.angle}</span> : null}
                   </li>
                 ))}
@@ -814,18 +795,18 @@ export default function ResearchPage() {
   return (
     <main className="page">
       <WorkspaceHeader
-        eyebrow="Strategy"
+        eyebrow="Pipeline"
         title="Prospect research"
-        summary="Search real businesses and audit only what is verifiable. Anything the search cannot confirm is marked, never invented."
+        summary="Research the prospects already in a campaign, or find new ones. Anything that cannot be verified is marked as such — never invented."
       />
 
       <div className="stack">
         {error && <ErrorBanner onRetry={() => void reload()}>{error}</ErrorBanner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
 
-        <Card title="Research queue" sub="Runs in small, resumable batches so nothing is lost if you close the tab.">
+        <Card title="Research a campaign" sub="Runs in small batches and saves as it goes, so closing the tab loses nothing.">
           <div className="row" style={{ marginBottom: 14, alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-            <label className="tiny strong" htmlFor="research-campaign">Campaign</label>
+            <label htmlFor="research-campaign" style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 0 }}>1 · Campaign</label>
             <select
               id="research-campaign"
               className="select"
@@ -864,15 +845,33 @@ export default function ResearchPage() {
             </EmptyState>
           ) : (
             <>
-              <div className="row" style={{ marginBottom: 14 }}>
+              <div className="row" style={{ gap: 24, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 16 }}>
                 <Badge tone={statusTone(active?.status ?? "")}>{label(active?.status ?? "")}</Badge>
-                <Badge>Leads: {activeCounts.leads}</Badge>
-                <Badge>Researched: {activeCounts.researched}</Badge>
-                <Badge>Qualified: {activeCounts.qualified}</Badge>
-                <Badge>Min score: {active?.config.min_score ?? "—"}</Badge>
+                {[
+                  ["Prospects", activeCounts.leads],
+                  ["Researched", activeCounts.researched],
+                  ["Qualified", activeCounts.qualified],
+                  ["Minimum score", active?.config.min_score ?? "—"],
+                ].map(([statLabel, value]) => (
+                  <div key={String(statLabel)}>
+                    <div className="stat-label">{statLabel}</div>
+                    <div
+                      style={{
+                        fontSize: 20,
+                        fontWeight: 700,
+                        color: "var(--ink)",
+                        fontVariantNumeric: "tabular-nums",
+                        lineHeight: 1.2,
+                      }}
+                    >
+                      {value}
+                    </div>
+                  </div>
+                ))}
               </div>
+              <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>2 · Run in order</div>
               <p className="hint" style={{ marginBottom: 10 }}>
-                Do these in order. Each run saves as it goes, so you can stop at any point and continue later.
+                Research first, then qualify, then write emails. You can stop after any step and continue later.
               </p>
               <PageActionBar
                 primary={
@@ -885,14 +884,19 @@ export default function ResearchPage() {
                     options={[
                       {
                         label: `Research next ${RESEARCH_BATCH_NEXT}`,
+                        section: "Batch size",
+                        hint: "Recommended",
                         onSelect: () => void startResearchBatch(RESEARCH_BATCH_NEXT),
                       },
                       {
                         label: `Research next ${RESEARCH_BATCH_NEXT_LARGE}`,
+                        section: "Batch size",
                         onSelect: () => void startResearchBatch(RESEARCH_BATCH_NEXT_LARGE),
                       },
                       {
-                        label: "Research all in campaign",
+                        label: "Research everyone left",
+                        section: "Batch size",
+                        hint: String(Math.max(0, activeCounts.leads - activeCounts.researched)),
                         onSelect: () => void startResearchBatch(undefined),
                       },
                     ]}
@@ -908,8 +912,14 @@ export default function ResearchPage() {
                   />
                 }
                 more={[
-                  { label: "Write emails", onSelect: () => void runComposeFromMenu(), disabled: busy !== null },
-                  { label: "Review and send", onSelect: () => router.push("/review") },
+                  {
+                    label: "Write emails",
+                    section: "Next steps",
+                    hint: "Qualified only",
+                    onSelect: () => void runComposeFromMenu(),
+                    disabled: busy !== null,
+                  },
+                  { label: "Review and send", section: "Next steps", onSelect: () => router.push("/review") },
                 ]}
               />
               {resumableJob && !researchBatch && (
@@ -920,7 +930,7 @@ export default function ResearchPage() {
                   aria-live="polite"
                 >
                   <span className="tiny strong">
-                    Saved research job: {resumableJob.done} / {resumableJob.total} processed · {resumableJob.pending} waiting
+                    Unfinished research: {resumableJob.done} of {resumableJob.total} done · {resumableJob.pending} waiting
                   </span>
                   <button
                     type="button"
@@ -934,19 +944,21 @@ export default function ResearchPage() {
                     className="btn btn-sm btn-ghost"
                     onClick={() => void cancelResumableJob(resumableJob.jobId)}
                   >
-                    Cancel job
+                    Discard
                   </button>
                 </div>
               )}
               {researchBatch && (
                 <div className="stack" style={{ gap: 6, marginTop: 12 }} role="status" aria-live="polite">
                   <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                    <span className="tiny strong">
+                    <span className="tiny strong" style={{ fontVariantNumeric: "tabular-nums" }}>
+                      {researchBatch.paused ? "Paused · " : ""}
                       {researchProgressLabel({
                         verified: researchBatch.verified,
                         skipped: researchBatch.skipped,
                         total: researchBatch.total,
-                      })}
+                      })}{" "}
+                      · {researchBatch.done} of {researchBatch.total}
                     </span>
                     <span className="row" style={{ gap: 6 }}>
                       <button
@@ -997,8 +1009,8 @@ export default function ResearchPage() {
                 </div>
               )}
               <p className="hint" style={{ marginTop: 10 }}>
-                Research uses the stored website URL. When no website is known it stays honest and marks the record as
-                needing more information instead of inventing problems.
+                Research uses each prospect’s stored website. With no website on record, the prospect is marked
+                as needing more information rather than given invented problems.
               </p>
             </>
           )}
@@ -1006,8 +1018,9 @@ export default function ResearchPage() {
 
         <Card
           title="Find new prospects"
-          sub="Live Google Search plus your knowledge base. Every contact detail carries its source and confidence."
+          sub="Searches the web against your brief. Every contact detail shows its source and how sure we are."
         >
+          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>1 · Where and who</div>
           <div className="discover-inputs">
             <LocationPicker value={geo} onChange={setGeo} title="Target location" />
             <CriteriaForm
@@ -1019,7 +1032,8 @@ export default function ResearchPage() {
             />
           </div>
 
-          <div className="row" style={{ marginTop: 14 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", margin: "18px 0 10px" }}>2 · Search</div>
+          <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
             <button
               className="btn btn-primary"
               onClick={() => void discover()}
@@ -1027,10 +1041,10 @@ export default function ResearchPage() {
               type="button"
               title={discoverReady ? undefined : "Choose an industry, location or focus first"}
             >
-              {busy === "discover" ? "Searching…" : "Discover prospects"}
+              {busy === "discover" ? "Searching…" : "Search for prospects"}
             </button>
             {!discoverReady && (
-              <span className="tiny muted">Choose an industry, location or focus above first — searching with no brief wastes AI allowance.</span>
+              <span className="tiny muted">Choose an industry, location or focus first. A search with no brief wastes AI allowance.</span>
             )}
             {candidates.length > 0 && (
               <button
@@ -1048,8 +1062,8 @@ export default function ResearchPage() {
           </div>
 
           {busy === "discover" && (
-            <div style={{ marginTop: 12, display: "grid", placeItems: "center", padding: "12px 0" }}>
-              <BrandLoader />
+            <div style={{ marginTop: 12 }}>
+              <LoadingState label="Searching the web and checking each business against your brief…" lines={3} />
             </div>
           )}
 
@@ -1059,9 +1073,19 @@ export default function ResearchPage() {
             </p>
           )}
 
+          {candidates.length > 0 && (
+            <div className="row" style={{ marginTop: 20, justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <h3 style={{ margin: 0, fontSize: 16 }}>
+                {candidates.length} prospect{candidates.length === 1 ? "" : "s"} found
+              </h3>
+              <span className="tiny muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+                {selectedCount} selected
+              </span>
+            </div>
+          )}
           {candidates.length > 0 && lastBrief.length > 0 && (
-            <div className="row" style={{ marginTop: 12, gap: 6 }}>
-              <span className="tiny strong">Brief:</span>
+            <div className="row" style={{ marginTop: 8, gap: 6, flexWrap: "wrap" }}>
+              <span className="tiny muted">Brief:</span>
               {lastBrief.map((item) => (
                 <Badge key={item}>{item}</Badge>
               ))}
@@ -1069,7 +1093,7 @@ export default function ResearchPage() {
           )}
 
           {candidates.length > 0 && (
-            <div className="row" style={{ marginTop: 12, gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div className="selection-bar" style={{ marginTop: 12 }}>
               <button
                 className="btn btn-sm btn-primary"
                 type="button"
@@ -1111,7 +1135,7 @@ export default function ResearchPage() {
           {groundingUrls.length > 0 && (
             <div style={{ marginTop: 12 }}>
               <div className="tiny strong" style={{ marginBottom: 4 }}>
-                Google Search sources
+                Search sources
               </div>
               <div className="row" style={{ gap: 8 }}>
                 {groundingUrls.slice(0, 8).map((src, idx) => (

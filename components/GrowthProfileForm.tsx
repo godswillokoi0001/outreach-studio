@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { Check, ChevronRight, SkipForward } from "lucide-react";
-import { Badge, Banner, Field } from "@/components/ui";
+import { Banner, Field } from "@/components/ui";
+import { SegmentedTabs } from "./ui/SegmentedTabs";
 import type { GrowthProfile } from "@/lib/growth-advisor";
 
 const BUSINESS_STAGES = [
@@ -154,7 +155,8 @@ function ChipGroup({
           <button
             key={opt}
             type="button"
-            className={`btn btn-sm ${isSelected ? "btn-primary" : ""}`}
+            className={`btn btn-sm ${isSelected ? "segmented-on" : ""}`}
+            aria-pressed={isSelected}
             onClick={() => onToggle(opt)}
             style={{ borderRadius: 999 }}
           >
@@ -168,13 +170,13 @@ function ChipGroup({
 }
 
 const SECTIONS = [
-  { id: "identity", label: "1. Business & Role", optional: false },
-  { id: "offer", label: "2. Offer & Pricing", optional: false },
-  { id: "icp", label: "3. Ideal Customer", optional: false },
-  { id: "geo", label: "4. Geography & Language", optional: true },
-  { id: "channels", label: "5. Sales Cycle & Channels", optional: true },
-  { id: "goals", label: "6. Goals & Capacity", optional: true },
-  { id: "proof", label: "7. Proof & Constraints", optional: true },
+  { id: "identity", label: "Business", optional: false },
+  { id: "offer", label: "Offer and pricing", optional: false },
+  { id: "icp", label: "Ideal customer", optional: false },
+  { id: "geo", label: "Geography", optional: true },
+  { id: "channels", label: "Channels", optional: true },
+  { id: "goals", label: "Goals", optional: true },
+  { id: "proof", label: "Proof", optional: true },
 ] as const;
 
 export function GrowthProfileForm({
@@ -221,32 +223,28 @@ export function GrowthProfileForm({
       <Banner tone={missingFields.length === 0 ? "ok" : "info"}>
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <span className="tiny">
-            <strong>{completenessScore}% profile detail</strong>
+            <strong style={{ fontVariantNumeric: "tabular-nums" }}>{completenessScore}% complete</strong>
             {missingFields.length > 0
-              ? ` · Recommended next: ${missingFields.join(", ")}`
-              : " · Ready for precision internet research."}
+              ? ` · Still needed: ${missingFields.join(", ")}`
+              : " · Ready. Research starts only when you press Start research."}
           </span>
           <span className="tiny muted">{syncSourceNote}</span>
         </div>
       </Banner>
 
-      {/* Clean section pill selector */}
-      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-        {SECTIONS.map((sec) => {
-          const isSkipped = (profile.skippedSections ?? []).includes(sec.id);
-          return (
-            <button
-              key={sec.id}
-              type="button"
-              className={`btn btn-sm ${activeSection === sec.id ? "btn-primary" : ""}`}
-              onClick={() => setActiveSection(sec.id)}
-            >
-              {sec.label}
-              {isSkipped && <Badge>Skipped</Badge>}
-            </button>
-          );
-        })}
-      </div>
+      <SegmentedTabs
+        ariaLabel="Profile sections"
+        value={activeSection}
+        onChange={setActiveSection}
+        options={SECTIONS.map((sec) => ({
+          value: sec.id,
+          label: (profile.skippedSections ?? []).includes(sec.id) ? `${sec.label} (skipped)` : sec.label,
+        }))}
+      />
+      <p className="hint" style={{ margin: 0 }}>
+        Section {currentIdx + 1} of {SECTIONS.length}
+        {currentMeta?.optional ? " · Optional — skip it and come back later." : ""}
+      </p>
 
       {/* Section 1: Business & Role */}
       {activeSection === "identity" && (
@@ -283,7 +281,8 @@ export function GrowthProfileForm({
                       textAlign: "left",
                       padding: 10,
                       borderRadius: 10,
-                      border: selected ? "2px solid var(--teal-deep, #0f766e)" : "1px solid var(--line)",
+                      border: selected ? "1px solid var(--accent)" : "1px solid var(--line)",
+                      boxShadow: selected ? "inset 0 0 0 1px var(--accent)" : undefined,
                       background: selected ? "var(--surface-2)" : "var(--surface)",
                       cursor: "pointer",
                     }}
@@ -318,7 +317,7 @@ export function GrowthProfileForm({
                 ))}
               </select>
             </Field>
-            <Field label="Website URL (optional)" hint="Helps Grounded Search match your positioning">
+            <Field label="Website URL (optional)" hint="Helps research match your positioning.">
               <input
                 className="input"
                 value={profile.businessWebsite ?? ""}
@@ -380,7 +379,7 @@ export function GrowthProfileForm({
           </div>
 
           <Field
-            label={`Typical deal size / client value: $${(profile.averageDealValue ?? 2500).toLocaleString()}`}
+            label={`Typical deal size: $${(profile.averageDealValue ?? 2500).toLocaleString()}`}
             hint="Drag to match your average engagement or annual contract value"
           >
             <input
@@ -410,7 +409,7 @@ export function GrowthProfileForm({
                 placeholder="Describe your product or core service"
               />
             </Field>
-            <Field label="Price range label" hint="Example: $2,500 - $6,000 per project">
+            <Field label="Price range" hint="Example: $2,500 - $6,000 per project">
               <input
                 className="input"
                 value={profile.priceRange}
@@ -420,7 +419,7 @@ export function GrowthProfileForm({
             </Field>
           </div>
 
-          <Field label="Core offer & main promise" hint="Example: 14-day website overhaul designed to lift booked appointments">
+          <Field label="Core offer" hint="Example: 14-day website overhaul designed to lift booked appointments">
             <input
               className="input"
               value={profile.offer}
@@ -587,7 +586,7 @@ export function GrowthProfileForm({
             )}
           </Field>
 
-          <Field label="Preferred first call-to-action (CTA)">
+          <Field label="Preferred first call to action">
             <select
               className="input"
               value={profile.offerCtaStyle ?? ""}
@@ -639,7 +638,7 @@ export function GrowthProfileForm({
           </Field>
 
           <div className="grid grid-2" style={{ gap: 12 }}>
-            <Field label={`Monthly qualified leads target: ${profile.monthlyTargetLeads ?? 50}`}>
+            <Field label={`Qualified leads per month: ${profile.monthlyTargetLeads ?? 50}`}>
               <input
                 type="range"
                 min={5}
@@ -650,7 +649,7 @@ export function GrowthProfileForm({
                 style={{ width: "100%" }}
               />
             </Field>
-            <Field label={`Weekly outreach capacity: ${profile.weeklyOutreachCapacity ?? 150} prospects/wk`}>
+            <Field label={`Outreach capacity: ${profile.weeklyOutreachCapacity ?? 150} prospects a week`}>
               <input
                 type="range"
                 min={25}
@@ -668,7 +667,7 @@ export function GrowthProfileForm({
       {/* Section 7: Proof, Voice & Exclusions */}
       {activeSection === "proof" && (
         <div className="stack" style={{ gap: 12 }}>
-          <Field label="Credibility & proof assets available">
+          <Field label="Proof you can show">
             <ChipGroup
               options={PROOF_CHIPS}
               selected={profile.proofAssets}
@@ -689,7 +688,7 @@ export function GrowthProfileForm({
               className="input"
               value={profile.exclusions ?? ""}
               onChange={(e) => setField("exclusions", e.target.value)}
-              placeholder="Who should Growth Advisor filter out?"
+              placeholder="Who should research leave out?"
             />
           </Field>
 
@@ -699,7 +698,7 @@ export function GrowthProfileForm({
               checked={profile.allowComplianceSafeClaims !== false}
               onChange={(e) => setField("allowComplianceSafeClaims", e.target.checked)}
             />
-            <span>Strictly prevent unverified ROI claims or hype in recommendations</span>
+            <span>Never use unverified results or exaggerated claims in recommendations</span>
           </label>
         </div>
       )}
@@ -731,7 +730,7 @@ export function GrowthProfileForm({
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? "Saving & starting research…" : "Save profile & run research"}
+            {saving ? "Saving…" : "Save profile"}
           </button>
         </div>
       </div>

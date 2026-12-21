@@ -3,15 +3,16 @@
 import Link from "next/link";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, MoreHorizontal, Plus, UserPlus } from "lucide-react";
+import { ArrowRight, Plus, UserPlus } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthProvider";
 import { BatchRunner } from "@/components/Runner";
 import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
-import { BrandLoader } from "@/components/BrandLoader";
 import { DEFAULT_CRITERIA, INDUSTRY_OPTIONS, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
-import { Badge, Banner, Card, EmptyState, ErrorBanner, Field } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner, Field, LoadingState } from "@/components/ui";
+import { MoreActionsMenu, type ActionMenuItem } from "@/components/ui/PageActionBar";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { runWithAutoRetry } from "@/lib/resilience/client-runner";
@@ -29,7 +30,7 @@ import {
   listReplies,
   updateCampaignAction,
 } from "@/lib/store";
-import { fmtDate, label, statusTone } from "@/lib/format";
+import { fmtDay, label, statusTone } from "@/lib/format";
 import { buildLiveKnowledgeDigest } from "@/lib/pipeline-client";
 import type { Campaign, CampaignConfig, Lead, Message, Reply } from "@/lib/types";
 import { usePersistedPageState } from "@/lib/usePersistedPageState";
@@ -405,9 +406,18 @@ export default function CampaignsPage() {
   return (
     <main className="page">
       <WorkspaceHeader
-        eyebrow="Strategy"
+        eyebrow="Pipeline"
         title="Campaigns"
-        summary="Choose a campaign, then do the one thing that moves it forward."
+        summary="Each campaign moves prospects from research to a sent email. Pick one, then do the next step it shows you."
+        meta={
+          loading ? null : (
+            <>
+              <strong>{enriched.length}</strong> campaign{enriched.length === 1 ? "" : "s"}
+              <br />
+              {enriched.reduce((sum, c) => sum + c.leads, 0)} prospects in campaigns
+            </>
+          )
+        }
         primary={
           <button
             className="btn btn-sm btn-primary"
@@ -428,9 +438,10 @@ export default function CampaignsPage() {
 
         {plannerOpen && (
           <Card
-            title="Describe the outcome"
-            sub="Pick the brief with fixed options, or say it in plain English. Either way you edit the plan before anything runs."
+            title="New campaign"
+            sub="Set the brief, review the plan, then create it. Nothing runs until you approve the campaign."
           >
+            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>1 · Who to target</div>
             <div className="discover-inputs">
               <LocationPicker value={geo} onChange={setGeo} title="Target location" />
               <CriteriaForm
@@ -440,6 +451,7 @@ export default function CampaignsPage() {
                 busy={busy !== null}
               />
             </div>
+            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", margin: "18px 0 10px" }}>2 · Starting prospects</div>
             <Field label="Start with">
               <div className="row" role="radiogroup" aria-label="Start with">
                 <label className="check">
@@ -476,12 +488,13 @@ export default function CampaignsPage() {
                 {startWith === "empty" && "Creates the campaign with no prospects. Add prospects after creation."}
               </div>
             </Field>
-            <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", margin: "18px 0 10px" }}>3 · Anything else</div>
+            <div>
               <textarea
                 className="textarea"
                 value={instruction}
                 onChange={(e) => setInstruction(e.target.value)}
-                placeholder="Optional extra context — e.g. use my sheet, only churches with a Facebook page and no website."
+                placeholder="Optional. For example: only churches with a Facebook page and no website."
                 rows={3}
                 aria-label="Campaign instruction"
               />
@@ -493,19 +506,20 @@ export default function CampaignsPage() {
                 disabled={busy !== null || (instruction.trim().length < 8 && !criteria.industry)}
                 type="button"
               >
-                {busy === "plan" ? "Planning…" : "Build my plan"}
+                {busy === "plan" ? "Building plan…" : "Build plan"}
               </button>
-              <span className="tiny">Nothing is sent until you approve an email individually.</span>
+              <span className="tiny muted">Nothing is sent until you approve each email.</span>
             </div>
 
             {busy === "plan" && (
-              <div style={{ marginTop: 14, display: "grid", placeItems: "center", padding: "12px 0" }}>
-                <BrandLoader />
+              <div style={{ marginTop: 14 }}>
+                <LoadingState label="Building your plan from the brief…" lines={3} />
               </div>
             )}
 
             {plan && (
-              <div className="stack" style={{ marginTop: 16 }}>
+              <div className="stack" style={{ marginTop: 20 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 10 }}>Review the plan</div>
                 <Banner tone="info">
                   <strong style={{ display: "block", marginBottom: 4 }}>{plan.name}</strong>
                   {plan.summary}
@@ -525,7 +539,7 @@ export default function CampaignsPage() {
                   <button className="btn btn-primary" onClick={() => void create()} disabled={busy !== null} type="button">
                     {busy === "create" ? "Creating…" : "Create campaign"}
                   </button>
-                  <span className="tiny">You can approve it afterwards from the campaign panel.</span>
+                  <span className="tiny muted">You approve it from the campaign panel before anything runs.</span>
                 </div>
               </div>
             )}
@@ -533,9 +547,9 @@ export default function CampaignsPage() {
         )}
 
         {loading && enriched.length === 0 && (
-          <div style={{ display: "grid", placeItems: "center", padding: "60px 0" }}>
-            <BrandLoader size="lg" />
-          </div>
+          <Card>
+            <LoadingState label="Loading campaigns…" lines={4} />
+          </Card>
         )}
 
         {!loading && enriched.length === 0 && (
@@ -557,7 +571,7 @@ export default function CampaignsPage() {
                 </>
               }
             >
-              Start a campaign with prospects that have no campaign yet. Pick a goal, and the plan will assign them automatically.
+              A campaign groups prospects around one goal, from research through to sent emails. Create one and the plan assigns matching prospects for you.
             </EmptyState>
           </Card>
         )}
@@ -566,13 +580,14 @@ export default function CampaignsPage() {
           <div className="camp-layout">
             <aside className="camp-list" aria-label="Your campaigns">
               <div className="camp-list-head">
-                {enriched.length} campaign{enriched.length === 1 ? "" : "s"}
+                All campaigns · {enriched.length}
               </div>
               {enriched.map((campaign) => (
                 <button
                   key={campaign.id}
                   className="camp-row"
                   data-active={selected?.id === campaign.id}
+                  aria-current={selected?.id === campaign.id ? "true" : undefined}
                   onClick={() => setSelectedId(campaign.id)}
                   type="button"
                 >
@@ -581,15 +596,30 @@ export default function CampaignsPage() {
                     <span className="camp-row-status">{label(campaign.status)}</span>
                   </span>
                   <span className="camp-row-next">{campaign.next.title}</span>
-                  <span className="camp-row-meta">
-                    {campaign.leads} prospects · {campaign.sent} sent · {campaign.replies} replies
+                  <span className="camp-row-meta" style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {campaign.leads} prospects · {campaign.sent} sent · {campaign.replies}{" "}
+                    {campaign.replies === 1 ? "reply" : "replies"}
                   </span>
-                  <span className="camp-row-bar">
+                  <span
+                    className="camp-row-bar"
+                    role="progressbar"
+                    aria-label={`${campaign.name}: prospects researched`}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={
+                      campaign.leads
+                        ? Math.min(100, Math.round((campaign.researched / campaign.leads) * 100))
+                        : 0
+                    }
+                  >
                     <span
                       style={{
                         width: `${campaign.leads ? Math.min(100, Math.round((campaign.researched / campaign.leads) * 100)) : 0}%`,
                       }}
                     />
+                  </span>
+                  <span className="camp-row-meta" style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {campaign.researched} of {campaign.leads} researched
                   </span>
                 </button>
               ))}
@@ -637,6 +667,7 @@ function CampaignDetail({
 }) {
   const c = campaign;
   const next = c.next;
+  const router = useRouter();
 
   const [picking, setPicking] = useState(false);
   const [pickQuery, setPickQuery] = useState("");
@@ -703,67 +734,89 @@ function CampaignDetail({
         <div style={{ minWidth: 0, flex: 1 }}>
           <div className="detail-title">{c.name}</div>
           <div className="detail-meta">
-            Created {fmtDate(c.created_at)}
+            Created {fmtDay(c.created_at)}
             {c.sheet_source ? " · linked to a worksheet" : ""}
             {c.config.services?.length ? ` · ${c.config.services.join(", ")}` : ""}
-            {` · minimum score ${c.config.min_score}`}
+            {` · minimum score ${c.config.min_score} / 100`}
             {c.config.require_approval ? " · approval required" : " · auto-send when approved"}
           </div>
         </div>
         <div className="row" style={{ gap: 8 }}>
           <Badge tone={statusTone(c.status)}>{label(c.status)}</Badge>
-          <details className="kebab">
-            <summary aria-label="All campaign actions" title="All campaign actions">
-              <MoreHorizontal size={16} />
-            </summary>
-            <div className="kebab-menu">
-              <Link href="/review">Email review</Link>
-              <Link href="/conversations">Conversations</Link>
-              <Link href="/leads">All prospects</Link>
-              <div className="kebab-sep" />
-              {c.status !== "approved" && c.status !== "completed" && c.status !== "archived" && (
-                <button onClick={() => void onAct(c, "approve")} disabled={busy !== null} type="button">
-                  Approve campaign
-                </button>
-              )}
-              <button onClick={() => void onAct(c, "assign")} disabled={busy !== null} type="button">
-                Add unassigned prospects
-              </button>
-              {c.status === "paused" ? (
-                <button onClick={() => void onAct(c, "resume")} disabled={busy !== null} type="button">
-                  Resume campaign
-                </button>
-              ) : (
-                <button onClick={() => void onAct(c, "pause")} disabled={busy !== null} type="button">
-                  Pause campaign
-                </button>
-              )}
-              {c.status === "archived" ? (
-                <button onClick={() => void onAct(c, "unarchive")} disabled={busy !== null} type="button">
-                  Unarchive campaign
-                </button>
-              ) : (
-                <button
-                  className="danger"
-                  onClick={() => void onAct(c, "archive")}
-                  disabled={busy !== null}
-                  type="button"
-                >
-                  Archive campaign
-                </button>
-              )}
-              {c.status === "archived" && (
-                <button
-                  className="danger"
-                  onClick={() => void onAct(c, "delete")}
-                  disabled={busy !== null}
-                  type="button"
-                >
-                  Delete campaign
-                </button>
-              )}
-            </div>
-          </details>
+          <MoreActionsMenu
+            label="Campaign actions"
+            items={
+              [
+                {
+                  label: "Email review",
+                  section: "Go to",
+                  hint: c.pending ? `${c.pending} waiting` : undefined,
+                  onSelect: () => router.push("/review"),
+                },
+                {
+                  label: "Conversations",
+                  section: "Go to",
+                  hint: c.replies ? String(c.replies) : undefined,
+                  onSelect: () => router.push("/conversations"),
+                },
+                { label: "All prospects", section: "Go to", onSelect: () => router.push("/leads") },
+                ...(c.status !== "approved" && c.status !== "completed" && c.status !== "archived"
+                  ? [
+                      {
+                        label: "Approve campaign",
+                        section: "Manage",
+                        disabled: busy !== null,
+                        onSelect: () => void onAct(c, "approve"),
+                      } as ActionMenuItem,
+                    ]
+                  : []),
+                {
+                  label: "Add unassigned prospects",
+                  section: "Manage",
+                  disabled: busy !== null,
+                  onSelect: () => void onAct(c, "assign"),
+                },
+                c.status === "paused"
+                  ? {
+                      label: "Resume campaign",
+                      section: "Manage",
+                      disabled: busy !== null,
+                      onSelect: () => void onAct(c, "resume"),
+                    }
+                  : {
+                      label: "Pause campaign",
+                      section: "Manage",
+                      disabled: busy !== null,
+                      onSelect: () => void onAct(c, "pause"),
+                    },
+                c.status === "archived"
+                  ? {
+                      label: "Unarchive campaign",
+                      section: "Manage",
+                      disabled: busy !== null,
+                      onSelect: () => void onAct(c, "unarchive"),
+                    }
+                  : {
+                      label: "Archive campaign",
+                      section: "Danger zone",
+                      tone: "danger" as const,
+                      disabled: busy !== null,
+                      onSelect: () => void onAct(c, "archive"),
+                    },
+                ...(c.status === "archived"
+                  ? [
+                      {
+                        label: "Delete campaign",
+                        section: "Danger zone",
+                        tone: "danger" as const,
+                        disabled: busy !== null,
+                        onSelect: () => void onAct(c, "delete"),
+                      } as ActionMenuItem,
+                    ]
+                  : []),
+              ] as ActionMenuItem[]
+            }
+          />
         </div>
       </header>
 
@@ -774,7 +827,7 @@ function CampaignDetail({
           <div key={stage.label} className="pipe-step" data-state={stage.state}>
             <span className="pipe-bar" aria-hidden="true" />
             <span className="pipe-label">{stage.label}</span>
-            <span className="pipe-value">{stage.value}</span>
+            <span className="pipe-value" style={{ fontVariantNumeric: "tabular-nums" }}>{stage.value}</span>
             <span className="pipe-note">{stage.note}</span>
           </div>
         ))}
@@ -782,7 +835,7 @@ function CampaignDetail({
 
       <div className="next-card">
         <div className="next-main">
-          <div className="next-eyebrow">Do this next</div>
+          <div className="next-eyebrow">Next step</div>
           <div className="next-title">{next.title}</div>
           <div className="next-hint">{next.hint}</div>
         </div>
@@ -796,9 +849,9 @@ function CampaignDetail({
         <div className="add-prospects-head">
           <div>
             <div className="detail-sub">Add prospects to this campaign</div>
-            <div className="tiny">
-              Pick any lead by hand, including prospects parked in another campaign. New ones join the research
-              queue; contacted ones keep their stage so nobody is emailed twice.
+            <div className="tiny muted">
+              Pick prospects by hand, including ones in another campaign. Untouched prospects join the research
+              queue; contacted ones keep their stage, so nobody is emailed twice.
             </div>
           </div>
           <button
@@ -808,7 +861,7 @@ function CampaignDetail({
             disabled={busy !== null}
           >
             <UserPlus size={13} />
-            <span>{picking ? "Close picker" : "Choose prospects"}</span>
+            <span>{picking ? "Close" : "Choose prospects"}</span>
           </button>
         </div>
 
@@ -817,14 +870,14 @@ function CampaignDetail({
             <input
               className="input"
               placeholder="Search business, email, contact, industry or location"
-              aria-label="Search prospects in this campaign"
+              aria-label="Search prospects to add"
               value={pickQuery}
               onChange={(e) => setPickQuery(e.target.value)}
             />
             <div className="pick-list">
               {candidates.length === 0 ? (
                 <div className="tiny" style={{ padding: "10px 12px" }}>
-                  Every prospect is already in this campaign.
+                  Every prospect is already in this campaign. Nothing to add.
                 </div>
               ) : (
                 candidates.slice(0, 60).map((lead) => {
@@ -875,16 +928,19 @@ function CampaignDetail({
                 }
               >
                 {busy === `${c.id}:add`
-                  ? "Adding to campaign…"
-                  : `Add ${picked.length || ""} to campaign`}
+                  ? "Adding…"
+                  : picked.length
+                    ? `Add ${picked.length} to campaign`
+                    : "Add to campaign"}
               </button>
               {picked.length > 0 && (
                 <button type="button" className="btn btn-sm btn-ghost" onClick={() => setPicked([])}>
                   Clear
                 </button>
               )}
-              <span className="tiny row-end">
-                {candidates.length} available{candidates.length > 60 ? " · showing first 60" : ""}
+              <span className="tiny muted row-end" style={{ fontVariantNumeric: "tabular-nums" }}>
+                {picked.length} selected · {candidates.length} available
+                {candidates.length > 60 ? " · showing first 60" : ""}
               </span>
             </div>
           </div>
@@ -917,7 +973,7 @@ function CampaignDetail({
                   <span className="mini-badge" data-tone={statusTone(lead.status)}>
                     {label(lead.status)}
                   </span>
-                  <span className="mini-score">{typeof lead.score === "number" ? lead.score : "—"}</span>
+                  <span className="mini-score" style={{ fontVariantNumeric: "tabular-nums" }}>{typeof lead.score === "number" ? lead.score : "—"}</span>
                   <button
                     className="mini-action"
                     type="button"
@@ -935,15 +991,26 @@ function CampaignDetail({
 
         <details className="detail-more">
           <summary>Campaign settings</summary>
-          <div className="detail-settings">
-            <span>Target: {c.config.target_industry || "any industry"}</span>
-            <span>Objective: {c.config.objective}</span>
-            <span>Tone: {c.config.tone}</span>
-            <span>Send limit: {c.config.send_limit}</span>
-            <span>Gap between emails: {c.config.interval_seconds}s</span>
-            <span>Follow-up days: {c.config.followup_days.join(", ") || "none"}</span>
-            <span>Writes as: {c.config.identity === "personal" ? "you personally" : "the business"}</span>
-          </div>
+          <dl className="kv" style={{ marginTop: 10 }}>
+            <dt>Target</dt>
+            <dd>{c.config.target_industry || "Any industry"}</dd>
+            <dt>Objective</dt>
+            <dd>{c.config.objective}</dd>
+            <dt>Tone</dt>
+            <dd>{c.config.tone}</dd>
+            <dt>Send limit</dt>
+            <dd style={{ fontVariantNumeric: "tabular-nums" }}>{c.config.send_limit} per day</dd>
+            <dt>Gap between emails</dt>
+            <dd style={{ fontVariantNumeric: "tabular-nums" }}>{c.config.interval_seconds} seconds</dd>
+            <dt>Follow-ups</dt>
+            <dd>
+              {c.config.followup_days.length
+                ? `After ${c.config.followup_days.join(", ")} days`
+                : "None"}
+            </dd>
+            <dt>Writes as</dt>
+            <dd>{c.config.identity === "personal" ? "You personally" : "The business"}</dd>
+          </dl>
           <div className="row" style={{ marginTop: 10 }}>
             <BatchRunner type="research" campaignId={c.id} label="Research a batch" limit={2} onDone={onDone} />
             <BatchRunner type="qualify" campaignId={c.id} label="Qualify a batch" limit={3} onDone={onDone} />
@@ -1031,8 +1098,8 @@ function nextStepFor(campaign: {
   if (campaign.status !== "approved" && campaign.status !== "completed") {
     return {
       kind: "approve",
-      title: "Approve this campaign to switch it on",
-      hint: "Approving unlocks research, writing and sending. Nothing leaves your inbox until you approve each email.",
+      title: "Approve this campaign",
+      hint: "Approval unlocks research, writing and sending. Each email still needs your approval before it is sent.",
       cta: "Approve campaign",
     };
   }
@@ -1040,7 +1107,7 @@ function nextStepFor(campaign: {
     return {
       kind: "research",
       title: `Research ${campaign.queued} prospect${campaign.queued === 1 ? "" : "s"}`,
-      hint: "Each website is opened and what it can verify is stored, so no email is ever written from guesswork.",
+      hint: "Each website is checked and only verified details are stored, so emails are written from evidence.",
       cta: "Start research",
       count: campaign.queued,
     };
@@ -1057,7 +1124,7 @@ function nextStepFor(campaign: {
   if (campaign.toCompose > 0) {
     return {
       kind: "compose",
-      title: `Write ${campaign.toCompose} email${campaign.toCompose === 1 ? "" : "s"} in your voice`,
+      title: `Write ${campaign.toCompose} email${campaign.toCompose === 1 ? "" : "s"}`,
       hint: "Drafts come from your knowledge base and land in Email review, where nothing is sent without you.",
       cta: "Write emails",
       count: campaign.toCompose,
@@ -1076,7 +1143,7 @@ function nextStepFor(campaign: {
     return {
       kind: "send",
       title: `Send ${campaign.approvedReady} approved email${campaign.approvedReady === 1 ? "" : "s"}`,
-      hint: "Sent from your connected Gmail, spaced out to protect your domain reputation.",
+      hint: "Sent from your connected Gmail, spaced out to protect your sender reputation.",
       cta: "Send now",
       count: campaign.approvedReady,
       confirmText: "Send the approved emails now from your connected Gmail account? They go to real prospects.",
@@ -1087,7 +1154,7 @@ function nextStepFor(campaign: {
       kind: "link",
       href: "/conversations",
       title: `${campaign.replies} repl${campaign.replies === 1 ? "y" : "ies"} waiting for you`,
-      hint: "Each reply is classified with a suggested answer, so you only write the parts that matter.",
+      hint: "Each reply is sorted with a suggested answer ready to edit.",
       cta: "Open conversations",
     };
   }
@@ -1148,7 +1215,7 @@ function ConfigEditor({
           ) : null}
         </select>
       </Field>
-      <Field label="Services (comma separated)">
+      <Field label="Services" hint="Separate with commas.">
         <input
           className="input"
           value={config.services.join(", ")}
@@ -1163,7 +1230,7 @@ function ConfigEditor({
           }
         />
       </Field>
-      <Field label="Prospects to process">
+      <Field label="Prospects to process" hint="Up to 200.">
         <input
           className="input"
           type="number"
@@ -1173,7 +1240,7 @@ function ConfigEditor({
           onChange={(e) => set("lead_count", Number(e.target.value))}
         />
       </Field>
-      <Field label="Campaign send limit">
+      <Field label="Daily send limit" hint="Emails per day, up to 500.">
         <input
           className="input"
           type="number"
@@ -1183,7 +1250,7 @@ function ConfigEditor({
           onChange={(e) => set("send_limit", Number(e.target.value))}
         />
       </Field>
-      <Field label="Seconds between emails">
+      <Field label="Gap between emails" hint="Seconds, 30 to 600.">
         <input
           className="input"
           type="number"
@@ -1193,7 +1260,7 @@ function ConfigEditor({
           onChange={(e) => set("interval_seconds", Number(e.target.value))}
         />
       </Field>
-      <Field label="Minimum qualification score">
+      <Field label="Minimum score" hint="Out of 100. Below this, no email is written.">
         <input
           className="input"
           type="number"
@@ -1203,7 +1270,7 @@ function ConfigEditor({
           onChange={(e) => set("min_score", Number(e.target.value))}
         />
       </Field>
-      <Field label="Follow-up gaps (days, comma separated)">
+      <Field label="Follow-up days" hint="Days after the first email, separated with commas.">
         <input
           className="input"
           value={config.followup_days.join(", ")}
@@ -1231,7 +1298,7 @@ function ConfigEditor({
       <Field label="Tone">
         <input className="input" value={config.tone} onChange={(e) => set("tone", e.target.value)} />
       </Field>
-      <Field label="Extra instructions for the copywriter">
+      <Field label="Extra writing instructions">
         <input
           className="input"
           value={config.extra_instructions}

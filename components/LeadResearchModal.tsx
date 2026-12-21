@@ -1,7 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Check, Loader2, RefreshCw, X } from "lucide-react";
+import { Badge, Banner } from "./ui";
+import { fmtDay } from "@/lib/format";
 import type { Lead, ReResearchResponse, ResearchResult, VerifiedSiteIssue } from "@/lib/types";
 import { errorMessage } from "@/lib/client";
 import { prospectDisplayName } from "@/lib/review-queue";
@@ -34,8 +36,8 @@ function safeHref(url: string | null | undefined): string | null {
 
 function LinkRow({ label, href, text }: { label: string; href: string | null; text: string }) {
   return (
-    <div className="tiny" style={{ display: "flex", gap: 6 }}>
-      <span className="strong" style={{ minWidth: 74 }}>{label}</span>
+    <div style={{ display: "flex", gap: 12, fontSize: 13, lineHeight: 1.55 }}>
+      <span className="muted" style={{ minWidth: 84, flexShrink: 0 }}>{label}</span>
       {href ? (
         <a href={href} target="_blank" rel="noopener noreferrer" style={{ wordBreak: "break-all" }}>
           {text}
@@ -88,31 +90,24 @@ function IssueCard({ issue, verified }: { issue: VerifiedSiteIssue; verified: bo
       }}
     >
       <div className="tiny" style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4, flexWrap: "wrap" }}>
-        <span
-          className="badge"
-          style={{
-            fontWeight: 700,
-            ...(issue.severity === "major"
-              ? { background: "#fde2e1", color: "#8a1c17" }
-              : { background: "#eef1f5", color: "#4a5568" }),
-          }}
-        >
-          {issue.severity === "major" ? "MAJOR" : "MINOR"}
+        <Badge tone={issue.severity === "major" ? "bad" : undefined}>
+          {issue.severity === "major" ? "Major" : "Minor"}
+        </Badge>
+        <span className="tiny muted">
+          {issue.category.replace(/_/g, " ")} · {issue.evidence_type.replace(/_/g, " ")}
         </span>
-        <span className="badge">{issue.category.replace(/_/g, " ")}</span>
-        <span className="badge">{issue.evidence_type.replace(/_/g, " ")}</span>
-        {!verified && <span className="badge badge-warn">needs check</span>}
+        {!verified && <Badge tone="warn">Needs check</Badge>}
       </div>
       <div style={{ fontSize: 13, fontWeight: 600 }}>{issue.issue}</div>
       <div className="tiny" style={{ marginTop: 3 }}>
-        <strong>Fix:</strong> {issue.fix}
+        <strong>Fix.</strong> {issue.fix}
       </div>
       <div className="tiny" style={{ marginTop: 2, opacity: 0.85 }}>
-        <strong>Proof:</strong> {issue.proof}
+        <strong>Evidence.</strong> {issue.proof}
       </div>
       {issue.exact_quote && (
         <div className="tiny" style={{ marginTop: 2, opacity: 0.85 }}>
-          <strong>Exact quote:</strong> “{issue.exact_quote}”
+          <strong>Quote.</strong> “{issue.exact_quote}”
         </div>
       )}
       <div className="tiny" style={{ marginTop: 2, opacity: 0.75 }}>
@@ -122,7 +117,7 @@ function IssueCard({ issue, verified }: { issue: VerifiedSiteIssue; verified: bo
             <a href={source} target="_blank" rel="noopener noreferrer">
               {hostOf(issue.source_url)}
             </a>
-            {issue.checked_at ? ` · checked ${new Date(issue.checked_at).toLocaleDateString()}` : ""}
+            {issue.checked_at ? ` · checked ${fmtDay(issue.checked_at)}` : ""}
           </>
         ) : (
           "No source page recorded — not verified."
@@ -133,9 +128,9 @@ function IssueCard({ issue, verified }: { issue: VerifiedSiteIssue; verified: bo
 }
 
 const STEPS = [
-  "Inspecting live desktop & mobile site…",
-  "Auditing navigation, layout, dates & visuals…",
-  "Updating verified issues, fixes & redrafting email…",
+  "Inspecting the desktop and mobile site",
+  "Checking navigation, layout and content",
+  "Updating verified findings and redrafting the email",
 ];
 
 export function LeadResearchModal({
@@ -215,7 +210,7 @@ export function LeadResearchModal({
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(9, 16, 20, 0.55)",
+        background: "rgba(13, 18, 15, 0.44)",
         zIndex: 80,
         display: "flex",
         alignItems: "center",
@@ -228,7 +223,7 @@ export function LeadResearchModal({
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="Lead research and contact"
+        aria-label="Prospect research and contact"
         onClick={(e) => e.stopPropagation()}
         style={{
           width: "min(760px, 100%)",
@@ -238,22 +233,28 @@ export function LeadResearchModal({
           border: "1px solid var(--line)",
           borderRadius: 14,
           padding: "18px 20px 24px",
-          boxShadow: "0 24px 60px rgba(0,0,0,0.28)",
+          boxShadow: "var(--shadow-lg)",
         }}
       >
         <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
           <div>
-            <div className="strong" style={{ fontSize: 17 }}>
+            <div
+              className="page-eyebrow"
+              style={{ marginBottom: 4 }}
+            >
+              Research
+            </div>
+            <h2 style={{ fontSize: 20, margin: 0 }}>
               {prospectDisplayName({
                 business: lead.business,
                 contactName: lead.contact_name,
                 email: lead.email,
                 website: lead.website,
               })}
-            </div>
-            <div className="tiny">
+            </h2>
+            <div className="tiny muted" style={{ marginTop: 4 }}>
               {[lead.contact_name, lead.role, lead.industry, lead.location].filter(Boolean).join(" · ") ||
-                "Research & contact details"}
+                "Research and contact details"}
             </div>
           </div>
           <div className="row" style={{ gap: 8, alignItems: "center" }}>
@@ -270,11 +271,18 @@ export function LeadResearchModal({
                 ) : (
                   <RefreshCw size={12} aria-hidden="true" />
                 )}
-                {busy ? "Re-researching…" : "Re-Research & Redraft"}
+                {busy ? "Re-researching…" : "Re-research and redraft"}
               </button>
             )}
-            <button type="button" className="btn btn-sm btn-ghost btn-icon" onClick={onClose} aria-label="Close research details">
-              Close
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost btn-icon"
+              onClick={onClose}
+              disabled={busy}
+              aria-label="Close research details"
+              title="Close"
+            >
+              <X size={15} aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -284,7 +292,7 @@ export function LeadResearchModal({
             {STEPS.map((label, index) => (
               <div key={label} className="tiny" style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
                 {index < step ? (
-                  <span style={{ color: "var(--ok, #22a06b)" }}>✓</span>
+                  <Check size={13} aria-hidden="true" style={{ color: "var(--ok)", flexShrink: 0 }} />
                 ) : index === step ? (
                   <Loader2 size={12} className="spin" aria-hidden="true" />
                 ) : (
@@ -297,19 +305,19 @@ export function LeadResearchModal({
         )}
 
         {error && (
-          <div className="card" style={{ marginTop: 12, padding: 12 }}>
-            <div className="tiny" style={{ color: "var(--bad, #d1453b)" }}>{error}</div>
+          <div style={{ marginTop: 12 }}>
+            <Banner tone="bad">{error}</Banner>
           </div>
         )}
 
         {notice && (
-          <div className="card" style={{ marginTop: 12, padding: 12 }} aria-live="polite">
-            <div className="tiny">{notice}</div>
+          <div style={{ marginTop: 12 }} aria-live="polite">
+            <Banner tone="warn">{notice}</Banner>
           </div>
         )}
 
         <div className="card" style={{ marginTop: 14, padding: 12 }}>
-          <div className="strong" style={{ marginBottom: 8 }}>Contact</div>
+          <h3 style={{ fontSize: 15, margin: "0 0 10px" }}>Contact</h3>
           <div className="stack" style={{ gap: 4 }}>
             <LinkRow label="Name" href={null} text={lead.contact_name || "—"} />
             <LinkRow label="Role" href={null} text={lead.role || "—"} />
@@ -318,12 +326,12 @@ export function LeadResearchModal({
               href={lead.email ? `mailto:${lead.email}` : null}
               text={lead.email || "No verified email"}
             />
-            <div className="tiny" style={{ marginLeft: 80, display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {emailType === "direct" && <span className="badge badge-ok">Direct</span>}
-              {emailType === "role_inbox" && <span className="badge badge-warn">Role inbox</span>}
-              {research?.mx_verified && <span className="badge badge-ok">MX verified</span>}
+            <div className="tiny" style={{ marginLeft: 96, display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {emailType === "direct" && <Badge tone="ok">Direct inbox</Badge>}
+              {emailType === "role_inbox" && <Badge tone="warn">Role inbox</Badge>}
+              {research?.mx_verified && <Badge tone="ok">MX verified</Badge>}
               {research?.contact_verification_status && (
-                <span className="badge">{research.contact_verification_status}</span>
+                <Badge>{research.contact_verification_status}</Badge>
               )}
             </div>
             <LinkRow label="Phone" href={phoneHref} text={lead.phone || "—"} />
@@ -341,17 +349,17 @@ export function LeadResearchModal({
         </div>
 
         <div className="card" style={{ marginTop: 12, padding: 12 }}>
-          <div className="strong" style={{ marginBottom: 8 }}>Verified problems &amp; fixes</div>
-          <div className="tiny" style={{ marginBottom: 8 }}>
-            Website status: <strong>{research?.website_status ?? "not checked"}</strong>
-            {typeof score === "number" ? ` · Qualification score: ${score}` : ""}
-            {tier ? ` · Tier ${tier}` : ""}
+          <h3 style={{ fontSize: 15, margin: "0 0 6px" }}>Verified problems</h3>
+          <div className="tiny muted" style={{ marginBottom: 10, fontVariantNumeric: "tabular-nums" }}>
+            Website {(research?.website_status ?? "not checked").replace(/_/g, " ")}
+            {typeof score === "number" ? ` · Score ${score} / 100` : ""}
+            {tier ? ` · ${tier}` : ""}
           </div>
 
           {research?.entity_mismatch && (
-            <div className="tiny" style={{ marginBottom: 8, color: "var(--bad, #d1453b)" }}>
+            <div className="tiny" style={{ marginBottom: 8, color: "var(--bad)" }}>
               {research.entity_mismatch_reason ??
-                "The researched site does not plausibly belong to this lead — check the website on the record."}
+                "The researched site does not appear to belong to this prospect. Check the website on the record."}
             </div>
           )}
           {issues.length > 0 ? (
@@ -364,13 +372,13 @@ export function LeadResearchModal({
             <div className="tiny">
               {busy
                 ? "Inspecting the live site now…"
-                : "No verifiable issue was found on the live site — nothing is invented to fill the gap."}
+                : "No verifiable problem was found on the site. Nothing is invented to fill the gap."}
             </div>
           )}
 
           {needsCheck.length > 0 && (
             <div style={{ marginTop: 12 }}>
-              <div className="strong" style={{ marginBottom: 4 }}>Needs check (not verified)</div>
+              <h3 style={{ fontSize: 15, margin: "0 0 4px" }}>Not verified</h3>
               <div className="tiny" style={{ marginBottom: 8 }}>
                 These observations have no checked source page behind them yet, so they are not
                 used as proof in emails.
@@ -385,7 +393,7 @@ export function LeadResearchModal({
 
           {research?.missing_data?.length ? (
             <div className="tiny" style={{ marginTop: 10 }}>
-              <strong>Still missing:</strong> {research.missing_data.join(" · ")}
+              <strong>Still missing.</strong> {research.missing_data.join(" · ")}
             </div>
           ) : null}
 
@@ -400,7 +408,7 @@ export function LeadResearchModal({
                     loading="lazy"
                     style={{ width: 132, border: "1px solid var(--line)", borderRadius: 8 }}
                   />
-                  <figcaption className="tiny">Mobile capture</figcaption>
+                  <figcaption className="tiny muted">Mobile</figcaption>
                 </figure>
               )}
               {desktopShot && (
@@ -412,7 +420,7 @@ export function LeadResearchModal({
                     loading="lazy"
                     style={{ width: 260, border: "1px solid var(--line)", borderRadius: 8 }}
                   />
-                  <figcaption className="tiny">Desktop capture</figcaption>
+                  <figcaption className="tiny muted">Desktop</figcaption>
                 </figure>
               )}
             </div>
@@ -420,13 +428,13 @@ export function LeadResearchModal({
 
           {research?.website_facts?.length ? (
             <div className="tiny" style={{ marginTop: 8 }}>
-              <strong>Observed on site:</strong> {research.website_facts.slice(0, 6).join(" · ")}
+              <strong>Observed on the site.</strong> {research.website_facts.slice(0, 6).join(" · ")}
             </div>
           ) : null}
         </div>
 
         <div className="card" style={{ marginTop: 12, padding: 12 }}>
-          <div className="strong" style={{ marginBottom: 8 }}>Research summary</div>
+          <h3 style={{ fontSize: 15, margin: "0 0 10px" }}>Summary</h3>
           <div className="stack" style={{ gap: 6 }}>
             <div className="tiny">{research?.summary || lead.manual_research || "No research summary recorded."}</div>
             {lead.score_reason?.reasons?.length ? (
@@ -438,15 +446,15 @@ export function LeadResearchModal({
             ) : null}
             {research?.personalized_hook_candidates?.length ? (
               <div className="tiny">
-                <strong>Hooks:</strong> {research.personalized_hook_candidates.slice(0, 3).join(" · ")}
+                <strong>Opening lines.</strong> {research.personalized_hook_candidates.slice(0, 3).join(" · ")}
               </div>
             ) : null}
             {research?.recommended_angle ? (
-              <div className="tiny"><strong>Angle:</strong> {research.recommended_angle}</div>
+              <div className="tiny"><strong>Angle.</strong> {research.recommended_angle}</div>
             ) : null}
             {sources.length > 0 && (
               <div className="tiny stack" style={{ gap: 2 }}>
-                <strong>Contact proof sources</strong>
+                <strong>Contact sources</strong>
                 {sources.map((source) => (
                   <div key={`${source.channel}-${source.value}`}>
                     {source.channel}: {source.value} —{" "}

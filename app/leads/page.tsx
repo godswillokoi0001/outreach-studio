@@ -4,10 +4,11 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { clearPageState, usePersistedPageState } from "@/lib/usePersistedPageState";
 import { countLeadBuckets, leadQualificationBucket } from "@/lib/lead-counts";
-import { Bot, Eye, Globe, Link2, Loader2, Phone, Plus, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { Bot, Globe, Link2, Loader2, Phone, Plus, Search, SlidersHorizontal, X } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Card, EmptyState, ErrorBanner, Field, LoadingState, Modal, Pager } from "@/components/ui";
-import { PageActionBar } from "@/components/ui/PageActionBar";
+import { MoreActionsMenu } from "@/components/ui/PageActionBar";
+import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
@@ -23,7 +24,7 @@ import {
   moveLeadsToCampaign,
   updateLeadFields,
 } from "@/lib/store";
-import { fmtDate, label, priorityTone, scoreClass, statusTone } from "@/lib/format";
+import { fmtDay, label, priorityTone, scoreClass, statusTone } from "@/lib/format";
 import type { Campaign, Lead, LeadStatus } from "@/lib/types";
 
 const PAGE_SIZE = 20;
@@ -439,7 +440,35 @@ export default function LeadsPage() {
         campaignId: "",
       });
       await load();
-      setNotice(res.duplicate ? "That email already exists in your leads." : "Lead added.");
+      setNotice(res.duplicate ? "That email is already in your leads, so nothing was added." : "Prospect added.");
+    } catch (err) {
+      setNotice(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const cleanUnverified = async () => {
+    const ok = await confirmDialog({
+      title: `Delete ${unverifiedLeads.length} unverified prospect${unverifiedLeads.length === 1 ? "" : "s"}?`,
+      message:
+        "Removes prospects with missing or placeholder contact details. Verified prospects are not touched. This cannot be undone.",
+      confirmLabel: "Delete unverified prospects",
+      tone: "bad",
+    });
+    if (!ok) return;
+    setBusy("clean_unverified");
+    setNotice(null);
+    try {
+      let removed = 0;
+      for (const item of unverifiedLeads) {
+        await deleteLeadCascade(user.uid, item.id);
+        removed += 1;
+      }
+      setNeedsVerificationFilter(false);
+      setChecked([]);
+      await load();
+      setNotice(`Deleted ${removed} unverified prospect${removed === 1 ? "" : "s"}.`);
     } catch (err) {
       setNotice(errorMessage(err));
     } finally {
@@ -450,23 +479,66 @@ export default function LeadsPage() {
   return (
     <main className="page">
       <WorkspaceHeader
-        eyebrow="Core"
+        eyebrow="Pipeline"
         title="Leads"
         summary="Every prospect, their research and their history in one place."
+        meta={
+          loading ? null : (
+            <>
+              <strong>{allLeads.length}</strong> prospects
+              <br />
+              {bucketCounts.qualified} qualified · {bucketCounts.needsReview} need review
+            </>
+          )
+        }
         primary={
           <button className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)} type="button">
-            <Plus size={14} />
+            <Plus size={14} aria-hidden="true" />
             <span>Add lead</span>
           </button>
         }
+        secondary={
+          <Link className="btn btn-sm" href="/sheets">
+            Import from Sheets
+          </Link>
+        }
+        more={
+          unverifiedLeads.length > 0
+            ? [
+                {
+                  label: busy === "clean_unverified" ? "Deleting…" : "Delete unverified prospects",
+                  section: "List maintenance",
+                  hint: String(unverifiedLeads.length),
+                  tone: "danger" as const,
+                  disabled: busy !== null,
+                  onSelect: () => void cleanUnverified(),
+                },
+              ]
+            : []
+        }
+        moreLabel="More"
       />
 
       <div className="stack">
         <Card tight>
           <div className="stack" style={{ padding: "14px 16px", gap: 12 }}>
-            {/* Primary Filter & Search Bar */}
-            <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-              <div style={{ position: "relative", flex: "1 1 240px", minWidth: 200 }}>
+            <SegmentedTabs
+              ariaLabel="Filter by qualification"
+              value={qualFilter}
+              onChange={(value) => {
+                setQualFilter(value);
+                setPage(1);
+              }}
+              options={[
+                { value: "all", label: "All prospects", count: allLeads.length },
+                { value: "qualified", label: "Qualified", count: bucketCounts.qualified },
+                { value: "needs_review", label: "Needs review", count: bucketCounts.needsReview },
+                { value: "not_qualified", label: "Not qualified", count: bucketCounts.notQualified },
+              ]}
+            />
+            <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <div className="search-field" style={{ flex: "1 1 240px", minWidth: 200 }}>
+                <Search size={15} aria-hidden="true" />
                 <input
                   className="input"
                   style={{ width: "100%" }}
@@ -493,22 +565,6 @@ export default function LeadsPage() {
                 Search
               </button>
 
-              {/* Qualification Filter */}
-              <select
-                className="select"
-                style={{ width: 212, maxWidth: "100%" }}
-                value={qualFilter}
-                onChange={(e) => {
-                  setQualFilter(e.target.value as "all" | "qualified" | "not_qualified" | "needs_review");
-                  setPage(1);
-                }}
-                aria-label="Filter by qualification"
-              >
-                <option value="all">Qualification: All ({allLeads.length})</option>
-                <option value="qualified">Qualified ({bucketCounts.qualified})</option>
-                <option value="needs_review">Needs review ({bucketCounts.needsReview})</option>
-                <option value="not_qualified">Not qualified ({bucketCounts.notQualified})</option>
-              </select>
 
               {/* Campaign Filter */}
               <select
@@ -549,21 +605,20 @@ export default function LeadsPage() {
               {/* Advanced Filters Toggle */}
               <button
                 type="button"
-                className={`btn btn-sm ${showAdvancedFilters || advancedFilterCount > 0 ? "segmented-on" : "btn-ghost"}`}
+                className={`btn btn-sm ${showAdvancedFilters || advancedFilterCount > 0 ? "segmented-on" : ""}`}
                 onClick={() => setShowAdvancedFilters((prev) => !prev)}
                 style={{ gap: 6 }}
                 aria-expanded={showAdvancedFilters}
                 aria-controls="leads-advanced-filters"
               >
                 <SlidersHorizontal size={13} aria-hidden="true" />
-                More filters{advancedFilterCount > 0 ? ` (${advancedFilterCount} on)` : ""}
+                More filters{advancedFilterCount > 0 ? ` · ${advancedFilterCount} on` : ""}
               </button>
 
               {unverifiedLeads.length > 0 && (
-                <>
-                  <button
+                <button
                     type="button"
-                    className={`btn btn-sm ${needsVerificationFilter ? "segmented-on" : "btn-ghost"}`}
+                    className={`btn btn-sm ${needsVerificationFilter ? "segmented-on" : ""}`}
                     onClick={() => {
                       setNeedsVerificationFilter((prev) => !prev);
                       setPage(1);
@@ -571,43 +626,8 @@ export default function LeadsPage() {
                     aria-pressed={needsVerificationFilter}
                     title="Show only leads missing a verified contact"
                   >
-                    Unverified ({unverifiedLeads.length})
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger"
-                    disabled={busy !== null}
-                    onClick={async () => {
-                      const ok = await confirmDialog({
-                        title: `Clean ${unverifiedLeads.length} unverified / placeholder lead${unverifiedLeads.length === 1 ? "" : "s"}?`,
-                        message:
-                          "Removes leads with missing or synthetic placeholder contact details so they never clutter your pipeline. Validated prospects are untouched.",
-                        confirmLabel: "Delete unverified leads",
-                        tone: "bad",
-                      });
-                      if (!ok) return;
-                      setBusy("clean_unverified");
-                      setNotice(null);
-                      try {
-                        let removed = 0;
-                        for (const item of unverifiedLeads) {
-                          await deleteLeadCascade(user.uid, item.id);
-                          removed += 1;
-                        }
-                        setNeedsVerificationFilter(false);
-                        setChecked([]);
-                        await load();
-                        setNotice(`Cleaned ${removed} unverified / placeholder lead${removed === 1 ? "" : "s"}.`);
-                      } catch (err) {
-                        setNotice(errorMessage(err));
-                      } finally {
-                        setBusy(null);
-                      }
-                    }}
-                  >
-                    {busy === "clean_unverified" ? "Cleaning…" : "Clean up"}
-                  </button>
-                </>
+                  Needs verification ({unverifiedLeads.length})
+                </button>
               )}
             </div>
 
@@ -621,7 +641,7 @@ export default function LeadsPage() {
                   gap: 12,
                   padding: "12px 14px",
                   borderRadius: 8,
-                  background: "var(--surface-sunken, rgba(0,0,0,0.03))",
+                  background: "var(--surface-2)",
                   border: "1px solid var(--line)",
                 }}
               >
@@ -631,7 +651,7 @@ export default function LeadsPage() {
                     className="input"
                     id="leads-filter-location"
                     style={{ width: "100%", minHeight: 40, fontSize: 13 }}
-                    placeholder="e.g. Austin, Lagos, London"
+                    placeholder="City or region"
                     value={locationFilter}
                     onChange={(e) => {
                       setLocationFilter(e.target.value);
@@ -641,12 +661,12 @@ export default function LeadsPage() {
                 </div>
 
                 <div>
-                  <label className="tiny strong" htmlFor="leads-filter-industry" style={{ display: "block", marginBottom: 4 }}>Industry / Niche</label>
+                  <label className="tiny strong" htmlFor="leads-filter-industry" style={{ display: "block", marginBottom: 4 }}>Industry</label>
                   <input
                     className="input"
                     id="leads-filter-industry"
                     style={{ width: "100%", minHeight: 40, fontSize: 13 }}
-                    placeholder="e.g. Dental, Legal, SaaS"
+                    placeholder="Industry"
                     value={industryFilter}
                     onChange={(e) => {
                       setIndustryFilter(e.target.value);
@@ -656,7 +676,7 @@ export default function LeadsPage() {
                 </div>
 
                 <div>
-                  <label className="tiny strong" htmlFor="leads-filter-size" style={{ display: "block", marginBottom: 4 }}>Company Size</label>
+                  <label className="tiny strong" htmlFor="leads-filter-size" style={{ display: "block", marginBottom: 4 }}>Company size</label>
                   <select
                     className="select"
                     id="leads-filter-size"
@@ -667,16 +687,16 @@ export default function LeadsPage() {
                       setPage(1);
                     }}
                   >
-                    <option value="all">Any company size</option>
-                    <option value="1-10">1-10 employees</option>
-                    <option value="11-50">11-50 employees</option>
-                    <option value="51-200">51-200 employees</option>
+                    <option value="all">Any size</option>
+                    <option value="1-10">1–10 employees</option>
+                    <option value="11-50">11–50 employees</option>
+                    <option value="51-200">51–200 employees</option>
                     <option value="200+">200+ employees</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="tiny strong" htmlFor="leads-filter-date" style={{ display: "block", marginBottom: 4 }}>Date Added</label>
+                  <label className="tiny strong" htmlFor="leads-filter-date" style={{ display: "block", marginBottom: 4 }}>Date added</label>
                   <select
                     className="select"
                     id="leads-filter-date"
@@ -695,7 +715,7 @@ export default function LeadsPage() {
                 </div>
 
                 <div>
-                  <label className="tiny strong" htmlFor="leads-filter-score" style={{ display: "block", marginBottom: 4 }}>Lead Score / Intent</label>
+                  <label className="tiny strong" htmlFor="leads-filter-score" style={{ display: "block", marginBottom: 4 }}>Score</label>
                   <select
                     className="select"
                     id="leads-filter-score"
@@ -707,14 +727,14 @@ export default function LeadsPage() {
                     }}
                   >
                     <option value="all">All scores</option>
-                    <option value="high">High intent (80+)</option>
-                    <option value="medium">Medium intent (60-79)</option>
-                    <option value="low">Low intent (&lt;60)</option>
+                    <option value="high">80 and above</option>
+                    <option value="medium">60–79</option>
+                    <option value="low">Under 60</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="tiny strong" style={{ display: "block", marginBottom: 4 }}>Contact Info Available</label>
+                  <label className="tiny strong" style={{ display: "block", marginBottom: 4 }}>Contact details available</label>
                   <div className="row" style={{ gap: 10, flexWrap: "wrap", marginTop: 4 }}>
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", fontSize: 11.5 }}>
                       <input
@@ -747,257 +767,101 @@ export default function LeadsPage() {
                           setPage(1);
                         }}
                       />
-                      Social Handles
+                      Social profiles
                     </label>
                   </div>
                 </div>
               </div>
             )}
 
-            {showAdvancedFilters && advancedFilterCount > 0 && (
-              <div className="row" style={{ justifyContent: "flex-end" }}>
+            <div
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 8,
+                borderTop: "1px solid var(--line-soft)",
+                paddingTop: 10,
+              }}
+            >
+              <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <span className="filter-note">
+                  Showing <strong style={{ color: "var(--ink)" }}>{filtered.length}</strong> of {allLeads.length}{" "}
+                  prospects
+                </span>
+                {(
+                  [
+                    qualFilter !== "all" && {
+                      label: `Qualification: ${qualFilter.replace("_", " ")}`,
+                      clear: () => setQualFilter("all"),
+                    },
+                    campaignFilter !== "all" && {
+                      label: `Campaign: ${campaignFilter === "unassigned" ? "Unassigned" : (campaignNames[campaignFilter] ?? campaignFilter)}`,
+                      clear: () => setCampaignFilter("all"),
+                    },
+                    locationFilter && { label: `Location: ${locationFilter}`, clear: () => setLocationFilter("") },
+                    industryFilter && { label: `Industry: ${industryFilter}`, clear: () => setIndustryFilter("") },
+                    companySizeFilter !== "all" && {
+                      label: `Size: ${companySizeFilter}`,
+                      clear: () => setCompanySizeFilter("all"),
+                    },
+                    hasEmailFilter && { label: "Has email", clear: () => setHasEmailFilter(false) },
+                    hasPhoneFilter && { label: "Has phone", clear: () => setHasPhoneFilter(false) },
+                    hasSocialFilter && { label: "Has social profiles", clear: () => setHasSocialFilter(false) },
+                    needsVerificationFilter && {
+                      label: "Needs verification",
+                      clear: () => setNeedsVerificationFilter(false),
+                    },
+                    dateAddedFilter !== "all" && {
+                      label: `Added: ${dateAddedFilter === "today" ? "today" : dateAddedFilter === "7d" ? "last 7 days" : "last 30 days"}`,
+                      clear: () => setDateAddedFilter("all"),
+                    },
+                    scoreFilter !== "all" && {
+                      label: `Score: ${scoreFilter === "high" ? "80+" : scoreFilter === "medium" ? "60–79" : "under 60"}`,
+                      clear: () => setScoreFilter("all"),
+                    },
+                    query && {
+                      label: `Search: “${query}”`,
+                      clear: () => {
+                        setQuery("");
+                        setSearch("");
+                      },
+                    },
+                  ] as ({ label: string; clear: () => void } | false | "")[]
+                )
+                  .filter((chip): chip is { label: string; clear: () => void } => Boolean(chip))
+                  .map((chip) => (
+                    <span
+                      key={chip.label}
+                      className="tiny"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        padding: "3px 6px 3px 10px",
+                        borderRadius: 999,
+                        background: "var(--surface-sunken)",
+                        border: "1px solid var(--line)",
+                        color: "var(--ink-2)",
+                        fontWeight: 550,
+                      }}
+                    >
+                      {chip.label}
+                      <button
+                        type="button"
+                        className="chip-remove"
+                        aria-label={`Remove filter: ${chip.label}`}
+                        onClick={chip.clear}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                  </span>
+                  ))}
+              </div>
+              {hasActiveFilters && (
                 <button type="button" className="btn btn-sm btn-ghost" onClick={clearAllFilters}>
                   Clear all filters
-                </button>
-              </div>
-            )}
-
-            {/* Active Filter Chips & Results Count Bar */}
-            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, borderTop: "1px solid var(--line-soft)", paddingTop: 8 }}>
-              <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                <span className="tiny strong" style={{ color: "var(--ink-2)" }}>
-                  Showing {filtered.length} of {allLeads.length} prospects
-                </span>
-
-                {qualFilter !== "all" && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Status: {qualFilter.replace("_", " ")}
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setQualFilter("all")}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {campaignFilter !== "all" && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Campaign: {campaignFilter === "unassigned" ? "Unassigned" : campaignNames[campaignFilter] ?? campaignFilter}
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setCampaignFilter("all")}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {locationFilter && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Location: {locationFilter}
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setLocationFilter("")}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {industryFilter && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Industry: {industryFilter}
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setIndustryFilter("")}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {companySizeFilter !== "all" && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Size: {companySizeFilter}
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setCompanySizeFilter("all")}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {hasEmailFilter && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Has Email
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setHasEmailFilter(false)}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {hasPhoneFilter && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Has Phone
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setHasPhoneFilter(false)}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {hasSocialFilter && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Has Socials
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setHasSocialFilter(false)}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {dateAddedFilter !== "all" && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Added: {dateAddedFilter === "today" ? "Today" : dateAddedFilter === "7d" ? "Last 7 days" : "Last 30 days"}
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setDateAddedFilter("all")}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {scoreFilter !== "all" && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Score: {scoreFilter === "high" ? "80+" : scoreFilter === "medium" ? "60-79" : "<60"}
-                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setScoreFilter("all")}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-
-                {query && (
-                  <span
-                    className="tiny"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 4,
-                      padding: "2px 8px",
-                      borderRadius: 12,
-                      background: "var(--surface-sunken, #f1f5f9)",
-                      border: "1px solid var(--line)",
-                    }}
-                  >
-                    Search: &ldquo;{query}&rdquo;
-                    <button type="button" className="chip-remove" aria-label="Remove search filter" onClick={() => { setQuery(""); setSearch(""); }}>
-                      <X size={10} />
-                    </button>
-                  </span>
-                )}
-              </div>
-
-              {hasActiveFilters && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={clearAllFilters}
-                  style={{ fontSize: 12, color: "var(--danger, #dc2626)" }}
-                >
-                  Reset filters
                 </button>
               )}
             </div>
@@ -1043,6 +907,60 @@ export default function LeadsPage() {
             </EmptyState>
           ) : (
             <>
+            {checked.length > 0 && (
+              <div
+                className="selection-bar"
+                role="region"
+                aria-label="Actions for selected prospects"
+                style={{ margin: "0 16px 12px" }}
+              >
+                <span style={{ fontWeight: 650, color: "var(--ink)", fontVariantNumeric: "tabular-nums" }}>
+                  {checked.length} selected
+                </span>
+                <select
+                  className="select"
+                  style={{ width: 220, maxWidth: "100%" }}
+                  aria-label="Campaign to move selected prospects to"
+                  value={bulkCampaign}
+                  onChange={(e) => setBulkCampaign(e.target.value)}
+                >
+                  <option value="">Move to campaign…</option>
+                  {campaigns.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="row" style={{ marginLeft: "auto", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    type="button"
+                    disabled={!bulkCampaign || busy !== null}
+                    onClick={() => void moveTo(checked, bulkCampaign)}
+                  >
+                    {busy === "move" ? (
+                      <>
+                        <Loader2 size={12} className="spin" aria-hidden="true" />
+                        Adding…
+                      </>
+                    ) : (
+                      `Add to campaign (${checked.length})`
+                    )}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void moveTo(checked, null)}
+                  >
+                    Remove from campaign
+                  </button>
+                  <button className="btn btn-sm btn-ghost" type="button" onClick={() => setChecked([])}>
+                    Clear selection
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="mobile-only stack" style={{ gap: 10, padding: "0 12px 14px" }}>
               {paged.map((lead) => {
                 const socials = lead.research?.socials ?? [];
@@ -1053,6 +971,16 @@ export default function LeadsPage() {
                     style={{ padding: 12, borderRadius: 12, display: "grid", gap: 8, minWidth: 0 }}
                   >
                     <div className="row" style={{ justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${lead.business ?? lead.email ?? lead.id}`}
+                        checked={checked.includes(lead.id)}
+                        onChange={(e) =>
+                          setChecked((prev) =>
+                            e.target.checked ? [...prev, lead.id] : prev.filter((id) => id !== lead.id),
+                          )
+                        }
+                      />
                       <button
                         type="button"
                         onClick={() => setSelected(lead)}
@@ -1082,6 +1010,12 @@ export default function LeadsPage() {
                     >
                       {lead.email ?? lead.contact_name ?? "No verified email yet"}
                     </div>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <Badge tone={statusTone(lead.status)}>{label(lead.status)}</Badge>
+                      <span className="tiny muted">
+                        {lead.campaign_id ? campaignNames[lead.campaign_id] : "Unassigned"}
+                      </span>
+                    </div>
                     <div className="row" style={{ justifyContent: "space-between", gap: 8, minWidth: 0 }}>
                       <div className="tiny muted row" style={{ gap: 8, minWidth: 0, flexWrap: "nowrap" }}>
                         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -1093,86 +1027,24 @@ export default function LeadsPage() {
                         )}
                         {lead.website && <Globe size={13} aria-label="Website available" style={{ flexShrink: 0 }} />}
                       </div>
-                      <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-icon"
-                          aria-label={`View ${lead.business ?? lead.email ?? "prospect"}`}
-                          onClick={() => setSelected(lead)}
-                          style={{ width: 44, height: 44, padding: 0, justifyContent: "center" }}
-                        >
-                          <Eye size={16} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger btn-icon"
-                          aria-label={`Delete ${lead.business ?? lead.email ?? "prospect"}`}
-                          disabled={busy === lead.id}
-                          onClick={() => void remove(lead)}
-                          style={{ width: 44, height: 44, padding: 0, justifyContent: "center" }}
-                        >
-                          <Trash2 size={16} />
-                        </button>
-                      </div>
+                      <MoreActionsMenu
+                        items={[
+                          { label: "Open prospect", onSelect: () => setSelected(lead) },
+                          {
+                            label: "Delete prospect",
+                            section: "Danger zone",
+                            tone: "danger",
+                            disabled: busy === lead.id,
+                            onSelect: () => void remove(lead),
+                          },
+                        ]}
+                      />
                     </div>
                   </article>
                 );
               })}
             </div>
             <div className="table-wrap desktop-only">
-              {checked.length > 0 && (
-                <div className="bulk-bar" role="region" aria-label="Bulk actions for selected prospects">
-                  <span className="bulk-count">
-                    {checked.length} selected
-                  </span>
-                  <select
-                    className="select"
-                    style={{ width: 220, maxWidth: "100%" }}
-                    aria-label="Campaign to move selected prospects to"
-                    value={bulkCampaign}
-                    onChange={(e) => setBulkCampaign(e.target.value)}
-                  >
-                    <option value="">Move to campaign…</option>
-                    {campaigns.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                  <div style={{ marginLeft: "auto", minWidth: 0 }}>
-                    <PageActionBar
-                      primary={
-                        <button
-                          className="btn btn-sm btn-primary"
-                          type="button"
-                          disabled={!bulkCampaign || busy !== null}
-                          onClick={() => void moveTo(checked, bulkCampaign)}
-                        >
-                          {busy === "move" ? (
-                            <>
-                              <Loader2 size={12} className="spin" aria-hidden="true" />
-                              Adding to campaign…
-                            </>
-                          ) : (
-                            `Add to campaign (${checked.length})`
-                          )}
-                        </button>
-                      }
-                      secondary={
-                        <button
-                          className="btn btn-sm"
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => void moveTo(checked, null)}
-                        >
-                          Unassign
-                        </button>
-                      }
-                      more={[{ label: "Clear selection", onSelect: () => setChecked([]) }]}
-                    />
-                  </div>
-                </div>
-              )}
               <table className="leads-table">
                 <thead>
                   <tr>
@@ -1190,12 +1062,12 @@ export default function LeadsPage() {
                         }
                       />
                     </th>
-                    <th style={{ width: 244 }}>Lead / Company</th>
+                    <th style={{ width: 244 }}>Prospect</th>
                     <th style={{ width: 232 }}>Contact</th>
                     <th style={{ width: 146 }}>Location</th>
                     <th className="num" style={{ width: 70 }}>Score</th>
                     <th style={{ width: 126 }}>Status</th>
-                    <th className="actions-head" style={{ width: 100 }}>Actions</th>
+                    <th className="actions-head" style={{ width: 56 }}><span className="sr-only">Actions</span></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1228,7 +1100,7 @@ export default function LeadsPage() {
                       </td>
                       <td style={{ minWidth: 0 }}>
                         {isLeadMissingVerifiedContact(lead).needsVerification ? (
-                          <Badge tone="warn">Needs Contact Verification</Badge>
+                          <Badge tone="warn">Verify contact</Badge>
                         ) : (
                           <>
                             <div className="truncate" style={{ fontSize: 12.8 }}>
@@ -1236,7 +1108,7 @@ export default function LeadsPage() {
                             </div>
                             <div className="row" style={{ gap: 6, marginTop: 3, alignItems: "center" }}>
                               <span className="tiny muted truncate" style={{ minWidth: 0 }}>
-                                {[lead.contact_name ? `Attn: ${lead.contact_name}` : "", lead.role]
+                                {[lead.contact_name ?? "", lead.role]
                                   .filter(Boolean)
                                   .join(" · ") || "No named contact"}
                               </span>
@@ -1262,23 +1134,18 @@ export default function LeadsPage() {
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
                         <div className="row-actions">
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost btn-icon"
-                            aria-label={`View ${lead.business ?? lead.email ?? "prospect"}`}
-                            onClick={() => setSelected(lead)}
-                          >
-                            <Eye size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger btn-icon"
-                            aria-label={`Delete ${lead.business ?? lead.email ?? "prospect"}`}
-                            disabled={busy === lead.id}
-                            onClick={() => void remove(lead)}
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          <MoreActionsMenu
+                            items={[
+                              { label: "Open prospect", onSelect: () => setSelected(lead) },
+                              {
+                                label: "Delete prospect",
+                                section: "Danger zone",
+                                tone: "danger",
+                                disabled: busy === lead.id,
+                                onSelect: () => void remove(lead),
+                              },
+                            ]}
+                          />
                         </div>
                       </td>
                     </tr>
@@ -1310,16 +1177,19 @@ export default function LeadsPage() {
         onDelete={() => selected && void remove(selected)}
       />
 
-      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add prospect manually">
+      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add a prospect">
+        <p className="hint" style={{ marginBottom: 12 }}>
+          A business name or an email address is enough to start. Everything else can be added later.
+        </p>
         <div className="grid grid-2">
-          <Field label="Business name" hint="Required: a business name or an email address.">
+          <Field label="Business name">
             <input
               className="input"
               value={newLead.business}
               onChange={(e) => setNewLead((p) => ({ ...p, business: e.target.value }))}
             />
           </Field>
-          <Field label="Email address" hint="Required: a business name or an email address.">
+          <Field label="Email address">
             <input
               className="input"
               type="email"
@@ -1327,21 +1197,21 @@ export default function LeadsPage() {
               onChange={(e) => setNewLead((p) => ({ ...p, email: e.target.value }))}
             />
           </Field>
-          <Field label="Contact name (optional)">
+          <Field label="Contact name">
             <input
               className="input"
               value={newLead.contact_name}
               onChange={(e) => setNewLead((p) => ({ ...p, contact_name: e.target.value }))}
             />
           </Field>
-          <Field label="Role (optional)">
+          <Field label="Role">
             <input
               className="input"
               value={newLead.role}
               onChange={(e) => setNewLead((p) => ({ ...p, role: e.target.value }))}
             />
           </Field>
-          <Field label="Website (optional)">
+          <Field label="Website">
             <input
               className="input"
               value={newLead.website}
@@ -1349,21 +1219,21 @@ export default function LeadsPage() {
               placeholder="https://example.com"
             />
           </Field>
-          <Field label="Industry (optional)">
+          <Field label="Industry">
             <input
               className="input"
               value={newLead.industry}
               onChange={(e) => setNewLead((p) => ({ ...p, industry: e.target.value }))}
             />
           </Field>
-          <Field label="Location (optional)">
+          <Field label="Location">
             <input
               className="input"
               value={newLead.location}
               onChange={(e) => setNewLead((p) => ({ ...p, location: e.target.value }))}
             />
           </Field>
-          <Field label="Assign to campaign (optional)">
+          <Field label="Assign to campaign">
             <select
               className="select"
               value={newLead.campaignId}
@@ -1378,16 +1248,19 @@ export default function LeadsPage() {
             </select>
           </Field>
         </div>
-        <Field label="Notes (optional)">
+        <Field label="Notes">
           <textarea
             className="textarea"
             value={newLead.notes}
             onChange={(e) => setNewLead((p) => ({ ...p, notes: e.target.value }))}
           />
         </Field>
-        <div className="row">
+        <div className="row" style={{ gap: 8, marginTop: 4 }}>
           <button className="btn btn-primary" disabled={busy === "create"} onClick={() => void handleAddLead()} type="button">
-            {busy === "create" ? "Saving…" : "Create lead"}
+            {busy === "create" ? "Adding…" : "Add lead"}
+          </button>
+          <button className="btn btn-ghost" disabled={busy === "create"} onClick={() => setAddOpen(false)} type="button">
+            Cancel
           </button>
         </div>
       </Modal>
@@ -1444,31 +1317,30 @@ function LeadDetail({
   return (
     <>
       <Modal open={Boolean(activeLead)} onClose={onClose} title={activeLead.business ?? "Prospect"} large>
-        <div className="row" style={{ marginBottom: 12, alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div className="row" style={{ marginBottom: 16, alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <Badge tone={statusTone(activeLead.status)}>{label(activeLead.status)}</Badge>
           {activeLead.priority && <Badge tone={priorityTone(activeLead.priority)}>{label(activeLead.priority)} priority</Badge>}
-          {activeLead.score !== null && <Badge tone="info">Score {activeLead.score}</Badge>}
-
-          <NarratorControl text={narrative} />
-
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => setAskAiOpen(true)}
-            title="Chat with AI about this lead's research"
-          >
-            <Bot size={13} aria-hidden="true" />
-            Ask AI
-          </button>
-
-          <div className="row-end">
-            <button className="btn btn-sm btn-danger" onClick={onDelete} type="button">
-              Delete lead
+          {activeLead.score !== null && (
+            <span className="tiny muted" style={{ fontVariantNumeric: "tabular-nums" }}>
+              Score <strong style={{ color: "var(--ink)" }}>{activeLead.score}</strong> / 100
+            </span>
+          )}
+          <div className="row-end row" style={{ gap: 4 }}>
+            <NarratorControl text={narrative} />
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setAskAiOpen(true)}
+              title="Ask AI about this prospect's research"
+            >
+              <Bot size={13} aria-hidden="true" />
+              Ask AI
             </button>
           </div>
         </div>
 
-      <dl className="kv" style={{ marginBottom: 16 }}>
+      <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Contact</div>
+      <dl className="kv" style={{ marginBottom: 20 }}>
         <dt>Email</dt>
         <dd className="row" style={{ gap: 6, flexWrap: "wrap" }}>
           <span>{activeLead.email ?? "—"}</span>
@@ -1479,7 +1351,7 @@ function LeadDetail({
           )}
           {activeLead.research?.mx_verified && <Badge tone="ok">MX verified</Badge>}
           {isLeadMissingVerifiedContact(activeLead).needsVerification && (
-            <Badge tone="warn">Needs Contact Verification</Badge>
+            <Badge tone="warn">Verify contact</Badge>
           )}
         </dd>
         <dt>Phone</dt>
@@ -1490,7 +1362,7 @@ function LeadDetail({
         </dd>
         {(activeLead.research?.socials?.length ?? 0) > 0 && (
           <>
-            <dt>Socials</dt>
+            <dt>Social profiles</dt>
             <dd className="row" style={{ gap: 8, flexWrap: "wrap" }}>
               {activeLead.research!.socials!.map((soc, idx) => (
                 <a key={idx} href={soc.url} target="_blank" rel="noreferrer" className="tiny">
@@ -1502,7 +1374,7 @@ function LeadDetail({
         )}
         {(activeLead.research?.contact_source_urls?.length ?? 0) > 0 && (
           <>
-            <dt>Contact proof</dt>
+            <dt>Contact sources</dt>
             <dd className="stack" style={{ gap: 2 }}>
               {activeLead.research!.contact_source_urls!.slice(0, 4).map((src, idx) => (
                 <a key={idx} href={src.sourceUrl} target="_blank" rel="noreferrer" className="tiny">
@@ -1522,7 +1394,7 @@ function LeadDetail({
             "—"
           )}
         </dd>
-        <dt>Location / industry</dt>
+        <dt>Location · industry</dt>
         <dd>
           {activeLead.location ?? "—"} · {activeLead.industry ?? "—"}
         </dd>
@@ -1530,24 +1402,22 @@ function LeadDetail({
         <dd>
           {activeLead.source ?? "—"} {activeLead.sheet_row ? `· row ${activeLead.sheet_row}` : ""}
         </dd>
-        <dt>Research date</dt>
-        <dd>{activeLead.research_at ? fmtDate(activeLead.research_at) : "Not researched"}</dd>
+        <dt>Researched</dt>
+        <dd>{activeLead.research_at ? fmtDay(activeLead.research_at) : "Not researched yet"}</dd>
       </dl>
 
       <div className="grid grid-2">
         <div className="stack">
           <div>
-            <div className="label" style={{ marginBottom: 6 }}>
-              Research
-            </div>
+            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Research</div>
             {research ? (
               <>
                 <p style={{ fontSize: 13.2 }}>{research.summary}</p>
                 <div className="row" style={{ gap: 6, marginBottom: 8 }}>
                   <Badge tone={research.insufficient_data ? "warn" : "ok"}>
-                    Confidence {research.confidence}/100
+                    Confidence {research.confidence} / 100
                   </Badge>
-                  <Badge>Website: {research.website_status.replace(/_/g, " ")}</Badge>
+                  <Badge>Website {research.website_status.replace(/_/g, " ")}</Badge>
                 </div>
                 {research.findings.length > 0 && (
                   <ul style={{ fontSize: 12.8, paddingLeft: 16 }}>
@@ -1560,7 +1430,7 @@ function LeadDetail({
                   </ul>
                 )}
                 {research.inferences.length > 0 && (
-                  <p className="tiny">Inferences (unverified): {research.inferences.join("; ")}</p>
+                  <p className="tiny">Unverified inferences: {research.inferences.join("; ")}</p>
                 )}
                 <p className="tiny" style={{ marginTop: 6 }}>
                   <strong>Angle:</strong> {research.recommended_angle}
@@ -1575,9 +1445,7 @@ function LeadDetail({
                       background: "var(--surface-2)",
                     }}
                   >
-                    <div className="label" style={{ marginBottom: 6 }}>
-                      Verified Audit Proof
-                    </div>
+                    <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Verified website issues</div>
                     <div className="row" style={{ gap: 10, alignItems: "flex-start", flexWrap: "wrap" }}>
                       {research.mobile_screenshot_url && (
                         // eslint-disable-next-line @next/next/no-img-element
@@ -1600,7 +1468,7 @@ function LeadDetail({
                           <ul style={{ fontSize: 12.2, paddingLeft: 16, margin: 0 }}>
                             {research.audit_evidence.map((ev, idx) => (
                               <li key={idx} style={{ marginBottom: 5 }}>
-                                <Badge tone="info">{ev.severity === "major" ? "MAJOR" : "MINOR"}</Badge>{" "}
+                                <Badge tone="info">{ev.severity === "major" ? "Major" : "Minor"}</Badge>{" "}
                                 <Badge tone="info">{ev.evidence_type}</Badge>{" "}
                                 <span className="strong">{ev.issue}</span>
                                 <div className="tiny muted">Proof: {ev.proof}</div>
@@ -1615,7 +1483,7 @@ function LeadDetail({
                           </ul>
                         ) : (
                           <p className="tiny muted" style={{ margin: 0 }}>
-                            Site looks solid / low friction — no urgent mobile issues found.
+                            No urgent mobile issues were verified.
                           </p>
                         )}
                       </div>
@@ -1624,14 +1492,12 @@ function LeadDetail({
                 )}
               </>
             ) : (
-              <p className="tiny">No research yet. Run research from the Prospect research page.</p>
+              <p className="tiny">No research yet. Run it from Prospect research, or add your own notes.</p>
             )}
           </div>
 
           <div>
-            <div className="label" style={{ marginBottom: 6 }}>
-              Qualification
-            </div>
+            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Qualification</div>
             {qualification ? (
               <>
                 <p style={{ fontSize: 13 }}>{qualification.opportunity}</p>
@@ -1649,21 +1515,19 @@ function LeadDetail({
                 </p>
               </>
             ) : (
-              <p className="tiny">Not qualified yet.</p>
+              <p className="tiny">Not scored yet. Qualification runs after research.</p>
             )}
           </div>
         </div>
 
         <div className="stack">
           <div>
-            <div className="label" style={{ marginBottom: 6 }}>
-              Your own research and instructions
-            </div>
+            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Your notes</div>
             <textarea
               className="textarea"
               value={manual}
               onChange={(e) => setManualOverride(e.target.value)}
-              placeholder="Anything you know about this business: observations, conversations, site issues, extra instructions for the email."
+              placeholder="What you know about this business, and anything the email should take into account."
             />
             <div className="row" style={{ marginTop: 8 }}>
               <button
@@ -1684,12 +1548,12 @@ function LeadDetail({
               </button>
             </div>
             <p className="hint" style={{ marginTop: 6 }}>
-              Saving notes and choosing re-research discards the stored research and puts this prospect back in the
-              research queue, so Gemini can incorporate your notes.
+              “Save and re-research” replaces the stored research and queues this prospect again, with your
+              notes included.
             </p>
           </div>
 
-          <Field label="Status">
+          <Field label="Status" hint="Changing this by hand overrides the pipeline stage.">
             <select
               className="select"
               value={activeLead.status}
@@ -1735,12 +1599,19 @@ function LeadDetail({
 
           {activeLead.extra && (
             <div>
-              <div className="label" style={{ marginBottom: 4 }}>
-                Extra sheet data
-              </div>
+              <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Extra sheet data</div>
               <p className="tiny">{activeLead.extra}</p>
             </div>
           )}
+          <div style={{ borderTop: "1px solid var(--line-soft)", paddingTop: 12 }}>
+            <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Danger zone</div>
+            <button className="btn btn-sm btn-danger" onClick={onDelete} type="button">
+              Delete prospect
+            </button>
+            <p className="hint" style={{ marginTop: 6 }}>
+              Deletes this prospect with its emails, follow-ups and replies.
+            </p>
+          </div>
         </div>
       </div>
     </Modal>

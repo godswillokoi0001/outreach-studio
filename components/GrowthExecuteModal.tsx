@@ -7,16 +7,15 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
-  Flame,
   Loader2,
   RotateCcw,
   ShieldCheck,
-  FileText,
   Trash2,
   UserCheck,
 } from "lucide-react";
 import { useAuth } from "./AuthProvider";
-import { Badge, Banner, Field, Modal } from "./ui";
+import { Badge, Banner, EmptyState, Field, Modal } from "./ui";
+import { SegmentedTabs } from "./ui/SegmentedTabs";
 import { useToast } from "./Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
 import { runWithAutoRetry } from "@/lib/resilience/client-runner";
@@ -43,10 +42,10 @@ interface GrowthExecuteModalProps {
 }
 
 const PROGRESS_STEPS: { key: GrowthExecuteStage; label: string }[] = [
-  { key: "strategy", label: "Offer fit, regional compliance & search queries" },
-  { key: "discover", label: "Searching public web & local directories" },
-  { key: "inspect", label: "Inspecting live websites & DNS MX records" },
-  { key: "score_and_build", label: "Scoring buying intent & drafting first lines" },
+  { key: "strategy", label: "Checking the offer fits and planning searches" },
+  { key: "discover", label: "Searching public sources for prospects" },
+  { key: "inspect", label: "Inspecting websites and verifying email domains" },
+  { key: "score_and_build", label: "Scoring prospects and drafting opening lines" },
 ];
 
 export function GrowthExecuteModal({
@@ -229,7 +228,7 @@ export function GrowthExecuteModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={recommendation ? `Execute: ${recommendation.title}` : "Execute Growth Strategy"}
+      title={recommendation ? recommendation.title : "Turn the plan into a campaign"}
       large
     >
       <div className="stack" style={{ gap: 14 }}>
@@ -243,13 +242,13 @@ export function GrowthExecuteModal({
             }}
           >
             <div className="row" style={{ gap: 10, marginBottom: 14 }}>
-              <Loader2 size={18} className="spin" style={{ color: "var(--teal-deep)" }} />
+              <Loader2 size={18} className="spin" style={{ color: "var(--accent)" }} />
               <div>
                 <div className="strong" style={{ fontSize: 14 }}>
-                  Building your campaign & researching high-intent buyers…
+                  Building the campaign and finding prospects…
                 </div>
                 <div className="tiny muted">
-                  Using public, verified sources and prioritising prospects by buying intent.
+                  Public sources only, ranked by how likely each prospect is to buy. Nothing is saved until you approve it below.
                 </div>
               </div>
             </div>
@@ -274,9 +273,9 @@ export function GrowthExecuteModal({
                   >
                     <div className="row" style={{ gap: 8 }}>
                       {done ? (
-                        <CheckCircle2 size={14} style={{ color: "var(--teal-deep)", flexShrink: 0 }} />
+                        <CheckCircle2 size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
                       ) : active ? (
-                        <Loader2 size={14} className="spin" style={{ color: "var(--teal-deep)", flexShrink: 0 }} />
+                        <Loader2 size={14} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
                       ) : (
                         <span style={{ width: 14, height: 14, borderRadius: "50%", border: "1px solid var(--line)" }} />
                       )}
@@ -297,12 +296,12 @@ export function GrowthExecuteModal({
                 {failedStage && runId && (
                   <button type="button" className="btn btn-sm btn-primary" onClick={() => void runPipeline(failedStage)}>
                     <RotateCcw size={13} />
-                    Retry This Step
+                    Retry this step
                   </button>
                 )}
                 <button type="button" className="btn btn-sm" onClick={() => void runPipeline("strategy")}>
                   <RotateCcw size={13} />
-                  Start Over
+                  Start over
                 </button>
               </div>
             </div>
@@ -312,21 +311,21 @@ export function GrowthExecuteModal({
         {savedResult && (
           <Banner tone="ok">
             <div className="stack" style={{ gap: 8 }}>
-              <div className="strong">Campaign & prospects saved — nothing has been sent yet!</div>
+              <div className="strong">Campaign saved. Nothing has been sent.</div>
               <div className="tiny">
-                Created campaign <strong>{savedResult.campaignName}</strong> with{" "}
-                <strong>{savedResult.leadsCreated}</strong> prioritised prospects and{" "}
-                <strong>{savedResult.draftsCreated}</strong> email drafts awaiting your final review.
+                <strong>{savedResult.campaignName}</strong> now has{" "}
+                <strong>{savedResult.leadsCreated}</strong> prospects and{" "}
+                <strong>{savedResult.draftsCreated}</strong> drafts waiting in Email review.
               </div>
               <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 4 }}>
                 <Link href="/review" className="btn btn-primary btn-sm" onClick={onClose}>
-                  Review & approve drafts
+                  Review drafts
                 </Link>
                 <Link href="/campaigns" className="btn btn-sm" onClick={onClose}>
-                  Open Campaigns
+                  Open campaign
                 </Link>
                 <Link href="/leads" className="btn btn-ghost btn-sm" onClick={onClose}>
-                  View Leads
+                  View leads
                 </Link>
               </div>
             </div>
@@ -339,45 +338,45 @@ export function GrowthExecuteModal({
               <div className="row" style={{ gap: 8, alignItems: "flex-start" }}>
                 <ShieldCheck size={16} style={{ flexShrink: 0, marginTop: 2 }} />
                 <div className="tiny">
-                  <strong>Review before launch:</strong> Edit the campaign plan or prospect details below. All emails go
-                  into <strong>Email review</strong> as drafts so nothing is sent until you approve.
+                  <strong>Review before saving.</strong> Edit the plan or any prospect below. Emails are saved as
+                  drafts in <strong>Email review</strong>; nothing is sent until you approve each one.
                 </div>
               </div>
             </Banner>
 
-            {/* Tab Switcher */}
-            <div className="row" style={{ gap: 8, borderBottom: "1px solid var(--line)", paddingBottom: 10 }}>
-              <button
-                type="button"
-                className={`btn btn-sm ${activeTab === "prospects" ? "btn-primary" : "btn-ghost"}`}
-                onClick={() => setActiveTab("prospects")}
-              >
-                <Flame size={13} />
-                Prioritised Prospects ({selectedCount}/{blueprint.prospects.length})
-              </button>
-              <button
-                type="button"
-                className={`btn btn-sm ${activeTab === "plan" ? "btn-primary" : "btn-ghost"}`}
-                onClick={() => setActiveTab("plan")}
-              >
-                <FileText size={13} />
-                Campaign Plan & Compliance
-              </button>
-            </div>
+            <SegmentedTabs
+              ariaLabel="Campaign review sections"
+              value={activeTab}
+              onChange={setActiveTab}
+              options={[
+                {
+                  value: "prospects" as const,
+                  label: `Prospects (${selectedCount} of ${blueprint.prospects.length} selected)`,
+                },
+                { value: "plan" as const, label: "Campaign plan" },
+              ]}
+            />
 
             {activeTab === "prospects" && (
               <div className="stack" style={{ gap: 10, maxHeight: "52vh", overflowY: "auto", paddingRight: 4 }}>
                 {blueprint.prospects.length === 0 ? (
-                  <Banner tone="warn">
-                    No publicly verified prospects matched this exact search query. Try adjusting the target location or
-                    industry in the Campaign Plan tab and click Retry, or add leads manually later.
-                  </Banner>
+                  <EmptyState
+                    title="No verified prospects found"
+                    actions={
+                      <button type="button" className="btn btn-sm" onClick={() => setActiveTab("plan")}>
+                        Adjust the plan
+                      </button>
+                    }
+                  >
+                    Nothing public and verifiable matched this search. Widen the location or audience in the
+                    campaign plan and regenerate, or add prospects by hand later.
+                  </EmptyState>
                 ) : (
                   blueprint.prospects.map((prospect) => (
                     <div
                       key={prospect.id}
                       style={{
-                        border: `1px solid ${prospect.selected ? "var(--teal-deep, #0f766e)" : "var(--line)"}`,
+                        border: `1px solid ${prospect.selected ? "var(--accent)" : "var(--line)"}`,
                         borderRadius: 10,
                         padding: 12,
                         background: prospect.selected ? "var(--surface)" : "var(--surface-2)",
@@ -404,8 +403,8 @@ export function GrowthExecuteModal({
                         <div className="row" style={{ gap: 6, flexShrink: 0, alignItems: "center", flexWrap: "wrap" }}>
                           {prospect.email && (
                             <Badge tone={prospect.mxVerified ? "ok" : "warn"}>
-                              {prospect.emailType === "direct" ? "Direct" : "Role"}
-                              {prospect.mxVerified ? " · MX OK" : ""}
+                              {prospect.emailType === "direct" ? "Direct inbox" : "Role inbox"}
+                              {prospect.mxVerified ? " · MX verified" : ""}
                             </Badge>
                           )}
                           {prospect.phone && <Badge tone="info">{prospect.phone}</Badge>}
@@ -418,7 +417,7 @@ export function GrowthExecuteModal({
                                   : undefined
                             }
                           >
-                            {prospect.buyingIntentScore}/100 {prospect.buyingIntentLevel.toUpperCase()} INTENT
+                            {prospect.buyingIntentScore} / 100 · {prospect.buyingIntentLevel} intent
                           </Badge>
                           <button
                             type="button"
@@ -443,7 +442,7 @@ export function GrowthExecuteModal({
                         }}
                       >
                         <div className="strong" style={{ fontSize: 11.5, marginBottom: 3 }}>
-                          Why they are likely to pay:
+                          Why they may buy
                         </div>
                         <div>{prospect.buyingIntentReasoning}</div>
                         {prospect.signals.length > 0 && (
@@ -460,7 +459,7 @@ export function GrowthExecuteModal({
                                   background: "var(--surface)",
                                 }}
                               >
-                                {sig.strength === "strong" ? "●" : "○"} {sig.signal}
+                                {sig.signal}
                               </span>
                             ))}
                           </div>
@@ -471,6 +470,7 @@ export function GrowthExecuteModal({
                       <div className="grid grid-3" style={{ gap: 8, marginTop: 10 }}>
                         <Field label="Decision maker">
                           <input
+                            className="input"
                             value={prospect.contactName}
                             onChange={(e) => updateProspectField(prospect.id, "contactName", e.target.value)}
                             placeholder="Not found"
@@ -478,16 +478,18 @@ export function GrowthExecuteModal({
                         </Field>
                         <Field label="Role">
                           <input
+                            className="input"
                             value={prospect.role}
                             onChange={(e) => updateProspectField(prospect.id, "role", e.target.value)}
-                            placeholder="e.g. Founder / CEO"
+                            placeholder="Founder, manager…"
                           />
                         </Field>
-                        <Field label="Public business email">
+                        <Field label="Business email" hint="No draft is written without one.">
                           <input
+                            className="input"
                             value={prospect.email}
                             onChange={(e) => updateProspectField(prospect.id, "email", e.target.value)}
-                            placeholder="Not found (no draft until added)"
+                            placeholder="Not found"
                           />
                         </Field>
                       </div>
@@ -506,7 +508,7 @@ export function GrowthExecuteModal({
                               href={soc.url}
                               target="_blank"
                               rel="noopener noreferrer"
-                              style={{ color: "var(--teal-deep)", textDecoration: "underline" }}
+                              style={{ color: "var(--accent-ink)" }}
                             >
                               {soc.platform}
                             </a>
@@ -518,7 +520,7 @@ export function GrowthExecuteModal({
                             target="_blank"
                             rel="noopener noreferrer"
                             className="tiny row"
-                            style={{ gap: 4, color: "var(--teal-deep)" }}
+                            style={{ gap: 4, color: "var(--accent-ink)" }}
                           >
                             Source ({prospect.sourceDate}) <ExternalLink size={11} />
                           </a>
@@ -535,12 +537,14 @@ export function GrowthExecuteModal({
                 <div className="grid grid-2" style={{ gap: 10 }}>
                   <Field label="Campaign name">
                     <input
+                      className="input"
                       value={blueprint.campaignName}
                       onChange={(e) => setBlueprint({ ...blueprint, campaignName: e.target.value })}
                     />
                   </Field>
-                  <Field label="Channel & cadence">
+                  <Field label="Channel and timing">
                     <input
+                      className="input"
                       value={blueprint.channel}
                       onChange={(e) => setBlueprint({ ...blueprint, channel: e.target.value })}
                     />
@@ -550,12 +554,14 @@ export function GrowthExecuteModal({
                 <div className="grid grid-2" style={{ gap: 10 }}>
                   <Field label="Target location">
                     <input
+                      className="input"
                       value={blueprint.targetLocation}
                       onChange={(e) => setBlueprint({ ...blueprint, targetLocation: e.target.value })}
                     />
                   </Field>
-                  <Field label="Target niche / audience">
+                  <Field label="Audience">
                     <input
+                      className="input"
                       value={blueprint.targetAudience}
                       onChange={(e) => setBlueprint({ ...blueprint, targetAudience: e.target.value })}
                     />
@@ -565,12 +571,14 @@ export function GrowthExecuteModal({
                 <div className="grid grid-2" style={{ gap: 10 }}>
                   <Field label="Campaign goal">
                     <input
+                      className="input"
                       value={blueprint.goal}
                       onChange={(e) => setBlueprint({ ...blueprint, goal: e.target.value })}
                     />
                   </Field>
                   <Field label="Daily send limit">
                     <input
+                      className="input"
                       type="number"
                       min={1}
                       max={100}
@@ -585,8 +593,9 @@ export function GrowthExecuteModal({
                   </Field>
                 </div>
 
-                <Field label="Messaging angle & hook">
+                <Field label="Angle and opening line">
                   <textarea
+                    className="textarea"
                     rows={2}
                     value={`${blueprint.messagingAngle}\nHook: ${blueprint.hook}`}
                     onChange={(e) => setBlueprint({ ...blueprint, messagingAngle: e.target.value })}
@@ -595,13 +604,15 @@ export function GrowthExecuteModal({
 
                 <Field label="Email subject line">
                   <input
+                    className="input"
                     value={blueprint.subjectLine}
                     onChange={(e) => setBlueprint({ ...blueprint, subjectLine: e.target.value })}
                   />
                 </Field>
 
-                <Field label="Sample outreach message (uses your Knowledge-Brain voice)">
+                <Field label="Sample email" hint="Written in the voice from your knowledge base.">
                   <textarea
+                    className="textarea"
                     rows={5}
                     value={blueprint.sampleEmailBody}
                     onChange={(e) => setBlueprint({ ...blueprint, sampleEmailBody: e.target.value })}
@@ -618,7 +629,7 @@ export function GrowthExecuteModal({
                 >
                   <div className="strong tiny" style={{ marginBottom: 4 }}>
                     <AlertTriangle size={12} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                    Privacy & Anti-Spam Compliance Checklist
+                    Privacy and anti-spam checks
                   </div>
                   <ul className="tiny muted" style={{ paddingLeft: 18, margin: 0 }}>
                     {blueprint.complianceChecklist.map((item, idx) => (
@@ -649,7 +660,7 @@ export function GrowthExecuteModal({
                   onClick={() => void handleApproveAndSave()}
                   disabled={saving}
                 >
-                  {saving ? "Saving campaign…" : `Approve & Create Campaign (${selectedCount} prospects)`}
+                  {saving ? "Saving…" : `Create campaign (${selectedCount} selected)`}
                 </button>
               </div>
             </div>

@@ -14,9 +14,10 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { formatApproxEta } from "@/components/BackgroundJobsBar";
-import { BrandLoader } from "@/components/BrandLoader";
 import { GrowthProfileForm } from "@/components/GrowthProfileForm";
-import { Badge, Banner, Card, Empty } from "@/components/ui";
+import { Badge, Banner, Card, LoadingState } from "@/components/ui";
+import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
+import { fmtDay } from "@/lib/format";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { GrowthExecuteModal } from "@/components/GrowthExecuteModal";
 import { NarratorControl } from "@/components/NarratorControl";
@@ -91,7 +92,14 @@ function GrowthAdvisorContent() {
   if (loading) {
     return (
       <main className="page">
-        <BrandLoader fullScreen />
+        <WorkspaceHeader
+          eyebrow="Strategy"
+          title="Growth Advisor"
+          summary="Market research for your offer, turned into campaigns you can run."
+        />
+        <Card>
+          <LoadingState label="Loading your profile and last report…" lines={4} />
+        </Card>
       </main>
     );
   }
@@ -101,36 +109,54 @@ function GrowthAdvisorContent() {
       <WorkspaceHeader
         eyebrow="Strategy"
         title="Growth Advisor"
-        summary="Live research on your offer, price point and location — turned into campaigns you can run today."
+        summary="Market research for your offer, price point and location — turned into campaigns you can run. Research only runs when you start it."
         primary={
           report ? (
             <button type="button" className="btn btn-sm btn-primary" onClick={() => openExecute(null)}>
-              <Play size={13} />
-              Execute overall plan
+              <Play size={13} aria-hidden="true" />
+              Turn plan into a campaign
             </button>
-          ) : undefined
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => void runResearch({ force: true })}
+              disabled={researching || !completeness.complete}
+              title={completeness.complete ? undefined : "Complete your business profile first"}
+            >
+              <Play size={13} aria-hidden="true" />
+              {researching ? "Researching…" : "Start research"}
+            </button>
+          )
         }
         secondary={
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void runResearch({ force: true })}
-            disabled={researching || !completeness.complete}
-          >
-            <RefreshCw size={13} className={researching ? "spin" : ""} />
-            {researching ? "Researching web…" : report ? "Run research again" : "Start research"}
-          </button>
+          report ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void runResearch({ force: true })}
+              disabled={researching || !completeness.complete}
+            >
+              <RefreshCw size={13} className={researching ? "spin" : ""} aria-hidden="true" />
+              {researching ? "Researching…" : "Run research again"}
+            </button>
+          ) : (
+            <button type="button" className="btn btn-sm" onClick={() => setProfileExpanded(true)}>
+              Edit profile
+            </button>
+          )
         }
         more={
           report
             ? [
                 {
                   label: "Start a new analysis",
+                  section: "Analysis",
                   onSelect: () => {
                     setExecuteOpen(false);
                     setSelectedPlayId(null);
                     void clearReport();
-                    toast.success("Ready for a fresh analysis", "Press Start research when you want a new thesis. Nothing runs until then.");
+                    toast.success("Ready for a fresh analysis", "Press Start research when you want a new report. Nothing runs until then.");
                   },
                 },
               ]
@@ -141,16 +167,16 @@ function GrowthAdvisorContent() {
       <div className="stack" style={{ gap: 16 }}>
         {/* Profile completeness prompt / inline editor */}
         <Card
-          title="Your Business Profile"
+          title="Business profile"
           sub={
             completeness.complete
               ? `${profile.industry || "Business profile"} · ${profile.priceRange || "Offer configured"} · ${profile.location || "Market set"}`
-              : `Profile ${completeness.score}% complete — fill in missing details below to unlock personalised research`
+              : `Profile ${completeness.score}% complete. Add the missing details so research can be specific to your business.`
           }
           actions={
             <div className="row" style={{ gap: 8 }}>
               <Badge tone={completeness.complete ? "ok" : "warn"}>
-                {completeness.complete ? "Ready" : `Missing: ${completeness.missingFields.length}`}
+                {completeness.complete ? "Ready" : `${completeness.missingFields.length} field${completeness.missingFields.length === 1 ? "" : "s"} missing`}
               </Badge>
               <button
                 type="button"
@@ -175,11 +201,11 @@ function GrowthAdvisorContent() {
             <Banner tone="warn">
               <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
                 <span>
-                  Please complete: <strong>{completeness.missingFields.join(", ")}</strong> so Growth Advisor can research
-                  real opportunities for your business.
+                  Still needed: <strong>{completeness.missingFields.join(", ")}</strong>. Research stays off until
+                  the profile is complete.
                 </span>
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => setProfileExpanded(true)}>
-                  Complete profile now
+                  Complete profile
                 </button>
               </div>
             </Banner>
@@ -202,47 +228,34 @@ function GrowthAdvisorContent() {
         {/* Live Background Research Progress & Errors */}
         {researching && (
           <Card
-            title="Live Market Research in Progress"
+            title="Research in progress"
             sub={
               researchJob
-                ? `${researchJob.progressPct}% complete${formatApproxEta(researchJob.estimatedSecondsRemaining) ? ` · ${formatApproxEta(researchJob.estimatedSecondsRemaining)}` : ""}`
-                : "Starting background research…"
+                ? `${researchJob.progressPct}% done${formatApproxEta(researchJob.estimatedSecondsRemaining) ? ` · ${formatApproxEta(researchJob.estimatedSecondsRemaining)}` : ""}`
+                : "Starting…"
             }
           >
             <div className="stack" style={{ gap: 12 }}>
               <div className="row" style={{ gap: 12, alignItems: "center" }}>
-                <BrandLoader size={40} />
                 <div style={{ flex: 1 }}>
                   <div className="strong tiny">
                     {researchJob?.currentStep || "Searching for businesses like yours"}
                   </div>
                   <div className="tiny muted">
-                    You can continue working on other pages — this runs safely in the background and saves to your account.
+                    You can leave this page. Research continues in the background and the report is saved to your account.
                   </div>
                 </div>
               </div>
 
               <div
+                className="progress-track"
                 role="progressbar"
+                aria-label="Research progress"
                 aria-valuenow={researchJob?.progressPct ?? 12}
                 aria-valuemin={0}
                 aria-valuemax={100}
-                style={{
-                  height: 7,
-                  borderRadius: 999,
-                  background: "var(--surface-2)",
-                  border: "1px solid var(--line-soft)",
-                  overflow: "hidden",
-                }}
               >
-                <div
-                  style={{
-                    height: "100%",
-                    width: `${researchJob?.progressPct ?? 12}%`,
-                    background: "var(--teal-deep, #0f766e)",
-                    transition: "width 0.35s ease",
-                  }}
-                />
+                <span style={{ width: `${researchJob?.progressPct ?? 12}%` }} />
               </div>
 
               {researchJob && researchJob.steps.length > 0 && (
@@ -302,16 +315,16 @@ function GrowthAdvisorContent() {
         {/* Overall Strategy Banner */}
         {report && (
           <Card
-            title="Strategic Growth Thesis"
-            sub={`Researched ${new Date(report.generatedAt).toLocaleString()} · Powered by your Knowledge Base, live Supabase pipeline metrics & 2026 market search`}
+            title="Growth thesis"
+            sub={`Researched ${fmtDay(report.generatedAt)} · From your knowledge base, pipeline and current market sources`}
             actions={
               <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                 <NarratorControl
                   text={`Overall Growth Strategy: ${report.overallStrategy}. Top recommendation: ${report.recommendations[0]?.title ?? ""}. ${report.recommendations[0]?.summary ?? ""}`}
                 />
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => openExecute(null)}>
-                  <Play size={12} />
-                  Execute full strategy
+                  <Play size={12} aria-hidden="true" />
+                  Turn into a campaign
                 </button>
               </div>
             }
@@ -321,7 +334,7 @@ function GrowthAdvisorContent() {
               <div className="row" style={{ flexWrap: "wrap", gap: 8, alignItems: "center" }}>
                 <span className="tiny muted row" style={{ gap: 4 }}>
                   <Globe size={12} />
-                  Live web sources:
+                  Sources:
                 </span>
                 {report.sources.slice(0, 6).map((src, i) => (
                   <a
@@ -335,7 +348,7 @@ function GrowthAdvisorContent() {
                       padding: "2px 8px",
                       borderRadius: 6,
                       border: "1px solid var(--line)",
-                      color: "var(--teal-deep)",
+                      color: "var(--accent-ink)",
                       background: "var(--surface-2)",
                       maxWidth: 220,
                       overflow: "hidden",
@@ -355,8 +368,8 @@ function GrowthAdvisorContent() {
         {/* 2. What's saturated and what to avoid */}
         {report?.saturatedAngles && report.saturatedAngles.length > 0 && (
           <Card
-            title="What's Saturated & What to Avoid"
-            sub="Overcrowded angles and commoditized pitches burning your replies right now"
+            title="Angles to avoid"
+            sub="Overused pitches in your market, and what to say instead."
           >
             <div className="grid grid-2" style={{ gap: 10 }}>
               {report.saturatedAngles.map((item, idx) => (
@@ -384,7 +397,7 @@ function GrowthAdvisorContent() {
                       target="_blank"
                       rel="noopener noreferrer"
                       className="tiny row"
-                      style={{ gap: 4, color: "var(--teal-deep)", marginTop: 6 }}
+                      style={{ gap: 4, color: "var(--accent-ink)", marginTop: 6 }}
                     >
                       {item.sourceTitle || item.sourceUrl} <ExternalLink size={10} />
                     </a>
@@ -400,8 +413,8 @@ function GrowthAdvisorContent() {
           <div className="grid grid-2" style={{ gap: 14 }}>
             {report.marketPulse && report.marketPulse.length > 0 && (
               <Card
-                title="Live Market Pulse (Trending Now in Your Field)"
-                sub="Verified 2026 signals shaping buyer urgency right now"
+                title="Market signals"
+                sub="Current signals affecting buyers in your field, with sources."
               >
                 <div className="stack" style={{ gap: 10 }}>
                   {report.marketPulse.map((item, idx) => (
@@ -426,7 +439,7 @@ function GrowthAdvisorContent() {
                           target="_blank"
                           rel="noopener noreferrer"
                           className="tiny row"
-                          style={{ gap: 4, color: "var(--teal-deep)" }}
+                          style={{ gap: 4, color: "var(--accent-ink)" }}
                         >
                           {item.sourceTitle || item.sourceUrl} <ExternalLink size={10} />
                         </a>
@@ -439,12 +452,12 @@ function GrowthAdvisorContent() {
 
             {report.pipelineDiagnosis && (
               <Card
-                title="Candid Pipeline & Positioning Diagnosis"
-                sub="Grounded in your live workspace leads, replies & Knowledge Base"
+                title="Pipeline diagnosis"
+                sub="Based on your leads, replies and knowledge base."
                 actions={
                   report.pipelineDiagnosis.untouchedLeadsCount > 0 ? (
                     <Badge tone="warn">
-                      {report.pipelineDiagnosis.untouchedLeadsCount} untouched lead
+                      {report.pipelineDiagnosis.untouchedLeadsCount} untouched prospect
                       {report.pipelineDiagnosis.untouchedLeadsCount === 1 ? "" : "s"}
                     </Badge>
                   ) : undefined
@@ -454,7 +467,7 @@ function GrowthAdvisorContent() {
                   <p style={{ margin: 0, fontSize: 13.2, lineHeight: 1.55 }}>{report.pipelineDiagnosis.summary}</p>
                   {report.pipelineDiagnosis.strengths.length > 0 && (
                     <div>
-                      <div className="label" style={{ marginBottom: 4 }}>What works in your positioning</div>
+                      <div className="label" style={{ marginBottom: 4 }}>What is working</div>
                       <ul className="tiny" style={{ paddingLeft: 16, margin: 0 }}>
                         {report.pipelineDiagnosis.strengths.map((s, i) => (
                           <li key={i}>{s}</li>
@@ -464,7 +477,7 @@ function GrowthAdvisorContent() {
                   )}
                   {report.pipelineDiagnosis.bottlenecks.length > 0 && (
                     <div>
-                      <div className="label" style={{ marginBottom: 4 }}>Honest bottlenecks to fix</div>
+                      <div className="label" style={{ marginBottom: 4 }}>Bottlenecks</div>
                       <ul className="tiny muted" style={{ paddingLeft: 16, margin: 0 }}>
                         {report.pipelineDiagnosis.bottlenecks.map((b, i) => (
                           <li key={i}>{b}</li>
@@ -474,7 +487,7 @@ function GrowthAdvisorContent() {
                   )}
                   {report.pipelineDiagnosis.quickWinAction && (
                     <Banner tone="info">
-                      <strong>Fastest win right now:</strong> {report.pipelineDiagnosis.quickWinAction}
+                      <strong>Quickest win:</strong> {report.pipelineDiagnosis.quickWinAction}
                     </Banner>
                   )}
                 </div>
@@ -486,8 +499,8 @@ function GrowthAdvisorContent() {
         {/* 3. Top 3 Ranked Growth Plays */}
         {report?.topPlays && report.topPlays.length > 0 && (
           <Card
-            title="Top 3 Ranked Growth Plays"
-            sub="Micro-niche focus, wedge offers tailored to your Knowledge Base, and 1-click campaign execution"
+            title="Recommended plays"
+            sub="Ranked by likely return. Pick one to build a campaign around it."
           >
             <div className="grid grid-3" style={{ gap: 12 }}>
               {report.topPlays.map((play) => {
@@ -503,24 +516,24 @@ function GrowthAdvisorContent() {
                       gap: 8,
                       padding: 12,
                       borderRadius: 10,
-                      border: selectedPlayId === play.linkedRecommendationId ? "1px solid var(--teal-deep)" : "1px solid var(--line)",
+                      border: selectedPlayId === play.linkedRecommendationId ? "1px solid var(--accent)" : "1px solid var(--line)",
                       background: "var(--surface-2)",
                       justifyContent: "space-between",
                     }}
                   >
                     <div className="stack" style={{ gap: 6 }}>
                       <div className="row" style={{ justifyContent: "space-between", gap: 6 }}>
-                        <Badge tone="ok">Play #{play.rank}</Badge>
+                        <Badge tone="ok">#{play.rank}</Badge>
                         <span className="tiny muted">{play.realisticWeeklyTarget}</span>
                       </div>
                       <div className="strong" style={{ fontSize: 13.6 }}>{play.title}</div>
                       <div className="tiny">
                         <span className="muted">Target:</span> <strong>{play.microNiche}</strong> · {play.geoFocus}
                       </div>
-                      <div className="tiny muted"><strong>Why now:</strong> {play.whyNow}</div>
-                      <div className="tiny"><strong>Wedge offer:</strong> {play.wedgeOffer}</div>
-                      <div className="tiny muted"><strong>Hook:</strong> {play.openingHook}</div>
-                      <div className="tiny muted"><strong>Channels + Referral:</strong> {play.channelSequence} {play.referralLoop ? `· ${play.referralLoop}` : ""}</div>
+                      <div className="tiny muted"><strong>Why now.</strong> {play.whyNow}</div>
+                      <div className="tiny"><strong>Opening offer.</strong> {play.wedgeOffer}</div>
+                      <div className="tiny muted"><strong>Opening line.</strong> {play.openingHook}</div>
+                      <div className="tiny muted"><strong>Channels.</strong> {play.channelSequence} {play.referralLoop ? `· ${play.referralLoop}` : ""}</div>
                     </div>
                     <button
                       type="button"
@@ -532,7 +545,7 @@ function GrowthAdvisorContent() {
                       }}
                     >
                       <Play size={12} />
-                      Find Verified Prospects for This Play →
+                      Use this play
                     </button>
                   </div>
                 );
@@ -541,44 +554,71 @@ function GrowthAdvisorContent() {
           </Card>
         )}
 
-        {/* Category Filter Tabs */}
         {report && report.recommendations.length > 0 && (
-          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className={`btn btn-sm ${categoryFilter === "all" ? "btn-primary" : ""}`}
-              onClick={() => setCategoryFilter("all")}
-            >
-              All ({report.recommendations.length})
-            </button>
-            {(Object.keys(CATEGORY_LABELS) as RecommendationCategory[]).map((cat) => {
-              const count = report.recommendations.filter((r) => r.category === cat).length;
-              if (count === 0) return null;
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  className={`btn btn-sm ${categoryFilter === cat ? "btn-primary" : ""}`}
-                  onClick={() => setCategoryFilter(cat)}
-                >
-                  {CATEGORY_LABELS[cat]} ({count})
-                </button>
-              );
-            })}
+          <div>
+            <h2 style={{ fontSize: 17, margin: "4px 0 10px" }}>Recommendations</h2>
+            <SegmentedTabs
+              ariaLabel="Filter recommendations by category"
+              value={categoryFilter}
+              onChange={setCategoryFilter}
+              options={[
+                { value: "all" as const, label: "All", count: report.recommendations.length },
+                ...(Object.keys(CATEGORY_LABELS) as RecommendationCategory[])
+                  .map((cat) => ({
+                    value: cat,
+                    label: CATEGORY_LABELS[cat],
+                    count: report.recommendations.filter((r) => r.category === cat).length,
+                  }))
+                  .filter((option) => option.count > 0),
+              ]}
+            />
           </div>
         )}
 
         {/* Recommendations List */}
-        {completeness.complete && !researching && (!report || report.recommendations.length === 0) && !error && (
-          <Empty title="No research yet">
-            <p style={{ margin: "0 0 10px" }}>
-              Research reads live market sources with AI and can use your AI allowance. It only runs
-              when you press the button — opening this page never starts it.
-            </p>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => void runResearch({ force: true })}>
-              Start research
-            </button>
-          </Empty>
+        {!researching && (!report || report.recommendations.length === 0) && !error && (
+          <Card
+            title="Research has not run yet"
+            sub="Opening this page never starts research, and nothing is charged to your AI allowance until you press the button."
+          >
+            <div className="grid grid-3" style={{ gap: 16, marginBottom: 18 }}>
+              {[
+                ["1 · Reads your profile", "Your offer, price point, location and knowledge base set the brief."],
+                ["2 · Checks the market", "Current web sources, with links, so claims can be checked."],
+                ["3 · Ranks the plays", "Recommendations you can turn into a campaign, one at a time."],
+              ].map(([heading, body]) => (
+                <div key={heading}>
+                  <div className="strong" style={{ fontSize: 13.5, marginBottom: 4 }}>
+                    {heading}
+                  </div>
+                  <p className="tiny muted" style={{ margin: 0, lineHeight: 1.55 }}>
+                    {body}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              {completeness.complete ? (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void runResearch({ force: true })}
+                >
+                  <Play size={13} aria-hidden="true" />
+                  Start research
+                </button>
+              ) : (
+                <button type="button" className="btn btn-primary" onClick={() => setProfileExpanded(true)}>
+                  Complete your profile first
+                </button>
+              )}
+              <span className="tiny muted">
+                {completeness.complete
+                  ? "Runs in the background. You can keep working while it finishes."
+                  : `${completeness.missingFields.length} profile field${completeness.missingFields.length === 1 ? "" : "s"} still needed: ${completeness.missingFields.join(", ")}.`}
+              </span>
+            </div>
+          </Card>
         )}
 
         <div className="grid grid-2" style={{ gap: 14 }}>
@@ -598,7 +638,7 @@ function GrowthAdvisorContent() {
                       <Badge
                         tone={rec.impact === "high" ? "ok" : rec.impact === "medium" ? "warn" : undefined}
                       >
-                        {rec.impact.toUpperCase()} IMPACT
+                        {rec.impact} impact
                       </Badge>
                       <Badge>{rec.confidence}% confidence</Badge>
                     </div>
@@ -606,9 +646,9 @@ function GrowthAdvisorContent() {
                 >
                   <div className="stack" style={{ gap: 10 }}>
                     {rec.basedOnAnalytics && (
-                      <div className="tiny row" style={{ gap: 5, color: "var(--teal-deep)", fontWeight: 600 }}>
+                      <div className="tiny row" style={{ gap: 5, color: "var(--accent-ink)", fontWeight: 600 }}>
                         <TrendingUp size={12} />
-                        Informed by your campaign analytics
+                        Based on your campaign results
                       </div>
                     )}
 
@@ -624,10 +664,10 @@ function GrowthAdvisorContent() {
                       }}
                     >
                       <div style={{ marginBottom: 4 }}>
-                        <strong>Why it works:</strong> {rec.reason}
+                        <strong>Why it works.</strong> {rec.reason}
                       </div>
                       <div className="muted">
-                        <strong>Evidence:</strong> {rec.evidence}
+                        <strong>Evidence.</strong> {rec.evidence}
                       </div>
                       {rec.sourceUrl && (
                         <div style={{ marginTop: 6 }}>
@@ -636,7 +676,7 @@ function GrowthAdvisorContent() {
                             target="_blank"
                             rel="noopener noreferrer"
                             className="tiny row"
-                            style={{ gap: 4, color: "var(--teal-deep)" }}
+                            style={{ gap: 4, color: "var(--accent-ink)" }}
                           >
                             Source: {rec.sourceTitle || rec.sourceUrl} <ExternalLink size={11} />
                           </a>
@@ -652,25 +692,26 @@ function GrowthAdvisorContent() {
                         fontSize: 11.8,
                         padding: "8px 10px",
                         borderRadius: 8,
-                        border: "1px dashed var(--line)",
+                        border: "1px solid var(--line-soft)",
+                        background: "var(--surface-2)",
                       }}
                     >
                       <div>
-                        <span className="muted">Target market:</span>{" "}
+                        <span className="muted">Location</span>{" "}
                         <strong>{rec.suggestedAction.targetLocation}</strong>
                       </div>
                       <div>
-                        <span className="muted">Audience:</span>{" "}
+                        <span className="muted">Audience</span>{" "}
                         <strong>{rec.suggestedAction.targetIndustry}</strong>
                       </div>
                       <div>
-                        <span className="muted">Channel & timing:</span>{" "}
+                        <span className="muted">Channel</span>{" "}
                         <strong>
                           {rec.suggestedAction.channel} ({rec.suggestedAction.timing})
                         </strong>
                       </div>
                       <div>
-                        <span className="muted">Hook / Subject:</span>{" "}
+                        <span className="muted">Subject line</span>{" "}
                         <strong>{rec.suggestedAction.subjectLine || rec.suggestedAction.angle}</strong>
                       </div>
                     </div>
@@ -693,8 +734,8 @@ function GrowthAdvisorContent() {
                         className="btn btn-primary btn-sm"
                         onClick={() => openExecute(rec)}
                       >
-                        <Play size={12} />
-                        Execute
+                        <Play size={12} aria-hidden="true" />
+                        Turn into a campaign
                       </button>
                     </div>
                   </div>
@@ -724,7 +765,9 @@ export default function GrowthAdvisorPage() {
     <Suspense
       fallback={
         <main className="page">
-          <BrandLoader fullScreen />
+          <Card>
+            <LoadingState label="Loading Growth Advisor…" lines={4} />
+          </Card>
         </main>
       }
     >
