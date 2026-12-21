@@ -28,6 +28,7 @@ function mission(patch: Partial<AutopilotMission> = {}): AutopilotMission {
     auto_repaired_items: 0,
     held_items: 1,
     failed_items: 0,
+    skipped_items: 0,
     paused_until: null,
     last_activity_log: "Hiccup — retrying shortly.",
     last_error: null,
@@ -145,4 +146,146 @@ test("claim migration counts stale attempts, terminates at cap, isolates retries
   assert.match(sql, /failed_items = failed_items \+ terminal_count/);
   assert.match(sql, /order by attempts asc,[\s\S]*research_done[\s\S]*updated_at asc/);
   assert.match(sql, /revoke all on function public\.claim_autopilot_items/);
+});
+
+import {
+  collapseMissionFeed,
+  deriveMissionCounters,
+  describeMissionFinish,
+  describeMissionProgress,
+  missionProgressPercent,
+} from "./autopilot/plan";
+
+type SimItem = { status: string; repair_attempts: number; current_step?: string | null };
+const sim = (status: string, repair = 0, step: string | null = null): SimItem => ({
+  status,
+  repair_attempts: repair,
+  current_step: step,
+});
+
+test("counters derive from item statuses and sum to the total (live 19-email mission)", () => {
+  // Stored counters said 3 finished + 3 held + 5 set aside = 11 of 19 at
+  // 58% "All done". Item rows are the truth: every item is terminal.
+  const items: SimItem[] = [
+    ...Array.from({ length: 3 }, () => sim("completed", 1)),
+    ...Array.from({ length: 4 }, () => sim("completed")),
+    ...Array.from({ length: 3 }, () => sim("held", 2)),
+    ...Array.from({ length: 9 }, () => sim("failed")),
+  ];
+  const counters = deriveMissionCounters(items);
+  assert.equal(counters.total, 19);
+  assert.equal(counters.completed, 7);
+  assert.equal(counters.autoRepaired, 3); // held items' repair attempts do not count
+  assert.equal(counters.held, 3);
+  assert.equal(counters.failed, 9);
+  assert.equal(counters.terminal, 19);
+  assert.equal(counters.remaining, 0);
+  assert.equal(counters.allTerminal, true);
+  assert.equal(
+    counters.completed + counters.held + counters.failed + counters.skipped,
+    counters.total,
+  );
+  assert.equal(describeMissionFinish(counters), "All done — 7 finished, 3 held, 9 set aside.");
+  assert.equal(
+    missionProgressPercent({
+      completed_items: counters.completed,
+      held_items: counters.held,
+      failed_items: counters.failed,
+      skipped_items: counters.skipped,
+      total_items: counters.total,
+    }),
+    100,
+  );
+});
+
+test("research_done, cooling retries and unknown states block finishing", () => {
+  const stages: SimItem[][] = [
+    [sim("completed"), sim("queued", 0, "research_done")],
+    [sim("completed"), sim("queued")], // waiting out a retry/cooling window
+    [sim("completed"), sim("processing", 0, "gatekeeper")],
+    [sim("completed"), sim("some_future_state")],
+    [],
+  ];
+  for (const items of stages) {
+    const counters = deriveMissionCounters(items);
+    assert.equal(counters.allTerminal, false, JSON.stringify(items));
+    assert.ok(counters.remaining > 0 || counters.total === 0);
+  }
+  // research_done -> rewrite -> completed flips remaining to terminal.
+  const item = sim("queued", 0, "research_done");
+  assert.equal(deriveMissionCounters([item]).remaining, 1);
+  item.status = "processing";
+  item.current_step = "rewrite";
+  assert.equal(deriveMissionCounters([item]).allTerminal, false);
+  item.status = "completed";
+  item.repair_attempts = 1;
+  const done = deriveMissionCounters([item]);
+  assert.equal(done.allTerminal, true);
+  assert.equal(done.autoRepaired, 1);
+});
+
+test("held -> set aside reclassification keeps terminal count and total reconciled", () => {
+  const items = [sim("held", 2), sim("completed"), sim("queued")];
+  let counters = deriveMissionCounters(items);
+  assert.equal(counters.held, 1);
+  assert.equal(counters.terminal, 2);
+  // Stale-lock recovery / cap reclassifies the held item as failed.
+  items[0].status = "failed";
+  counters = deriveMissionCounters(items);
+  assert.equal(counters.held, 0);
+  assert.equal(counters.failed, 1);
+  assert.equal(counters.terminal, 2); // no double count, no loss
+  assert.equal(counters.allTerminal, false); // one still queued
+  items[2].status = "skipped";
+  counters = deriveMissionCounters(items);
+  assert.equal(counters.allTerminal, true);
+  assert.equal(counters.terminal, counters.total);
+  assert.equal(describeMissionFinish(counters), "All done — 1 finished, 0 held, 1 set aside, 1 skipped.");
+});
+
+test("terminal count is monotonic across stage transitions (no 4 -> 3 regression)", () => {
+  const items = Array.from({ length: 5 }, () => sim("queued"));
+  const transitions: [number, string][] = [
+    [0, "processing"],
+    [0, "completed"],
+    [1, "processing"],
+    [1, "held"],
+    [2, "failed"], // stale recovery at cap
+    [3, "completed"],
+    [4, "skipped"],
+  ];
+  let previousTerminal = 0;
+  let previousCompleted = 0;
+  for (const [index, status] of transitions) {
+    items[index].status = status;
+    const counters = deriveMissionCounters(items);
+    assert.ok(counters.terminal >= previousTerminal, `${status} regressed terminal`);
+    assert.ok(counters.completed >= previousCompleted, `${status} regressed completed`);
+    previousTerminal = counters.terminal;
+    previousCompleted = counters.completed;
+  }
+  assert.equal(previousTerminal, 5);
+});
+
+test("progress wording parts sum to processed; finished feed never says retrying", () => {
+  const line = describeMissionProgress({
+    total_items: 19,
+    completed_items: 3,
+    auto_repaired_items: 1,
+    held_items: 3,
+    failed_items: 5,
+    skipped_items: 8,
+  });
+  assert.equal(line, "19 of 19 processed · 3 finished · 1 auto-repaired · 3 held · 5 set aside · 8 skipped");
+
+  const feed = [
+    { at: "2026-12-21T10:00:00Z", text: "Hiccup on Grace Presbyterian — retrying shortly.", tone: "warn" as const },
+    { at: "2026-12-21T10:01:00Z", text: "Hiccup on Westview Baptist — retrying shortly.", tone: "warn" as const },
+    { at: "2026-12-21T10:02:00Z", text: "All done — 3 finished, 3 held, 5 set aside.", tone: "ok" as const },
+  ];
+  const running = collapseMissionFeed(feed, "Working", false);
+  assert.match(running[0].text, /2 prospects hit a hiccup — retrying automatically\./);
+  const finished = collapseMissionFeed(feed, "Finished — 19 of 19 processed", true);
+  assert.equal(finished.length, 1);
+  assert.doesNotMatch(finished.map((e) => e.text).join(" "), /retrying/i);
 });

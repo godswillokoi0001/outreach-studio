@@ -29,12 +29,13 @@ import {
   autopilotRetryDecision,
   classifyAutopilotFailure,
   coolingDownUntilIso,
+  describeMissionFinish,
   missionIsActive,
   retryAfterMsFrom,
 } from "./plan";
 import {
   claimAutopilotItems,
-  countRemainingItems,
+  countMissionCounters,
   getAutopilotMission,
   getAutopilotMissionById,
   heartbeatAutopilotMission,
@@ -371,6 +372,29 @@ async function releaseUnprocessed(ownerId: string, items: AutopilotMissionItem[]
 }
 
 /**
+ * Finish only when every item is terminal, with counters derived from the
+ * item rows at that moment. Returns the finished mission, or null when work
+ * remains (queued incl. research_done/cooling, processing, unknown states).
+ * This is the reconciliation point: stored counters are overwritten with
+ * the derived truth, so final parts always sum to the total.
+ */
+async function maybeFinishMission(
+  ownerId: string,
+  mission: AutopilotMission,
+): Promise<AutopilotMission | null> {
+  const counters = await countMissionCounters(mission.id);
+  if (!counters.allTerminal) return null;
+  const finished = await updateMission(ownerId, mission, {
+    status: "completed",
+    finishedAt: new Date().toISOString(),
+    counters,
+    lastError: null,
+    activity: { text: describeMissionFinish(counters), tone: "ok" },
+  });
+  return finished ?? mission;
+}
+
+/**
  * Work one mission (or the oldest runnable mission for the cron driver) for one
  * short tick. Returns a readable summary either way — it never throws for a
  * single bad lead.
@@ -447,17 +471,12 @@ export async function processAutopilotTick(input: {
   const maxItems = Math.max(1, Math.min(Math.round(input.maxItems ?? 2), 3));
   const claimed = await claimAutopilotItems(mission.id, maxItems);
   if (claimed.length === 0) {
-    const remaining = await countRemainingItems(mission.id);
-    if (remaining === 0) {
-      const done = await updateMission(ownerId, mission, {
-        status: "completed",
-        finishedAt: new Date().toISOString(),
-        activity: { text: `All done — ${mission.completed_items} finished, ${mission.held_items} held.`, tone: "ok" },
-      });
+    const done = await maybeFinishMission(ownerId, mission);
+    if (done) {
       return {
         ...empty,
         missions: [mission.id],
-        message: done?.last_activity_log ?? "Mission complete.",
+        message: done.last_activity_log ?? "Mission complete.",
       };
     }
     // Heartbeat while waiting for a retry window, so a live driver never
@@ -774,20 +793,15 @@ export async function processAutopilotTick(input: {
   // Release anything claimed but not reached, so nothing is stuck "processing".
   if (remainingClaimed.length > 0) await releaseUnprocessed(ownerId, remainingClaimed);
 
-  // Completion: only when nothing is queued or in flight.
-  const stillLeft = await countRemainingItems(mission.id);
-  if (stillLeft === 0) {
-    const finished = await updateMission(ownerId, mission, {
-      status: "completed",
-      finishedAt: new Date().toISOString(),
-      activity: {
-        text: `All done — ${mission.completed_items} finished, ${mission.held_items} held, ${mission.failed_items} set aside.`,
-        tone: "ok",
-      },
-    });
-    result.message = finished?.last_activity_log ?? "Mission complete.";
+  // Completion: only when every item is terminal, counters reconciled
+  // from item statuses (never the increment cache).
+  const finished = await maybeFinishMission(ownerId, mission);
+  if (finished) {
+    mission = finished;
+    result.message = finished.last_activity_log ?? "Mission complete.";
   } else {
-    result.message = `${mission.completed_items} of ${mission.total_items} done · ${stillLeft} to go.`;
+    const counters = await countMissionCounters(mission.id);
+    result.message = `${counters.terminal} of ${counters.total} processed · ${counters.remaining} to go.`;
   }
 
   return result;

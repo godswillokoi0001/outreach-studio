@@ -11,7 +11,9 @@ import {
   AUTOPILOT_ACTIVITY_LIMIT,
   AUTOPILOT_MAX_FATAL_ERRORS,
   defaultMissionTitle,
+  deriveMissionCounters,
   pushActivity,
+  type MissionCounters,
 } from "./plan";
 import type {
   AutopilotGoal,
@@ -60,6 +62,7 @@ function mapMission(row: Record<string, unknown>): AutopilotMission {
     auto_repaired_items: num(row.auto_repaired_items),
     held_items: num(row.held_items),
     failed_items: num(row.failed_items),
+    skipped_items: num(row.skipped_items),
     paused_until: row.paused_until ? String(row.paused_until) : null,
     last_activity_log: row.last_activity_log ? String(row.last_activity_log) : null,
     last_error: row.last_error ? String(row.last_error) : null,
@@ -90,6 +93,85 @@ function mapItem(row: Record<string, unknown>): AutopilotMissionItem {
     outcome_summary: row.outcome_summary ? String(row.outcome_summary) : null,
     updated_at: str(row.updated_at),
   };
+}
+
+/**
+ * Counters derived from item rows, keyed by mission id.
+ *
+ * Stored mission counters are only a cache: concurrent ticks incrementing
+ * from stale snapshots lost counts and regressed. Item statuses are the
+ * truth, so every read derives from them (one query for all missions).
+ */
+export async function fetchMissionCounters(
+  missionIds: string[],
+): Promise<Map<string, MissionCounters>> {
+  const result = new Map<string, MissionCounters>();
+  const ids = Array.from(new Set(missionIds.filter(Boolean)));
+  if (ids.length === 0) return result;
+  const client = requireClient();
+  // Paginate: PostgREST caps a page at 1000 rows, and a truncated item
+  // list would undercount exactly like the bug this derivation fixes.
+  const rows: Record<string, unknown>[] = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await client
+      .from("autopilot_mission_items")
+      .select("mission_id, status, repair_attempts")
+      .in("mission_id", ids)
+      .range(from, from + 999);
+    if (error) {
+      if (MIGRATION_MISSING.test(error.message)) return result;
+      throw new Error(`Could not read mission items: ${error.message}`);
+    }
+    const page = (data ?? []) as Record<string, unknown>[];
+    rows.push(...page);
+    if (page.length < 1000) break;
+  }
+  const byMission = new Map<string, { status: string; repair_attempts: number }[]>();
+  for (const row of rows) {
+    const missionId = str(row.mission_id);
+    const list = byMission.get(missionId) ?? [];
+    list.push({ status: str(row.status), repair_attempts: num(row.repair_attempts) });
+    byMission.set(missionId, list);
+  }
+  for (const [missionId, items] of byMission) {
+    result.set(missionId, deriveMissionCounters(items));
+  }
+  return result;
+}
+
+/** Overlay derived counters; stored values only survive when no items exist. */
+export function withDerivedCounters(
+  mission: AutopilotMission,
+  counters: MissionCounters | undefined,
+): AutopilotMission {
+  if (!counters || counters.total === 0) return mission;
+  return {
+    ...mission,
+    total_items: counters.total,
+    completed_items: counters.completed,
+    auto_repaired_items: counters.autoRepaired,
+    held_items: counters.held,
+    failed_items: counters.failed,
+    skipped_items: counters.skipped,
+  };
+}
+
+async function deriveForMissions(missions: AutopilotMission[]): Promise<AutopilotMission[]> {
+  if (missions.length === 0) return missions;
+  const counters = await fetchMissionCounters(missions.map((mission) => mission.id));
+  return missions.map((mission) => withDerivedCounters(mission, counters.get(mission.id)));
+}
+
+async function deriveForMission(mission: AutopilotMission | null): Promise<AutopilotMission | null> {
+  if (!mission) return null;
+  const [derived] = await deriveForMissions([mission]);
+  return derived;
+}
+
+/** Derived counters for one mission (finish decisions, reconciliation). */
+export async function countMissionCounters(missionId: string): Promise<MissionCounters> {
+  const counters = await fetchMissionCounters([missionId]);
+  return counters.get(missionId) ?? deriveMissionCounters([]);
 }
 
 /** Create a mission and its durable item queue in one call. */
@@ -201,7 +283,7 @@ export async function listAutopilotMissions(ownerId: string, limit = 5): Promise
     if (MIGRATION_MISSING.test(error.message)) return [];
     throw new Error(`Could not read missions: ${error.message}`);
   }
-  return ((data ?? []) as Record<string, unknown>[]).map(mapMission);
+  return deriveForMissions(((data ?? []) as Record<string, unknown>[]).map(mapMission));
 }
 
 export async function getAutopilotMission(
@@ -219,7 +301,7 @@ export async function getAutopilotMission(
     if (MIGRATION_MISSING.test(error.message)) return null;
     throw new Error(`Could not read the mission: ${error.message}`);
   }
-  return data ? mapMission(data as Record<string, unknown>) : null;
+  return deriveForMission(data ? mapMission(data as Record<string, unknown>) : null);
 }
 
 /** The newest mission that is still moving (used by the review strip). */
@@ -278,7 +360,7 @@ export async function controlAutopilotMission(input: {
       .eq("owner_id", input.ownerId)
       .eq("status", "processing");
   }
-  return mapMission(data as Record<string, unknown>);
+  return (await deriveForMission(mapMission(data as Record<string, unknown>)))!;
 }
 
 /** Minimal client shape the claim needs, so the binding is testable. */
@@ -337,6 +419,8 @@ export async function updateMission(
         "completed_items" | "auto_repaired_items" | "held_items" | "failed_items"
       >
     >;
+    /** Absolute counters derived from item rows (finish reconciliation). */
+    counters?: MissionCounters;
     /** Last runtime error, shown inline in the mission bar. */
     lastError?: string | null;
     /** Consecutive fatal tick failures (reset by a clean tick). */
@@ -345,29 +429,48 @@ export async function updateMission(
 ): Promise<AutopilotMission | null> {
   const client = requireClient();
   const nowIso = new Date().toISOString();
-  const next = {
-    ...mission,
+  // Re-read before writing: concurrent ticks (browser + cron) each hold a
+  // snapshot, and writing counters/status/feed from a stale snapshot lost
+  // increments and regressed counts (done 4 → 3). Fresh row wins for every
+  // field the patch does not explicitly set; counters merge monotonically
+  // (max) unless absolute derived counters are supplied at finish.
+  const fresh = (await getAutopilotMission(ownerId, mission.id)) ?? mission;
+  const intended = {
     completed_items: mission.completed_items + (patch.increment?.completed_items ?? 0),
     auto_repaired_items: mission.auto_repaired_items + (patch.increment?.auto_repaired_items ?? 0),
     held_items: mission.held_items + (patch.increment?.held_items ?? 0),
     failed_items: mission.failed_items + (patch.increment?.failed_items ?? 0),
   };
+  const next = patch.counters
+    ? {
+        completed_items: patch.counters.completed,
+        auto_repaired_items: patch.counters.autoRepaired,
+        held_items: patch.counters.held,
+        failed_items: patch.counters.failed,
+      }
+    : {
+        completed_items: Math.max(fresh.completed_items, intended.completed_items),
+        auto_repaired_items: Math.max(fresh.auto_repaired_items, intended.auto_repaired_items),
+        held_items: Math.max(fresh.held_items, intended.held_items),
+        failed_items: Math.max(fresh.failed_items, intended.failed_items),
+      };
   const activityFeed = patch.activity
-    ? pushActivity(mission.activity_feed, { at: nowIso, text: patch.activity.text, tone: patch.activity.tone })
-    : mission.activity_feed;
+    ? pushActivity(fresh.activity_feed, { at: nowIso, text: patch.activity.text, tone: patch.activity.tone })
+    : fresh.activity_feed;
 
   const values: Record<string, unknown> = {
-    status: patch.status ?? mission.status,
-    paused_until: patch.pausedUntil === undefined ? mission.paused_until : patch.pausedUntil,
-    finished_at: patch.finishedAt === undefined ? mission.finished_at : patch.finishedAt,
+    status: patch.status ?? fresh.status,
+    paused_until: patch.pausedUntil === undefined ? fresh.paused_until : patch.pausedUntil,
+    finished_at: patch.finishedAt === undefined ? fresh.finished_at : patch.finishedAt,
     completed_items: next.completed_items,
     auto_repaired_items: next.auto_repaired_items,
     held_items: next.held_items,
     failed_items: next.failed_items,
-    last_activity_log: patch.lastActivity ?? patch.activity?.text ?? mission.last_activity_log,
+    last_activity_log: patch.lastActivity ?? patch.activity?.text ?? fresh.last_activity_log,
     activity_feed: activityFeed,
     updated_at: nowIso,
   };
+  if (patch.counters && patch.counters.total > 0) values.total_items = patch.counters.total;
   if (patch.lastError !== undefined) values.last_error = patch.lastError;
   if (patch.consecutiveFailures !== undefined) values.consecutive_failures = patch.consecutiveFailures;
 
@@ -390,7 +493,7 @@ export async function updateMission(
     ({ data, error } = await save(fallback));
   }
   if (error || !data) return null;
-  return mapMission(data as Record<string, unknown>);
+  return deriveForMission(mapMission(data as Record<string, unknown>));
 }
 
 /**
@@ -496,7 +599,7 @@ export async function listRunnableMissions(limit = 5): Promise<AutopilotMission[
     if (MIGRATION_MISSING.test(error.message)) return [];
     throw new Error(`Could not read missions: ${error.message}`);
   }
-  return ((data ?? []) as Record<string, unknown>[]).map(mapMission);
+  return deriveForMissions(((data ?? []) as Record<string, unknown>[]).map(mapMission));
 }
 
 export async function getAutopilotMissionById(missionId: string): Promise<AutopilotMission | null> {
@@ -507,7 +610,7 @@ export async function getAutopilotMissionById(missionId: string): Promise<Autopi
     .eq("id", missionId)
     .maybeSingle();
   if (error || !data) return null;
-  return mapMission(data as Record<string, unknown>);
+  return deriveForMission(mapMission(data as Record<string, unknown>));
 }
 
 /** Put a claimed item back in line (rate limits, crashes, tick budget). */
@@ -525,13 +628,13 @@ export async function requeueAutopilotItem(
   });
 }
 
-/** Remaining work for one mission (queued + processing), used for completion. */
+/**
+ * Remaining work for one mission: every non-terminal item (queued incl.
+ * research_done/cooling waits, processing, unknown statuses). Completion
+ * must use this — counting only queued+processing let missions finish
+ * with items in other states uncounted.
+ */
 export async function countRemainingItems(missionId: string): Promise<number> {
-  const client = requireClient();
-  const { count } = await client
-    .from("autopilot_mission_items")
-    .select("id", { count: "exact", head: true })
-    .eq("mission_id", missionId)
-    .in("status", ["queued", "processing"]);
-  return count ?? 0;
+  const counters = await countMissionCounters(missionId);
+  return counters.remaining;
 }

@@ -10179,6 +10179,7 @@ test("Mission status lines keep the user oriented while it naps", () => {
     auto_repaired_items: 2,
     held_items: 1,
     failed_items: 0,
+    skipped_items: 0,
     paused_until: "2026-12-09T10:02:00.000Z",
     last_activity_log: null,
     last_error: null,
@@ -10191,9 +10192,9 @@ test("Mission status lines keep the user oriented while it naps", () => {
   assert.equal(describeMissionStatus(mission, now), "Free AI providers cooling down — auto-resuming in ~2 min");
   assert.equal(
     describeMissionProgress(mission),
-    "4 of 10 done · 2 auto-repaired · 1 held",
+    "5 of 10 processed · 4 finished · 2 auto-repaired · 1 held",
   );
-  assert.equal(describeMissionStatus({ ...mission, status: "completed" }, now), "Finished — 4 of 10 done · 2 auto-repaired · 1 held");
+  assert.equal(describeMissionStatus({ ...mission, status: "completed" }, now), "Finished — 5 of 10 processed · 4 finished · 2 auto-repaired · 1 held");
   assert.equal(missionIsActive("cooling_down"), true);
   assert.equal(missionIsActive("paused"), false);
 });
@@ -10263,6 +10264,7 @@ test("A stopped mission stops polling instead of spinning at 0 of N", () => {
     auto_repaired_items: 0,
     held_items: 0,
     failed_items: 0,
+    skipped_items: 0,
     paused_until: null,
     last_activity_log: "Stopped. Everything finished so far is saved.",
     last_error: null,
@@ -10272,7 +10274,7 @@ test("A stopped mission stops polling instead of spinning at 0 of N", () => {
     finished_at: "2026-12-10T09:05:00.000Z",
     updated_at: "2026-12-10T09:05:00.000Z",
   };
-  assert.equal(describeMissionStatus(stopped), "Stopped — 0 of 441 done · 0 auto-repaired");
+  assert.equal(describeMissionStatus(stopped), "Stopped — 0 of 441 processed · 0 finished · 0 auto-repaired");
 });
 
 test("Operator conversation autosaves persist a valid payload without a 400", () => {

@@ -49,6 +49,8 @@ export interface AutopilotMission {
   auto_repaired_items: number;
   held_items: number;
   failed_items: number;
+  /** Derived from item rows on read (no DB column); terminal like failed. */
+  skipped_items: number;
   paused_until: string | null;
   last_activity_log: string | null;
   /** Last runtime failure, shown inline (never as a toast storm). */

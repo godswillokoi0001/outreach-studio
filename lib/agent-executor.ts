@@ -1178,6 +1178,7 @@ export async function executeAgentTool(
             auto_repaired_items: number;
             held_items: number;
             failed_items: number;
+            skipped_items?: number;
             last_activity_log: string | null;
           }[];
         }>("/api/autopilot/missions");
@@ -1187,7 +1188,7 @@ export async function executeAgentTool(
         }
         return {
           ok: true,
-          summary: `${mission.title}: ${mission.completed_items}/${mission.total_items} done · ${mission.auto_repaired_items} auto-repaired · ${mission.held_items} held. ${mission.last_activity_log ?? ""}`.trim(),
+          summary: `${mission.title}: ${mission.completed_items + mission.held_items + mission.failed_items + (mission.skipped_items ?? 0)}/${mission.total_items} processed · ${mission.completed_items} finished · ${mission.auto_repaired_items} auto-repaired · ${mission.held_items} held · ${mission.failed_items} set aside. ${mission.last_activity_log ?? ""}`.trim(),
           data: { mission },
         };
       }

@@ -5,33 +5,14 @@ import type { AutopilotMission } from "@/lib/autopilot/types";
 import {
   autopilotGoalLabel,
   autopilotPollingMode,
+  collapseMissionFeed,
   describeMissionProgress,
   describeMissionStatus,
   describeMissionSupport,
   missionIsActive,
+  missionProgressPercent,
 } from "@/lib/autopilot/plan";
 
-/**
- * Repeated per-lead hiccup lines collapse into one honest summary line.
- * When the status line above already reports the hiccup, the feed drops its
- * hiccup bullets entirely — one line total, never banner + near-duplicate.
- */
-function collapseFeed(
-  feed: { text: string; tone?: "ok" | "warn" | "bad"; at: string }[],
-  statusLine: string,
-) {
-  const unique = [...new Map(feed.map((e) => [e.text, e])).values()];
-  if (/hiccup|hit a problem/i.test(statusLine)) {
-    return unique.filter((e) => !/hiccup|hit a problem/i.test(e.text));
-  }
-  const hiccups = unique.filter((e) => /hiccup|hit a problem/i.test(e.text));
-  if (hiccups.length < 2) return unique;
-  const rest = unique.filter((e) => !/hiccup|hit a problem/i.test(e.text));
-  return [
-    { text: `${hiccups.length} prospects hit a hiccup — retrying automatically.`, tone: "warn" as const, at: hiccups[0].at },
-    ...rest,
-  ];
-}
 
 /**
  * Calm autopilot strip: one line of truth, progress, and a pause/stop control.
@@ -57,10 +38,8 @@ export function AutopilotMissionStrip({
   const active = missionIsActive(mission.status);
   const mode = autopilotPollingMode(mission.status);
   const finished = mission.status === "stopped" || mission.status === "completed";
-  const percent =
-    mission.total_items > 0
-      ? Math.min(100, Math.round(((mission.completed_items + mission.held_items + mission.failed_items) / mission.total_items) * 100))
-      : 0;
+  // Terminal/total: a finished mission reads 100%, never 58% "All done".
+  const percent = missionProgressPercent(mission);
   const tone = finished
     ? "muted"
     : mission.status === "paused"
@@ -157,7 +136,7 @@ export function AutopilotMissionStrip({
 
       {mission.activity_feed.length > 0 && (
         <ul className="autopilot-feed">
-          {collapseFeed(mission.activity_feed, describeMissionStatus(mission)).slice(0, 3).map((entry, index) => (
+          {collapseMissionFeed(mission.activity_feed, describeMissionStatus(mission), finished).slice(0, 3).map((entry, index) => (
             <li key={`${entry.at}-${index}`} className={`autopilot-feed-${entry.tone ?? "ok"}`}>
               {entry.text}
             </li>

@@ -1,6 +1,11 @@
 /** Pure mission rules: labels, retry timing, rate-limit detection, activity. */
 
-import type { AutopilotGoal, AutopilotMission, AutopilotMissionStatus } from "./types";
+import type {
+  AutopilotGoal,
+  AutopilotItemStatus,
+  AutopilotMission,
+  AutopilotMissionStatus,
+} from "./types";
 
 /**
  * Read a gateway error without importing it: this module is bundled for the
@@ -251,20 +256,159 @@ export function missionDriverIsStale(
   return Number.isFinite(updated) && now - updated > AUTOPILOT_STALE_DRIVER_MS;
 }
 
-/** "Auto-repaired 3 · Held 1 · 42 of 140 done" */
+/**
+ * Mission counters derived from item rows — the single source of truth.
+ *
+ * The stored counters on the mission row were incremented from in-memory
+ * snapshots by concurrent ticks (browser + cron), so increments were lost
+ * and counters regressed (done 4 → 3) while the finish check only looked
+ * at queued+processing: a 19-email mission "finished" at 58% with counts
+ * summing to 11. Item statuses cannot drift that way: an item is terminal
+ * exactly once, so derived terminal counts are monotonic by construction.
+ */
+export interface MissionCounters {
+  total: number;
+  completed: number;
+  autoRepaired: number;
+  held: number;
+  failed: number;
+  skipped: number;
+  /** completed + held + failed + skipped. */
+  terminal: number;
+  /** Everything not terminal: queued (incl. research_done/cooling), processing, unknown. */
+  remaining: number;
+  /** True only when at least one item exists and every item is terminal. */
+  allTerminal: boolean;
+}
+
+export const AUTOPILOT_TERMINAL_ITEM_STATUSES: readonly AutopilotItemStatus[] = [
+  "completed",
+  "held",
+  "failed",
+  "skipped",
+];
+
+export function isTerminalItemStatus(status: string): boolean {
+  return (AUTOPILOT_TERMINAL_ITEM_STATUSES as readonly string[]).includes(status);
+}
+
+export function deriveMissionCounters(
+  items: readonly { status: string; repair_attempts?: number | null }[],
+): MissionCounters {
+  const counters: MissionCounters = {
+    total: items.length,
+    completed: 0,
+    autoRepaired: 0,
+    held: 0,
+    failed: 0,
+    skipped: 0,
+    terminal: 0,
+    remaining: 0,
+    allTerminal: false,
+  };
+  for (const item of items) {
+    switch (item.status) {
+      case "completed":
+        counters.completed += 1;
+        // A completed item that went through repair carries repair_attempts
+        // > 0; held items may also have repair attempts but were not repaired.
+        if ((item.repair_attempts ?? 0) > 0) counters.autoRepaired += 1;
+        break;
+      case "held":
+        counters.held += 1;
+        break;
+      case "failed":
+        counters.failed += 1;
+        break;
+      case "skipped":
+        counters.skipped += 1;
+        break;
+      default:
+        // queued (including current_step=research_done and retry/cooling
+        // waits), processing, and any unknown status are still remaining —
+        // they must block "All done", never be silently uncounted.
+        counters.remaining += 1;
+        break;
+    }
+  }
+  counters.terminal =
+    counters.completed + counters.held + counters.failed + counters.skipped;
+  counters.allTerminal = counters.total > 0 && counters.remaining === 0;
+  return counters;
+}
+
+/** Progress is terminal/total — a finished mission is always 100%. */
+export function missionProgressPercent(
+  mission: Pick<
+    AutopilotMission,
+    "completed_items" | "held_items" | "failed_items" | "skipped_items" | "total_items"
+  >,
+): number {
+  if (mission.total_items <= 0) return 0;
+  const terminal =
+    mission.completed_items + mission.held_items + mission.failed_items + mission.skipped_items;
+  return Math.min(100, Math.round((terminal / mission.total_items) * 100));
+}
+
+/** "5 of 10 processed · 4 finished · 2 auto-repaired · 1 held" — parts sum to processed. */
 export function describeMissionProgress(
   mission: Pick<
     AutopilotMission,
-    "completed_items" | "total_items" | "auto_repaired_items" | "held_items" | "failed_items"
+    | "completed_items"
+    | "total_items"
+    | "auto_repaired_items"
+    | "held_items"
+    | "failed_items"
+    | "skipped_items"
   >,
 ): string {
+  const terminal =
+    mission.completed_items + mission.held_items + mission.failed_items + mission.skipped_items;
   const parts = [
-    `${mission.completed_items} of ${mission.total_items} done`,
+    `${terminal} of ${mission.total_items} processed`,
+    `${mission.completed_items} finished`,
     `${mission.auto_repaired_items} auto-repaired`,
   ];
   if (mission.held_items > 0) parts.push(`${mission.held_items} held`);
-  if (mission.failed_items > 0) parts.push(`${mission.failed_items} failed`);
+  if (mission.failed_items > 0) parts.push(`${mission.failed_items} set aside`);
+  if (mission.skipped_items > 0) parts.push(`${mission.skipped_items} skipped`);
   return parts.join(" · ");
+}
+
+/** Final line from derived counters; parts always sum to the total. */
+export function describeMissionFinish(counters: MissionCounters): string {
+  const parts = [`${counters.completed} finished`, `${counters.held} held`];
+  if (counters.failed > 0) parts.push(`${counters.failed} set aside`);
+  if (counters.skipped > 0) parts.push(`${counters.skipped} skipped`);
+  return `All done — ${parts.join(", ")}.`;
+}
+
+/**
+ * Repeated per-lead hiccup lines collapse into one honest summary line.
+ * When the status line already reports the hiccup, feed hiccup bullets are
+ * dropped. A finished/stopped mission never says "retrying automatically" —
+ * nothing is retrying any more, so hiccup lines are dropped entirely.
+ */
+export function collapseMissionFeed(
+  feed: { text: string; tone?: "ok" | "warn" | "bad"; at: string }[],
+  statusLine: string,
+  finished = false,
+): { text: string; tone?: "ok" | "warn" | "bad"; at: string }[] {
+  const unique = [...new Map(feed.map((e) => [e.text, e])).values()];
+  const isHiccup = (text: string) => /hiccup|hit a problem/i.test(text);
+  if (finished) return unique.filter((e) => !isHiccup(e.text));
+  if (isHiccup(statusLine)) return unique.filter((e) => !isHiccup(e.text));
+  const hiccups = unique.filter((e) => isHiccup(e.text));
+  if (hiccups.length < 2) return unique;
+  const rest = unique.filter((e) => !isHiccup(e.text));
+  return [
+    {
+      text: `${hiccups.length} prospects hit a hiccup — retrying automatically.`,
+      tone: "warn" as const,
+      at: hiccups[0].at,
+    },
+    ...rest,
+  ];
 }
 
 /** The calm one-line status the checkpoint strip shows. */
