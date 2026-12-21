@@ -284,7 +284,7 @@ export default function IntegrationsPage() {
               </span>
             </button>
             {connected && (
-              <button className="btn btn-sm btn-ghost" onClick={() => void disconnect()} disabled={busy !== null} type="button">
+              <button className="btn btn-sm btn-danger" onClick={() => void disconnect()} disabled={busy !== null} type="button">
                 <Unplug size={13} />
                 <span>{busy === "disconnect" ? "Removing…" : "Disconnect"}</span>
               </button>
@@ -316,7 +316,7 @@ export default function IntegrationsPage() {
                 Your own key · {getProviderMeta(aiGatewayState.settings.activeProvider).label}
               </Badge>
             ) : (
-              <Badge tone="info">Built-in AI</Badge>
+              <Badge tone="ok">Built-in AI</Badge>
             )
           }
         >

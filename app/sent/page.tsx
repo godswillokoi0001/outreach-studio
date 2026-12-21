@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 
+import { prospectDisplayName } from "@/lib/review-queue";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarClock, Loader2, RotateCcw, Send, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
@@ -120,10 +121,11 @@ export default function SentPage() {
         const lead = leadMap.get(m.lead_id);
         return {
           ...m,
-          business: lead?.business ?? null,
+          business: prospectDisplayName({ business: lead?.business, contactName: lead?.contact_name, email: m.to_email ?? lead?.email, website: lead?.website }),
           lead_email: m.to_email ?? lead?.email ?? null,
         };
-      });
+      })
+      .sort((a, b) => new Date(b.sent_at ?? b.created_at ?? 0).getTime() - new Date(a.sent_at ?? a.created_at ?? 0).getTime());
   }, [messages, leads]);
 
   // Reconcile Gmail's bounce notices once per visit, then reload the truth.
@@ -453,12 +455,13 @@ export default function SentPage() {
         eyebrow="Outreach"
         title="Sent emails"
         summary="Emails Gmail confirmed as sent, plus any that failed or were cancelled."
-        more={[
+        more={opens.length === 0 ? [] : [
           {
             label: `Clear open history (${opens.length})`,
             onSelect: () => void clearOpens(),
             disabled: busy !== null || opens.length === 0,
             tone: "danger" as const,
+            section: "Danger zone",
           },
         ]}
       />
@@ -944,7 +947,7 @@ export default function SentPage() {
                           <div className="row-actions-start">
                             <span title={OPEN_TIP}>
                               <Badge tone="ok">
-                                Opened ·{" "}
+
                                 {new Date(openStats.get(message.id)!.last).toLocaleTimeString([], {
                                   hour: "numeric",
                                   minute: "2-digit",

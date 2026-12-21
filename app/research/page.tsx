@@ -876,7 +876,7 @@ export default function ResearchPage() {
               <PageActionBar
                 primary={
                   <ActionSplitButton
-                    label="Research"
+                    label="1 · Research"
                     disabled={researchBatch !== null}
                     busy={researchBatch !== null}
                     onClick={() => void startResearchBatch(RESEARCH_BATCH_NEXT)}
@@ -906,20 +906,20 @@ export default function ResearchPage() {
                   <BatchRunner
                     type="qualify"
                     campaignId={campaignId}
-                    label="Qualify"
+                    label="2 · Qualify"
                     limit={3}
                     onDone={reload}
                   />
                 }
                 more={[
                   {
-                    label: "Write emails",
+                    label: "3 · Write emails",
                     section: "Next steps",
                     hint: "Qualified only",
                     onSelect: () => void runComposeFromMenu(),
                     disabled: busy !== null,
                   },
-                  { label: "Review and send", section: "Next steps", onSelect: () => router.push("/review") },
+                  { label: "4 · Review and send", section: "Next steps", onSelect: () => router.push("/review") },
                 ]}
               />
               {resumableJob && !researchBatch && (

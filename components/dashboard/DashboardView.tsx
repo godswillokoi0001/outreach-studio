@@ -334,7 +334,7 @@ export function DashboardView({
             <div>
               <span className="db-meta-label">Today</span>
               <strong className="num">
-                {derived.sentToday} of {data.settings.daily_limit ?? 200} sends used
+                {derived.sentToday} sent today · daily limit {data.settings.daily_limit ?? 200}
               </strong>
               <span className="db-meta-note">
                 {derived.sentToday >= (data.settings.daily_limit ?? 200)
@@ -344,7 +344,7 @@ export function DashboardView({
             </div>
           </div>
           <div className="db-meta-foot num">
-            <span>{num.format(data.emails.sent)} sent in total</span>
+            <span>{num.format(data.emails.sent)} sent all time</span>
             <span aria-hidden="true">·</span>
             <span>{num.format(data.replies.total)} replies</span>
           </div>
@@ -677,7 +677,7 @@ export function DashboardView({
                       <span
                         className="db-funnel-fill"
                         data-last={index === derived.funnel.length - 1 ? "true" : undefined}
-                        style={{ width: `${Math.max(2, (stage.value / derived.funnelMax) * 100)}%` }}
+                        style={{ width: `${stage.value === 0 ? 0 : Math.max(2, (stage.value / derived.funnelMax) * 100)}%` }}
                       />
                     </span>
                     <span className="db-funnel-value num">{num.format(stage.value)}</span>

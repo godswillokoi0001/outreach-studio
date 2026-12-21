@@ -820,12 +820,12 @@ function CampaignDetail({
         </div>
       </header>
 
-      {c.instruction && <p className="quote detail-instruction">{c.instruction}</p>}
+      {c.instruction && <p className="quote detail-instruction" title={c.instruction}>{c.instruction}</p>}
 
       <div className="pipeline">
         {stages.map((stage) => (
           <div key={stage.label} className="pipe-step" data-state={stage.state}>
-            <span className="pipe-bar" aria-hidden="true" />
+            <span className="pipe-bar" aria-hidden="true"><span style={{ width: `${c.leads ? Math.min(100, Math.round((stage.value / c.leads) * 100)) : 0}%` }} /></span>
             <span className="pipe-label">{stage.label}</span>
             <span className="pipe-value" style={{ fontVariantNumeric: "tabular-nums" }}>{stage.value}</span>
             <span className="pipe-note">{stage.note}</span>

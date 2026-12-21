@@ -137,10 +137,10 @@ export default function AnalyticsPage() {
         ) : data && (
           <>
 
-            <div className="grid grid-auto">
+            <div className="grid grid-auto analytics-stats">
               <Stat label="Leads" value={data.totals.leads} note={`${data.totals.campaigns} campaign${data.totals.campaigns === 1 ? "" : "s"}`} />
               <Stat label="Emails sent" value={data.delivery.sent} note={`${data.delivery.failed} failed`} />
-              <Stat label="Replies" value={data.totals.replies} note={`${data.totals.replyRate}% of sends`} accent />
+              <Stat label="Replies" value={data.totals.replies} note={`${data.totals.replyRate}% of sends`} accent={data.totals.replies > 0} />
               <Stat label="Positive replies" value={data.totals.positive} note="Interested or asking for details" />
               <Stat label="Awaiting approval" value={data.delivery.pending} note="Drafts in Email Review" />
             </div>
@@ -162,7 +162,7 @@ export default function AnalyticsPage() {
                         >
                           <div
                             style={{
-                              width: `${Math.max(2, (value / maxFunnel) * 100)}%`,
+                              width: `${value === 0 ? 0 : Math.max(2, (value / maxFunnel) * 100)}%`,
                               height: "100%",
                               background: "var(--accent)",
                               borderRadius: 6,

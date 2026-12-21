@@ -2193,9 +2193,11 @@ export default function ReviewPage() {
             ) : (
               <ActionSplitButton
                 label={
-                  viewUncheckedCount > 0
-                    ? `Check & approve (${viewUncheckedCount + viewApprovableCount})`
-                    : `Approve eligible (${viewApprovableCount})`
+                  loading
+                    ? "Loading emails…"
+                    : viewUncheckedCount > 0
+                      ? `Check & approve (${viewUncheckedCount + viewApprovableCount})`
+                      : `Approve eligible (${viewApprovableCount})`
                 }
                 icon={<Check size={13} aria-hidden="true" />}
                 disabled={
@@ -2256,7 +2258,7 @@ export default function ReviewPage() {
                     icon: <Check size={14} aria-hidden="true" />,
                     hint: `${viewApprovableCount} of ${searched.length} ready`,
                     onSelect: () => void bulkApprove("view"),
-                    disabled: searched.length === 0 || busy !== null,
+                    disabled: viewApprovableCount === 0 || busy !== null,
                   },
                   {
                     label: "Whole campaign",
@@ -2304,14 +2306,14 @@ export default function ReviewPage() {
               section: "Research",
               icon: <Search size={14} aria-hidden="true" />,
               onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT),
-              disabled: researchBatch !== null,
+              disabled: researchBatch !== null || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
               label: `Research next ${RESEARCH_BATCH_NEXT_LARGE} prospects`,
               section: "Research",
               icon: <Search size={14} aria-hidden="true" />,
               onSelect: () => void startBatchResearch("next", RESEARCH_BATCH_NEXT_LARGE),
-              disabled: researchBatch !== null,
+              disabled: researchBatch !== null || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             ...(selectedLeadIds.length > 0
               ? [
@@ -2321,7 +2323,7 @@ export default function ReviewPage() {
                     icon: <Search size={14} aria-hidden="true" />,
                     hint: String(selectedLeadIds.length),
                     onSelect: () => void startBatchResearch("selected"),
-                    disabled: researchBatch !== null,
+                    disabled: researchBatch !== null || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
                   },
                 ]
               : []),
@@ -2331,7 +2333,7 @@ export default function ReviewPage() {
               icon: <Search size={14} aria-hidden="true" />,
               hint: String(researchPool.length),
               onSelect: () => void startBatchResearch("campaign"),
-              disabled: researchBatch !== null,
+              disabled: researchBatch !== null || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },
             {
               label: "Rewrite selected",

@@ -142,6 +142,16 @@ export function Shell({ children }: { children: ReactNode }) {
 
 function ShellInner({ children }: { children: ReactNode }) {
   const pathname = usePathname();
+  const navRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    // Keep the current section visible; never leave the sidebar scrolled
+    // past Dashboard after navigation.
+    const nav = navRef.current;
+    if (!nav) return;
+    const active = nav.querySelector<HTMLElement>('[aria-current="page"]');
+    if (active) active.scrollIntoView({ block: "nearest" });
+    else nav.scrollTop = 0;
+  }, [pathname]);
   const router = useRouter();
   const dock = useTaskDock();
   const toast = useToast();
@@ -665,7 +675,7 @@ function ShellInner({ children }: { children: ReactNode }) {
             </AnimatePresence>
           </button>
         </div>
-        <nav className="nav" aria-label="Workspace">
+        <nav className="nav" aria-label="Workspace" ref={navRef}>
           {NAV.map((group) => (
             <div key={group.group} role="group" aria-label={group.group}>
               <div className="nav-group-label">{group.group}</div>

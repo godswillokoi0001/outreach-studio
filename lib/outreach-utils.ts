@@ -512,11 +512,14 @@ export function computeDashboardStats(input: {
 
   const sendsMap = new Map<string, number>();
   const cutoff = Date.now() - 14 * 86_400_000;
-  for (const s of input.sendLogs) {
-    if (s.status !== "sent") continue;
-    const ts = new Date(s.at).getTime();
+  // Same definition as emails.sent (Gmail-confirmed messages) so the daily
+  // series can never exceed the all-time total. Send logs also record
+  // follow-ups and retries, which made "6 today" sit beside "4 sent in total".
+  for (const m of input.messages) {
+    if (!isVerifiedSent(m) || !m.sent_at) continue;
+    const ts = new Date(m.sent_at).getTime();
     if (Number.isNaN(ts) || ts < cutoff) continue;
-    const day = s.at.slice(0, 10);
+    const day = m.sent_at.slice(0, 10);
     sendsMap.set(day, (sendsMap.get(day) ?? 0) + 1);
   }
   const sends = Array.from(sendsMap.entries())

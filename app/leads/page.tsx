@@ -545,7 +545,7 @@ export default function LeadsPage() {
                   placeholder="Search business, contact, email, location…"
                   aria-label="Search prospects"
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => { setSearch(e.target.value); setQuery(e.target.value); setPage(1); }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       setQuery(search);
@@ -554,16 +554,6 @@ export default function LeadsPage() {
                   }}
                 />
               </div>
-              <button
-                className="btn"
-                type="button"
-                onClick={() => {
-                  setQuery(search);
-                  setPage(1);
-                }}
-              >
-                Search
-              </button>
 
 
               {/* Campaign Filter */}

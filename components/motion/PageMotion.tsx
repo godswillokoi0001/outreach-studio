@@ -12,9 +12,9 @@ export function PageMotion({ children }: { children: ReactNode }) {
       key={pathname}
       className="page-slot page-motion"
       data-agent-page="true"
-      initial={{ opacity: 0, y: 8 }}
+      initial={{ opacity: 1, y: 0 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.26, ease: "easeOut" }}
+      transition={{ duration: 0 }}
     >
       {children}
     </motion.div>

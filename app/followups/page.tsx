@@ -1,5 +1,6 @@
 "use client";
 
+import { prospectDisplayName } from "@/lib/review-queue";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
@@ -587,7 +588,7 @@ export default function FollowupsPage() {
                       <tr key={row.leadId}>
                         <td style={{ minWidth: 200 }}>
                           <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <span>{row.business || row.contactName || row.email || "Prospect"}</span>
+                            <span>{prospectDisplayName({ business: row.business, contactName: row.contactName, email: row.email })}</span>
                             {row.opened && (
                               <Badge tone="ok">
                                 <Eye size={11} style={{ marginRight: 3 }} />
@@ -685,6 +686,7 @@ export default function FollowupsPage() {
                               type="button"
                               className="btn btn-sm"
                               disabled={isBusy}
+                              aria-label="Cancel this follow-up step"
                               onClick={() => void handleAction("cancel", row)}
                             >
                               <X size={12} aria-hidden="true" />
@@ -696,6 +698,7 @@ export default function FollowupsPage() {
                               disabled={isBusy}
                               onClick={() => void handleAction("stop", row)}
                               title="Stop all follow-ups for this prospect"
+                              aria-label="Stop all follow-ups for this prospect"
                             >
                               <Square size={12} aria-hidden="true" />
                               Stop
@@ -730,7 +733,7 @@ export default function FollowupsPage() {
                     <tr key={row.leadId}>
                       <td>
                         <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
-                          <span>{row.business || row.email || "Prospect"}</span>
+                          <span>{prospectDisplayName({ business: row.business, email: row.email })}</span>
                           {row.opened && <Badge tone="ok">Opened</Badge>}
                         </div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>{row.email}</div>
@@ -794,7 +797,7 @@ export default function FollowupsPage() {
                     return (
                       <tr key={row.leadId}>
                         <td>
-                          <div style={{ fontWeight: 600 }}>{row.business || row.email || "Prospect"}</div>
+                          <div style={{ fontWeight: 600 }}>{prospectDisplayName({ business: row.business, email: row.email })}</div>
                           <div style={{ fontSize: 12, color: "var(--muted)" }}>{row.email}</div>
                         </td>
                         <td>
@@ -833,7 +836,7 @@ export default function FollowupsPage() {
                   return (
                     <tr key={row.followUpId}>
                       <td>
-                        <div style={{ fontWeight: 600 }}>{row.business || row.email || "Prospect"}</div>
+                        <div style={{ fontWeight: 600 }}>{prospectDisplayName({ business: row.business, email: row.email })}</div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>{row.email}</div>
                       </td>
                       <td>

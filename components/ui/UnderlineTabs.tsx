@@ -45,7 +45,7 @@ export function UnderlineTabs<T extends string>({
             onClick={() => onChange(option.value)}
           >
             <span className="tab-label">{option.label}</span>
-            {typeof option.count === "number" && option.count > 0 ? (
+            {typeof option.count === "number" && option.count >= 0 ? (
               <span className="tab-count">{option.count}</span>
             ) : null}
           </button>

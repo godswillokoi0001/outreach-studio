@@ -131,7 +131,7 @@ export function AutopilotMissionStrip({
 
       {mission.activity_feed.length > 0 && (
         <ul className="autopilot-feed">
-          {mission.activity_feed.slice(0, 3).map((entry, index) => (
+          {[...new Map(mission.activity_feed.map((e) => [e.text, e])).values()].slice(0, 3).map((entry, index) => (
             <li key={`${entry.at}-${index}`} className={`autopilot-feed-${entry.tone ?? "ok"}`}>
               {entry.text}
             </li>
