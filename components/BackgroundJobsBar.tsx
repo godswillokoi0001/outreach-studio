@@ -73,8 +73,9 @@ export function BackgroundJobsBar({ uid }: { uid: string }) {
   useEffect(() => {
     if (!isActive) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       void pollOnce();
-    }, 2200);
+    }, 5000);
     return () => window.clearInterval(timer);
   }, [isActive, pollOnce]);
 

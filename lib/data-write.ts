@@ -131,6 +131,8 @@ export const LIST_OMITTED_COLUMNS: Record<string, string[]> = {
   // Omit multi-megabyte research blobs from leads list queries at the SQL SELECT level.
   // Single-row reads (?id=…) still return the full row on demand.
   leads: ["research", "manual_research"],
+  operator_conversations: ["contents"],
+  email_opens: ["user_agent"],
 };
 
 /** Internal system/state categories stored in `public.knowledge` that list views must exclude at the SQL level. */
@@ -225,10 +227,19 @@ function slimValue(value: unknown, key: string, depth: number): unknown {
  * Drop raw HTML, base64 blobs and oversized strings from a list row.
  * `research` stays useful for a card or a drawer header, without the payload.
  */
+const LIST_JSON_COLUMNS = new Set(["research","score_reason","gatekeeper_report","detail","config","extra"]);
+const LIST_TEXT_CAPS: Record<string, number> = { body: 4000, draft_reply: 2000, notes: 1000, rationale: 1000, content: 20000, snippet: 500, summary: 1000 };
+/** Cap heavy JSON/text in every list row; single-row reads stay full. */
 export function slimListRow(table: string, row: DataRow): DataRow {
-  if (table !== "leads" || !row.research || typeof row.research !== "object") return row;
-  const research = slimValue(row.research, "research", 0);
-  return { ...row, research: research ?? null };
+  void table;
+  let out: DataRow | null = null;
+  for (const [key, value] of Object.entries(row)) {
+    let next = value;
+    if (LIST_JSON_COLUMNS.has(key) && value && typeof value === "object") next = slimValue(value, key, 0) ?? null;
+    else if (typeof value === "string" && LIST_TEXT_CAPS[key] && value.length > LIST_TEXT_CAPS[key]) next = `${value.slice(0, LIST_TEXT_CAPS[key])}…`;
+    if (next !== value) { out ??= { ...row }; out[key] = next; }
+  }
+  return out ?? row;
 }
 
 export function resolveOrder(table: string, raw: string | null): { column: string; ascending: boolean } | null {

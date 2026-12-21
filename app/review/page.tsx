@@ -2201,17 +2201,6 @@ export default function ReviewPage() {
     return () => window.clearTimeout(timer);
   }, [autopilotStatus, autopilotPausedUntil, autopilotMissionId, refreshAutopilot]);
 
-  // Independent status read. If the mission is stopped directly in Supabase the
-  // bar clears within 10s even when every tick is failing.
-  useEffect(() => {
-    if (!autopilotMissionId || autopilotMode === "idle") return undefined;
-    const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      void refreshAutopilot();
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [autopilotMissionId, autopilotMode, refreshAutopilot]);
-
   const startAutopilot = async (goal: AutopilotGoal) => {
     if (autopilotBusy) return;
     setAutopilotBusy(true);

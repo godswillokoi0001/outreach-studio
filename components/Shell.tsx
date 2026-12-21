@@ -360,7 +360,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     }
   }, [uid, announce]);
 
-  // Poll /api/notifications/alerts every 30s only when the tab is visible.
+  // Poll alerts every 90s only when visible (egress diet; was 30s).
   useEffect(() => {
     if (!uid) return;
     alertsBaselineReadyRef.current = false;
@@ -371,7 +371,7 @@ function ShellInner({ children }: { children: ReactNode }) {
       void fetchAlerts();
     };
     tick();
-    const timer = window.setInterval(tick, 30_000);
+    const timer = window.setInterval(tick, 90_000);
     // Rapid tab switching resumes at most once every 5 seconds.
     let lastResumeAt = 0;
     const onVisible = () => {

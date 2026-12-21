@@ -314,7 +314,7 @@ export function invalidateDataCache(table?: string): void {
 if (typeof window !== "undefined") {
   // The runners announce real writes; drop the cache so pages do not show
   // the state from before the sync or send.
-  window.addEventListener("os:data-refreshed", () => rowCache.clear());
+  window.addEventListener("os:data-refreshed", () => { for (const t of ["messages","replies","leads","email_opens"]) invalidateDataCache(t); });
 }
 
 function snapshotFromRows(ref: CollectionReference, rows: Record<string, unknown>[]): QuerySnapshot {
@@ -398,10 +398,12 @@ export async function getDocs(ref: CollectionReference, options?: ReadOptions): 
  */
 export async function countDocs(
   ref: CollectionReference,
-  options?: { status?: string },
+  options?: { status?: string; kind?: string; handled?: boolean },
 ): Promise<number> {
   const params = new URLSearchParams({ table: ref.table, count: "1" });
   if (options?.status) params.set("status", options.status);
+  if (options?.kind) params.set("kind", options.kind);
+  if (options?.handled !== undefined) params.set("handled", options.handled ? "1" : "0");
   try {
     const data = await api<{ count?: number }>(`/api/data?${params.toString()}`);
     return typeof data.count === "number" ? data.count : 0;
@@ -544,19 +546,31 @@ export function onSnapshot(
   options?: ReadOptions,
 ): () => void {
   let active = true;
-
+  let lastHash = "";
+  let failures = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const baseMs = options?.pollMs ?? POLL_INTERVAL_MS;
+  const schedule = () => {
+    if (!active) return;
+    const delay = Math.min(baseMs * 2 ** Math.min(failures, 4), 15 * 60_000);
+    timer = setTimeout(() => void tick(), delay);
+  };
   const tick = async () => {
-    if (typeof document !== "undefined" && document.hidden) return;
+    if (!active) return;
+    if (typeof document !== "undefined" && document.hidden) { schedule(); return; }
     try {
       const snapshot = await getDocs(ref, { ...options, force: true });
-      if (active) next(snapshot);
+      failures = 0;
+      // No refetch consequence when unchanged: skip downstream re-renders/reloads.
+      const hash = snapshot.docs.map((d) => `${d.id}:${String(d.data().updatedAt ?? d.data().updated_at ?? "")}`).join("|");
+      if (active && hash !== lastHash) { lastHash = hash; next(snapshot); }
     } catch (err) {
+      failures += 1;
       if (active) error?.(err instanceof Error ? err : new Error(String(err)));
-    }
+    } finally { schedule(); }
   };
 
   void tick();
-  const timer = setInterval(() => void tick(), options?.pollMs ?? POLL_INTERVAL_MS);
   // Rapid tab switching must not turn into a burst of table reads: a resume
   // read only happens when the last one is at least 5s old.
   let lastTickAt = Date.now();
@@ -570,7 +584,7 @@ export function onSnapshot(
 
   return () => {
     active = false;
-    clearInterval(timer);
+    if (timer) clearTimeout(timer);
     if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisible);
   };
 }

@@ -222,6 +222,10 @@ export async function GET(req: NextRequest) {
       }
       const statusFilter = params.get("status");
       if (statusFilter) countQuery = countQuery.eq("status", statusFilter);
+      const kindFilter = params.get("kind");
+      if (kindFilter && (table === "messages" || table === "knowledge_sources")) countQuery = countQuery.eq("kind", kindFilter);
+      const handledFilter = params.get("handled");
+      if (handledFilter && table === "replies") countQuery = countQuery.eq("handled", handledFilter === "1");
       const { count, error } = await countQuery;
       if (error) throw new Error(`Could not count ${table}: ${error.message}`);
       recordEgressSample(`/api/data?table=${table}&count=1`, 64);

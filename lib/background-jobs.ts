@@ -304,7 +304,7 @@ export async function listBackgroundJobsForOwner(
 
   let q = supabaseServer
     .from("background_jobs")
-    .select("*")
+    .select("id, owner_id, job_type, status, current_step, total_steps, progress_pct, estimated_seconds_remaining, steps_json, payload, idempotency_key, result, error_message, started_at, finished_at, created_at, updated_at")
     .eq("owner_id", ownerId)
     .order("created_at", { ascending: false })
     .limit(limit * 2);
@@ -357,7 +357,7 @@ export async function getBackgroundJobForOwner(
   const [{ data, error }, { data: kb }] = await Promise.all([
     supabaseServer
       .from("background_jobs")
-      .select("*")
+      .select("id, owner_id, job_type, status, current_step, total_steps, progress_pct, estimated_seconds_remaining, steps_json, payload, idempotency_key, result, error_message, started_at, finished_at, created_at, updated_at")
       .eq("id", jobId)
       .eq("owner_id", ownerId)
       .maybeSingle(),

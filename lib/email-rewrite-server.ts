@@ -459,17 +459,30 @@ async function loadWorkspaceFromSupabase(ownerId: string): Promise<EmailRewriteW
 
   let workspaceError: string | null = null;
   try {
-    const { data, error } = await supabaseServer
+    // Egress diet: the workspace JSON can exceed 1 MB and was downloaded on
+    // every load (many per bulk run). Probe updated_at first; only fetch
+    // state_json when it changed since this instance last saw it.
+    const probe = await supabaseServer
       .from("email_rewrite_workspaces")
-      .select("state_json")
+      .select("updated_at")
       .eq("owner_id", ownerId)
       .maybeSingle();
-    if (error) workspaceError = error.message;
-    if (!error && data) {
-      const parsed = (data as { state_json?: EmailRewriteWorkspaceState }).state_json;
-      if (parsed && parsed.ownerId === ownerId) {
-        memoryWorkspaceMirror.set(ownerId, parsed);
-        return parsed;
+    if (probe.error) workspaceError = probe.error.message;
+    else if (probe.data) {
+      const remoteUpdatedAt = String((probe.data as { updated_at?: string }).updated_at ?? "");
+      if (mem && remoteUpdatedAt && Date.parse(mem.updatedAt) === Date.parse(remoteUpdatedAt)) return mem;
+      const { data, error } = await supabaseServer
+        .from("email_rewrite_workspaces")
+        .select("state_json")
+        .eq("owner_id", ownerId)
+        .maybeSingle();
+      if (error) workspaceError = error.message;
+      else if (data) {
+        const parsed = (data as { state_json?: EmailRewriteWorkspaceState }).state_json;
+        if (parsed && parsed.ownerId === ownerId) {
+          memoryWorkspaceMirror.set(ownerId, parsed);
+          return parsed;
+        }
       }
     }
   } catch (err) {

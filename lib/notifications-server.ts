@@ -334,14 +334,14 @@ export async function loadUserAlerts(ownerId: string): Promise<AlertsFeedPayload
       .eq("owner_id", ownerId)
       .not("opened_at", "is", null)
       .order("opened_at", { ascending: false })
-      .limit(80),
+      .limit(30),
     supabaseServer
       .from("replies")
       .select("id, lead_id, thread_id, from_email, subject, snippet, received_at, classification, handled")
       .eq("owner_id", ownerId)
       .gte("received_at", sinceIso)
       .order("received_at", { ascending: false })
-      .limit(80),
+      .limit(30),
     supabaseServer
       .from("audit_logs")
       .select("id, action, entity_id, detail, created_at")
@@ -349,7 +349,7 @@ export async function loadUserAlerts(ownerId: string): Promise<AlertsFeedPayload
       .in("action", ["email_opened", "email_replied"])
       .gte("created_at", sinceIso)
       .order("created_at", { ascending: false })
-      .limit(80),
+      .limit(30),
     getAlertsReadState(ownerId),
   ]);
 

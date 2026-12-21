@@ -372,7 +372,7 @@ export async function POST(req: NextRequest) {
           if (targetLeadId) {
             const { data: lData } = await supabaseServer
               .from("leads")
-              .select("*")
+              .select("id, campaign_id, email, status, do_not_contact")
               .eq("owner_id", user.ownerId)
               .eq("id", targetLeadId)
               .maybeSingle();
@@ -391,7 +391,7 @@ export async function POST(req: NextRequest) {
         } else if (tracking.leadId) {
           const { data: lData } = await supabaseServer
             .from("leads")
-            .select("*")
+            .select("id, campaign_id, email, status, do_not_contact")
             .eq("owner_id", user.ownerId)
             .eq("id", tracking.leadId)
             .maybeSingle();
@@ -402,7 +402,8 @@ export async function POST(req: NextRequest) {
         const { data: supRows } = await supabaseServer
           .from("suppressions")
           .select("email")
-          .eq("owner_id", user.ownerId);
+          .eq("owner_id", user.ownerId)
+          .limit(2000);
         const supList = ((supRows ?? []) as { email: string }[]).map((r) => r.email);
 
         // Always-on pre-dispatch verification: replace invalid, guessed, or

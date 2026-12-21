@@ -50,20 +50,20 @@ export async function GET(req: NextRequest) {
       getInternalPlatformPolicy(),
       listAdminAuditLogs(150),
       supabaseServer
-        ? supabaseServer.from("campaigns").select("id, owner_id, created_at")
+        ? supabaseServer.from("campaigns").select("id, owner_id, created_at").order("created_at",{ascending:false}).limit(2000)
         : Promise.resolve({ data: [] }),
       supabaseServer
-        ? supabaseServer.from("leads").select("id, owner_id, created_at")
+        ? supabaseServer.from("leads").select("id, owner_id, created_at").order("created_at",{ascending:false}).limit(5000)
         : Promise.resolve({ data: [] }),
       supabaseServer
         ? (() => {
             let q = supabaseServer
               .from("audit_logs")
-              .select("*")
+              .select("id, owner_id, action, entity, entity_id, created_at")
               .neq("owner_id", "__platform_admin__")
               .neq("action", "ai_usage")
               .order("created_at", { ascending: feedSort === "oldest" })
-              .limit(1000);
+              .limit(200);
             if (sinceIso) q = q.gte("created_at", sinceIso);
             return q;
           })()

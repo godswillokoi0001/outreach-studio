@@ -2,12 +2,12 @@
 
 import {
   collection,
+  countDocs,
   deleteDoc,
   doc,
   getDoc,
   getDocs,
   invalidateDataCache,
-  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -1498,6 +1498,8 @@ export async function listMessages(
   try {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
       force: options.force,
+      columns: listColumns("messages"),
+      order: "created_at.desc",
       limit: MAX_LIST_LIMIT,
     });
     return snap.docs
@@ -1529,7 +1531,6 @@ export async function listMessageIndex(uid: string): Promise<Message[]> {
         "approved_at",
         "gatekeeper_status",
         "gatekeeper_score",
-        "gatekeeper_report",
         "gatekeeper_checked_at",
         "scheduled_for",
         "schedule_timezone",
@@ -2122,6 +2123,8 @@ export async function listReplies(uid: string): Promise<Reply[]> {
   const path = `users/${uid}/replies`;
   try {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
+      columns: listColumns("replies"),
+      order: "created_at.desc",
       limit: MAX_LIST_LIMIT,
     });
     return snap.docs
@@ -2170,7 +2173,7 @@ export async function listDismissedReplyIds(uid: string): Promise<Set<string>> {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
       columns: ["id", "action", "entity_id", "created_at"],
       order: "created_at.desc",
-      limit: 1000,
+      limit: 500,
     });
     const ids = new Set<string>();
     for (const d of snap.docs) {
@@ -2319,7 +2322,7 @@ export async function listSendLogs(uid: string): Promise<SendLog[]> {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
       columns: ["id", "lead_id", "message_id", "status", "at", "created_at"],
       order: "created_at.desc",
-      limit: 1000,
+      limit: 500,
     });
     return snap.docs
       .map((d): SendLog => {
@@ -2380,9 +2383,9 @@ export async function listOpenEvents(uid: string): Promise<EmailOpen[]> {
   const path = "tracking";
   try {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
-      columns: ["id", "message_id", "lead_id", "opened_at", "user_agent"],
-      order: "opened_at.asc",
-      limit: 5000,
+      columns: ["id", "message_id", "lead_id", "opened_at"],
+      order: "opened_at.desc",
+      limit: MAX_LIST_LIMIT,
     });
     return snap.docs
       .map((d) => mapOpen(d.id, d.data()))
@@ -2440,7 +2443,7 @@ export function subscribeOpenEvents(
     getDocs(query(collection(db, "tracking"), where("ownerId", "==", uid)), {
       columns: ["id", "message_id", "lead_id", "opened_at"],
       order: "opened_at.desc",
-      limit: 200,
+      limit: 50,
       force: true,
     })
       .then((snap) =>
@@ -2466,7 +2469,7 @@ export function subscribeOpenEvents(
 
   // Prime the baseline immediately, then poll once a minute while visible.
   tick();
-  const timer = setInterval(tick, 60_000);
+  const timer = setInterval(tick, 120_000);
   const onVisible = () => {
     if (!document.hidden) tick();
   };
@@ -2646,66 +2649,52 @@ export function subscribeBadgeCounts(
     review: number;
     replies: number;
     followups: number;
-    /** ISO time of the newest synced reply, or "" when there is none. */
     latestReplyAt: string;
   }) => void,
 ) {
-  let latestMessages: Message[] = [];
-  let latestReplies: Reply[] = [];
-
-  const emit = () => {
-    const review = latestMessages.filter((m) => m.status === "pending_approval").length;
-    const replies = latestReplies.filter((r) => !r.handled).length;
-    const followups = latestMessages.filter(
-      (m) => m.kind === "followup" && m.status === "scheduled",
-    ).length;
-    const latestReplyAt = latestReplies.reduce(
-      (latest, reply) => (reply.received_at && reply.received_at > latest ? reply.received_at : latest),
-      "",
-    );
-    onChange({ review, replies, followups, latestReplyAt });
+  let active = true;
+  let failures = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastKey = "";
+  const tick = async () => {
+    if (!active) return;
+    if (typeof document !== "undefined" && document.hidden) { schedule(); return; }
+    try {
+      // Server HEAD counts only — previously 500 message + 500 reply rows
+      // every 3 minutes just to render three badge numbers.
+      const [review, replies, followups, latest] = await Promise.all([
+        countDocs(collection(db, `users/${uid}/messages`), { status: "pending_approval" }),
+        countDocs(collection(db, `users/${uid}/replies`), { handled: false }),
+        countDocs(collection(db, `users/${uid}/messages`), { status: "scheduled", kind: "followup" }),
+        getDocs(query(collection(db, `users/${uid}/replies`), where("ownerId", "==", uid)), {
+          columns: ["id", "received_at"], order: "received_at.desc", limit: 1, force: true,
+        }).catch(() => null),
+      ]);
+      failures = 0;
+      const latestReplyAt = latest?.docs[0] ? String(latest.docs[0].data().received_at ?? "") : "";
+      const key = `${review}|${replies}|${followups}|${latestReplyAt}`;
+      if (active && key !== lastKey) { lastKey = key; onChange({ review, replies, followups, latestReplyAt }); }
+    } catch { failures += 1; }
+    schedule();
   };
-
-  // Counters only need the light columns: polling email bodies every minute
-  // just to show a badge number is what exhausted the disk IO budget.
-  const unsubMsgs = onSnapshot(
-    query(collection(db, `users/${uid}/messages`), where("ownerId", "==", uid)),
-    (snap) => {
-      latestMessages = snap.docs.map((d) => mapMessage(d.id, d.data()));
-      emit();
-    },
-    (err) => handleDataError(err, OperationType.LIST, `users/${uid}/messages`),
-    {
-      // Reply notification is driven by the inbox sync, so badge counters do not need a minute-by-minute read.
-      pollMs: 3 * 60_000,
-      columns: [
-        "id",
-        "lead_id",
-        "campaign_id",
-        "step",
-        "kind",
-        "status",
-        "sent_at",
-        "approved_at",
-        "created_at",
-        "updated_at",
-      ],
-    },
-  );
-
-  const unsubReplies = onSnapshot(
-    query(collection(db, `users/${uid}/replies`), where("ownerId", "==", uid)),
-    (snap) => {
-      latestReplies = snap.docs.map((d) => mapReply(d.id, d.data()));
-      emit();
-    },
-    (err) => handleDataError(err, OperationType.LIST, `users/${uid}/replies`),
-    { pollMs: 3 * 60_000, columns: ["id", "lead_id", "classification", "handled", "received_at", "created_at"] },
-  );
-
+  const schedule = () => {
+    if (!active) return;
+    timer = setTimeout(() => void tick(), Math.min(3 * 60_000 * 2 ** Math.min(failures, 3), 15 * 60_000));
+  };
+  const onRefresh = () => { if (timer) clearTimeout(timer); void tick(); };
+  const onVisible = () => { if (!document.hidden) onRefresh(); };
+  if (typeof window !== "undefined") {
+    window.addEventListener("os:counts-refresh", onRefresh);
+    document.addEventListener("visibilitychange", onVisible);
+  }
+  void tick();
   return () => {
-    unsubMsgs();
-    unsubReplies();
+    active = false;
+    if (timer) clearTimeout(timer);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("os:counts-refresh", onRefresh);
+      document.removeEventListener("visibilitychange", onVisible);
+    }
   };
 }
 
