@@ -165,8 +165,9 @@ export function EmailRewriteWorkspace({
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [noticesOpen, setNoticesOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [editingRequested, setEditing] = useState(false);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const editClosedNoticeForRef = useRef<string | null>(null);
   const [editSubject, setEditSubject] = useState("");
   const [editBody, setEditBody] = useState("");
   const [regenOpen, setRegenOpen] = useState(false);
@@ -354,13 +355,22 @@ export function EmailRewriteWorkspace({
     return filteredRows.find((r) => r.messageId === activeMessageId) ?? filteredRows[0];
   }, [filteredRows, activeMessageId]);
 
+  // Editing is derived from the active row: if the row changes under an
+  // open edit, the edit simply no longer applies — it can never render or
+  // save onto a different email. No setState-in-effect needed.
+  const editing =
+    editingRequested && editingMessageId !== null && activeRow?.messageId === editingMessageId;
   useEffect(() => {
-    if (editing && editingMessageId && activeRow?.messageId !== editingMessageId) {
-      setEditing(false);
-      setEditingMessageId(null);
+    if (
+      editingRequested &&
+      editingMessageId &&
+      activeRow?.messageId !== editingMessageId &&
+      editClosedNoticeForRef.current !== editingMessageId
+    ) {
+      editClosedNoticeForRef.current = editingMessageId;
       toast.info("Edit closed", "The email changed, so the unsaved edit was closed instead of saving onto a different email.");
     }
-  }, [editing, editingMessageId, activeRow?.messageId, toast]);
+  }, [editingRequested, editingMessageId, activeRow?.messageId, toast]);
 
   const readyIds = useMemo(
     () => rows.filter((r) => r.ready).map((r) => r.messageId),
