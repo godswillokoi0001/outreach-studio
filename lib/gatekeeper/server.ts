@@ -425,12 +425,25 @@ async function checkOne(input: {
       }
     }
   } else {
-    // Deterministic failure: a quality rewrite is generated only when the
-    // stored proof is solid enough to rebuild from.
+    // Deterministic failure: a quality rewrite is generated only when copy
+    // rewriting can actually clear the failure. Human-only blockers
+    // (stopped/disqualified contact, unverified recipient, incomplete
+    // research/proof) must not burn AI calls on a suggestion that can
+    // never pass verification — that was the extra Gatekeeper call in a
+    // 3-email check where one lead was disqualified.
     const hasStoredProof =
       (lead.research?.appreciation_hooks?.length ?? 0) > 0 ||
       (lead.research?.verified_site_issues?.length ?? 0) > 0;
-    if (!fix && deterministic.needsCopyRewrite && hasStoredProof) {
+    const humanOnlyBlocker = checks.some(
+      (check) => !check.passed && check.id === "contact_safety",
+    );
+    if (
+      !fix &&
+      deterministic.needsCopyRewrite &&
+      hasStoredProof &&
+      !humanOnlyBlocker &&
+      deterministic.fixable === "auto_fixable"
+    ) {
       fix = await generateVerifiedFix(reasons);
     }
   }

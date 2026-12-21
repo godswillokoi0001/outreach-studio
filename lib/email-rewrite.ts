@@ -158,6 +158,10 @@ export interface EmailRewriteItem {
    * A blocked item is never "Ready to approve" and never counted as ready.
    */
   contactBlocker?: string | null;
+  /** Live Gatekeeper verdict for the saved message, refreshed server-side. */
+  gatekeeperStatus?: string | null;
+  /** Held/blocked reason, so Studio never contradicts Email Review. */
+  gatekeeperReason?: string | null;
   kind: Message["kind"];
   step: number;
   originalSubject: string;
@@ -745,6 +749,8 @@ export interface RewriteLeadBlockerInput {
   email?: string | null;
   status?: string | null;
   do_not_contact?: boolean | null;
+  /** Explicit verification failure blocks ready; unknown (null) does not. */
+  email_verified?: boolean | null;
   score?: number | null;
   score_reason?: {
     category?: string | null;
@@ -792,16 +798,37 @@ export function rewriteContactBlocker(lead: RewriteLeadBlockerInput | null | und
   const email = (lead.email ?? "").trim();
   if (!email) return "Missing email address";
   if (!REWRITE_EMAIL_SHAPE.test(email)) return "Invalid email address";
+  if (lead.email_verified === false) {
+    return "Recipient email could not be verified — find a real email on their website or online before approving";
+  }
   if (status === "bounced") return "Email previously bounced";
   return null;
 }
 
-/** A Studio item counts as ready only when rewritten AND not contact-blocked. */
+/**
+ * A Studio item counts as ready only when rewritten, not contact-blocked,
+ * and not Gatekeeper-held/blocked. Studio-ready must never contradict a
+ * held verdict in Email Review.
+ */
 export function isRewriteItemReady(item: {
   status: RewriteItemStatus;
   contactBlocker?: string | null;
+  gatekeeperStatus?: string | null;
 }): boolean {
-  return item.status === "rewritten" && !item.contactBlocker;
+  if (item.status !== "rewritten" || item.contactBlocker) return false;
+  return item.gatekeeperStatus !== "held" && item.gatekeeperStatus !== "blocked";
+}
+
+export function rewriteItemBlocker(item: {
+  contactBlocker?: string | null;
+  gatekeeperStatus?: string | null;
+  gatekeeperReason?: string | null;
+}): string | null {
+  if (item.contactBlocker) return item.contactBlocker;
+  if (item.gatekeeperStatus === "held" || item.gatekeeperStatus === "blocked") {
+    return item.gatekeeperReason || `Held by the Gatekeeper (${item.gatekeeperStatus})`;
+  }
+  return null;
 }
 
 export interface RewriteStudioCounts {
@@ -820,13 +847,21 @@ export interface RewriteStudioCounts {
  * pending — whatever their rewrite status.
  */
 export function countRewriteStudioItems(
-  items: Array<{ status: RewriteItemStatus; contactBlocker?: string | null }>,
+  items: Array<{
+    status: RewriteItemStatus;
+    contactBlocker?: string | null;
+    gatekeeperStatus?: string | null;
+    gatekeeperReason?: string | null;
+  }>,
 ): RewriteStudioCounts {
   const counts: RewriteStudioCounts = {
     ready: 0, pending: 0, retry: 0, saved: 0, skipped: 0, blocked: 0, total: items.length,
   };
   for (const item of items) {
-    if (item.contactBlocker && item.status !== "accepted") {
+    if (
+      (rewriteItemBlocker(item) || item.status === "held_by_gatekeeper") &&
+      item.status !== "accepted"
+    ) {
       counts.blocked += 1;
     } else if (item.status === "rewritten") counts.ready += 1;
     else if (item.status === "accepted") counts.saved += 1;

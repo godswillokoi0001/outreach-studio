@@ -139,7 +139,15 @@ export interface EmailRewriteStoreAdapter {
   loadMessageStatuses?: (
     ownerId: string,
     messageIds: string[],
-  ) => Promise<Array<{ id: string; status: Message["status"]; sent_at?: string | null }>>;
+  ) => Promise<
+    Array<{
+      id: string;
+      status: Message["status"];
+      sent_at?: string | null;
+      gatekeeper_status?: string | null;
+      gatekeeper_reason?: string | null;
+    }>
+  >;
   /**
    * Slim owner-scoped lead read for just these ids, so Studio cards can be
    * labelled with live contact blockers without a full owner snapshot.
@@ -152,6 +160,7 @@ export interface EmailRewriteStoreAdapter {
     email: string | null;
     status: string | null;
     do_not_contact: boolean | null;
+    email_verified?: boolean | null;
     score: number | null;
     score_reason: {
       category?: string | null;
@@ -381,28 +390,45 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
 async function loadMessageStatusesFromSupabase(
   ownerId: string,
   messageIds: string[],
-): Promise<Array<{ id: string; status: Message["status"]; sent_at: string | null }>> {
+): Promise<
+  Array<{
+    id: string;
+    status: Message["status"];
+    sent_at: string | null;
+    gatekeeper_status: string | null;
+    gatekeeper_reason: string | null;
+  }>
+> {
   if (!supabaseServer || messageIds.length === 0) return [];
   const { data, error } = await supabaseServer
     .from("messages")
-    .select("id, status, sent_at")
+    .select("id, status, sent_at, gatekeeper_status, gatekeeper_report, last_send_error")
     .eq("owner_id", ownerId)
     .in("id", messageIds);
   if (error) {
     throw new Error(`Could not read message statuses: ${error.message}`);
   }
-  return ((data ?? []) as Record<string, unknown>[]).map((row) => ({
-    id: String(row.id ?? ""),
-    status: (row.status as Message["status"]) ?? "draft",
-    sent_at: row.sent_at ? String(row.sent_at) : null,
-  }));
+  return ((data ?? []) as Record<string, unknown>[]).map((row) => {
+    const report = row.gatekeeper_report as { reasons?: unknown[] } | null;
+    const reason =
+      (Array.isArray(report?.reasons) && typeof report.reasons[0] === "string"
+        ? report.reasons[0]
+        : null) ?? (row.last_send_error ? String(row.last_send_error) : null);
+    return {
+      id: String(row.id ?? ""),
+      status: (row.status as Message["status"]) ?? "draft",
+      sent_at: row.sent_at ? String(row.sent_at) : null,
+      gatekeeper_status: row.gatekeeper_status ? String(row.gatekeeper_status) : null,
+      gatekeeper_reason: reason,
+    };
+  });
 }
 
 async function loadLeadBlockersFromSupabase(ownerId: string, leadIds: string[]) {
   if (!supabaseServer || leadIds.length === 0) return [];
   const { data, error } = await supabaseServer
     .from("leads")
-    .select("id, email, status, do_not_contact, score, score_reason")
+    .select("id, email, status, do_not_contact, email_verified, score, score_reason")
     .eq("owner_id", ownerId)
     .in("id", leadIds);
   if (error) {
@@ -413,6 +439,7 @@ async function loadLeadBlockersFromSupabase(ownerId: string, leadIds: string[]) 
     email: row.email ? String(row.email) : null,
     status: row.status ? String(row.status) : null,
     do_not_contact: typeof row.do_not_contact === "boolean" ? row.do_not_contact : null,
+    email_verified: typeof row.email_verified === "boolean" ? row.email_verified : null,
     score: typeof row.score === "number" ? row.score : null,
     score_reason: (row.score_reason as {
       category?: string | null;
@@ -868,7 +895,7 @@ export async function getRewritePreflightAndWorkspace(input: {
         kbGaps: kb.gaps,
       };
 
-  enrichWorkspaceContactBlockers(workspace, snap.leads);
+  enrichWorkspaceContactBlockers(workspace, snap.leads, snap.messages);
 
   return {
     preflight: {
@@ -2648,6 +2675,7 @@ export function rewriteHumanBlockerReason(lead: {
   email?: string | null;
   status?: string | null;
   do_not_contact?: boolean | null;
+  email_verified?: boolean | null;
   score?: number | null;
   score_reason?: {
     category?: string | null;
@@ -2675,6 +2703,7 @@ export function enrichWorkspaceContactBlockers(
     email?: string | null;
     status?: string | null;
     do_not_contact?: boolean | null;
+    email_verified?: boolean | null;
     score?: number | null;
     score_reason?: {
       category?: string | null;
@@ -2683,8 +2712,16 @@ export function enrichWorkspaceContactBlockers(
       disqualification_reason?: string | null;
     } | null;
   }>,
+  messages?: Array<{
+    id: string;
+    gatekeeper_status?: string | null;
+    gatekeeper_reason?: string | null;
+    gatekeeper_report?: { reasons?: unknown[] } | null;
+    last_send_error?: string | null;
+  }>,
 ): boolean {
   const leadById = new Map(leads.map((lead) => [lead.id, lead] as const));
+  const messageById = new Map((messages ?? []).map((m) => [m.id, m] as const));
   let changed = false;
   for (const [id, item] of Object.entries(workspace.itemsByMessageId)) {
     const lead = leadById.get(item.leadId);
@@ -2692,13 +2729,32 @@ export function enrichWorkspaceContactBlockers(
     const leadStatus = lead?.status ?? null;
     const leadScore = typeof lead?.score === "number" ? lead.score : null;
     const leadEmail = lead?.email ?? item.leadEmail;
+    const msg = messageById.get(id);
+    const gatekeeperStatus = msg ? msg.gatekeeper_status ?? null : item.gatekeeperStatus ?? null;
+    const reportReason =
+      msg && Array.isArray(msg.gatekeeper_report?.reasons) && typeof msg.gatekeeper_report.reasons[0] === "string"
+        ? msg.gatekeeper_report.reasons[0]
+        : null;
+    const gatekeeperReason = msg
+      ? msg.gatekeeper_reason ?? reportReason ?? msg.last_send_error ?? null
+      : item.gatekeeperReason ?? null;
     if (
       item.contactBlocker !== contactBlocker ||
       item.leadStatus !== leadStatus ||
       item.leadScore !== leadScore ||
-      item.leadEmail !== leadEmail
+      item.leadEmail !== leadEmail ||
+      item.gatekeeperStatus !== gatekeeperStatus ||
+      item.gatekeeperReason !== gatekeeperReason
     ) {
-      workspace.itemsByMessageId[id] = { ...item, contactBlocker, leadStatus, leadScore, leadEmail };
+      workspace.itemsByMessageId[id] = {
+        ...item,
+        contactBlocker,
+        leadStatus,
+        leadScore,
+        leadEmail,
+        gatekeeperStatus,
+        gatekeeperReason,
+      };
       changed = true;
     }
   }
@@ -2817,7 +2873,10 @@ export async function approveRewrittenMessages(input: {
     }
     // Blocked copy that has not changed can never be approved; any changed
     // or unchecked copy is saved as a draft and re-checked below.
-    if (ownedMsg.gatekeeper_status === "blocked" && !copyChanged) {
+    if (
+      (ownedMsg.gatekeeper_status === "blocked" || ownedMsg.gatekeeper_status === "held") &&
+      !copyChanged
+    ) {
       skip(id, "gatekeeper_blocked");
       continue;
     }
@@ -3770,11 +3829,17 @@ export async function getRewriteJobAndWorkspace(input: {
   // a worker, scheduled in another tab) leave the queue; unsent rows stay put.
   const queuedIds = Object.keys(workspace.itemsByMessageId);
   let changed = false;
+  let liveMessageRows: Array<{
+    id: string;
+    gatekeeper_status?: string | null;
+    gatekeeper_reason?: string | null;
+  }> = [];
   if (queuedIds.length > 0) {
     const statusById = new Map<string, Message["status"]>();
     const sentAtById = new Map<string, boolean>();
     if (store.loadMessageStatuses) {
       const rows = await store.loadMessageStatuses(input.ownerId, queuedIds);
+      liveMessageRows = rows;
       for (const row of rows) {
         statusById.set(row.id, row.status);
         sentAtById.set(row.id, Boolean(row.sent_at));
@@ -3782,6 +3847,7 @@ export async function getRewriteJobAndWorkspace(input: {
     } else {
       const snap = await store.loadOwnerSnapshot(input.ownerId);
       const queued = new Set(queuedIds);
+      liveMessageRows = snap.messages;
       for (const msg of snap.messages) {
         if (!queued.has(msg.id)) continue;
         statusById.set(msg.id, msg.status);
@@ -3802,13 +3868,12 @@ export async function getRewriteJobAndWorkspace(input: {
   // nits. Items explicitly routed to Gatekeeper have status "held_by_gatekeeper"
   // and remain held until reviewed in Held by Gatekeeper.
   const attentionIds = Object.entries(workspace.itemsByMessageId)
-    .filter(
-      ([, item]) =>
-        item.status === "needs_attention" || item.status === "held_by_gatekeeper",
-    )
+    .filter(([, item]) => item.status === "needs_attention")
     .map(([id]) => id);
-  // Gatekeeper holds from an older workspace belong to Schedule/Send now: a
-  // rewrite that already has copy is simply Ready again.
+  // Legacy needs_attention items with copy become Ready again only when no
+  // contact blocker exists. held_by_gatekeeper items are NEVER flipped to
+  // ready here: a held verdict (e.g. unverified recipient) must not be
+  // contradicted by a Studio "Ready to approve" label.
   if (attentionIds.length > 0) {
     const snap = await store.loadOwnerSnapshot(input.ownerId);
     const leadById = new Map(snap.leads.map((l) => [l.id, l] as const));
@@ -3817,9 +3882,12 @@ export async function getRewriteJobAndWorkspace(input: {
       if (!item) continue;
       const lead = leadById.get(item.leadId);
       const blocker = lead ? rewriteHumanBlockerReason(lead) : "Missing email address";
-      if (blocker) {
-        if (item.statusReason !== blocker) {
-          workspace.itemsByMessageId[id] = { ...item, statusReason: blocker };
+      const gatekeeperHeld =
+        item.gatekeeperStatus === "held" || item.gatekeeperStatus === "blocked";
+      if (blocker || gatekeeperHeld) {
+        const reason = blocker ?? item.gatekeeperReason ?? "Held by the Gatekeeper";
+        if (item.statusReason !== reason) {
+          workspace.itemsByMessageId[id] = { ...item, statusReason: reason };
           changed = true;
         }
       } else {
@@ -3836,7 +3904,7 @@ export async function getRewriteJobAndWorkspace(input: {
     const leads = store.loadLeadBlockers
       ? await store.loadLeadBlockers(input.ownerId, leadIds)
       : (await store.loadOwnerSnapshot(input.ownerId)).leads;
-    if (enrichWorkspaceContactBlockers(workspace, leads)) changed = true;
+    if (enrichWorkspaceContactBlockers(workspace, leads, liveMessageRows)) changed = true;
   }
   if (changed) await store.saveWorkspace(input.ownerId, workspace);
 
