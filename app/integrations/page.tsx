@@ -255,23 +255,23 @@ export default function IntegrationsPage() {
         </Card>
 
         <Card
-          title="AI engine — unified multi-provider gateway"
-          sub="Research, qualification scoring, email writing, reply classification, operator chat, and growth analysis."
+          title="AI engine"
+          sub="Powers research, lead scoring, email writing, reply sorting, the operator and growth analysis."
           actions={
             aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider ? (
               <Badge tone="ok">
-                BYOK · {getProviderMeta(aiGatewayState.settings.activeProvider).label}
+                Your own key · {getProviderMeta(aiGatewayState.settings.activeProvider).label}
               </Badge>
             ) : (
-              <Badge tone="info">Managed Free Engine (Auto)</Badge>
+              <Badge tone="info">Built-in AI (automatic)</Badge>
             )
           }
         >
           <div className="row" style={{ gap: 10, marginBottom: 12 }}>
             <span style={{ fontSize: 13 }}>
               {aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider
-                ? `Strict BYOK active: every AI call uses ${getProviderMeta(aiGatewayState.settings.activeProvider).label} · ${aiGatewayState.settings.activeModel || "default model"}.`
-                : "Managed Free Engine (Auto) is active with automatic multi-key headroom steering and silent failover across admin-configured providers."}
+                ? `Your own key is active: every AI call uses ${getProviderMeta(aiGatewayState.settings.activeProvider).label} · ${aiGatewayState.settings.activeModel || "default model"}.`
+                : "Built-in AI is active and picks a working provider automatically. You can switch to your own key in Settings."}
             </span>
           </div>
           <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>

@@ -156,6 +156,7 @@ function GrowthAdvisorContent() {
                 type="button"
                 className="btn btn-sm btn-ghost"
                 onClick={() => setProfileExpanded((v) => !v)}
+                aria-expanded={profileExpanded}
               >
                 {profileExpanded ? (
                   <>

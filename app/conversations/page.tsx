@@ -588,7 +588,7 @@ export default function ConversationsPage() {
     <main className="page">
       <WorkspaceHeader
         eyebrow="Outreach"
-        title="Inbox"
+        title="Conversations"
         summary="Replies, classified and ready to answer. Follow-ups stop the moment someone replies."
         meta={
           rows.length > 0 ? (
@@ -618,11 +618,11 @@ export default function ConversationsPage() {
             setPage(1);
           }}
           options={[
-            { value: "all", label: "All replies" },
-            { value: "needs_attention", label: "Needs attention" },
-            { value: "positive", label: "Positive" },
-            { value: "pricing", label: "Pricing" },
-            { value: "objection", label: "Objections" },
+            { value: "all", label: "All replies", count: rows.length },
+            { value: "needs_attention", label: "Needs attention", count: rows.filter((r) => !r.handled).length },
+            { value: "positive", label: "Positive", count: rows.filter((r) => POSITIVE_CLASSES.has(r.classification)).length },
+            { value: "pricing", label: "Pricing", count: rows.filter((r) => r.classification === "pricing").length },
+            { value: "objection", label: "Objections", count: rows.filter((r) => r.classification === "objection").length },
           ] as { value: typeof filter; label: string; count?: number }[]}
         />
 
@@ -633,10 +633,22 @@ export default function ConversationsPage() {
             </div>
           ) : paged.length === 0 ? (
             <div style={{ padding: 18 }}>
-              <Empty title="No replies yet">
-                Replies sync automatically when the app loads. You can also press &ldquo;Sync&rdquo; in the top bar.
-                Replies are matched by sender address and classified automatically.
-              </Empty>
+              {rows.length === 0 ? (
+                <Empty title="No replies yet">
+                  Replies sync automatically when the app loads. You can also press &ldquo;Sync&rdquo; in the top bar.
+                  Replies are matched by sender address and classified automatically.
+                </Empty>
+              ) : (
+                <Empty title="No replies in this view">
+                  {rows.length} {rows.length === 1 ? "reply is" : "replies are"} in All replies — none match this
+                  filter.
+                  <div style={{ marginTop: 10 }}>
+                    <button type="button" className="btn btn-sm" onClick={() => { setFilter("all"); setPage(1); }}>
+                      Show all replies
+                    </button>
+                  </div>
+                </Empty>
+              )}
             </div>
           ) : (
             <div className="inbox" data-view={mobileThread ? "thread" : "list"}>
@@ -648,6 +660,7 @@ export default function ConversationsPage() {
                     role="listitem"
                     className="inbox-thread"
                     data-active={activeReply?.id === row.id}
+                    aria-current={activeReply?.id === row.id ? "true" : undefined}
                     onClick={() => {
                       setActiveId(row.id);
                       setMobileThread(true);

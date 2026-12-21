@@ -5,7 +5,7 @@ import { BrandLoader } from "@/components/BrandLoader";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, Empty, EmptyState, Stat } from "@/components/ui";
+import { Badge, Banner, Card, Empty, EmptyState, ErrorBanner, Stat } from "@/components/ui";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
@@ -37,8 +37,11 @@ export default function AnalyticsPage() {
   const [highlightResults, setHighlightResults] = useState(false);
   const resultsRef = useRef<HTMLDivElement>(null);
 
+  const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     let active = true;
+    setLoading(true);
+    setError(null);
     loadAnalyticsBundle(user.uid).then(
       (res) => {
         if (!active) return;
@@ -54,7 +57,7 @@ export default function AnalyticsPage() {
     return () => {
       active = false;
     };
-  }, [user.uid]);
+  }, [user.uid, reloadKey]);
 
   const analyse = async () => {
     if (!data) return;
@@ -113,7 +116,7 @@ export default function AnalyticsPage() {
       />
 
       <div className="stack">
-        {error && <Banner tone="bad">{error}</Banner>}
+        {error && <ErrorBanner onRetry={() => setReloadKey((k) => k + 1)}>{error}</ErrorBanner>}
         {failure && <Banner tone="bad">{failure}</Banner>}
         {loading && !data && <BrandLoader />}
 
@@ -157,7 +160,11 @@ export default function AnalyticsPage() {
                         <span className="tiny" style={{ width: 120 }}>
                           {text}
                         </span>
-                        <div style={{ flex: 1, background: "var(--surface-2)", height: 16, borderRadius: 6 }}>
+                        <div
+                          role="img"
+                          aria-label={`${text}: ${value}`}
+                          style={{ flex: 1, background: "var(--surface-2)", height: 16, borderRadius: 6 }}
+                        >
                           <div
                             style={{
                               width: `${Math.max(2, (value / maxFunnel) * 100)}%`,

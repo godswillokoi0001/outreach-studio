@@ -28,6 +28,7 @@ export default function DashboardPage() {
   const [structuredKb, setStructuredKb] = useState<StructuredKnowledgeBase | null>(null);
 
   const loadData = useCallback(async () => {
+    setError(null);
     try {
       const [bundle, onb, kb] = await Promise.all([
         loadDashboardBundle(user.uid),

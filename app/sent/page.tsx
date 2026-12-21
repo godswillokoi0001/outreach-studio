@@ -453,7 +453,7 @@ export default function SentPage() {
     <main className="page">
       <WorkspaceHeader
         eyebrow="Outreach"
-        title="Sent"
+        title="Sent emails"
         summary="Every message Gmail confirmed, with its open activity and the thread it belongs to."
         more={[
           {
@@ -478,7 +478,7 @@ export default function SentPage() {
             { value: "sent", label: "Sent", count: counts.sent },
             { value: "failed", label: "Failed", count: counts.failed },
             { value: "cancelled", label: "Cancelled", count: counts.cancelled },
-            { value: "sending", label: "In flight", count: counts.sending },
+            { value: "sending", label: "Sending", count: counts.sending },
           ] as { value: typeof tab; label: string; count?: number }[]}
         />
 
@@ -503,10 +503,10 @@ export default function SentPage() {
             >
               <div className="stack" style={{ gap: 2 }}>
                 <span className="strong" style={{ fontSize: 13 }}>
-                  {cancelledIds.length} canceled email{cancelledIds.length === 1 ? "" : "s"} can return to Approved
+                  {cancelledIds.length} cancelled email{cancelledIds.length === 1 ? "" : "s"} can return to Approved
                 </span>
                 <span className="tiny muted">
-                  Moves them cleanly back to Approved with verified copy intact so you can Send Now or Re-schedule.
+                  Moves them back to Approved with the checked copy intact, so you can send now or schedule again.
                 </span>
               </div>
               <button
@@ -517,7 +517,7 @@ export default function SentPage() {
               >
                 {busy === "recover_all_cancelled"
                   ? "Moving…"
-                  : `Move All Canceled to Approved (${cancelledIds.length})`}
+                  : `Move all cancelled to Approved (${cancelledIds.length})`}
               </button>
             </div>
           )}
@@ -543,7 +543,7 @@ export default function SentPage() {
                         : `${unfixableIds.length} unfixable failed email${unfixableIds.length === 1 ? "" : "s"} ready to remove`)}
                   </span>
                   <span className="tiny muted">
-                    Fixable emails repair copy bridges, subjects, and real prospect addresses 1-by-1; unfixable emails can be permanently deleted in one click.
+                    Fixable emails get their wording, subject and prospect address repaired one by one. Emails that cannot be fixed can be deleted permanently.
                   </span>
                 </div>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -604,15 +604,30 @@ export default function SentPage() {
             <LoadingState label="Loading sent email…" lines={3} />
           ) : paged.length === 0 ? (
             <EmptyState
-              title="Nothing sent yet"
+              title={
+                tab === "failed"
+                  ? "No failed emails"
+                  : tab === "cancelled"
+                    ? "No cancelled emails"
+                    : tab === "sending"
+                      ? "Nothing is sending right now"
+                      : "Nothing sent yet"
+              }
               actions={
-                <Link className="btn btn-sm btn-primary" href="/review">
-                  Open email review
-                </Link>
+                tab === "sent" ? (
+                  <Link className="btn btn-sm btn-primary" href="/review">
+                    Open Email Review
+                  </Link>
+                ) : undefined
               }
             >
-              Only a message Gmail confirms appears here. Nothing is pending, so approve an email first and it shows up
-              in this tab.
+              {tab === "failed"
+                ? "If Gmail ever refuses an email, it lands here with the reason and a fix button."
+                : tab === "cancelled"
+                  ? "Emails you cancel before they go out appear here, ready to move back to Approved."
+                  : tab === "sending"
+                    ? "Approved emails appear here while Gmail is sending them, then move to Sent."
+                    : "Only a message Gmail confirms appears here. Approve an email first and it shows up in this tab once sent."}
             </EmptyState>
           ) : (
             <>

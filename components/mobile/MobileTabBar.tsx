@@ -8,7 +8,7 @@ const TABS = [
   { href: "/", label: "Home", icon: Home, exact: true },
   { href: "/leads", label: "Leads", icon: Users, exact: false },
   { href: "/review", label: "Review", icon: CheckSquare, exact: false },
-  { href: "/conversations", label: "Inbox", icon: MessageSquare, exact: false },
+  { href: "/conversations", label: "Conversations", icon: MessageSquare, exact: false },
 ] as const;
 
 /** Fixed five-slot bottom navigation: four destinations and the menu sheet. */

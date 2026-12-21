@@ -226,7 +226,7 @@ export function LoginGate({
           </AnimatePresence>
 
           {effectiveError && (
-            <div className="banner auth-error" data-tone="bad">
+            <div className="banner auth-error" data-tone="bad" role="alert">
               <div>
                 {effectiveError}
                 {domainIssue && (
@@ -382,6 +382,7 @@ export function LoginGate({
                       className="btn btn-ghost btn-sm"
                       onClick={() => setShowPw((v) => !v)}
                       aria-label={showPw ? "Hide password" : "Show password"}
+                      aria-pressed={showPw}
                       style={{
                         position: "absolute",
                         right: 4,
@@ -422,13 +423,6 @@ export function LoginGate({
               </li>
             ))}
           </ul>
-
-          <div className="auth-switch">
-            {isSignup ? "Already have a workspace?" : "New to Knowrevo?"}{" "}
-            <button type="button" onClick={() => setMode(isSignup ? "signin" : "signup")}>
-              {isSignup ? "Sign in" : "Create an account"}
-            </button>
-          </div>
 
           <div className="auth-panel-foot">
             <FileSpreadsheet size={13} />

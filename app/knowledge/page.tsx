@@ -11,6 +11,7 @@ import {
   History,
   Loader2,
   Paperclip,
+  Plus,
   RotateCcw,
   Trash2,
   X,
@@ -422,10 +423,15 @@ export default function KnowledgePage() {
         title="Knowledge base"
         summary="The only source of truth for your business: offers, prices, proof, tone and rules."
         primary={
-          <Link href="/onboarding" className="btn btn-sm btn-primary">
-            <RotateCcw size={13} />
-            Re-run onboarding
-          </Link>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => setAddingSecOpen((v) => !v)}
+            aria-expanded={addingSecOpen}
+          >
+            <Plus size={13} aria-hidden="true" />
+            {addingSecOpen ? "Close new section" : "Add section"}
+          </button>
         }
         secondary={
           structuredKb && structuredKb.versions.length > 0 ? (
@@ -437,8 +443,8 @@ export default function KnowledgePage() {
         }
         more={[
           {
-            label: addingSecOpen ? "Close new section" : "Add section",
-            onSelect: () => setAddingSecOpen((v) => !v),
+            label: "Re-run onboarding questions",
+            onSelect: () => { window.location.href = "/onboarding"; },
           },
         ]}
       />

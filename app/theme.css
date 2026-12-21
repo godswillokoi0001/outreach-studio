@@ -674,36 +674,6 @@ button.nav-link {
 .followups-page {
   max-width: 1480px;
 }
-.followups-hero {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 28px;
-  margin-bottom: 22px;
-  padding: 22px 24px;
-  border: 1px solid #dce9ee;
-  border-radius: 18px;
-  background: linear-gradient(135deg, #f5fbfb 0%, #ffffff 64%);
-  box-shadow: 0 10px 30px rgba(15, 40, 61, 0.05);
-}
-.followups-hero-copy {
-  min-width: 0;
-}
-.followups-hero .page-eyebrow {
-  margin-bottom: 11px;
-  color: var(--teal-deep);
-}
-.followups-hero .page-sub {
-  max-width: 66ch;
-}
-.followups-hero-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
-  flex-shrink: 0;
-}
 .followups-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(240px, 1.2fr);
@@ -787,18 +757,6 @@ button.nav-link {
 }
 
 @media (max-width: 720px) {
-  .followups-hero {
-    align-items: stretch;
-    flex-direction: column;
-    gap: 18px;
-    padding: 18px;
-  }
-  .followups-hero-actions {
-    justify-content: stretch;
-  }
-  .followups-hero-actions .btn {
-    flex: 1 1 auto;
-  }
   .followups-summary {
     grid-template-columns: 1fr;
   }

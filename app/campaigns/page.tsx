@@ -406,7 +406,7 @@ export default function CampaignsPage() {
   return (
     <main className="page">
       <WorkspaceHeader
-        eyebrow="Core"
+        eyebrow="Strategy"
         title="Campaigns"
         summary="Choose a campaign, then do the one thing that moves it forward."
         primary={
@@ -414,6 +414,7 @@ export default function CampaignsPage() {
             className="btn btn-sm btn-primary"
             onClick={() => setPlannerOpen((open) => !open)}
             type="button"
+            aria-expanded={plannerOpen}
           >
             <Plus size={13} />
             {plannerOpen ? "Hide planner" : "New campaign"}
@@ -811,6 +812,7 @@ function CampaignDetail({
             <input
               className="input"
               placeholder="Search business, email, contact, industry or location"
+              aria-label="Search prospects in this campaign"
               value={pickQuery}
               onChange={(e) => setPickQuery(e.target.value)}
             />

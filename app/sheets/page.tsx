@@ -189,7 +189,8 @@ export default function SheetsPage() {
           <div className="row">
             <input
               className="input"
-              style={{ flex: 1, minWidth: 280 }}
+              style={{ flex: 1, minWidth: "min(280px, 100%)" }}
+              aria-label="Google Sheets link"
               placeholder="https://docs.google.com/spreadsheets/d/..."
               value={url}
               onChange={(e) => setUrl(e.target.value)}
@@ -216,6 +217,7 @@ export default function SheetsPage() {
               <select
                 className="select"
                 style={{ maxWidth: 320 }}
+                aria-label="Worksheet"
                 value={tab}
                 onChange={(e) => {
                   setTab(e.target.value);
@@ -287,7 +289,7 @@ export default function SheetsPage() {
                   </div>
                 )}
                 <div className="row">
-                  <Field label="How many prospects to import">
+                  <Field label="How many prospects to import" hint={`1–500. This worksheet has ${preview.totalRows} data rows.`}>
                     <input
                       className="input"
                       type="number"
@@ -302,10 +304,12 @@ export default function SheetsPage() {
                     <button
                       className="btn btn-primary"
                       onClick={() => void runImport()}
-                      disabled={busy !== null}
+                      disabled={busy !== null || !Number.isFinite(limit) || limit < 1 || limit > 500}
                       type="button"
                     >
-                      {busy === "import" ? "Importing…" : `Import ${limit} prospects`}
+                      {busy === "import"
+                        ? "Importing…"
+                        : `Import up to ${Math.min(limit || 0, preview.totalRows)} prospects`}
                     </button>
                   </div>
                   <div style={{ paddingTop: 20 }} className="tiny">
@@ -326,6 +330,7 @@ export default function SheetsPage() {
             <select
               className="select"
               style={{ maxWidth: 380 }}
+              aria-label="Campaign to write statuses for"
               value={writeCampaign}
               onChange={(e) => setWriteCampaign(e.target.value)}
             >
