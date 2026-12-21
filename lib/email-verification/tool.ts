@@ -59,15 +59,53 @@ export function countByState(results: VerificationResultRow[]): Record<Verificat
   return counts;
 }
 
+/** True when verification proved live MX records for the domain, even if
+ * the mailbox itself could not be confirmed (SMTP blocked/timeout). */
+export function hasMxRecords(row: Pick<VerificationResultRow, "mxRecords">): boolean {
+  return Array.isArray(row.mxRecords) && row.mxRecords.some((mx) => String(mx ?? "").trim().length > 0);
+}
+
+export function countUnverifiableMx(results: VerificationResultRow[]): number {
+  return results.filter((r) => r.state === "unverifiable" && hasMxRecords(r)).length;
+}
+
+/**
+ * Import-gate decision for one verification verdict.
+ * - verified -> research queue (sendable pipeline)
+ * - risky -> needs_contact (existing behaviour)
+ * - unverifiable WITH live MX -> needs_contact ONLY when the user
+ *   explicitly opts in (includeUnverifiableMx); never sendable,
+ *   qualified or drafted until the address is actually verified.
+ * - invalid (incl. no-MX), unverifiable without MX, or no verdict ->
+ *   reject; never added.
+ */
+export function importGateDecision(
+  verdict: Pick<VerificationResultRow, "state" | "mxRecords"> | null | undefined,
+  options?: { includeUnverifiableMx?: boolean },
+): "verified" | "needs_contact" | "reject" {
+  if (!verdict) return "reject";
+  if (verdict.state === "verified") return "verified";
+  if (verdict.state === "risky") return "needs_contact";
+  if (verdict.state === "unverifiable" && options?.includeUnverifiableMx && hasMxRecords(verdict)) {
+    return "needs_contact";
+  }
+  return "reject";
+}
+
 /** Rows eligible for campaign import: verified always; risky only when the
- * user explicitly opts in (they land as needs_contact via importSheetRows).
- * Unverifiable/invalid are never importable. */
+ * user explicitly opts in; unverifiable-with-MX only on its own explicit
+ * opt-in (both land as needs_contact via importSheetRows).
+ * Invalid/no-MX are never importable. */
 export function importableResults(
   results: VerificationResultRow[],
   includeRisky: boolean,
+  includeUnverifiableMx = false,
 ): VerificationResultRow[] {
   return results.filter(
-    (r) => r.state === "verified" || (includeRisky && r.state === "risky"),
+    (r) =>
+      r.state === "verified" ||
+      (includeRisky && r.state === "risky") ||
+      (includeUnverifiableMx && r.state === "unverifiable" && hasMxRecords(r)),
   );
 }
 
@@ -135,8 +173,9 @@ export function verifiedCsv(results: VerificationResultRow[]): string {
 export function importRowsFor(
   results: VerificationResultRow[],
   includeRisky: boolean,
+  includeUnverifiableMx = false,
 ): string[][] {
-  const rows = importableResults(results, includeRisky).map((r) => {
+  const rows = importableResults(results, includeRisky, includeUnverifiableMx).map((r) => {
     const domain = r.email.split("@")[1] ?? "";
     return [domain, r.email];
   });

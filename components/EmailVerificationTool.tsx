@@ -9,6 +9,7 @@ import {
   VERIFY_CHUNK_SIZE,
   chunkEmails,
   countByState,
+  countUnverifiableMx,
   formatVerifyError,
   importRowsFor,
   importableResults,
@@ -66,13 +67,15 @@ export function EmailVerificationTool({
   const [notice, setNotice] = useState<string | null>(null);
   const [filter, setFilter] = useState<VerificationState | "all">("all");
   const [includeRisky, setIncludeRisky] = useState(false);
+  const [includeUnverifiableMx, setIncludeUnverifiableMx] = useState(false);
   const [campaignId, setCampaignId] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
   const parsed = useMemo(() => parsePastedEmails(text), [text]);
   const counts = useMemo(() => countByState(results), [results]);
   const visible = filter === "all" ? results : results.filter((r) => r.state === filter);
-  const importable = importableResults(results, includeRisky);
+  const importable = importableResults(results, includeRisky, includeUnverifiableMx);
+  const unverifiableMx = countUnverifiableMx(results);
   const blocked = smtpAppearsBlocked(results);
 
   const onFile = async (file: File | undefined) => {
@@ -142,9 +145,10 @@ export function EmailVerificationTool({
       const result = await importSheetRows(uid, {
         spreadsheetId: "email-verification-tool",
         tab: "verified",
-        rows: importRowsFor(results, includeRisky),
+        rows: importRowsFor(results, includeRisky, includeUnverifiableMx),
         campaignId,
         limit: importable.length,
+        includeUnverifiableMx,
       });
       const rejectedText = result.rejected.length
         ? ` ${result.rejected.length} not added on re-verification (${result.rejected
@@ -174,9 +178,10 @@ export function EmailVerificationTool({
         {blocked && (
           <Banner tone="warn">
             <strong>SMTP verification appears blocked on the server.</strong> Addresses with working
-            MX records came back unverifiable — that does not mean they are bad. A verification
-            provider is needed before these can be confirmed; nothing here was marked verified
-            without proof.
+            MX records came back unverifiable — that does not mean they are bad. Nothing here was
+            marked verified without proof. You can import the MX-present addresses as
+            needs-contact below; research must confirm each address before it can be qualified,
+            drafted or sent to.
           </Banner>
         )}
 
@@ -306,7 +311,7 @@ export function EmailVerificationTool({
               className="row"
               style={{ alignItems: "flex-end", flexWrap: "wrap", gap: 12, borderTop: "1px solid var(--line-soft)", paddingTop: 14 }}
             >
-              <Field label="Import verified to campaign">
+              <Field label="Import to campaign">
                 <select
                   className="select"
                   style={{ width: 320, maxWidth: "100%" }}
@@ -329,6 +334,14 @@ export function EmailVerificationTool({
                 />
                 Also import risky as needs-contact ({counts.risky})
               </label>
+              <label className="row" style={{ gap: 8, alignItems: "center", paddingBottom: 10, fontSize: 13.5 }}>
+                <input
+                  type="checkbox"
+                  checked={includeUnverifiableMx}
+                  onChange={(e) => setIncludeUnverifiableMx(e.target.checked)}
+                />
+                Import unverifiable (MX present) as Needs contact ({unverifiableMx})
+              </label>
               <button
                 className="btn btn-primary"
                 type="button"
@@ -341,7 +354,8 @@ export function EmailVerificationTool({
             </div>
             <p className="tiny muted" style={{ margin: 0 }}>
               Import re-verifies through the same gate as sheet import: verified addresses join the
-              research queue, risky ones are held as needs-contact, and unverifiable/invalid
+              research queue; risky and (only if ticked) unverifiable MX-present addresses are held
+              as needs-contact — never qualified, drafted or sent to until verified. Invalid/no-MX
               addresses are never added.
             </p>
           </>

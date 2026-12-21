@@ -42,7 +42,7 @@ import {
 } from "./data-write";
 import { classifySendFailure, mergeDiagnosisIntoGatekeeperReport } from "./send-failure";
 import { authedPost } from "./client";
-import { VERIFY_CHUNK_SIZE, chunkEmails } from "./email-verification/tool";
+import { VERIFY_CHUNK_SIZE, chunkEmails, importGateDecision } from "./email-verification/tool";
 import {
   EMPTY_GROWTH_PROFILE,
   type ExecutedCampaignBlueprint,
@@ -988,6 +988,13 @@ export async function importSheetRows(
     mapping?: Partial<Record<LeadField, number>>;
     limit?: number;
     campaignId?: string | null;
+    /**
+     * Explicit opt-in (default off): import unverifiable addresses that
+     * have live MX records as needs_contact. They are never sendable,
+     * qualified or drafted until actually verified. Invalid/no-MX rows
+     * are still rejected.
+     */
+    includeUnverifiableMx?: boolean;
   },
 ): Promise<{
   created: number;
@@ -1019,21 +1026,23 @@ export async function importSheetRows(
   const rejected: { row: number; email: string | null; state: string; reason: string }[] = [];
 
   // Import gate (2026-12-21): SMTP/MX-verify every prospect email BEFORE
-  // adding. Unverifiable/invalid rows are not added as sendable prospects;
-  // they are listed in the import report for review. Risky rows are added
-  // only as needs_contact. If verification itself fails, import stops
-  // honestly instead of importing unverified prospects.
+  // adding. Invalid/no-MX rows are rejected and listed in the import
+  // report. Risky rows are added only as needs_contact. Unverifiable
+  // rows with live MX are rejected by default; only on explicit opt-in
+  // (includeUnverifiableMx) do they land as needs_contact — never
+  // sendable/qualified/drafted until verified. If verification itself
+  // fails, import stops honestly instead of importing unverified rows.
   const emailCol = mapping.email;
   const candidateEmails = body
     .map((row) => normalizeEmail(emailCol !== undefined && emailCol >= 0 ? String(row[emailCol] ?? "") : "") ?? extractEmailsFromRow(row))
     .filter((e): e is string => Boolean(e));
-  const verdicts = new Map<string, { state: string; reason: string; evidence: string; checkedAt: string }>();
+  const verdicts = new Map<string, { state: string; reason: string; evidence: string; checkedAt: string; mxRecords?: string[] }>();
   if (candidateEmails.length > 0) {
     // Chunked like the verification tool: one 500-address request blew the
     // route's 60s limit and lost the whole import verification.
     const uniqueCandidates = Array.from(new Set(candidateEmails)).slice(0, 500);
     for (const chunk of chunkEmails(uniqueCandidates, VERIFY_CHUNK_SIZE)) {
-      const res = await authedPost<{ results: { email: string; state: string; reason: string; evidence: string; checkedAt: string }[] }>(
+      const res = await authedPost<{ results: { email: string; state: string; reason: string; evidence: string; checkedAt: string; mxRecords?: string[] }[] }>(
         "/api/workspace/verify-emails",
         { emails: chunk },
       );
@@ -1058,7 +1067,11 @@ export async function importSheetRows(
       continue;
     }
     const verdict = email ? verdicts.get(email) : undefined;
-    if (!email || !verdict || verdict.state === "invalid" || verdict.state === "unverifiable") {
+    const gate = importGateDecision(
+      verdict as { state: "verified" | "risky" | "unverifiable" | "invalid"; mxRecords?: string[] } | undefined,
+      { includeUnverifiableMx: input.includeUnverifiableMx === true },
+    );
+    if (!email || gate === "reject") {
       rejected.push({
         row: index + 2,
         email,
@@ -1121,12 +1134,13 @@ export async function importSheetRows(
         source: "google_sheets",
         source_ref: sourceRef,
         sheet_row: index + 2,
-        // Verified -> research queue; risky -> needs_contact (not sendable).
-        status: verdict.state === "verified" ? (input.campaignId ? "queued_research" : "new") : "needs_contact",
-        email_verified: verdict.state === "verified",
-        email_source: `sheet_import_smtp:${verdict.state}`,
+        // Verified -> research queue; risky / opted-in unverifiable-MX
+        // -> needs_contact (not sendable until verified).
+        status: gate === "verified" ? (input.campaignId ? "queued_research" : "new") : "needs_contact",
+        email_verified: gate === "verified",
+        email_source: `sheet_import_smtp:${verdict!.state}`,
         email_evidence_url: null,
-        email_verified_at: verdict.checkedAt,
+        email_verified_at: verdict!.checkedAt,
         score: null,
         priority: null,
         score_reason: null,
@@ -1142,7 +1156,7 @@ export async function importSheetRows(
         existingByEmail.set(email, { id, email_norm: email } as Lead);
       }
       created += 1;
-      if (verdict.state === "risky") held += 1;
+      if (gate === "needs_contact") held += 1;
     } catch (err) {
       handleDataError(err, OperationType.CREATE, path);
     }
