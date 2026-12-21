@@ -40,8 +40,6 @@ export default function AnalyticsPage() {
   const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     let active = true;
-    setLoading(true);
-    setError(null);
     loadAnalyticsBundle(user.uid).then(
       (res) => {
         if (!active) return;
@@ -116,7 +114,7 @@ export default function AnalyticsPage() {
       />
 
       <div className="stack">
-        {error && <ErrorBanner onRetry={() => setReloadKey((k) => k + 1)}>{error}</ErrorBanner>}
+        {error && <ErrorBanner onRetry={() => { setLoading(true); setError(null); setReloadKey((k) => k + 1); }}>{error}</ErrorBanner>}
         {failure && <Banner tone="bad">{failure}</Banner>}
         {loading && !data && <BrandLoader />}
 

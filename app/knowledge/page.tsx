@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -48,6 +49,7 @@ interface KnowledgePayload {
 }
 
 export default function KnowledgePage() {
+  const router = useRouter();
   const { user } = useAuth();
   const confirmDialog = useConfirm();
   const toast = useToast();
@@ -444,7 +446,7 @@ export default function KnowledgePage() {
         more={[
           {
             label: "Re-run onboarding questions",
-            onSelect: () => { window.location.href = "/onboarding"; },
+            onSelect: () => router.push("/onboarding"),
           },
         ]}
       />

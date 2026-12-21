@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   Clock,
   Eye,
-  RefreshCw,
   RotateCcw,
   Send,
   Settings2,
