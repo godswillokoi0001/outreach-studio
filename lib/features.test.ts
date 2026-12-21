@@ -16550,6 +16550,14 @@ test("Lane 2 sends follow-ups verbatim with threadId preserved, commits with fal
     campaign_id: "c_fu",
     business: "St. Jude Parish",
     contact_name: "Pastor David",
+    contact_name_verified: true,
+    contact_name_evidence: {
+      sourceUrl: "https://stjude.org/team",
+      quote: "Pastor David",
+      matchedRole: "Pastor",
+      method: "live_site_quote",
+    },
+    website: "https://stjude.org",
     email: "david@stjude.org",
     email_norm: "david@stjude.org",
     location: "Dallas, TX",
@@ -16567,10 +16575,11 @@ test("Lane 2 sends follow-ups verbatim with threadId preserved, commits with fal
     parent_message_id: "msg_init_1",
     followup_step: 2,
     to_email: "david@stjude.org",
-    // Intentionally unconventional phrasing/subject that Initial-Email Gatekeeper would block/alter;
-    // Lane 2 MUST send follow-ups VERBATIM as saved!
-    subject: "Re: Verified Google listing follow-up note",
-    body: "Custom verbatim follow-up note without canonical rewrite!\nLet me know if you saw the quick homepage idea.",
+    // Unconventional phrasing is sent as saved (no rewrite), but Lane 2 now
+    // runs deterministic Gatekeeper inspection first, so the copy carries a
+    // verified greeting and a clean sign-off.
+    subject: "Re: Quick homepage idea",
+    body: "Hi Pastor David,\n\nCustom verbatim follow-up note without canonical rewrite! Let me know if you saw the quick homepage idea.\n\nBest,\nAlex",
     thread_id: "thr_parent_777",
     in_reply_to_message_id: "<msg_init_1@knowrevo.site>",
     status: "sending" as const,
@@ -16663,7 +16672,7 @@ test("Lane 2 sends follow-ups verbatim with threadId preserved, commits with fal
 
   // Decode raw RFC822 MIME to verify Re: subject + In-Reply-To + References + verbatim body preserved
   const rawStr = Buffer.from(capturedPayload.raw ?? "", "base64url").toString("utf8");
-  assert.match(rawStr, /Subject: Re: Verified Google listing follow-up note/);
+  assert.match(rawStr, /Subject: Re: Quick homepage idea/);
   assert.match(rawStr, /In-Reply-To: <msg_init_1@knowrevo\.site>/);
   assert.match(rawStr, /References: <msg_init_1@knowrevo\.site>/);
   const { decodeOutboundMime } = await import("./email-mime");
