@@ -33,6 +33,8 @@ import { fmtDate, label, statusTone } from "@/lib/format";
 import { buildLiveKnowledgeDigest } from "@/lib/pipeline-client";
 import type { Campaign, CampaignConfig, Lead, Message, Reply } from "@/lib/types";
 import { usePersistedPageState } from "@/lib/usePersistedPageState";
+import { countLeadBuckets } from "@/lib/lead-counts";
+import { isVerifiedSent } from "@/lib/send-counts";
 
 interface Plan {
   name: string;
@@ -153,20 +155,17 @@ export default function CampaignsPage() {
       const campLeadIds = new Set(campLeads.map((l) => l.id));
       const campMsgs = messages.filter((m) => m.campaign_id === c.id);
       const campReplies = replies.filter((r) => r.lead_id && campLeadIds.has(r.lead_id));
+      const buckets = countLeadBuckets(campLeads);
       const base = {
         ...c,
         leads: campLeads.length,
-        researched: campLeads.filter((l) => Boolean(l.research_at)).length,
-        qualified: campLeads.filter((l) =>
-          ["qualified", "email_generated", "approved", "sent", "replied", "converted", "followup_pending"].includes(
-            l.status,
-          ),
-        ).length,
+        researched: buckets.researched,
+        qualified: buckets.qualified,
         queued: campLeads.filter((l) => l.status === "queued_research").length,
         toQualify: campLeads.filter((l) => l.status === "researched").length,
         toCompose: campLeads.filter((l) => l.status === "qualified").length,
         drafted: campMsgs.filter((m) => m.kind === "initial" && m.status !== "cancelled").length,
-        sent: campMsgs.filter((m) => m.status === "sent").length,
+        sent: campMsgs.filter((m) => isVerifiedSent(m)).length,
         pending: campMsgs.filter((m) => m.status === "pending_approval").length,
         approvedReady: campMsgs.filter((m) => m.status === "approved").length,
         replies: campReplies.length,
