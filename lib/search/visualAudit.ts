@@ -182,7 +182,7 @@ export function inspectVisualAndStructuralMess(
       fix: "Remove or archive expired promotions and feature current information",
       evidence_type: "date_check",
       proof: `Visible page text reads “…${context}…” (current year ${currentYear})`,
-      exact_quote: context, 
+      exact_quote: context,
     });
   }
 
