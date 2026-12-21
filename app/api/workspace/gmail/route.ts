@@ -46,6 +46,12 @@ import {
   classifyGmailThrownError,
   SEND_UNKNOWN_REASON,
 } from "@/lib/send-safety";
+import {
+  assessSenderIdentity,
+  fetchSendAsAliases,
+  resolveSenderForSend,
+  type SenderAssessment,
+} from "@/lib/gmail-sender";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
 
@@ -204,7 +210,7 @@ export async function POST(req: NextRequest) {
     const user = await verifyRequest(req);
     const token = extractWorkspaceToken(req);
     const body = (await req.json()) as {
-      action: "profile" | "send" | "list" | "get" | "findSentByRfc";
+      action: "profile" | "send" | "list" | "get" | "findSentByRfc" | "sendAs";
       email?: RawEmailInput & {
         threadId?: string | null;
         tracking?: { messageId?: string; leadId?: string | null; enabled?: boolean };
@@ -220,22 +226,85 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(profile);
     }
 
+    if (body.action === "sendAs") {
+      // Settings UI: which addresses Gmail will really send from on the
+      // connected account, and how the saved sending address assesses.
+      // A failed alias read returns aliases: null + an `unknown` assessment
+      // rather than pretending the address is (or is not) verified.
+      const profile = await gmailFetch<{ emailAddress: string }>(token, "/profile");
+      const account = await getSupabaseSettingsServer(user.ownerId).catch(() => null);
+      const { aliases, error: checkError } = await fetchSendAsAliases({ accessToken: token });
+      const assessment = assessSenderIdentity({
+        configured: account?.sender_email ?? "",
+        connectedEmail: profile.emailAddress,
+        aliases,
+      });
+      return NextResponse.json({
+        connectedEmail: profile.emailAddress,
+        aliases,
+        assessment,
+        ...(checkError ? { checkError } : {}),
+      });
+    }
+
     if (body.action === "send") {
       if (!body.email) {
         return NextResponse.json({ error: "Email payload is required." }, { status: 400 });
       }
       const tracking = body.email.tracking;
 
-      // 1. Self-Send Guard: prevent sending from X -> X
-      let resolvedFrom = String(body.email.from ?? "").trim();
-      if (!resolvedFrom) {
-        try {
-          const profile = await gmailFetch<{ emailAddress: string }>(token, "/profile");
-          resolvedFrom = profile.emailAddress;
-        } catch {
-          /* ignore */
-        }
+      // 0. Authoritative sender identity, checked before any claim or
+      // dispatch. The From address comes from server-side Settings
+      // (sender_email), never blindly from the client payload, and Gmail
+      // only honours it when it is the connected account or a verified
+      // "Send mail as" alias — otherwise Gmail silently sends as the
+      // connected account. An unverified or unchecked sender is refused
+      // here with nothing sent and the message row untouched (a config
+      // error must not mark the email failed).
+      const accountSettings = await getSupabaseSettingsServer(user.ownerId).catch(() => null);
+      let connectedEmail = "";
+      try {
+        const profile = await gmailFetch<{ emailAddress: string }>(token, "/profile");
+        connectedEmail = profile.emailAddress?.trim() ?? "";
+      } catch {
+        /* the send-as check below still runs and refuses if it cannot verify */
       }
+      const clientFrom = String(body.email.from ?? "").trim();
+      let senderAssessment: SenderAssessment;
+      if (!accountSettings && supabaseServer && clientFrom && clientFrom.toLowerCase() !== connectedEmail.toLowerCase()) {
+        // Settings could not be read but the client expects a non-default
+        // sender: the authoritative address is unknowable, so refuse
+        // rather than guess an identity.
+        senderAssessment = {
+          state: "unknown",
+          ok: false,
+          configured: clientFrom,
+          connectedEmail,
+          effectiveFrom: connectedEmail,
+          message:
+            `Sender not verified: Knowrevo could not read your saved sending address, so nothing was sent ` +
+            `rather than risk it leaving from the wrong address. Try again in a moment; if it persists, ` +
+            `check Settings → Sender identity and the Google connection in Settings → Integrations.`,
+        };
+      } else {
+        senderAssessment = await resolveSenderForSend({
+          // Without a server database (local dev) there is no authoritative
+          // settings row; the client address is still verified against
+          // Gmail's alias list before it may send.
+          configured: accountSettings ? accountSettings.sender_email : supabaseServer ? "" : clientFrom,
+          connectedEmail,
+          accessToken: token,
+        });
+      }
+      if (!senderAssessment.ok || !senderAssessment.effectiveFrom) {
+        return NextResponse.json(
+          { error: senderAssessment.message, code: "SENDER_NOT_VERIFIED", sender: senderAssessment },
+          { status: 400 },
+        );
+      }
+      const resolvedFrom = senderAssessment.effectiveFrom;
+
+      // 1. Self-Send Guard: prevent sending from X -> X
       if (isSelfSendEmail(resolvedFrom, body.email.to)) {
         return NextResponse.json(
           {
@@ -522,23 +591,13 @@ export async function POST(req: NextRequest) {
       // 4. Account footer: the one footer saved in Settings is appended here, on
       // the server, so every email that leaves the app carries it — initial,
       // follow-up and reply alike — no matter which page triggered the send.
-      let accountFooter = "";
-      let accountSignature = "";
-      let template = "executive_clean";
-      let senderName = "";
-      let senderRole = "";
-      let senderCompany = "";
-      try {
-        const account = await getSupabaseSettingsServer(user.ownerId);
-        accountFooter = account?.email_footer ?? "";
-        accountSignature = account?.signature ?? "";
-        template = normalizeEmailTemplate(account?.email_template);
-        senderName = account?.sender_name ?? "";
-        senderRole = account?.sender_role ?? "";
-        senderCompany = account?.sender_company ?? "";
-      } catch {
-        accountFooter = "";
-      }
+      // Reuse the settings row already loaded for the sender-identity gate.
+      const accountFooter = accountSettings?.email_footer ?? "";
+      const accountSignature = accountSettings?.signature ?? "";
+      const template = normalizeEmailTemplate(accountSettings?.email_template);
+      const senderName = accountSettings?.sender_name ?? "";
+      const senderRole = accountSettings?.sender_role ?? "";
+      const senderCompany = accountSettings?.sender_company ?? "";
 
       // The last exit point before Gmail: Stage 4 always canonicalises the copy,
       // and a tracked cold email runs the full protocol on exactly what sends.
@@ -655,7 +714,7 @@ export async function POST(req: NextRequest) {
       // ambiguous outcome can be reconciled via rfc822msgid search.
       const rfcMessageId =
         tracking?.messageId && linkedKind !== "reply"
-          ? linkedMessageRfcId?.trim() || createRfcMessageId(tracking.messageId, resolvedFrom || body.email.from || "")
+          ? linkedMessageRfcId?.trim() || createRfcMessageId(tracking.messageId, resolvedFrom)
           : body.email.rfcMessageId;
 
       // Atomic claim before dispatch. The browser may already have marked
@@ -730,6 +789,9 @@ export async function POST(req: NextRequest) {
 
       const raw = buildRawEmail({
         ...body.email,
+        // Verified server-side sender identity wins over the client payload.
+        from: resolvedFrom,
+        fromName: senderName || senderCompany || body.email.fromName || resolvedFrom,
         to: recipient,
         body: finalBody,
         rfcMessageId: rfcMessageId ?? body.email.rfcMessageId,
@@ -831,6 +893,9 @@ export async function POST(req: NextRequest) {
       }
       return NextResponse.json({
         ...sent,
+        // The address Gmail actually sent from (verified above).
+        from: resolvedFrom,
+        senderState: senderAssessment.state,
         rfcMessageId,
         ...(persistWarning ? { persistWarning, code: "SEND_PERSIST_WARNING" } : {}),
         sendingTier,

@@ -926,6 +926,43 @@ export async function fixAndRerunFailedMessages(input: {
           subject: repaired.subject,
           fixesApplied,
         });
+      } else if (outcome.kind === "auth") {
+        // Configuration refusal (Gmail connection or unverified sending
+        // address): park as blocked_auth with the repaired copy saved, so
+        // the scheduler sends it once the sender is fixed. Not a failure.
+        const reason = outcome.error || "Sending is blocked until the Gmail connection is fixed.";
+        await deps.persistMessagePatch(input.ownerId, message.id, {
+          subject: repaired.subject,
+          body: repaired.body,
+          to_email: verifiedEmail,
+          status: "blocked_auth",
+          gatekeeper_status: "passed",
+          gatekeeper_report: buildCleanReport(),
+          gatekeeper_checked_at: now.toISOString(),
+          processing_started_at: null,
+          last_send_error: reason,
+          error: reason,
+          updated_at: now.toISOString(),
+        });
+        stillFailedItems.push({
+          id: message.id,
+          failureCategory: "gmail_auth",
+          failureReason: reason,
+          recommendedAction: "Fix the sending address or Gmail connection, then it will send automatically.",
+        });
+        receipts.push({
+          id: message.id,
+          leadId: lead.id,
+          business: businessName,
+          outcome: "still_failed",
+          recipientEmail: verifiedEmail,
+          previousEmail: currentEmail || null,
+          subject: repaired.subject,
+          fixesApplied,
+          cantBeFixed: false,
+          reason,
+          recommendedAction: "Fix the sending address or Gmail connection, then it will send automatically.",
+        });
       } else {
         const diagnosis = classifySendFailure(
           outcome.error || "Send failed with no error detail returned.",

@@ -26,7 +26,7 @@ import {
   resolveProductionAppUrl,
 } from "./outreach-utils";
 import { getSupabaseSettingsServer, supabaseServer } from "./supabase-server";
-import { resolveSenderEmail } from "./compose-batch";
+import { resolveSenderForSend } from "./gmail-sender";
 import {
   DEFAULT_DAILY_SEND_CAP,
   planEmailSchedule,
@@ -1343,6 +1343,40 @@ export interface SendOutcome {
 }
 
 /**
+ * Sender-identity gate for both scheduler lanes. Gmail silently rewrites an
+ * unverified From to the connected account, so a configured sender that is
+ * not the connected account or a verified "Send mail as" alias must never
+ * dispatch. The row parks as `blocked_auth` (kind "auth"): not failed, no
+ * send attempt burned, and `unparkBlockedAuth` re-queues it once the alias
+ * is verified or Google is reconnected as that mailbox. A failed alias
+ * check parks the same way — never send as the wrong identity.
+ */
+async function verifiedSenderEmail(input: {
+  ownerId: string;
+  accessToken: string;
+  settings: Settings;
+  fetchFn?: typeof fetch;
+}): Promise<{ senderEmail: string } | { outcome: SendOutcome }> {
+  const assessment = await resolveSenderForSend({
+    configured: input.settings.sender_email,
+    connectedEmail: await loadGoogleConnectionEmail(input.ownerId),
+    accessToken: input.accessToken,
+    fetchFn: input.fetchFn,
+  });
+  if (assessment.ok && assessment.effectiveFrom) {
+    return { senderEmail: assessment.effectiveFrom };
+  }
+  return {
+    outcome: {
+      sent: false,
+      retryable: false,
+      kind: "auth",
+      error: assessment.message,
+    },
+  };
+}
+
+/**
  * Update one row and confirm it actually changed. Counters in the lanes may
  * only increment when this returns true; an {error} or zero-row update is a
  * surfaced failure, never a counted success.
@@ -1421,22 +1455,19 @@ export async function sendWithGmail(input: {
   approvedSubject?: string;
   /** Verified recipient recovered by the email engine for this dispatch. */
   recipientEmail?: string;
+  fetchFn?: typeof fetch;
 }): Promise<SendOutcome> {
   const { message, lead, settings, context } = input;
-  // Sender identity: Settings first, then the connected Gmail account itself.
-  // A saved address is not mandatory when Gmail is already connected.
-  const senderEmail = resolveSenderEmail(
-    settings.sender_email,
-    await loadGoogleConnectionEmail(input.ownerId),
-  );
-  if (!senderEmail) {
-    return {
-      sent: false,
-      retryable: false,
-      error:
-        "No sender email is saved in Settings and no Gmail account is connected. Connect Gmail or add your sender email in Settings.",
-    };
-  }
+  // Sender identity: the Settings address only when Gmail will honour it
+  // (connected account or verified send-as alias); otherwise park, unsent.
+  const sender = await verifiedSenderEmail({
+    ownerId: input.ownerId,
+    accessToken: input.accessToken,
+    settings,
+    fetchFn: input.fetchFn,
+  });
+  if ("outcome" in sender) return sender.outcome;
+  const senderEmail = sender.senderEmail;
   // A stored address can carry angle brackets, a trailing period or a newline
   // from a spreadsheet import. Clean it before it becomes a Gmail 400.
   const recipient = sanitizeRecipientEmail(input.recipientEmail ?? lead.email);
@@ -1532,7 +1563,7 @@ export async function sendWithGmail(input: {
 
   let res: Response;
   try {
-    res = await fetch(`${GMAIL_API}/messages/send`, {
+    res = await (input.fetchFn ?? fetch)(`${GMAIL_API}/messages/send`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${input.accessToken}`,
@@ -2247,19 +2278,16 @@ export async function sendFollowUpWithGmail(input: {
   fetchFn?: typeof fetch;
 }): Promise<SendOutcome> {
   const { followUp, lead, settings, context } = input;
-  // Same sender identity fallback as the initial-email sender.
-  const senderEmail = resolveSenderEmail(
-    settings.sender_email,
-    await loadGoogleConnectionEmail(input.ownerId),
-  );
-  if (!senderEmail) {
-    return {
-      sent: false,
-      retryable: false,
-      error:
-        "No sender email is saved in Settings and no Gmail account is connected. Connect Gmail or add your sender email in Settings.",
-    };
-  }
+  // Same sender-identity gate as the initial-email sender: unverified
+  // configured senders park unsent instead of leaving as the wrong account.
+  const sender = await verifiedSenderEmail({
+    ownerId: input.ownerId,
+    accessToken: input.accessToken,
+    settings,
+    fetchFn: input.fetchFn,
+  });
+  if ("outcome" in sender) return sender.outcome;
+  const senderEmail = sender.senderEmail;
   const recipient = sanitizeRecipientEmail(followUp.to_email ?? lead.email);
   if (!recipient) {
     return {

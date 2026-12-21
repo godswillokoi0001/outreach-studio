@@ -66,6 +66,8 @@ import { useToast } from "./Feedback";
 import { MobileHeader } from "./mobile/MobileHeader";
 import { MobileTabBar } from "./mobile/MobileTabBar";
 import { MobileMenuSheet } from "./mobile/MobileMenuSheet";
+import { useSenderIdentity } from "./SenderIdentity";
+import { describeEffectiveSender } from "@/lib/gmail-sender";
 
 const NAV_STATE_KEY = "os:nav:collapsed";
 
@@ -165,6 +167,14 @@ function ShellInner({ children }: { children: ReactNode }) {
     reconnectWorkspace,
     signOut,
   } = useAuth();
+  // Connected Google account + effective sending address, shown in the
+  // sidebar so the sender identity is verifiable at a glance. The sign-in
+  // account and the connected sending account may differ.
+  const senderIdentity = useSenderIdentity(workspaceToken);
+  const senderSummary = senderIdentity.info
+    ? describeEffectiveSender(senderIdentity.info.assessment, workspaceEmail)
+    : null;
+  const connectedGoogleEmail = senderSummary?.connectedEmail || workspaceEmail || "";
 
   useEffect(() => {
     void initAiConfig(user.uid);
@@ -251,7 +261,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     window.setTimeout(() => {
       setSignals((current) => current.filter((item) => item.id !== id));
     }, 9000);
-  }, []);
+  }, [setSignals]);
 
   // Each signal is announced once. `at` is the newest event we know about; if a
   // toast was already shown for that moment or later, this call stays quiet.
@@ -714,24 +724,42 @@ function ShellInner({ children }: { children: ReactNode }) {
               <button
                 type="button"
                 className="gmail-status"
-                aria-label="Gmail cannot send. Reconnect Gmail to grant send permission"
+                aria-label={`Gmail cannot send${connectedGoogleEmail ? ` from ${connectedGoogleEmail}` : ""}. Reconnect Gmail to grant send permission`}
                 data-connected="false"
                 onClick={() => void reconnectWorkspace(true)}
                 title="Google is connected without send permission. Reconnect to grant it."
               >
                 <span className="dot" aria-hidden="true" />
-                <span>Gmail cannot send — reconnect</span>
+                <span className="gmail-status-copy">
+                  <span>Gmail cannot send — reconnect</span>
+                  {connectedGoogleEmail && <span className="gmail-status-email">{connectedGoogleEmail}</span>}
+                </span>
               </button>
             ) : workspaceToken ? (
               <Link
-                href="/integrations"
+                href={senderSummary?.warning ? "/settings#sender" : "/integrations"}
                 className="gmail-status"
-                aria-label={`${workspaceCanSend ? "Gmail connected" : "Google connected"}${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Manage connection in Integrations`}
+                aria-label={`${workspaceCanSend ? "Gmail connected" : "Google connected"}${connectedGoogleEmail ? ` as ${connectedGoogleEmail}` : ""}${senderSummary?.effectiveFrom ? `. Sending as ${senderSummary.effectiveFrom}` : senderSummary?.warning ? ". Sender not verified, sending blocked" : ""}. Manage connection in Integrations`}
                 data-connected="true"
-                title="Manage the Google connection in Integrations"
+                title={
+                  senderSummary?.warning
+                    ? "Sender not verified — sending is blocked. Fix it in Settings → Sender identity"
+                    : "Manage the Google connection in Integrations"
+                }
               >
                 <span className="dot" aria-hidden="true" />
-                <span>{workspaceCanSend ? "Gmail connected" : "Google connected"}</span>
+                <span className="gmail-status-copy">
+                  <span>{workspaceCanSend ? "Gmail connected" : "Google connected"}</span>
+                  <span className="gmail-status-email">
+                    {connectedGoogleEmail || "Connected account email unavailable"}
+                  </span>
+                  {senderSummary?.warning ? (
+                    <span className="gmail-status-warn">Sender not verified — sending blocked</span>
+                  ) : senderSummary?.effectiveFrom &&
+                    senderSummary.effectiveFrom.toLowerCase() !== connectedGoogleEmail.toLowerCase() ? (
+                    <span className="gmail-status-email">Sending as {senderSummary.effectiveFrom}</span>
+                  ) : null}
+                </span>
               </Link>
             ) : (
               <button
@@ -1061,7 +1089,9 @@ function ShellInner({ children }: { children: ReactNode }) {
         email={user.email}
         photoURL={user.photoURL}
         workspaceConnected={Boolean(workspaceToken) && workspaceCanSend !== false}
-        workspaceEmail={workspaceEmail}
+        workspaceEmail={connectedGoogleEmail || null}
+        sendingAs={senderSummary?.effectiveFrom || null}
+        senderWarning={Boolean(senderSummary?.warning)}
         syncing={syncing}
         onSync={() => void runSync()}
         onSignOut={() => void signOut()}

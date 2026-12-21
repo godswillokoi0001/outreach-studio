@@ -77,6 +77,9 @@ export function MobileMenuSheet({
   email,
   photoURL,
   workspaceConnected,
+  workspaceEmail,
+  sendingAs,
+  senderWarning,
   onSignOut,
   counts,
 }: {
@@ -87,6 +90,10 @@ export function MobileMenuSheet({
   photoURL?: string | null;
   workspaceConnected: boolean;
   workspaceEmail?: string | null;
+  /** Effective sending address when it differs from the connected account. */
+  sendingAs?: string | null;
+  /** True when the saved sender is unverified and sending is blocked. */
+  senderWarning?: boolean;
   syncing: boolean;
   onSync: () => void;
   onSignOut: () => void;
@@ -195,6 +202,16 @@ export function MobileMenuSheet({
                   <span className="m-dot" data-tone={workspaceConnected ? "ok" : "warn"} />
                   {workspaceConnected ? "Gmail connected" : "Google not connected"}
                 </span>
+                {workspaceConnected && (
+                  <span className="m-profile-meta" style={{ display: "block" }}>
+                    {workspaceEmail || "Connected account email unavailable"}
+                    {senderWarning
+                      ? " · Sender not verified — sending blocked"
+                      : sendingAs && sendingAs.toLowerCase() !== (workspaceEmail ?? "").toLowerCase()
+                        ? ` · Sending as ${sendingAs}`
+                        : ""}
+                  </span>
+                )}
               </span>
               <Link
                 href="/integrations"
