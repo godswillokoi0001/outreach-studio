@@ -45,6 +45,7 @@ import type { Campaign, Lead, Message, QualificationResult, ResearchResult } fro
 import { statusAfterQualification } from "./qualification";
 import { hasVerifiedEmail } from "./email-gate";
 import { assessResearchCompleteness } from "./research-completeness";
+import { researchQueueDiagnostics, sortResearchQueue } from "./research-batch";
 
 export interface BatchResult {
   processed: number;
@@ -209,8 +210,12 @@ export async function runResearchBatch(
     buildLiveKnowledgeDigest(uid),
   ]);
   const scoped = scopeLeadsByCampaign(allLeads, campaignId);
-  const queue = scoped.filter((l) => l.status === "queued_research");
-  const batch = queue.slice(0, limit);
+  // Shared priority queue: verified incomplete/not-researched first, then
+  // unverified incomplete, then stale refreshes. The old queued_research-only
+  // filter starved verified new/needs_research leads forever.
+  const queue = sortResearchQueue(scoped);
+  const diagnostics = researchQueueDiagnostics(scoped);
+  const batch = queue.slice(0, Math.max(0, limit));
   const details: string[] = [];
   const errors: string[] = [];
   let processed = 0;
@@ -268,6 +273,7 @@ export async function runResearchBatch(
     remaining: Math.max(0, queue.length - batch.length),
     details,
     errors,
+    info: diagnostics.summary,
   };
 }
 

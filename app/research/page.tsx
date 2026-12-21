@@ -41,6 +41,7 @@ import {
   RESEARCH_BATCH_NEXT,
   RESEARCH_BATCH_NEXT_LARGE,
   researchProgressLabel,
+  researchQueueDiagnostics,
 } from "@/lib/research-batch";
 import {
   clearStoredResearchJobId,
@@ -622,6 +623,7 @@ export default function ResearchPage() {
         campaignId,
         minScoreForLead: () => activeMinScore,
       }),
+      researchDiagnostics: researchQueueDiagnostics(campLeads),
     };
   })();
 
@@ -787,13 +789,14 @@ export default function ResearchPage() {
     if (researchRunningRef.current || researchBatch || !campaignId || busy !== null) return;
     const forCampaign = campaignId;
     const campaignLeads = leads.filter((lead) => lead.campaign_id === forCampaign);
-    // "Next N" and "everyone left" both mean unresearched-or-stale only;
-    // campaign mode would re-research fresh leads too.
+    // "Next N" and "everyone left" use the shared priority queue: verified
+    // incomplete first, then unverified incomplete, then stale refreshes.
+    // Fresh complete and disqualified/blocked leads are never rescanned.
     const plan = resumeJobId
-      ? { leadIds: [] as string[], chunks: [] as string[][], skipped: [] as { leadId: string; business: string | null; reason: string }[] }
+      ? buildResearchBatchPlan({ leads: [], mode: "next", limit: 0 })
       : buildResearchBatchPlan({ leads: campaignLeads, mode: "next", limit });
     if (!resumeJobId && plan.leadIds.length === 0) {
-      toast.info("Nothing to research", "Every lead in this campaign already has verified research.");
+      toast.info("Nothing to research", plan.diagnostics.summary);
       return;
     }
     researchRunningRef.current = true;
@@ -1024,6 +1027,9 @@ export default function ResearchPage() {
                   : ""}
               </p>
               <p className="hint" style={{ marginBottom: 10 }} role="status">
+                {activeCounts.researchDiagnostics.summary} Verified incomplete prospects run first.
+              </p>
+              <p className="hint" style={{ marginBottom: 10 }} role="status">
                 {activeCounts.qualifyDiagnostics.summary} Write only drafts qualified prospects without a live first email; already drafted/scheduled prospects are skipped as duplicates.
               </p>
               {activeCounts.needsContact > 0 && (
@@ -1060,7 +1066,7 @@ export default function ResearchPage() {
                       {
                         label: "Research everyone left",
                         section: "Batch size",
-                        hint: String(Math.max(0, activeCounts.leads - activeCounts.researched)),
+                        hint: String(activeCounts.researchDiagnostics.eligible),
                         onSelect: () => void startResearchBatch(undefined),
                       },
                     ]}

@@ -9,6 +9,7 @@ import {
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
 import { assessEmailGate, needsContactStatusApplies } from "./email-gate";
+import { researchQueueEligibility } from "./research-batch";
 import {
   RESEARCH_JOB_CHUNK_LIMIT,
   RESEARCH_JOB_LEASE_MS,
@@ -51,6 +52,7 @@ export const RESEARCH_LEAD_COLUMNS = [
   "email_evidence_url",
   "email_verified_at",
   "email_verified",
+  "do_not_contact",
   "website",
   "phone",
   "location",
@@ -129,6 +131,7 @@ export function mapResearchLeadRow(row: Record<string, unknown>): Lead {
     email_evidence_url: row.email_evidence_url ? String(row.email_evidence_url) : null,
     email_verified_at: row.email_verified_at ? String(row.email_verified_at) : null,
     email_verified: typeof row.email_verified === "boolean" ? row.email_verified : undefined,
+    do_not_contact: typeof row.do_not_contact === "boolean" ? row.do_not_contact : null,
     website: row.website ? String(row.website) : null,
     phone: row.phone ? String(row.phone) : null,
     location: row.location ? String(row.location) : null,
@@ -812,6 +815,25 @@ export async function claimAndProcessResearchJob(input: {
 
     const lead = mapResearchLeadRow(leadRow as unknown as Record<string, unknown>);
 
+    // Server-side queue guard: a stale client or an old queued job must never
+    // rescan disqualified/blocked/contacted leads. Fresh-complete is checked
+    // after the idempotent-reuse path below so a just-finished attempt still
+    // completes honestly instead of being reported as a skip.
+    const eligibility = researchQueueEligibility(lead);
+    if (
+      !eligibility.eligible &&
+      eligibility.category !== "complete" &&
+      eligibility.category !== "already_progressed"
+    ) {
+      await completeItem(item, "skipped", {
+        outcome: "ineligible_research_queue",
+        error: eligibility.reason,
+      });
+      skipped += 1;
+      failed.push({ id: lead.id, error: eligibility.reason });
+      continue;
+    }
+
     // Idempotency: if a previous attempt persisted fresh research after this
     // item started, reuse it instead of calling providers/sites a second time.
     const startedMs = item.started_at ? Date.parse(item.started_at) : NaN;
@@ -840,6 +862,16 @@ export async function claimAndProcessResearchJob(input: {
       processed.push(lead.id);
       results.push({ leadId: lead.id, business: lead.business, researchStatus: status, hookCount, issueCount });
       if (status === "verified") verified += 1;
+      continue;
+    }
+
+    if (!eligibility.eligible) {
+      await completeItem(item, "skipped", {
+        outcome: "ineligible_research_queue",
+        error: eligibility.reason,
+      });
+      skipped += 1;
+      failed.push({ id: lead.id, error: eligibility.reason });
       continue;
     }
 

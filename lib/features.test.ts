@@ -9522,10 +9522,21 @@ test("batch research plans 3-lead chunks, skips dead contacts and prefers stale 
     ({
       id: `lead-${index}`,
       business: `Business ${index}`,
-      status: index === 3 ? "unsubscribed" : "new",
+      status: index === 3 ? "unsubscribed" : index < 2 ? "researched" : "new",
+      email: `lead-${index}@church.example`,
+      email_norm: `lead-${index}@church.example`,
+      email_verified: true,
       research:
         index < 2
           ? {
+              summary: "Verified research summary.",
+              website_status: "reachable",
+              insufficient_data: false,
+              checked_at: fresh,
+              missing_data: [],
+              verified_facts: [
+                { fact: "Weekly food pantry serves 200 families", source: "https://church.example/about" },
+              ],
               appreciation_hooks: ["Weekly food pantry serves 200 families"],
               verified_site_issues: [
                 {
@@ -9535,11 +9546,15 @@ test("batch research plans 3-lead chunks, skips dead contacts and prefers stale 
                   fix: "Rebuild the nav",
                   evidence_type: "dom_verified",
                   proof: "nav links overlap below 400px",
+                  source_url: "https://church.example",
+                  checked_at: fresh,
+                  verification: "verified",
                 },
               ],
             }
           : null,
       research_at: index < 2 ? fresh : null,
+      research_ok: index < 2,
     }) as unknown as Lead,
   );
 

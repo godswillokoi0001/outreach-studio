@@ -117,6 +117,7 @@ import {
   RESEARCH_BATCH_NEXT,
   RESEARCH_BATCH_NEXT_LARGE,
   researchProgressLabel,
+  researchQueueDiagnostics,
 } from "@/lib/research-batch";
 import { runResearchBatch } from "@/lib/research-batch-client";
 import { formatInTimeZone, resolveLeadTimezone } from "@/lib/send-timing";
@@ -1353,10 +1354,7 @@ export default function ReviewPage() {
       selectedIds: selectedLeadIds,
     });
     if (plan.leadIds.length === 0) {
-      toast.info(
-        "Nothing to research",
-        "Every lead in this view already has fresh, verified research.",
-      );
+      toast.info("Nothing to research", plan.diagnostics.summary);
       return;
     }
     researchControl.current = { paused: false, stopped: false };
@@ -2517,7 +2515,7 @@ export default function ReviewPage() {
               label: "Research whole campaign",
               section: "Research",
               icon: <Search size={14} aria-hidden="true" />,
-              hint: String(researchPool.length),
+              hint: String(researchQueueDiagnostics(researchPool).eligible),
               onSelect: () => void startBatchResearch("campaign"),
               disabled: researchBatch !== null || (autopilotMission !== null && missionIsActive(autopilotMission.status)),
             },

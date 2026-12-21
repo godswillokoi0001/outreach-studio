@@ -1,6 +1,10 @@
 import { supabaseServer } from "./supabase-server";
 import type { Lead } from "./types";
-import { RESEARCH_BATCH_CHUNK_SIZE, RESEARCH_BATCH_STAGGER_MS } from "./research-batch";
+import {
+  RESEARCH_BATCH_CHUNK_SIZE,
+  RESEARCH_BATCH_STAGGER_MS,
+  researchQueueEligibility,
+} from "./research-batch";
 import { runIndependentProspectResearch } from "./research";
 import {
   verifyOrRecoverRealEmail,
@@ -75,6 +79,11 @@ async function inlineResearchStep(input: {
     const lead = leads.get(id);
     if (!lead) {
       failed.push({ id, error: "Lead not found in this workspace." });
+      continue;
+    }
+    const eligibility = researchQueueEligibility(lead);
+    if (!eligibility.eligible) {
+      failed.push({ id, error: eligibility.reason });
       continue;
     }
     try {
