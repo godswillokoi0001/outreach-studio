@@ -116,7 +116,11 @@ export function computeResearchJobProgress(job: ResearchJobRecord): ResearchJobP
     pending,
     percent: total > 0 ? Math.min(100, Math.round((done / total) * 100)) : terminal ? 100 : 0,
     terminal,
-    canResume: job.status === "paused" || (terminal && pending > 0 && job.status !== "cancelled"),
+    // A terminal job with failed/cancelled items can be resumed: those
+    // items are requeued. A cleanly completed job has nothing to resume.
+    canResume:
+      job.status === "paused" ||
+      (terminal && (pending > 0 || failed > 0 || cancelled > 0)),
     lastError: job.last_error ?? null,
     updatedAt: job.updated_at,
   };
@@ -180,6 +184,41 @@ export function normalizeResearchLeadIds(ids: unknown, maxItems = RESEARCH_JOB_M
 /** A job can be resumed only when it still owns unfinished work. */
 export function canClaimResearchJob(status: string): boolean {
   return status === "queued" || status === "running";
+}
+
+export type ResearchJobResumeAction =
+  | "resume_paused"
+  | "requeue_terminal"
+  | "add_to_active"
+  | "nothing_to_do";
+
+/**
+ * What resuming a job must do. Terminal jobs (completed, completed with
+ * errors, failed, cancelled) requeue their failed/cancelled items plus any
+ * explicitly requested leads — resuming them is never a silent no-op that
+ * drops the requested leads.
+ */
+export function researchJobResumeAction(
+  job: Pick<ResearchJobRecord, "status" | "failed_items" | "cancelled_items" | "total_items" | "completed_items" | "skipped_items">,
+  requestedLeadIds: string[],
+): ResearchJobResumeAction {
+  if (job.status === "paused") return "resume_paused";
+  if (job.status === "queued" || job.status === "running") return "add_to_active";
+  if (isResearchJobTerminal(job.status)) {
+    const retryable = Math.max(0, job.failed_items) + Math.max(0, job.cancelled_items);
+    return retryable > 0 || requestedLeadIds.length > 0 ? "requeue_terminal" : "nothing_to_do";
+  }
+  return "add_to_active";
+}
+
+/**
+ * Stop reasons that are not the lead's fault: pausing, cancelling, the
+ * request aborting or the step deadline must not burn a retry attempt.
+ */
+export function isAttemptRefundReason(reason: string): boolean {
+  return /paused|cancelled|request was cancelled|step time budget|step deadline|no longer exists/i.test(
+    reason,
+  );
 }
 
 /** One-line progress label used by the research page and status responses. */

@@ -17,8 +17,10 @@ import {
   canClaimResearchJob,
   classifyResearchError,
   computeResearchJobProgress,
+  isAttemptRefundReason,
   isResearchJobTerminal,
   normalizeResearchLeadIds,
+  researchJobResumeAction,
   type ResearchJobFailure,
   type ResearchJobProgress,
   type ResearchJobRecord,
@@ -267,12 +269,23 @@ async function findActiveJob(ownerId: string, campaignId: string | null): Promis
   return data ? mapJobRow(data as unknown as Record<string, unknown>) : null;
 }
 
-async function refreshJobRow(jobId: string): Promise<ResearchJobRecord | null> {
+async function refreshJobRow(jobId: string): Promise<void> {
   const { error } = await db().rpc("refresh_research_job", { p_job_id: jobId });
-  if (error && !isMissingResearchJobsTable(error)) {
-    console.warn("[research-jobs] refresh failed:", error.message);
+  if (error) {
+    if (isMissingResearchJobsTable(error)) throw errorStatus(MIGRATION_HINT, 503);
+    throw new Error(`Could not refresh the research job progress: ${error.message}`);
   }
-  return null;
+}
+
+/** Record the most recent failure on the job row itself (last_error). */
+async function recordJobLastError(jobId: string, message: string): Promise<void> {
+  const { error } = await db()
+    .from("research_jobs")
+    .update({ last_error: message.slice(0, 500), updated_at: new Date().toISOString() })
+    .eq("id", jobId);
+  if (error) {
+    console.error(`[research-jobs] could not write last_error for job ${jobId}:`, error.message);
+  }
 }
 
 async function addItemsToJob(ownerId: string, jobId: string, leadIds: string[]): Promise<void> {
@@ -292,6 +305,79 @@ async function addItemsToJob(ownerId: string, jobId: string, leadIds: string[]):
     throw new Error(`Could not add leads to the research job: ${error.message}`);
   }
   await refreshJobRow(jobId);
+}
+
+/**
+ * Put failed/cancelled items of a terminal job back in the queue with a
+ * fresh attempt budget. When leadIds are given, only those leads are
+ * requeued; otherwise every failed/cancelled item is. Skipped items
+ * (lead not found / blocked contact) are not requeued: retrying them
+ * unchanged would only loop.
+ */
+async function fetchRetryLeadIds(
+  ownerId: string,
+  jobId: string,
+  leadIds: string[],
+): Promise<string[]> {
+  let query = db()
+    .from("research_job_items")
+    .select("lead_id")
+    .eq("owner_id", ownerId)
+    .eq("job_id", jobId)
+    .in("status", ["failed", "cancelled"]);
+  if (leadIds.length > 0) query = query.in("lead_id", leadIds);
+  const { data, error } = await query;
+  if (error) {
+    if (isMissingResearchJobsTable(error)) throw errorStatus(MIGRATION_HINT, 503);
+    throw new Error(`Could not read the failed research leads: ${error.message}`);
+  }
+  return ((data ?? []) as unknown as Record<string, unknown>[])
+    .map((row) => String(row.lead_id ?? ""))
+    .filter(Boolean);
+}
+
+async function requeueTerminalItems(
+  ownerId: string,
+  jobId: string,
+  leadIds: string[],
+): Promise<string[]> {
+  const retryLeadIds = await fetchRetryLeadIds(ownerId, jobId, leadIds);
+  if (retryLeadIds.length === 0) return [];
+
+  const { error: updateError } = await db()
+    .from("research_job_items")
+    .update({
+      status: "queued",
+      attempts: 0,
+      outcome: null,
+      error: null,
+      result: null,
+      claimed_by: null,
+      claimed_until: null,
+      started_at: null,
+      finished_at: null,
+      next_attempt_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("owner_id", ownerId)
+    .eq("job_id", jobId)
+    .in("lead_id", retryLeadIds)
+    .in("status", ["failed", "cancelled"]);
+  if (updateError) {
+    throw new Error(`Could not requeue the failed research leads: ${updateError.message}`);
+  }
+  return retryLeadIds;
+}
+
+async function countPendingItems(ownerId: string, jobId: string): Promise<number> {
+  const { count, error } = await db()
+    .from("research_job_items")
+    .select("id", { count: "exact", head: true })
+    .eq("owner_id", ownerId)
+    .eq("job_id", jobId)
+    .in("status", ["queued", "processing"]);
+  if (error) throw new Error(`Could not count pending research leads: ${error.message}`);
+  return count ?? 0;
 }
 
 export interface StartResearchJobInput {
@@ -319,23 +405,67 @@ export async function createOrResumeResearchJob(
   if (input.jobId) {
     const existing = await loadJobRecord(input.ownerId, input.jobId);
     if (!existing) throw errorStatus("That research job was not found in this workspace.", 404);
-    if (isResearchJobTerminal(existing.status) && existing.status !== "paused") {
-      // Restarting a cancelled job creates a fresh job for the remaining leads.
-      if (existing.status !== "cancelled") {
-        return { job: computeResearchJobProgress(existing), created: false };
+    const action = researchJobResumeAction(existing, leadIds);
+    if (action === "nothing_to_do") {
+      return { job: computeResearchJobProgress(existing), created: false };
+    }
+    if (action === "requeue_terminal") {
+      // Resuming a finished/failed/cancelled job actually requeues its
+      // failed/cancelled items and adds any requested leads. It is never
+      // a no-op that silently drops them.
+      // If another active job already owns this campaign, the retry leads
+      // join that job; requeueing them here would strand them in a
+      // terminal job that can never claim work.
+      const active = await findActiveJob(input.ownerId, existing.campaign_id);
+      if (active && active.id !== existing.id) {
+        const retryLeadIds = await fetchRetryLeadIds(input.ownerId, existing.id, leadIds);
+        await addItemsToJob(
+          input.ownerId,
+          active.id,
+          normalizeResearchLeadIds([...retryLeadIds, ...leadIds]),
+        );
+        const fresh = (await loadJobRecord(input.ownerId, active.id)) ?? active;
+        return { job: computeResearchJobProgress(fresh), created: false };
       }
-    } else {
-      if (existing.status === "paused") {
-        const { error } = await client.rpc("resume_research_job", {
-          p_owner_id: input.ownerId,
-          p_job_id: existing.id,
-        });
-        if (error) throw new Error(`Could not resume the research job: ${error.message}`);
-      }
+      const requeued = await requeueTerminalItems(input.ownerId, existing.id, leadIds);
+      void requeued;
       await addItemsToJob(input.ownerId, existing.id, leadIds);
+      const pending = await countPendingItems(input.ownerId, existing.id);
+      if (pending === 0) {
+        // Everything requested was already completed: stay terminal and
+        // report the honest finished state instead of a stuck queue.
+        const fresh = (await loadJobRecord(input.ownerId, existing.id)) ?? existing;
+        return { job: computeResearchJobProgress(fresh), created: false };
+      }
+      const { error } = await client
+        .from("research_jobs")
+        .update({
+          status: "queued",
+          finished_at: null,
+          cancelled_at: null,
+          last_error: null,
+          heartbeat_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq("owner_id", input.ownerId)
+        .eq("id", existing.id);
+      if (error) {
+        throw new Error(`Could not resume the research job: ${error.message}`);
+      }
+      await refreshJobRow(existing.id);
       const fresh = (await loadJobRecord(input.ownerId, existing.id)) ?? existing;
       return { job: computeResearchJobProgress(fresh), created: false };
     }
+    if (existing.status === "paused") {
+      const { error } = await client.rpc("resume_research_job", {
+        p_owner_id: input.ownerId,
+        p_job_id: existing.id,
+      });
+      if (error) throw new Error(`Could not resume the research job: ${error.message}`);
+    }
+    await addItemsToJob(input.ownerId, existing.id, leadIds);
+    const fresh = (await loadJobRecord(input.ownerId, existing.id)) ?? existing;
+    return { job: computeResearchJobProgress(fresh), created: false };
   }
 
   let job = await findActiveJob(input.ownerId, campaignId);
@@ -548,11 +678,34 @@ export async function claimAndProcessResearchJob(input: {
     };
   }
 
+  /**
+   * Persist one item outcome. Returns false when the write failed: the
+   * caller must not count the lead as processed/verified then — the item
+   * stays claimed until its lease expires and is retried honestly.
+   * Pause/cancel/abort/deadline requeues refund the claim's attempt so
+   * stopping a job never burns a lead's retry budget.
+   */
   const completeItem = async (
     item: ClaimedItem,
     status: "completed" | "skipped" | "failed" | "retry",
     opts: { outcome?: string; result?: unknown; error?: string; retryAfterMs?: number | null } = {},
-  ) => {
+  ): Promise<boolean> => {
+    const refundAttempt =
+      status === "retry" && opts.error !== undefined && isAttemptRefundReason(opts.error);
+    if (refundAttempt && item.attempts > 0) {
+      const { error: refundError } = await client
+        .from("research_job_items")
+        .update({ attempts: item.attempts - 1, updated_at: new Date().toISOString() })
+        .eq("owner_id", input.ownerId)
+        .eq("id", item.id)
+        .eq("status", "processing");
+      if (refundError) {
+        console.error(
+          `[research-jobs] could not refund attempt for item ${item.lead_id} (${item.id}):`,
+          refundError.message,
+        );
+      }
+    }
     const { error: completeError } = await client.rpc("complete_research_job_item", {
       p_owner_id: input.ownerId,
       p_item_id: item.id,
@@ -570,7 +723,16 @@ export async function claimAndProcessResearchJob(input: {
         `[research-jobs] could not persist item ${item.lead_id} (${item.id}) status=${status}:`,
         completeError.message,
       );
+      await recordJobLastError(
+        input.jobId,
+        `Could not save the research result for lead ${item.lead_id}: ${completeError.message}`,
+      );
+      return false;
     }
+    if (opts.error && status !== "completed" && !refundAttempt) {
+      await recordJobLastError(input.jobId, opts.error);
+    }
+    return true;
   };
 
   const processed: string[] = [];
@@ -639,10 +801,17 @@ export async function claimAndProcessResearchJob(input: {
         lead.research.research_status === "verified" ? "verified" : "limited_public_info";
       const hookCount = lead.research.appreciation_hooks?.length ?? 0;
       const issueCount = lead.research.verified_site_issues?.length ?? 0;
-      await completeItem(item, "completed", {
+      const persistedReuse = await completeItem(item, "completed", {
         outcome: status,
         result: { leadId: lead.id, business: lead.business, researchStatus: status, hookCount, issueCount, reused: true },
       });
+      if (!persistedReuse) {
+        failed.push({
+          id: lead.id,
+          error: "Research finished but the result could not be saved; it will be retried.",
+        });
+        continue;
+      }
       processed.push(lead.id);
       results.push({ leadId: lead.id, business: lead.business, researchStatus: status, hookCount, issueCount });
       if (status === "verified") verified += 1;
@@ -655,10 +824,17 @@ export async function claimAndProcessResearchJob(input: {
       work.catch(() => {});
       const remainingMs = RESEARCH_STEP_HARD_DEADLINE_MS - (Date.now() - startedAtMs);
       const outcome = await withDeadline(work, Math.max(4_000, remainingMs), STEP_DEADLINE_MESSAGE);
-      await completeItem(item, "completed", {
+      const persisted = await completeItem(item, "completed", {
         outcome: outcome.researchStatus,
         result: { leadId: lead.id, business: lead.business, ...outcome },
       });
+      if (!persisted) {
+        failed.push({
+          id: lead.id,
+          error: "Research finished but the result could not be saved; it will be retried.",
+        });
+        continue;
+      }
       processed.push(lead.id);
       results.push({ leadId: lead.id, business: lead.business, ...outcome });
       if (outcome.researchStatus === "verified") verified += 1;
@@ -795,4 +971,78 @@ export async function legacyInlineResearchStep(input: {
     }
   }
   return { processed, failed, verified: 0, skipped: failed.length, results, jobId: null };
+}
+
+export interface ResearchJobDriveSummary {
+  jobsDriven: number;
+  processed: number;
+  failed: number;
+  verified: number;
+  errors: { jobId: string; error: string }[];
+}
+
+/**
+ * Server-side continuation for durable research jobs, so a batch keeps
+ * moving after the tab closes. Only jobs the user already started
+ * (queued/running — never paused or cancelled) are driven, oldest
+ * heartbeat first, inside a strict time budget. Each job is claimed and
+ * processed through the same lease path the browser uses, so a cron run
+ * and an open tab can never double-process a lead.
+ */
+export async function driveDueResearchJobs(input?: {
+  maxJobs?: number;
+  budgetMs?: number;
+}): Promise<ResearchJobDriveSummary> {
+  const client = db();
+  const maxJobs = Math.max(1, Math.min(10, Math.round(input?.maxJobs ?? 5)));
+  const budgetMs = Math.max(5_000, Math.min(50_000, input?.budgetMs ?? 45_000));
+  const startedAt = Date.now();
+
+  try {
+    await client.rpc("recover_abandoned_research_jobs", {});
+  } catch {
+    /* handled by the queries below */
+  }
+
+  const { data, error } = await client
+    .from("research_jobs")
+    .select("id, owner_id")
+    .in("status", ["queued", "running"])
+    .order("heartbeat_at", { ascending: true, nullsFirst: true })
+    .limit(maxJobs);
+  if (error) {
+    if (isMissingResearchJobsTable(error)) throw errorStatus(MIGRATION_HINT, 503);
+    throw new Error(`Could not read due research jobs: ${error.message}`);
+  }
+
+  const summary: ResearchJobDriveSummary = {
+    jobsDriven: 0,
+    processed: 0,
+    failed: 0,
+    verified: 0,
+    errors: [],
+  };
+  for (const row of (data ?? []) as unknown as Record<string, unknown>[]) {
+    if (Date.now() - startedAt > budgetMs) break;
+    const jobId = String(row.id ?? "");
+    const ownerId = String(row.owner_id ?? "");
+    if (!jobId || !ownerId) continue;
+    try {
+      const step = await claimAndProcessResearchJob({
+        ownerId,
+        jobId,
+        limit: RESEARCH_JOB_CHUNK_LIMIT,
+        workerId: randomId("cron"),
+      });
+      summary.jobsDriven += 1;
+      summary.processed += step.processed.length;
+      summary.failed += step.failed.length;
+      summary.verified += step.verified;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      summary.errors.push({ jobId, error: message });
+      await recordJobLastError(jobId, message).catch(() => undefined);
+    }
+  }
+  return summary;
 }

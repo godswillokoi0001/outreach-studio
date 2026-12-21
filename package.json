@@ -8,7 +8,7 @@
     "start": "next start -p 3100",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-"test": "npx --yes tsx --test lib/send-timing.test.ts lib/outreach.test.ts lib/protocol-audit.test.ts lib/features.test.ts lib/reliability.test.ts lib/drafting.test.ts lib/approval.test.ts lib/bulk-jobs-ai.test.ts lib/scheduler-safety.test.ts lib/research-evidence.test.ts",
+"test": "npx --yes tsx --test lib/send-timing.test.ts lib/outreach.test.ts lib/protocol-audit.test.ts lib/features.test.ts lib/reliability.test.ts lib/drafting.test.ts lib/approval.test.ts lib/bulk-jobs-ai.test.ts lib/scheduler-safety.test.ts lib/research-evidence.test.ts lib/research-jobs.test.ts",
   },
   "dependencies": {
     "@google/genai": "^3.3.0",
