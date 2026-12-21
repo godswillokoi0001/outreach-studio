@@ -983,7 +983,9 @@ test("growth research progress never reports a frozen fake percentage", () => {
     { key: "ranking_recommendations", label: "Ranking", status: "pending", weightSec: 4 },
   ];
   const mid = computeJobProgressAndEta(steps, startedAt, "running");
-  assert.equal(mid.progressPct, 37);
+  // Only finished weight counts (6 of 31): no partial credit for the
+  // in-progress step and no invented floor.
+  assert.equal(mid.progressPct, 19);
   assert.equal(mid.currentStep, "Reading");
 
   const completed = computeJobProgressAndEta(

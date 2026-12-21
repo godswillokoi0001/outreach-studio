@@ -204,7 +204,7 @@ function GrowthAdvisorContent() {
             title="Live Market Research in Progress"
             sub={
               researchJob
-                ? `${researchJob.progressPct}% complete · ${formatApproxEta(researchJob.estimatedSecondsRemaining)}`
+                ? `${researchJob.progressPct}% complete${formatApproxEta(researchJob.estimatedSecondsRemaining) ? ` · ${formatApproxEta(researchJob.estimatedSecondsRemaining)}` : ""}`
                 : "Starting background research…"
             }
           >

@@ -1,11 +1,52 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { supabaseServer } from "./supabase-server";
 
 export type BackgroundJobType =
   | "onboarding_kb_compile"
   | "growth_advisor_research"
   | "email_review_rewrite";
-export type BackgroundJobStatus = "queued" | "running" | "succeeded" | "failed";
+export type BackgroundJobStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "completed_with_errors"
+  | "failed";
+
+/** Terminal states: once reached, a job is never overwritten by a late writer. */
+export const TERMINAL_BACKGROUND_JOB_STATUSES: ReadonlySet<BackgroundJobStatus> = new Set([
+  "succeeded",
+  "completed_with_errors",
+  "failed",
+]);
+
+export function isTerminalBackgroundJobStatus(status: BackgroundJobStatus): boolean {
+  return TERMINAL_BACKGROUND_JOB_STATUSES.has(status);
+}
+
+/**
+ * Scope-bound idempotency key for a bulk job: the same owner + job type +
+ * exact target set (+ campaigns + instruction) dedupes to one active job,
+ * while a different selection is different work and starts its own job.
+ * Order and duplicates in the selection never change the key.
+ */
+export function deriveBackgroundJobScopeKey(input: {
+  ownerId: string;
+  jobType: BackgroundJobType;
+  targetIds: readonly string[];
+  campaignIds?: readonly (string | null | undefined)[];
+  instruction?: string | null;
+}): string {
+  const canonical = JSON.stringify({
+    ownerId: input.ownerId,
+    jobType: input.jobType,
+    targetIds: Array.from(new Set(input.targetIds.map((id) => String(id).trim()).filter(Boolean))).sort(),
+    campaignIds: Array.from(
+      new Set((input.campaignIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean)),
+    ).sort(),
+    instruction: (input.instruction ?? "").trim(),
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
 export type BackgroundJobStepStatus = "pending" | "in_progress" | "done" | "failed";
 
 export interface BackgroundJobStep {
@@ -29,6 +70,8 @@ export interface BackgroundJobRecord {
   estimatedSecondsRemaining: number;
   steps: BackgroundJobStep[];
   payload: Record<string, unknown>;
+  /** Scope-bound dedupe key (also mirrored in payload for pre-migration rows). */
+  idempotencyKey: string | null;
   result: Record<string, unknown> | null;
   errorMessage: string | null;
   startedAt: string;
@@ -51,7 +94,7 @@ const STALE_JOB_MS = 20 * 60 * 1000;
 export const JOB_HEARTBEAT_MS = 10_000;
 export const JOB_STALL_MS = 90_000;
 export const STALLED_JOB_MESSAGE =
-  "Market research stopped before it finished because the server ran out of time. Tap Retry research to run it again — nothing already saved is lost.";
+  "This job stopped before it finished because the server ran out of time. Retry to run it again — nothing already saved is lost.";
 
 export function isJobStalled(
   job: Pick<BackgroundJobRecord, "status" | "updatedAt">,
@@ -79,6 +122,14 @@ function mapSqlRow(row: Record<string, unknown>): BackgroundJobRecord {
       row.payload && typeof row.payload === "object"
         ? (row.payload as Record<string, unknown>)
         : {},
+    idempotencyKey:
+      typeof row.idempotency_key === "string" && row.idempotency_key
+        ? row.idempotency_key
+        : row.payload &&
+            typeof row.payload === "object" &&
+            typeof (row.payload as Record<string, unknown>).idempotencyKey === "string"
+          ? String((row.payload as Record<string, unknown>).idempotencyKey)
+          : null,
     result:
       row.result && typeof row.result === "object"
         ? (row.result as Record<string, unknown>)
@@ -91,6 +142,13 @@ function mapSqlRow(row: Record<string, unknown>): BackgroundJobRecord {
   };
 }
 
+/**
+ * Honest progress: the share of step weight that has actually finished
+ * (done or failed). No invented floor, no partial credit for an in-progress
+ * step. ETA is only reported once at least one step has finished and a real
+ * pace can be measured from elapsed time; before that it is 0, meaning
+ * "unknown" — the UI must not dress that up as "almost done".
+ */
 export function computeJobProgressAndEta(
   steps: BackgroundJobStep[],
   startedAtIso: string,
@@ -98,7 +156,7 @@ export function computeJobProgressAndEta(
 ): { progressPct: number; estimatedSecondsRemaining: number; currentStep: string } {
   if (steps.length === 0) {
     return {
-      progressPct: status === "succeeded" ? 100 : 0,
+      progressPct: status === "succeeded" || status === "completed_with_errors" ? 100 : 0,
       estimatedSecondsRemaining: 0,
       currentStep: "",
     };
@@ -106,54 +164,44 @@ export function computeJobProgressAndEta(
 
   const totalWeight = Math.max(
     1,
-    steps.reduce((sum, s) => sum + Math.max(1, s.weightSec), 0),
+    steps.reduce((sum, step) => sum + Math.max(1, step.weightSec), 0),
   );
+  const finishedWeight = steps
+    .filter((step) => step.status === "done" || step.status === "failed")
+    .reduce((sum, step) => sum + Math.max(1, step.weightSec), 0);
+  const activeStep =
+    steps.find((step) => step.status === "in_progress") ??
+    steps.find((step) => step.status === "failed") ??
+    steps.find((step) => step.status === "pending") ??
+    steps[steps.length - 1];
 
-  let completedWeight = 0;
-  let remainingNominal = 0;
-  let activeLabel = steps[0].label;
-
-  for (const s of steps) {
-    const w = Math.max(1, s.weightSec);
-    if (s.status === "done") {
-      completedWeight += w;
-    } else if (s.status === "in_progress") {
-      completedWeight += w * 0.45;
-      remainingNominal += w * 0.55;
-      activeLabel = s.label;
-    } else if (s.status === "failed") {
-      activeLabel = s.label;
-    } else {
-      remainingNominal += w;
-    }
+  if (status === "succeeded" || status === "completed_with_errors") {
+    // The job processed everything it was going to process; per-step
+    // done/failed states carry which items actually succeeded.
+    return { progressPct: 100, estimatedSecondsRemaining: 0, currentStep: activeStep.label };
   }
-
-  if (status === "succeeded") {
+  if (status === "failed") {
     return {
-      progressPct: 100,
+      progressPct: Math.round((finishedWeight / totalWeight) * 100),
       estimatedSecondsRemaining: 0,
-      currentStep: steps[steps.length - 1].label,
+      currentStep: activeStep.label,
     };
   }
 
-  const doneCount = steps.filter((s) => s.status === "done").length;
-  let paceFactor = 1;
-  if (doneCount > 0 && completedWeight > 0) {
-    const elapsedSec = Math.max(1, (Date.now() - new Date(startedAtIso).getTime()) / 1000);
-    const ratio = elapsedSec / completedWeight;
-    paceFactor = Math.min(2.4, Math.max(0.45, ratio));
-  }
-
-  const progressPct = Math.min(99, Math.max(doneCount === 0 ? 4 : 8, Math.round((completedWeight / totalWeight) * 100)));
+  const progressPct = Math.min(99, Math.round((finishedWeight / totalWeight) * 100));
+  const remainingWeight = totalWeight - finishedWeight;
+  const elapsedSec = (Date.now() - new Date(startedAtIso).getTime()) / 1000;
   const estimatedSecondsRemaining =
-    status === "failed" ? 0 : Math.max(1, Math.round(remainingNominal * paceFactor));
+    finishedWeight > 0 && Number.isFinite(elapsedSec) && elapsedSec > 0 && remainingWeight > 0
+      ? Math.max(1, Math.round((elapsedSec / finishedWeight) * remainingWeight))
+      : 0;
 
-  return { progressPct, estimatedSecondsRemaining, currentStep: activeLabel };
+  return { progressPct, estimatedSecondsRemaining, currentStep: activeStep.label };
 }
 
 async function saveJobFallback(job: BackgroundJobRecord): Promise<void> {
   if (!supabaseServer) return;
-  await supabaseServer.from("knowledge").upsert(
+  const { error } = await supabaseServer.from("knowledge").upsert(
     {
       id: `system_job_${job.id}`,
       owner_id: job.ownerId,
@@ -166,35 +214,79 @@ async function saveJobFallback(job: BackgroundJobRecord): Promise<void> {
     } as never,
     { onConflict: "id" },
   );
+  if (error) {
+    console.warn("[background-jobs] fallback job write failed", error.message);
+  }
 }
 
-async function saveJobRecord(job: BackgroundJobRecord): Promise<void> {
+/**
+ * Persist a job row. Works before and after the scope/terminal-state
+ * migration: if the idempotency_key column does not exist yet the write is
+ * retried without it (the key also lives in payload), and any other table
+ * rejection (e.g. the legacy status check that does not know
+ * completed_with_errors) falls back to the knowledge row, which reads merge
+ * back in by newest updatedAt. Returns the table error, if any, so creation
+ * can detect a unique-index race on the scope key.
+ */
+async function saveJobRecord(
+  job: BackgroundJobRecord,
+): Promise<{ error: { message: string; code?: string } | null }> {
   memJobs.set(`${job.ownerId}:${job.id}`, job);
-  if (!supabaseServer) return;
-  const { error } = await supabaseServer.from("background_jobs").upsert(
-    {
-      id: job.id,
-      owner_id: job.ownerId,
-      job_type: job.jobType,
-      status: job.status,
-      current_step: job.currentStep,
-      total_steps: job.totalSteps,
-      progress_pct: job.progressPct,
-      estimated_seconds_remaining: job.estimatedSecondsRemaining,
-      steps_json: job.steps,
-      payload: job.payload,
-      result: job.result,
-      error_message: job.errorMessage,
-      started_at: job.startedAt,
-      finished_at: job.finishedAt,
-      created_at: job.createdAt,
-      updated_at: job.updatedAt,
-    } as never,
-    { onConflict: "id" },
-  );
+  if (!supabaseServer) return { error: null };
+  const row: Record<string, unknown> = {
+    id: job.id,
+    owner_id: job.ownerId,
+    job_type: job.jobType,
+    status: job.status,
+    current_step: job.currentStep,
+    total_steps: job.totalSteps,
+    progress_pct: job.progressPct,
+    estimated_seconds_remaining: job.estimatedSecondsRemaining,
+    steps_json: job.steps,
+    payload: job.payload,
+    idempotency_key: job.idempotencyKey,
+    result: job.result,
+    error_message: job.errorMessage,
+    started_at: job.startedAt,
+    finished_at: job.finishedAt,
+    created_at: job.createdAt,
+    updated_at: job.updatedAt,
+  };
+  let { error } = await supabaseServer
+    .from("background_jobs")
+    .upsert(row as never, { onConflict: "id" });
+  if (error && /idempotency_key/.test(error.message)) {
+    delete row.idempotency_key;
+    ({ error } = await supabaseServer
+      .from("background_jobs")
+      .upsert(row as never, { onConflict: "id" }));
+  }
   if (error) {
     await saveJobFallback(job);
+    return { error: { message: error.message, code: (error as { code?: string }).code } };
   }
+  return { error: null };
+}
+
+function normalizeParsedJob(parsed: BackgroundJobRecord): BackgroundJobRecord {
+  return {
+    ...parsed,
+    idempotencyKey:
+      parsed.idempotencyKey ??
+      (typeof parsed.payload?.idempotencyKey === "string" ? parsed.payload.idempotencyKey : null),
+  };
+}
+
+/** Newest record per job id wins, whichever store accepted the last write. */
+function mergeJobRecords(records: BackgroundJobRecord[]): BackgroundJobRecord[] {
+  const byId = new Map<string, BackgroundJobRecord>();
+  for (const record of records) {
+    const existing = byId.get(record.id);
+    if (!existing || record.updatedAt.localeCompare(existing.updatedAt) > 0) {
+      byId.set(record.id, record);
+    }
+  }
+  return Array.from(byId.values());
 }
 
 export async function listBackgroundJobsForOwner(
@@ -215,35 +307,41 @@ export async function listBackgroundJobsForOwner(
     .select("*")
     .eq("owner_id", ownerId)
     .order("created_at", { ascending: false })
-    .limit(limit);
+    .limit(limit * 2);
   if (jobType) q = q.eq("job_type", jobType);
 
-  const { data, error } = await q;
+  const [{ data, error }, { data: kbRows }] = await Promise.all([
+    q,
+    supabaseServer
+      .from("knowledge")
+      .select("content, updated_at")
+      .eq("owner_id", ownerId)
+      .eq("category", FALLBACK_CATEGORY)
+      .order("updated_at", { ascending: false })
+      .limit(limit * 2),
+  ]);
+
+  const records: BackgroundJobRecord[] = [];
   if (!error && Array.isArray(data)) {
-    return data.map((r) => mapSqlRow(r as Record<string, unknown>));
+    records.push(...data.map((r) => mapSqlRow(r as Record<string, unknown>)));
+  } else if (error) {
+    console.warn("[background-jobs] job list read failed; using fallback rows", error.message);
   }
-
-  // Fallback to owner-isolated knowledge rows
-  const { data: kbRows } = await supabaseServer
-    .from("knowledge")
-    .select("content, updated_at")
-    .eq("owner_id", ownerId)
-    .eq("category", FALLBACK_CATEGORY)
-    .order("updated_at", { ascending: false })
-    .limit(limit * 2);
-
-  const jobs: BackgroundJobRecord[] = [];
   for (const row of kbRows ?? []) {
     try {
-      const parsed = JSON.parse(String((row as { content?: string }).content ?? "{}")) as BackgroundJobRecord;
+      const parsed = normalizeParsedJob(
+        JSON.parse(String((row as { content?: string }).content ?? "{}")) as BackgroundJobRecord,
+      );
       if (parsed.ownerId !== ownerId) continue;
       if (jobType && parsed.jobType !== jobType) continue;
-      jobs.push(parsed);
+      records.push(parsed);
     } catch {
       /* skip corrupt */
     }
   }
-  return jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
+  return mergeJobRecords(records)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, limit);
 }
 
 export async function getBackgroundJobForOwner(
@@ -256,32 +354,33 @@ export async function getBackgroundJobForOwner(
     return found && found.ownerId === ownerId ? found : null;
   }
 
-  const { data, error } = await supabaseServer
-    .from("background_jobs")
-    .select("*")
-    .eq("id", jobId)
-    .eq("owner_id", ownerId)
-    .maybeSingle();
+  const [{ data, error }, { data: kb }] = await Promise.all([
+    supabaseServer
+      .from("background_jobs")
+      .select("*")
+      .eq("id", jobId)
+      .eq("owner_id", ownerId)
+      .maybeSingle(),
+    supabaseServer
+      .from("knowledge")
+      .select("content")
+      .eq("id", `system_job_${jobId}`)
+      .eq("owner_id", ownerId)
+      .maybeSingle(),
+  ]);
 
-  if (!error && data) {
-    return mapSqlRow(data as Record<string, unknown>);
-  }
-
-  const { data: kb } = await supabaseServer
-    .from("knowledge")
-    .select("content")
-    .eq("id", `system_job_${jobId}`)
-    .eq("owner_id", ownerId)
-    .maybeSingle();
-
+  const records: BackgroundJobRecord[] = [];
+  if (!error && data) records.push(mapSqlRow(data as Record<string, unknown>));
   const raw = (kb as { content?: string } | null)?.content;
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as BackgroundJobRecord;
-    return parsed.ownerId === ownerId ? parsed : null;
-  } catch {
-    return null;
+  if (raw) {
+    try {
+      const parsed = normalizeParsedJob(JSON.parse(raw) as BackgroundJobRecord);
+      if (parsed.ownerId === ownerId) records.push(parsed);
+    } catch {
+      /* skip corrupt */
+    }
   }
+  return mergeJobRecords(records)[0] ?? null;
 }
 
 export async function getLatestBackgroundJobForOwner(
@@ -293,20 +392,36 @@ export async function getLatestBackgroundJobForOwner(
 }
 
 /**
- * Creates a persistent background job or returns an active in-progress job for the same
- * owner and jobType so refreshes/double-clicks never trigger duplicate runs.
+ * Creates a persistent background job, or returns the active job for the
+ * exact same scope so refreshes/double-clicks never trigger duplicate runs.
+ *
+ * With an idempotencyKey, only an active job with that same key is reused
+ * (or failed when stale/forced); a different selection starts its own job
+ * alongside the running one instead of silently returning the old job's
+ * targets. Without a key, legacy callers keep the old one-active-job-per
+ * type behaviour.
  */
 export async function createOrReuseBackgroundJob(input: {
   ownerId: string;
   jobType: BackgroundJobType;
   steps: BackgroundJobStep[];
   payload?: Record<string, unknown>;
+  idempotencyKey?: string | null;
   force?: boolean;
   forceRestartIfFailed?: boolean;
   staleAfterMs?: number;
 }): Promise<{ job: BackgroundJobRecord; reused: boolean }> {
-  const existingList = await listBackgroundJobsForOwner(input.ownerId, input.jobType, 3);
-  const active = existingList.find((j) => j.status === "queued" || j.status === "running");
+  const idempotencyKey = input.idempotencyKey?.trim() || null;
+  const existingList = await listBackgroundJobsForOwner(
+    input.ownerId,
+    input.jobType,
+    idempotencyKey ? 25 : 3,
+  );
+  const active = existingList.find(
+    (j) =>
+      (j.status === "queued" || j.status === "running") &&
+      (!idempotencyKey || j.idempotencyKey === idempotencyKey),
+  );
   const staleMs = input.staleAfterMs ?? STALE_JOB_MS;
 
   if (active) {
@@ -322,11 +437,19 @@ export async function createOrReuseBackgroundJob(input: {
   }
 
   const nowIso = new Date().toISOString();
-  const initialSteps: BackgroundJobStep[] = input.steps.map((s, idx) => ({
-    ...s,
-    status: idx === 0 ? "in_progress" : "pending",
-    startedAt: idx === 0 ? nowIso : undefined,
-  }));
+  // Preserve steps the caller already finished (e.g. "loading_kb" done);
+  // only the first unfinished step becomes in_progress.
+  let activated = false;
+  const initialSteps: BackgroundJobStep[] = input.steps.map((step) => {
+    if (step.status === "done" || step.status === "failed") {
+      return { ...step, finishedAt: step.finishedAt ?? nowIso };
+    }
+    if (!activated) {
+      activated = true;
+      return { ...step, status: "in_progress" as const, startedAt: step.startedAt ?? nowIso };
+    }
+    return { ...step, status: "pending" as const };
+  });
   const metrics = computeJobProgressAndEta(initialSteps, nowIso, "running");
 
   const job: BackgroundJobRecord = {
@@ -339,7 +462,8 @@ export async function createOrReuseBackgroundJob(input: {
     progressPct: metrics.progressPct,
     estimatedSecondsRemaining: metrics.estimatedSecondsRemaining,
     steps: initialSteps,
-    payload: input.payload ?? {},
+    payload: { ...(input.payload ?? {}), ...(idempotencyKey ? { idempotencyKey } : {}) },
+    idempotencyKey,
     result: null,
     errorMessage: null,
     startedAt: nowIso,
@@ -348,7 +472,20 @@ export async function createOrReuseBackgroundJob(input: {
     updatedAt: nowIso,
   };
 
-  await saveJobRecord(job);
+  const { error } = await saveJobRecord(job);
+  if (error && idempotencyKey && (error.code === "23505" || /duplicate key|unique/i.test(error.message))) {
+    // Lost a race against the partial unique index: the winner is the job.
+    const winner = (await listBackgroundJobsForOwner(input.ownerId, input.jobType, 25)).find(
+      (j) =>
+        j.id !== job.id &&
+        (j.status === "queued" || j.status === "running") &&
+        j.idempotencyKey === idempotencyKey,
+    );
+    if (winner) {
+      memJobs.delete(`${input.ownerId}:${job.id}`);
+      return { job: winner, reused: true };
+    }
+  }
   return { job, reused: false };
 }
 
@@ -361,6 +498,7 @@ export async function advanceBackgroundJobStep(
 ): Promise<BackgroundJobRecord | null> {
   const job = await getBackgroundJobForOwner(ownerId, jobId);
   if (!job) return null;
+  if (isTerminalBackgroundJobStatus(job.status)) return job;
 
   const nowIso = new Date().toISOString();
   const steps = job.steps.map((s) => {
@@ -374,7 +512,10 @@ export async function advanceBackgroundJobStep(
     };
   });
 
-  const nextStatus: BackgroundJobStatus = status === "failed" ? "failed" : "running";
+  // A failed step is one failed item, not a failed job: bulk jobs record the
+  // failure against that item and keep going. The terminal state is derived
+  // from all item outcomes at completion time.
+  const nextStatus: BackgroundJobStatus = "running";
   const metrics = computeJobProgressAndEta(steps, job.startedAt, nextStatus);
 
   const updated: BackgroundJobRecord = {
@@ -426,31 +567,56 @@ export async function failStalledBackgroundJob(
   return failed ?? job;
 }
 
+/**
+ * Finish a job with the terminal state its item outcomes earned. Failed
+ * steps stay failed — completion never force-marks them done — and a job
+ * that already reached a terminal state is returned unchanged.
+ */
 export async function completeBackgroundJob(
   ownerId: string,
   jobId: string,
   result: Record<string, unknown>,
+  opts?: {
+    status?: "succeeded" | "completed_with_errors" | "failed";
+    errorMessage?: string | null;
+    currentStep?: string;
+  },
 ): Promise<BackgroundJobRecord | null> {
   const job = await getBackgroundJobForOwner(ownerId, jobId);
   if (!job) return null;
+  if (isTerminalBackgroundJobStatus(job.status)) return job;
 
+  const status = opts?.status ?? "succeeded";
   const nowIso = new Date().toISOString();
-  const steps: BackgroundJobStep[] = job.steps.map((s) => ({
-    ...s,
-    status: "done",
-    startedAt: s.startedAt ?? nowIso,
-    finishedAt: s.finishedAt ?? nowIso,
-  }));
+  const steps: BackgroundJobStep[] = job.steps.map((step) =>
+    step.status === "failed" || step.status === "done"
+      ? step
+      : {
+          ...step,
+          // Unfinished steps at completion: for a clean success they are the
+          // finalisation stages that just ran; with errors/failure they were
+          // never reached and must not claim success.
+          status: status === "succeeded" ? ("done" as const) : step.status,
+          startedAt: step.startedAt ?? nowIso,
+          finishedAt: status === "succeeded" ? (step.finishedAt ?? nowIso) : step.finishedAt,
+        },
+  );
 
   const updated: BackgroundJobRecord = {
     ...job,
-    status: "succeeded",
+    status,
     steps,
-    currentStep: steps[steps.length - 1]?.label ?? "Completed",
-    progressPct: 100,
+    currentStep:
+      opts?.currentStep ??
+      (status === "succeeded"
+        ? (steps[steps.length - 1]?.label ?? "Completed")
+        : status === "completed_with_errors"
+          ? "Finished with errors"
+          : "Failed"),
+    progressPct: status === "failed" ? computeJobProgressAndEta(steps, job.startedAt, status).progressPct : 100,
     estimatedSecondsRemaining: 0,
     result,
-    errorMessage: null,
+    errorMessage: status === "succeeded" ? null : (opts?.errorMessage ?? job.errorMessage),
     finishedAt: nowIso,
     updatedAt: nowIso,
   };
@@ -466,6 +632,7 @@ export async function failBackgroundJob(
 ): Promise<BackgroundJobRecord | null> {
   const job = await getBackgroundJobForOwner(ownerId, jobId);
   if (!job) return null;
+  if (isTerminalBackgroundJobStatus(job.status)) return job;
 
   const nowIso = new Date().toISOString();
   const steps: BackgroundJobStep[] = job.steps.map((s) => {

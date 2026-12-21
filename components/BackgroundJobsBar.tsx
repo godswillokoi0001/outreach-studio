@@ -10,7 +10,8 @@ import { useToast } from "./Feedback";
 export const BACKGROUND_JOB_EVENT = "knowrevo:background-job-updated";
 
 export function formatApproxEta(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "Almost done…";
+  // 0 means "no measured pace yet", not "almost done": show nothing.
+  if (!Number.isFinite(seconds) || seconds <= 0) return "";
   if (seconds < 15) return "About 10 seconds left";
   if (seconds < 60) return `About ${Math.ceil(seconds / 5) * 5} seconds left`;
   const mins = Math.ceil(seconds / 60);
@@ -93,7 +94,7 @@ export function BackgroundJobsBar({ uid }: { uid: string }) {
           maxWidth: 270,
           overflow: "hidden",
         }}
-        title={`${job.currentStep} (${job.progressPct}% — ${formatApproxEta(job.estimatedSecondsRemaining)})`}
+        title={`${job.currentStep} (${job.progressPct}%${formatApproxEta(job.estimatedSecondsRemaining) ? ` — ${formatApproxEta(job.estimatedSecondsRemaining)}` : ""})`}
       >
         <Loader2 size={13} className="spin" style={{ color: "var(--teal-deep)", flexShrink: 0 }} />
         <span className="tiny strong" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -115,6 +116,21 @@ export function BackgroundJobsBar({ uid }: { uid: string }) {
       >
         <CheckCircle2 size={13} />
         <span className="tiny strong">View recommendations</span>
+      </Link>
+    );
+  }
+
+  if (job.status === "completed_with_errors") {
+    return (
+      <Link
+        href="/growth-advisor"
+        onClick={() => setDismissedKey(currentDismissKey)}
+        className="btn btn-sm"
+        style={{ gap: 6, borderColor: "var(--warn, #d97706)", color: "var(--warn, #b45309)" }}
+        title={job.errorMessage || "Finished with errors"}
+      >
+        <AlertTriangle size={13} />
+        <span className="tiny strong">Finished with errors</span>
       </Link>
     );
   }
