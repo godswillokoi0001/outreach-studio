@@ -23,12 +23,15 @@ export interface ActionMenuItem {
 }
 
 function MenuItems({ items, close }: { items: ActionMenuItem[]; close: () => void }) {
-  let lastSection: string | undefined;
+  const headings = items.map((item, index) => {
+    if (!item.section) return null;
+    const previous = items.slice(0, index).reverse().find((entry) => entry.section);
+    return previous?.section === item.section ? null : item.section;
+  });
   return (
     <>
       {items.map((item, index) => {
-        const heading = item.section && item.section !== lastSection ? item.section : null;
-        lastSection = item.section ?? lastSection;
+        const heading = headings[index];
         return (
           <div key={`${item.label}-${index}`}>
             {heading ? (
