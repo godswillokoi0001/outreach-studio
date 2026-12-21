@@ -5,7 +5,7 @@ import { MobileSafeTabs } from "./MobileSafeTabs";
 export interface UnderlineTab<T extends string> {
   value: T;
   label: string;
-  /** null = still loading: renders a neutral skeleton pill, never a fake 0. */
+  /** null = still loading: renders no count pill at all, never a fake 0. */
   count?: number | null;
 }
 
@@ -48,8 +48,6 @@ export function UnderlineTabs<T extends string>({
             <span className="tab-label">{option.label}</span>
             {typeof option.count === "number" && option.count >= 0 ? (
               <span className="tab-count">{option.count}</span>
-            ) : option.count === null ? (
-              <span className="tab-count tab-count-skeleton" aria-hidden="true" />
             ) : null}
           </button>
         );

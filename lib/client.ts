@@ -252,28 +252,38 @@ export async function authedGet<T>(path: string, options?: { signal?: AbortSigna
   if (!sessionToken) {
     throw new Error("Sign in with Google to continue.");
   }
-  const res = await fetch(path, {
-    method: "GET",
-    headers: { Accept: "application/json", Authorization: `Bearer ${sessionToken}` },
-    cache: "no-store",
-    credentials: "same-origin",
-    signal: options?.signal,
-  });
-  const text = await res.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = null;
-  }
-  if (!res.ok) {
+  // One quiet retry: a deploy rolling out mid-request (502/503/504 or a
+  // DEPLOYMENT_ROLLED_OUT body) usually succeeds seconds later, and a calm
+  // retry beats a scary error banner over zeroed counts.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetch(path, {
+      method: "GET",
+      headers: { Accept: "application/json", Authorization: `Bearer ${sessionToken}` },
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: options?.signal,
+    });
+    const text = await res.text();
+    let data: unknown = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (res.ok) return data as T;
     const message =
       describeError(
         data && typeof data === "object" && "error" in data ? (data as { error: unknown }).error : null,
       ) ?? `Request failed (HTTP ${res.status}).`;
-    throw new Error(message);
+    const transient =
+      res.status === 502 || res.status === 503 || res.status === 504 || isDeployRolloutMessage(message) || isDeployRolloutMessage(text);
+    if (transient && attempt === 0 && !options?.signal?.aborted) {
+      await sleep(1_500);
+      continue;
+    }
+    throw new Error(isDeployRolloutMessage(message) || isDeployRolloutMessage(text) ? DEPLOY_ROLLOUT_MESSAGE : message);
   }
-  return data as T;
+  throw new Error(DEPLOY_ROLLOUT_MESSAGE);
 }
 
 export async function authedPut<T>(
@@ -342,7 +352,17 @@ export async function authedUpload<T>(path: string, form: FormData): Promise<T> 
   return data as T;
 }
 
+/** Deploy rollouts/skew are transient: calm copy, never the raw platform code. */
+export function isDeployRolloutMessage(message: string): boolean {
+  return /DEPLOYMENT_ROLLED_OUT|deployment[_ ]rolled|skew[_ ]protection|deployment[_ ]not[_ ]found/i.test(message);
+}
+
+export const DEPLOY_ROLLOUT_MESSAGE =
+  "Knowrevo just updated. Give it a few seconds, then try again — nothing was lost.";
+
 export function errorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : describeError(err);
+  if (raw && isDeployRolloutMessage(raw)) return DEPLOY_ROLLOUT_MESSAGE;
   if (err instanceof Error) {
     const nested = extractErrorMessageFromJson(err.message);
     if (nested?.code === 429 || nested?.status === "RESOURCE_EXHAUSTED") {

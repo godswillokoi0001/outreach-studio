@@ -398,3 +398,21 @@ test("polish round 2: dashboard splits initial vs follow-up sends", () => {
   assert.equal(dash.emails.sentInitial, 2);
   assert.equal(dash.emails.sentFollowups, 1);
 });
+
+test("polish round 3: follow-up subline shows prospect time only, never repeats yours", async () => {
+  const { prospectScheduleLabel } = await import("./scheduler-plan");
+  // Tue Dec 22 2026 14:00 UTC = 3:00 PM Lagos, 9:00 AM US Eastern.
+  const label = prospectScheduleLabel("2026-12-22T14:00:00Z", "Africa/Lagos", "America/New_York", "US");
+  assert.equal(label, "Tue 9:00 AM US");
+  assert.equal(prospectScheduleLabel("2026-12-22T14:00:00Z", "Africa/Lagos", "Africa/Lagos", "US"), null);
+  assert.equal(prospectScheduleLabel("2026-12-22T14:00:00Z", "Africa/Lagos", null, "US"), null);
+});
+
+test("polish round 3: deploy rollout errors read calm, never the raw platform code", async () => {
+  const { errorMessage, isDeployRolloutMessage } = await import("./client");
+  assert.equal(isDeployRolloutMessage("DEPLOYMENT_ROLLED_OUT"), true);
+  const message = errorMessage(new Error("DEPLOYMENT_ROLLED_OUT"));
+  assert.doesNotMatch(message, /DEPLOYMENT_ROLLED_OUT/);
+  assert.match(message, /just updated/);
+  assert.equal(errorMessage(new Error("Gmail refused the send.")), "Gmail refused the send.");
+});

@@ -809,7 +809,7 @@ export default function SentPage() {
                     <tr key={message.id} className="clickable" onClick={() => setOpen(message)}>
                       <td>
                         <div className="strong">{message.business ?? "—"}</div>
-                        <div className="tiny">{message.lead_email ?? ""}</div>
+                        <div className="tiny sent-email" title={message.lead_email ?? undefined}>{message.lead_email ?? ""}</div>
                       </td>
                       <td style={{ maxWidth: 340 }}><div className="truncate" title={message.subject ?? undefined}>{message.subject ?? "—"}</div></td>
                       <td className="tiny">
