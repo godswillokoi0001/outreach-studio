@@ -12,8 +12,8 @@ interface ChatTurn {
 }
 
 /**
- * Grounded chat for one email. It shows exactly what the backend proved and
- * offers edits as a preview card — never auto-applies or auto-approves.
+ * Questions about one email, answered from its saved research. Suggested
+ * edits are previewed first — never applied, approved or sent automatically.
  */
 export function ReviewChatPanel({
   emailId,
@@ -60,11 +60,16 @@ export function ReviewChatPanel({
   };
 
   return (
-    <div className="stack" style={{ gap: 10, minHeight: 0 }}>
-      <div className="row" style={{ gap: 6, alignItems: "center" }}>
-        <ShieldCheck size={14} aria-hidden="true" />
-        <span className="tiny muted">
-          Answers cite the stored research proof for this email only. Nothing is sent or approved here.
+    <div className="stack" style={{ gap: 12, minHeight: 0 }}>
+      <div className="row" style={{ gap: 7, alignItems: "flex-start" }}>
+        <ShieldCheck
+          size={15}
+          aria-hidden="true"
+          style={{ color: "var(--accent-ink)", flex: "0 0 auto", marginTop: 1 }}
+        />
+        <span className="tiny muted" style={{ lineHeight: 1.55 }}>
+          Answers come from the research saved for this email. Nothing here sends or approves
+          anything.
         </span>
       </div>
 
@@ -77,13 +82,21 @@ export function ReviewChatPanel({
           gap: 8,
           maxHeight: 340,
           overflowY: "auto",
-          padding: "4px 2px",
+          padding: "2px",
         }}
       >
         {turns.length === 0 && (
-          <div className="tiny muted" style={{ padding: "10px 2px" }}>
-            Ask how a fact was verified, or ask for a cleaner draft. Example: “How did you know this
-            contact is the decision-maker?”
+          <div
+            className="tiny muted"
+            style={{
+              padding: "14px",
+              borderRadius: "var(--radius)",
+              border: "1px dashed var(--line-strong)",
+              lineHeight: 1.6,
+            }}
+          >
+            Ask how something was verified, or ask for a cleaner draft. For example:
+            &ldquo;How do we know this is the right contact?&rdquo;
           </div>
         )}
         {turns.map((turn, index) => (
@@ -92,53 +105,69 @@ export function ReviewChatPanel({
             style={{
               alignSelf: turn.role === "user" ? "flex-end" : "flex-start",
               maxWidth: "92%",
-              background: turn.role === "user" ? "var(--accent-soft, rgba(15,118,110,0.1))" : "var(--surface-2, #f7f8f8)",
-              border: "1px solid var(--line)",
-              borderRadius: 10,
-              padding: "8px 10px",
+              background: turn.role === "user" ? "var(--accent-soft)" : "var(--surface-2)",
+              border: `1px solid ${turn.role === "user" ? "transparent" : "var(--line-soft)"}`,
+              borderRadius: "var(--radius-lg)",
+              padding: "10px 12px",
             }}
           >
-            <div className="tiny" style={{ whiteSpace: "pre-wrap" }}>
+            <div style={{ whiteSpace: "pre-wrap", fontSize: 13.5, lineHeight: 1.6 }}>
               {turn.text}
             </div>
             {turn.proposed && (
               <div
                 style={{
-                  marginTop: 8,
+                  marginTop: 10,
                   border: "1px solid var(--line)",
-                  borderRadius: 8,
-                  padding: 8,
+                  borderRadius: "var(--radius)",
+                  padding: 12,
                   background: "var(--surface)",
                 }}
               >
-                <div className="tiny strong">{turn.proposed.subject || subject}</div>
-                <div className="tiny" style={{ whiteSpace: "pre-wrap", marginTop: 4, maxHeight: 160, overflowY: "auto" }}>
+                <div className="tiny strong muted" style={{ marginBottom: 6 }}>
+                  Suggested draft
+                </div>
+                <div className="strong" style={{ fontSize: 13.5 }}>
+                  {turn.proposed.subject || subject}
+                </div>
+                <div
+                  style={{
+                    whiteSpace: "pre-wrap",
+                    marginTop: 6,
+                    maxHeight: 180,
+                    overflowY: "auto",
+                    fontSize: 13.5,
+                    lineHeight: 1.65,
+                  }}
+                >
                   {turn.proposed.body}
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  style={{ marginTop: 8 }}
-                  onClick={() => onApplyDraft(turn.proposed?.subject || subject, turn.proposed?.body || body)}
-                >
-                  <Check size={12} aria-hidden="true" />
-                  Apply to Draft
-                </button>
+                <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => onApplyDraft(turn.proposed?.subject || subject, turn.proposed?.body || body)}
+                  >
+                    <Check size={12} aria-hidden="true" />
+                    Use this draft
+                  </button>
+                  <span className="tiny muted">Nothing changes until you use it.</span>
+                </div>
               </div>
             )}
           </div>
         ))}
         {busy && (
-          <div className="tiny muted row" style={{ gap: 6 }}>
+          <div className="tiny muted row" style={{ gap: 6, alignItems: "center" }} role="status">
             <Loader2 size={12} className="spin" aria-hidden="true" />
-            Checking the stored proof…
+            Looking through the research…
           </div>
         )}
       </div>
 
       {error && (
-        <div className="tiny" style={{ color: "var(--bad, #b42318)" }} role="alert">
-          {error}
+        <div className="banner" data-tone="bad" role="alert">
+          <div>{error}</div>
         </div>
       )}
 
@@ -147,7 +176,7 @@ export function ReviewChatPanel({
           <button
             key={prompt}
             type="button"
-            className="btn btn-sm btn-ghost"
+            className="btn btn-sm"
             disabled={busy}
             onClick={() => void ask(prompt)}
           >
@@ -156,29 +185,34 @@ export function ReviewChatPanel({
         ))}
       </div>
 
-      <div className="row" style={{ gap: 6, alignItems: "flex-end" }}>
-        <textarea
-          className="input"
-          style={{ minHeight: 44, resize: "vertical", flex: 1, fontSize: 16 }}
-          placeholder="Ask about this email's proof or ask for an edit…"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              void ask(input);
-            }
-          }}
-        />
-        <button
-          type="button"
-          className="btn btn-sm btn-primary btn-icon"
-          disabled={busy || !input.trim()}
-          onClick={() => void ask(input)}
-          aria-label="Send question"
-        >
-          <Send size={13} aria-hidden="true" />
-        </button>
+      <div className="stack" style={{ gap: 6 }}>
+        <div className="row" style={{ gap: 8, alignItems: "stretch" }}>
+          <textarea
+            className="textarea"
+            style={{ minHeight: 44, flex: 1, fontSize: 16 }}
+            placeholder="Ask about this email, or ask for an edit…"
+            aria-label="Ask about this email"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void ask(input);
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="btn btn-primary"
+            style={{ alignSelf: "flex-end" }}
+            disabled={busy || !input.trim()}
+            onClick={() => void ask(input)}
+          >
+            <Send size={13} aria-hidden="true" />
+            Ask
+          </button>
+        </div>
+        <span className="tiny muted">Enter to ask · Shift+Enter for a new line</span>
       </div>
     </div>
   );
