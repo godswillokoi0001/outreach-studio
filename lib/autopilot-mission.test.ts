@@ -285,7 +285,43 @@ test("progress wording parts sum to processed; finished feed never says retrying
   ];
   const running = collapseMissionFeed(feed, "Working", false);
   assert.match(running[0].text, /2 prospects hit a hiccup — retrying automatically\./);
+  // Without derived counters the stale "All done" bullet is dropped — the
+  // status line already carries the finish summary.
   const finished = collapseMissionFeed(feed, "Finished — 19 of 19 processed", true);
-  assert.equal(finished.length, 1);
-  assert.doesNotMatch(finished.map((e) => e.text).join(" "), /retrying/i);
+  assert.equal(finished.length, 0);
+  assert.doesNotMatch(finished.map((e) => e.text).join(" "), /retrying|all done/i);
+});
+
+test("finished feed regenerates a stale All-done bullet from derived counters", () => {
+  // Live: header reconciled to 6 finished / 4 held / 9 set aside while the
+  // persisted bullet still said 3 / 3 / 5.
+  const feed = [
+    { at: "2026-12-21T10:02:00Z", text: "All done — 3 finished, 3 held, 5 set aside.", tone: "ok" as const },
+    { at: "2026-12-21T10:03:00Z", text: "All done — 3 finished, 3 held, 5 set aside.", tone: "ok" as const },
+    { at: "2026-12-21T10:04:00Z", text: "Hiccup on Grace Presbyterian — retrying shortly.", tone: "warn" as const },
+  ];
+  const finishLine = describeMissionFinish({
+    total: 19,
+    completed: 6,
+    autoRepaired: 4,
+    held: 4,
+    failed: 9,
+    skipped: 0,
+    terminal: 19,
+    remaining: 0,
+    allTerminal: true,
+  });
+  const finished = collapseMissionFeed(
+    feed,
+    "Finished — 19 of 19 processed · 6 finished · 4 auto-repaired · 4 held · 9 set aside",
+    true,
+    finishLine,
+  );
+  assert.deepEqual(
+    finished.map((e) => e.text),
+    ["All done — 6 finished, 4 held, 9 set aside."],
+  );
+  // A running mission's feed is untouched by the finish-line logic.
+  const running = collapseMissionFeed(feed, "Working", false, finishLine);
+  assert.match(running.map((e) => e.text).join(" "), /3 finished, 3 held, 5 set aside/);
 });

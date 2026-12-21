@@ -388,15 +388,41 @@ export function describeMissionFinish(counters: MissionCounters): string {
  * When the status line already reports the hiccup, feed hiccup bullets are
  * dropped. A finished/stopped mission never says "retrying automatically" —
  * nothing is retrying any more, so hiccup lines are dropped entirely.
+ *
+ * A persisted "All done — …" bullet can also go stale: it was written with
+ * the counters known when the mission first finished, and counter
+ * reconciliation can later correct those numbers (live: bullet said
+ * "3 finished, 3 held, 5 set aside" under a correct
+ * "19 of 19 processed · 6 finished · 4 held · 9 set aside" header). On a
+ * finished mission the bullet is regenerated from the derived counters
+ * (`finishLine`); without one it is dropped, since the status line already
+ * carries the derived finish summary. Never show both number sets.
  */
 export function collapseMissionFeed(
   feed: { text: string; tone?: "ok" | "warn" | "bad"; at: string }[],
   statusLine: string,
   finished = false,
+  finishLine?: string | null,
 ): { text: string; tone?: "ok" | "warn" | "bad"; at: string }[] {
   const unique = [...new Map(feed.map((e) => [e.text, e])).values()];
   const isHiccup = (text: string) => /hiccup|hit a problem/i.test(text);
-  if (finished) return unique.filter((e) => !isHiccup(e.text));
+  if (finished) {
+    const isAllDone = (text: string) => /^all done\b/i.test(text.trim());
+    let regenerated = false;
+    const kept: typeof unique = [];
+    for (const entry of unique) {
+      if (isHiccup(entry.text)) continue;
+      if (isAllDone(entry.text)) {
+        if (finishLine && !regenerated) {
+          kept.push({ ...entry, text: finishLine });
+          regenerated = true;
+        }
+        continue;
+      }
+      kept.push(entry);
+    }
+    return kept;
+  }
   if (isHiccup(statusLine)) return unique.filter((e) => !isHiccup(e.text));
   const hiccups = unique.filter((e) => isHiccup(e.text));
   if (hiccups.length < 2) return unique;

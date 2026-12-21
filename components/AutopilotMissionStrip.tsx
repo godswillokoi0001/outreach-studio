@@ -6,6 +6,7 @@ import {
   autopilotGoalLabel,
   autopilotPollingMode,
   collapseMissionFeed,
+  describeMissionFinish,
   describeMissionProgress,
   describeMissionStatus,
   describeMissionSupport,
@@ -136,11 +137,36 @@ export function AutopilotMissionStrip({
 
       {mission.activity_feed.length > 0 && (
         <ul className="autopilot-feed">
-          {collapseMissionFeed(mission.activity_feed, describeMissionStatus(mission), finished).slice(0, 3).map((entry, index) => (
-            <li key={`${entry.at}-${index}`} className={`autopilot-feed-${entry.tone ?? "ok"}`}>
-              {entry.text}
-            </li>
-          ))}
+          {collapseMissionFeed(
+            mission.activity_feed,
+            describeMissionStatus(mission),
+            finished,
+            // Regenerate any persisted "All done" bullet from the reconciled
+            // counters so it can never contradict the header numbers.
+            finished
+              ? describeMissionFinish({
+                  total: mission.total_items,
+                  completed: mission.completed_items,
+                  autoRepaired: mission.auto_repaired_items,
+                  held: mission.held_items,
+                  failed: mission.failed_items,
+                  skipped: mission.skipped_items,
+                  terminal:
+                    mission.completed_items +
+                    mission.held_items +
+                    mission.failed_items +
+                    mission.skipped_items,
+                  remaining: 0,
+                  allTerminal: true,
+                })
+              : null,
+          )
+            .slice(0, 3)
+            .map((entry, index) => (
+              <li key={`${entry.at}-${index}`} className={`autopilot-feed-${entry.tone ?? "ok"}`}>
+                {entry.text}
+              </li>
+            ))}
         </ul>
       )}
 
