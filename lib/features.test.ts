@@ -16688,7 +16688,22 @@ test("Lane 2 sends follow-ups verbatim with threadId preserved, commits with fal
       sentToday: 0,
     },
     clientOverride: mockClient,
-    fetchFn: (async (_url: unknown, init?: RequestInit) => {
+    fetchFn: (async (url: unknown, init?: RequestInit) => {
+      // Sender-identity gate: alex@knowrevo.site must be a verified
+      // "Send mail as" alias on the connected account before dispatch.
+      if (String(url).includes("/settings/sendAs")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              sendAs: [
+                { sendAsEmail: "alex@gmail.com", isPrimary: true, verificationStatus: "accepted" },
+                { sendAsEmail: "alex@knowrevo.site", verificationStatus: "accepted" },
+              ],
+            }),
+        } as Response;
+      }
       capturedPayload = JSON.parse(String(init?.body ?? "{}")) as { raw?: string; threadId?: string };
       return {
         ok: true,

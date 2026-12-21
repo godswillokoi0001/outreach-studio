@@ -21,6 +21,12 @@ import {
   saveSettings,
 } from "@/lib/store";
 import { fmtDate } from "@/lib/format";
+import { assessSenderIdentity, describeEffectiveSender } from "@/lib/gmail-sender";
+import {
+  SenderIdentityDetails,
+  refreshSenderIdentity,
+  type SenderIdentityInfo,
+} from "@/components/SenderIdentity";
 import { DEFAULT_SETTINGS, type Settings, type Suppression } from "@/lib/types";
 import { AiProviderSettingsCard } from "@/components/AiProviderSettingsCard";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
@@ -34,6 +40,9 @@ import {
 } from "@/lib/operator-memory";
 
 const DEVELOPER_MODE_KEY = "os:developer-mode";
+
+/** Gmail "Send mail as" state for the connected account (server-checked). */
+type SendAsInfo = SenderIdentityInfo;
 
 /** Grouped side navigation. Order matches the cards on the page. */
 const SETTINGS_NAV: { group: string; items: { id: string; label: string }[] }[] = [
@@ -154,6 +163,9 @@ export default function SettingsPage() {
   const [failure, setFailure] = useState<string | null>(null);
   const [email, setEmail] = useState("");
   const [reason, setReason] = useState("");
+  const [sendAsInfo, setSendAsInfo] = useState<SendAsInfo | null>(null);
+  const [sendAsLoading, setSendAsLoading] = useState(false);
+  const [sendAsLoadError, setSendAsLoadError] = useState<string | null>(null);
   const [memoryStats, setMemoryStats] = useState<{ count: number; bytes: number; lastAt: number } | null>(null);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [clearingMemory, setClearingMemory] = useState(false);
@@ -199,6 +211,50 @@ export default function SettingsPage() {
       active = false;
     };
   }, [user.uid]);
+
+  // Which addresses Gmail will really send from on the connected account.
+  // Without this, a typed sending address could look saved while Gmail
+  // silently sends as the connected account instead.
+  const fetchSendAsInfo = () =>
+    authedPost<SendAsInfo>(
+      "/api/workspace/gmail",
+      { action: "sendAs" },
+      { requireWorkspace: true, silent: true },
+    );
+
+  const loadSendAs = async () => {
+    if (!workspaceToken) return;
+    setSendAsLoading(true);
+    try {
+      setSendAsInfo(await fetchSendAsInfo());
+      setSendAsLoadError(null);
+    } catch (err) {
+      setSendAsInfo(null);
+      setSendAsLoadError(errorMessage(err));
+    } finally {
+      setSendAsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!workspaceToken) return;
+    let active = true;
+    void (async () => {
+      try {
+        const info = await fetchSendAsInfo();
+        if (!active) return;
+        setSendAsInfo(info);
+        setSendAsLoadError(null);
+      } catch (err) {
+        if (!active) return;
+        setSendAsInfo(null);
+        setSendAsLoadError(errorMessage(err));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [workspaceToken]);
 
   // Memory numbers come from the real rows, so the count and size are what the
   // operator actually remembers — not a guess. The panel updates after any save
@@ -259,7 +315,7 @@ export default function SettingsPage() {
     if (!Number.isFinite(form.min_score) || form.min_score < 0 || form.min_score > 100)
       problems.push("Default minimum score must be between 0 and 100.");
     if (form.sender_email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.sender_email.trim()))
-      problems.push("Reply-to address does not look like an email address.");
+      problems.push("Sending address does not look like an email address.");
     if (problems.length > 0) {
       setFailure(problems.join(" "));
       toast.error("Settings were not saved", problems[0]);
@@ -271,6 +327,10 @@ export default function SettingsPage() {
       const saved = await saveSettings(user.uid, form);
       setForm(saved);
       setSavedForm(saved);
+      // Effective sender may have changed: refresh sidebar/Integrations
+      // identity displays and this page's saved-sender assessment.
+      refreshSenderIdentity();
+      void loadSendAs();
       toast.success("Settings saved", "Your sending rules are in effect.");
     } catch (err) {
       const message = errorMessage(err);
@@ -462,6 +522,37 @@ export default function SettingsPage() {
 
   const dirty = savedForm !== null && JSON.stringify(form) !== JSON.stringify(savedForm);
 
+  // Live sender-identity check for the address currently in the form,
+  // assessed against the alias list Gmail returned for this account.
+  const connectedSenderEmail = (workspaceToken ? sendAsInfo?.connectedEmail : null) || workspaceEmail || "";
+  const senderAssessment = workspaceToken && sendAsInfo
+    ? assessSenderIdentity({
+        configured: form.sender_email,
+        connectedEmail: connectedSenderEmail,
+        aliases: sendAsInfo.aliases,
+      })
+    : null;
+  const verifiedAliases = (workspaceToken ? sendAsInfo?.aliases ?? [] : []).filter(
+    (alias) => !alias.isPrimary && alias.verificationStatus === "accepted",
+  );
+  const pendingAliases = (workspaceToken ? sendAsInfo?.aliases ?? [] : []).filter(
+    (alias) => !alias.isPrimary && alias.verificationStatus === "pending",
+  );
+  const typedSender = form.sender_email.trim();
+  const senderSelectValue =
+    !typedSender || typedSender.toLowerCase() === connectedSenderEmail.toLowerCase()
+      ? ""
+      : (verifiedAliases.find((alias) => alias.email.toLowerCase() === typedSender.toLowerCase())?.email ??
+        "__custom__");
+  const senderLooksComplete = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(typedSender);
+  // Effective sender from the SAVED settings (server assessment), distinct
+  // from the live preview of an unsaved typed address.
+  const savedSenderSummary =
+    workspaceToken && sendAsInfo
+      ? describeEffectiveSender(sendAsInfo.assessment, workspaceEmail)
+      : null;
+  const senderUnsaved = savedForm !== null && form.sender_email !== savedForm.sender_email;
+
   return (
     <main className="page">
       <style>{`
@@ -618,24 +709,34 @@ export default function SettingsPage() {
             )
           }
         >
-          <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <div className="stack" style={{ gap: 10 }}>
             <span style={{ fontSize: 13.5 }}>
               {!workspaceToken
                 ? "Not connected — approved emails cannot be sent."
                 : workspaceCanSend === false
-                  ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""}, but Gmail cannot send: this grant has no send permission.`
+                  ? "Connected, but Gmail cannot send: this grant has no send permission."
                   : workspaceCanSend === true
-                    ? `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""} and Gmail can send.`
-                    : `Connected${workspaceEmail ? ` as ${workspaceEmail}` : ""}. Send permission has not been verified.`}
+                    ? "Connected and Gmail can send."
+                    : "Connected. Send permission has not been verified."}
             </span>
-            {(!workspaceToken || workspaceCanSend === false) && (
-              <button type="button" className="btn btn-sm btn-primary" onClick={() => void reconnectWorkspace(Boolean(workspaceToken))}>
-                {workspaceToken ? "Reconnect Gmail" : "Connect Google"}
-              </button>
+            {workspaceToken && (
+              <SenderIdentityDetails
+                info={sendAsInfo}
+                error={sendAsLoadError}
+                connectedFallback={workspaceEmail}
+                signInEmail={user.email}
+              />
             )}
-            <Link href="/integrations" className="btn btn-sm">
-              Manage in Integrations
-            </Link>
+            <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              {(!workspaceToken || workspaceCanSend === false) && (
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void reconnectWorkspace(Boolean(workspaceToken))}>
+                  {workspaceToken ? "Reconnect Gmail" : "Connect Google"}
+                </button>
+              )}
+              <Link href="/integrations" className="btn btn-sm">
+                Manage in Integrations
+              </Link>
+            </div>
           </div>
         </Card>
 
@@ -662,15 +763,96 @@ export default function SettingsPage() {
                 onChange={(e) => set("sender_company", e.target.value)}
               />
             </Field>
-            <Field label="Reply-to address (optional)" hint="Defaults to the connected Gmail address.">
-              <input
-                className="input"
-                type="email"
-                value={form.sender_email}
-                onChange={(e) => set("sender_email", e.target.value)}
-                placeholder="you@gmail.com"
-              />
-            </Field>
+          </div>
+          <div className="field" style={{ marginTop: 12 }}>
+            <span className="label" id="settings-sender-email-label">Sending address (From)</span>
+            {workspaceToken && (
+              <span style={{ fontSize: 13.5, lineHeight: 1.55 }}>
+                Connected Google account: <strong>{connectedSenderEmail || "checking…"}</strong>
+                {" · "}Effective sending address:{" "}
+                {savedSenderSummary?.effectiveFrom ? (
+                  <>
+                    <strong>{savedSenderSummary.effectiveFrom}</strong> ({savedSenderSummary.effectiveKind})
+                  </>
+                ) : savedSenderSummary ? (
+                  <strong>sending blocked — sender not verified</strong>
+                ) : (
+                  "checking…"
+                )}
+                {senderUnsaved && <span className="muted"> (unsaved change below is not in effect yet)</span>}
+              </span>
+            )}
+            <select
+              className="select"
+              aria-label="Choose a verified sending address"
+              value={senderSelectValue}
+              disabled={!workspaceToken || sendAsLoading}
+              onChange={(e) => {
+                if (e.target.value !== "__custom__") set("sender_email", e.target.value);
+              }}
+            >
+              <option value="">
+                {connectedSenderEmail
+                  ? `Connected account — ${connectedSenderEmail} (default)`
+                  : "Connected Gmail account (default)"}
+              </option>
+              {verifiedAliases.map((alias) => (
+                <option key={alias.email} value={alias.email}>
+                  {alias.email} — verified “Send mail as” alias
+                </option>
+              ))}
+              {pendingAliases.map((alias) => (
+                <option key={alias.email} value={alias.email} disabled>
+                  {alias.email} — alias verification pending
+                </option>
+              ))}
+              {senderSelectValue === "__custom__" && (
+                <option value="__custom__">{typedSender} — typed address (not verified yet)</option>
+              )}
+            </select>
+            <input
+              className="input"
+              type="email"
+              aria-labelledby="settings-sender-email-label"
+              value={form.sender_email}
+              onChange={(e) => set("sender_email", e.target.value)}
+              placeholder={connectedSenderEmail || "you@gmail.com"}
+            />
+            <span className="hint">
+              This is the From address on every email. It must be the connected Gmail account
+              {connectedSenderEmail ? ` (${connectedSenderEmail})` : ""} or a verified “Send mail as”
+              alias on that account — Gmail silently sends as the connected account from any other
+              address, so Knowrevo blocks sending until the address is verified. Leave it blank to
+              send from the connected account.
+            </span>
+            {sendAsLoading && <span className="hint">Checking which addresses Gmail can send from…</span>}
+            {!workspaceToken && (
+              <span className="hint">
+                Connect Google above to check which sending addresses Gmail will accept.
+              </span>
+            )}
+            {workspaceToken && sendAsLoadError && (
+              <Banner tone="warn">
+                Could not check Gmail’s “Send mail as” aliases ({sendAsLoadError}). Sending stays
+                blocked for any address other than the connected account until this check succeeds.{" "}
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => void loadSendAs()}>
+                  Check again
+                </button>
+              </Banner>
+            )}
+            {senderAssessment && typedSender && senderLooksComplete && !senderAssessment.ok && (
+              <Banner tone="warn">
+                {senderAssessment.message
+                  .replace(" Nothing was sent.", " Sending is blocked until this is fixed.")
+                  .replace("so nothing was sent rather", "so sending is blocked rather")}{" "}
+                <button type="button" className="btn btn-sm btn-ghost" disabled={sendAsLoading} onClick={() => void loadSendAs()}>
+                  {sendAsLoading ? "Checking…" : "Check again"}
+                </button>
+              </Banner>
+            )}
+            {senderAssessment && typedSender && senderAssessment.ok && (
+              <Banner tone="ok">{senderAssessment.message}</Banner>
+            )}
           </div>
           <Field label="Physical address (optional)" hint="Some jurisdictions require a postal address in cold email.">
             <input

@@ -1760,6 +1760,27 @@ export async function markMessageSending(uid: string, id: string, rfcMessageId: 
   }
 }
 
+/**
+ * Park a row whose send was refused for a configuration reason (Gmail
+ * connection or unverified sending address). Not a failure: no attempt is
+ * burned, and the scheduler unparks `blocked_auth` rows once the fix lands.
+ */
+export async function markMessageBlockedAuth(uid: string, id: string, error: string): Promise<void> {
+  const path = `users/${uid}/messages/${id}`;
+  const text = clampStr(error, 2000) || "Sending is blocked until the Gmail connection is fixed.";
+  try {
+    await updateDoc(doc(db, "users", uid, "messages", id), {
+      status: "blocked_auth",
+      processing_started_at: null,
+      error: text,
+      last_send_error: text,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleDataError(err, OperationType.UPDATE, path);
+  }
+}
+
 export async function markMessageFailed(uid: string, id: string, error: string): Promise<void> {
   const path = `users/${uid}/messages/${id}`;
   // Never a silent failure: every failed row carries a classified reason,

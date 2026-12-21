@@ -21,10 +21,12 @@ import { getAccessToken } from "@/lib/auth";
 import { getProviderMeta, type UserAiKeyPublic, type UserAiSettings } from "@/lib/llm/types";
 import { authedPost, errorMessage } from "@/lib/client";
 import { EMPTY_WORKSPACE_STATUS, workspaceCanSend, workspaceStatus, type WorkspaceStatus } from "@/lib/workspace";
+import { SenderIdentityDetails, useSenderIdentity } from "@/components/SenderIdentity";
 
 export default function IntegrationsPage() {
   const params = useSearchParams();
-  const { user, workspaceToken, workspaceCanSend: authCanSend, reconnectWorkspace, disconnectWorkspace } = useAuth();
+  const { user, workspaceToken, workspaceEmail, workspaceCanSend: authCanSend, reconnectWorkspace, disconnectWorkspace } = useAuth();
+  const senderIdentity = useSenderIdentity(workspaceToken);
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad" | "info"; text: string } | null>(null);
@@ -198,6 +200,22 @@ export default function IntegrationsPage() {
           }
         >
           <div style={{ marginBottom: 14 }}>
+            {connected ? (
+              <SenderIdentityDetails
+                info={senderIdentity.info}
+                error={senderIdentity.error}
+                connectedFallback={status?.email || workspaceEmail}
+                signInEmail={user.email}
+              />
+            ) : (
+              <p style={{ fontSize: 13.5, margin: 0, lineHeight: 1.55 }}>
+                No Google account is connected, so there is no sending address yet. Connect the
+                mailbox you want mail to leave from.
+              </p>
+            )}
+          </div>
+
+          <div style={{ marginBottom: 14 }}>
             {[
               {
                 icon: Mail,
@@ -264,6 +282,13 @@ export default function IntegrationsPage() {
               </Banner>
             </div>
           )}
+
+          <p className="tiny muted" style={{ marginBottom: 12, lineHeight: 1.55 }}>
+            The effective sending address is the connected account above, unless the sending
+            address in <Link href="/settings#sender">Settings → Sender identity</Link> is a
+            verified Gmail “Send mail as” alias on it. To send from a different mailbox,
+            reconnect here while signed in as that account.
+          </p>
 
           <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
             <button

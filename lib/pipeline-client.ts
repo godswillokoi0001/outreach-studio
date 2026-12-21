@@ -18,6 +18,7 @@ import {
   listMessages,
   listReplies,
   listSuppressions,
+  markMessageBlockedAuth,
   markMessageFailed,
   markMessageSending,
   recordReply,
@@ -880,6 +881,14 @@ export async function runSendBatch(
       }
     } catch (err) {
       const text = errorMessage(err);
+      if ((err as { code?: string })?.code === "SENDER_NOT_VERIFIED") {
+        // Configuration refusal, not a send failure: park this row and stop
+        // the batch — every remaining email would hit the same wall, and
+        // none of them may be marked failed for it.
+        await markMessageBlockedAuth(uid, msg.id, text);
+        errors.push(text);
+        break;
+      }
       await markMessageFailed(uid, msg.id, text);
       errors.push(`${lead.email}: ${text}`);
     }
@@ -1145,7 +1154,12 @@ export async function sendMessageNow(
     return { processed: 1, info: `Sent to ${lead.email}.${warnNote}` };
   } catch (err) {
     const text = errorMessage(err);
-    await markMessageFailed(uid, msg.id, text);
+    if ((err as { code?: string })?.code === "SENDER_NOT_VERIFIED") {
+      // Parked, not failed: fixing the sending address lets it send.
+      await markMessageBlockedAuth(uid, msg.id, text);
+    } else {
+      await markMessageFailed(uid, msg.id, text);
+    }
     throw new Error(text);
   }
 }
