@@ -2041,6 +2041,28 @@ export default function ReviewPage() {
     };
   }, [autopilotMode, autopilotMissionId, refreshAutopilot]);
 
+  // Cooling-down wake-up: the tick effect above only runs while "running",
+  // so without this a mission that naps would never resume from the browser
+  // driver (only an external cron could wake it). Schedule one tick for
+  // when the nap ends; the server wakes the mission and work continues.
+  const autopilotPausedUntil = autopilotMission?.paused_until ?? null;
+  const autopilotStatus = autopilotMission?.status ?? null;
+  useEffect(() => {
+    if (autopilotStatus !== "cooling_down" || !autopilotMissionId) return undefined;
+    const until = autopilotPausedUntil ? Date.parse(autopilotPausedUntil) : NaN;
+    const delay = Number.isFinite(until)
+      ? Math.min(Math.max(until - Date.now() + 500, 1_000), 11 * 60_000)
+      : 60_000;
+    const missionId = autopilotMissionId;
+    const timer = window.setTimeout(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void authedPost("/api/autopilot/tick", { missionId, maxItems: 1 }, { silent: true })
+        .catch(() => undefined)
+        .then(() => refreshAutopilot());
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [autopilotStatus, autopilotPausedUntil, autopilotMissionId, refreshAutopilot]);
+
   // Independent status read. If the mission is stopped directly in Supabase the
   // bar clears within 10s even when every tick is failing.
   useEffect(() => {

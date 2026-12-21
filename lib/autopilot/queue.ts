@@ -260,6 +260,15 @@ export async function controlAutopilotMission(input: {
     if (MIGRATION_MISSING.test(error?.message ?? "")) throw new AutopilotMigrationMissingError();
     throw new Error(`Could not update the mission: ${error?.message ?? "no row returned"}`);
   }
+  if (input.action === "resume") {
+    // A human pressing Retry after fixing billing/auth (or a cooldown pause)
+    // starts a fresh bounded budget; otherwise the next nap would re-pause.
+    await client
+      .from("autopilot_missions")
+      .update({ consecutive_failures: 0, last_error: null } as never)
+      .eq("owner_id", input.ownerId)
+      .eq("id", input.missionId);
+  }
   if (input.action === "stop") {
     // Release in-flight rows so a resume never double-processes them.
     await client
@@ -444,7 +453,7 @@ export async function updateMissionItem(
   },
 ): Promise<void> {
   const client = requireClient();
-  await client
+  const { error } = await client
     .from("autopilot_mission_items")
     .update({
       ...(patch.status ? { status: patch.status } : {}),
@@ -459,6 +468,19 @@ export async function updateMissionItem(
     } as never)
     .eq("owner_id", ownerId)
     .eq("id", itemId);
+  // A silently dropped attempts/status write is how a bounded retry becomes
+  // an infinite loop, so persistence failures must surface to the tick.
+  if (error) throw new Error(`Could not save mission item state: ${error.message}`);
+}
+
+/** Driver heartbeat: touch updated_at only, never rewrite counters. */
+export async function heartbeatAutopilotMission(ownerId: string, missionId: string): Promise<void> {
+  const client = requireClient();
+  await client
+    .from("autopilot_missions")
+    .update({ updated_at: new Date().toISOString() } as never)
+    .eq("owner_id", ownerId)
+    .eq("id", missionId);
 }
 
 /** Every mission the cron driver may work on, newest first. */

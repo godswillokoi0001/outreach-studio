@@ -23,6 +23,7 @@ export type AutopilotItemStatus =
 
 export type AutopilotStep =
   | "research"
+  | "research_done"
   | "rewrite"
   | "gatekeeper"
   | "auto_repair"
