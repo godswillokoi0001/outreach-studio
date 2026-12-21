@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge, Banner, Empty, ErrorBanner, LoadingState, Modal, Stat } from "@/components/ui";
+import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
+import { useDialogFocus } from "@/components/ui/useDialogFocus";
 import { toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
 import { stripTrackingPixels } from "@/lib/email-format";
@@ -203,6 +205,14 @@ export default function FollowupsPage() {
     return view.active.find((r) => r.leadId === selectedLeadId) ?? null;
   }, [selectedLeadId, view]);
 
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus({
+    open: Boolean(selectedRow),
+    onClose: () => setSelectedLeadId(null),
+    panelRef: drawerRef,
+    closeDisabled: savingEdit || sendingNow,
+  });
+
   function openPreviewDrawer(row: AutoFollowUpActiveRow) {
     setSelectedLeadId(row.leadId);
     setEditSubject(row.subject);
@@ -388,43 +398,39 @@ export default function FollowupsPage() {
 
   return (
     <main className="page followups-page">
-      <section className="followups-hero">
-        <div className="followups-hero-copy">
-          <div className="page-eyebrow">Automation control center</div>
-          <h1 className="page-title">Follow-ups</h1>
-          <p className="page-sub">
-            Follow-ups run automatically after every sent email unless a prospect replies, bounces, or reaches the max limit.
-          </p>
-        </div>
-        <div className="followups-hero-actions">
+      <WorkspaceHeader
+        eyebrow="Outreach"
+        title="Follow-ups"
+        summary="Follow-ups run automatically after every sent email, unless a prospect replies, bounces, or reaches the limit."
+        primary={
+          dueRows.length > 0 ? (
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleSendDueNow()}>
+              <Send size={14} aria-hidden="true" />
+              Send due now ({dueRows.length})
+            </button>
+          ) : undefined
+        }
+        secondary={
           <button
             type="button"
-            className="btn"
-            onClick={() => void loadView(false)}
-            disabled={loading}
-          >
-            <RefreshCw size={14} className={loading ? "spin" : undefined} />
-            Refresh
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
+            className="btn btn-sm"
             onClick={() => {
               setDraftSettings(settings);
               setSettingsOpen(true);
             }}
           >
-            <SlidersHorizontal size={14} />
-            Sequence Settings
+            <SlidersHorizontal size={14} aria-hidden="true" />
+            Sequence settings
           </button>
-          {dueRows.length > 0 && (
-            <button type="button" className="btn btn-primary" onClick={() => void handleSendDueNow()}>
-              <Send size={14} />
-              Send Due Now ({dueRows.length})
-            </button>
-          )}
-        </div>
-      </section>
+        }
+        more={[
+          {
+            label: loading ? "Refreshing…" : "Refresh",
+            onSelect: () => void loadView(false),
+            disabled: loading,
+          },
+        ]}
+      />
       {dueError && (
         <Banner tone="warn">
           <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10 }}>
@@ -437,19 +443,19 @@ export default function FollowupsPage() {
 
       {!settings.autoFollowUpEnabled && (
         <Banner tone="warn">
-          <strong>Automatic Follow-Ups are turned OFF.</strong> New sent emails won&apos;t queue follow-ups until you turn Auto Follow-Ups back ON in Sequence Settings.
+          <strong>Automatic follow-ups are turned off.</strong> New sent emails won&apos;t queue follow-ups until you turn automatic follow-ups back on in Sequence settings.
         </Banner>
       )}
 
       <div className="followups-summary">
         <Stat
-          label="Auto-Queued"
+          label="Scheduled"
           value={view?.stats.activeCount ?? 0}
           note={`Up to ${settings.maxFollowUps} automatic follow-ups per email`}
           accent
         />
         <Stat
-          label="Completed Max"
+          label="Finished all steps"
           value={view?.stats.completedCount ?? 0}
           note={`Reached ${settings.maxFollowUps} / ${settings.maxFollowUps} and stopped automatically`}
         />
@@ -483,25 +489,25 @@ export default function FollowupsPage() {
               type="button"
               role="tab"
               aria-selected={tab === "active"}
-              className={tab === "active" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+              className={tab === "active" ? "btn btn-sm segmented-on" : "btn btn-sm"}
               onClick={() => setTab("active")}
             >
-              Scheduled Follow-Ups ({view?.stats.activeCount ?? 0})
+              Scheduled ({view?.stats.activeCount ?? 0})
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === "completed"}
-              className={tab === "completed" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+              className={tab === "completed" ? "btn btn-sm segmented-on" : "btn btn-sm"}
               onClick={() => setTab("completed")}
             >
-              Sent / Completed ({view?.stats.completedCount ?? 0})
+              Sent / finished ({view?.stats.completedCount ?? 0})
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={tab === "stopped"}
-              className={tab === "stopped" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+              className={tab === "stopped" ? "btn btn-sm segmented-on" : "btn btn-sm"}
               onClick={() => setTab("stopped")}
             >
               Stopped ({view?.stats.stoppedCount ?? 0})
@@ -510,7 +516,7 @@ export default function FollowupsPage() {
               type="button"
               role="tab"
               aria-selected={tab === "failed"}
-              className={tab === "failed" ? "btn btn-sm btn-primary" : "btn btn-sm"}
+              className={tab === "failed" ? "btn btn-sm segmented-on" : "btn btn-sm"}
               onClick={() => setTab("failed")}
             >
               Failed ({view?.stats.failedCount ?? 0})
@@ -520,7 +526,7 @@ export default function FollowupsPage() {
           <div className="followups-cadence-chip">
             <Clock size={13} />
             <span>
-              Cadence: {settings.cadenceDays.slice(0, settings.maxFollowUps).map((d, i) => `FU${i + 1} +${d}d`).join(" · ")}
+              Timing: {settings.cadenceDays.slice(0, settings.maxFollowUps).map((d, i) => `step ${i + 1} after ${d} day${d === 1 ? "" : "s"}`).join(" · ")}
             </span>
           </div>
         </div>
@@ -545,7 +551,7 @@ export default function FollowupsPage() {
                     <th>Prospect</th>
                     <th>Progress</th>
                     <th>Next Auto-Send Date &amp; Time</th>
-                    <th>Next Follow-Up Message</th>
+                    <th>Next follow-up message</th>
                     <th style={{ textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
@@ -859,9 +865,11 @@ export default function FollowupsPage() {
             display: "flex",
             justifyContent: "flex-end",
           }}
-          onClick={() => setSelectedLeadId(null)}
+          onClick={() => { if (!savingEdit && !sendingNow) setSelectedLeadId(null); }}
         >
           <div
+            ref={drawerRef}
+            tabIndex={-1}
             style={{
               width: "min(560px, 100vw)",
               height: "100%",
@@ -907,7 +915,7 @@ export default function FollowupsPage() {
             <div style={{ flex: 1, overflowY: "auto", padding: 20, display: "flex", flexDirection: "column", gap: 16 }}>
               <div>
                 <label className="label" htmlFor="fu-edit-subject">
-                  Same-Thread Subject
+                  Subject (same thread)
                 </label>
                 <input
                   id="fu-edit-subject"
@@ -919,7 +927,7 @@ export default function FollowupsPage() {
 
               <div>
                 <label className="label" htmlFor="fu-edit-body">
-                  Next Follow-Up Message
+                  Next follow-up message
                 </label>
                 <textarea
                   id="fu-edit-body"
@@ -991,7 +999,7 @@ export default function FollowupsPage() {
       <Modal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        title="Automatic Follow-Up Settings"
+        title="Automatic follow-up settings"
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div
@@ -1032,7 +1040,7 @@ export default function FollowupsPage() {
 
           <div>
             <label className="label" htmlFor="max-followups-select">
-              Max Follow-Ups per Email (1–5)
+              Most follow-ups per email (1–5)
             </label>
             <select
               id="max-followups-select"
@@ -1054,14 +1062,19 @@ export default function FollowupsPage() {
           </div>
 
           <div>
-            <div className="label">Days Between Follow-Ups (Snapped to Prime Send Window)</div>
+            <div className="label">Days after the first email, per step</div>
+            <p className="hint" style={{ margin: "0 0 8px" }}>Each step is then moved into the prospect&apos;s best sending hours.</p>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: 10 }}>
               {Array.from({ length: draftSettings.maxFollowUps }).map((_, idx) => (
                 <div key={idx}>
-                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>
-                    Follow-Up #{idx + 1} (+days)
-                  </div>
+                  <label
+                    htmlFor={`fu-cadence-${idx}`}
+                    style={{ display: "block", fontSize: 12, color: "var(--muted)", marginBottom: 4 }}
+                  >
+                    Step {idx + 1} after (days)
+                  </label>
                   <input
+                    id={`fu-cadence-${idx}`}
                     type="number"
                     min={1}
                     max={30}
