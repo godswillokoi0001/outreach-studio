@@ -21,6 +21,18 @@ export interface WorkspaceStatus {
   reason: string | null;
   /** Legacy/optional aliases older responses may carry. */
   canSend?: boolean | null;
+  /** Canonical backend shape (scheduler slice). */
+  canSendGmail?: boolean | null;
+  scopeState?:
+    | "verified"
+    | "missing_scopes"
+    | "unknown_legacy"
+    | "not_connected"
+    | "not_configured"
+    | null;
+  needsReconnect?: boolean | null;
+  reconnectPath?: string | null;
+  reason?: string | null;
   gmailSend?: boolean | null;
   sendPermission?: boolean | null;
 }
@@ -31,6 +43,10 @@ export function workspaceCanSend(status: WorkspaceStatus | null | undefined): bo
   if (status.scopeState === "verified" || status.scopeState === "missing_scopes") {
     return status.canSendGmail;
   }
+  if (status.scopeState === "not_connected" || status.scopeState === "not_configured") {
+    return false;
+  }
+  if (status.needsReconnect) return false;
   if (typeof status.canSend === "boolean") return status.canSend;
   if (typeof status.gmailSend === "boolean") return status.gmailSend;
   if (typeof status.sendPermission === "boolean") return status.sendPermission;
@@ -115,7 +131,14 @@ export async function workspaceStatus(): Promise<WorkspaceStatus> {
  * Full-page redirect into Google's consent screen through the app's own OAuth
  * client. Returns false when the server has no client configured.
  */
-export async function startGoogleConnection(): Promise<boolean> {
+export async function startGoogleConnection(reconnectPath?: string | null): Promise<boolean> {
+  // The backend may hand back its own reconnect URL (prompt=consent). Only
+  // same-origin connect paths are followed; anything else falls through to
+  // the normal POST flow.
+  if (reconnectPath && /^\/api\/google\/connect(\?|$)/.test(reconnectPath)) {
+    window.location.href = reconnectPath;
+    return true;
+  }
   const sessionToken = await getAccessToken();
   if (!sessionToken) throw new Error("Sign in with Google first.");
   const res = await fetch("/api/google/connect", {

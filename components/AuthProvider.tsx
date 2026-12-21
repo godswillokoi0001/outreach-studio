@@ -46,6 +46,7 @@ interface AuthContextValue {
   workspacePersistent: boolean;
   /** true/false when the backend reports Gmail send scope; null = not reported. */
   workspaceCanSend: boolean | null;
+  workspaceReconnectPath: string | null;
   /** Set when connecting Google failed, so the UI can explain how to fix it. */
   workspaceIssue: WorkspaceIssue | null;
   clearWorkspaceIssue: () => void;
@@ -136,6 +137,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [workspaceEmail, setWorkspaceEmail] = useState<string | null>(null);
   const [workspacePersistent, setWorkspacePersistent] = useState(false);
   const [canSend, setCanSend] = useState<boolean | null>(null);
+  const [reconnectPath, setReconnectPath] = useState<string | null>(null);
   const [workspaceIssue, setWorkspaceIssue] = useState<WorkspaceIssue | null>(null);
   // A deployment without Supabase credentials starts settled, with the reason
   // already shown: asking the placeholder client for a session never resolves.
@@ -154,11 +156,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWorkspacePersistent(Boolean(status.configured && status.connected));
     const sendable = workspaceCanSend(status);
     setCanSend(sendable);
+    setReconnectPath(status.reconnectPath ?? null);
     if (sendable === false) {
       setWorkspaceIssue({
         kind: "send-permission",
         message:
-          "Google is connected, but this connection was granted without permission to send Gmail. Nothing can be sent until you reconnect and approve sending.",
+          status.reason && status.reason.includes(" ")
+            ? status.reason
+            : "Google is connected, but this connection was granted without permission to send Gmail. Nothing can be sent until you reconnect and approve sending.",
       });
     } else if (ready) {
       setWorkspaceIssue(null);
@@ -270,7 +275,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // reloads; there is no session-only popup fallback any more.
     let redirecting: boolean;
     try {
-      redirecting = await startGoogleConnection();
+      redirecting = await startGoogleConnection(reconnectPath);
     } catch (err) {
       setWorkspaceIssue(classifyWorkspaceError(err));
       return false;
@@ -283,7 +288,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         "A permanent Google connection is not available on this deployment yet, so Gmail and Sheets cannot be reconnected here. Nothing was changed.",
     });
     return false;
-  }, [hydrateWorkspace]);
+  }, [hydrateWorkspace, reconnectPath]);
 
   const disconnectWorkspace = useCallback(async (): Promise<void> => {
     // Clear local state first so every connected badge flips immediately.
@@ -332,6 +337,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         workspaceEmail,
         workspacePersistent,
         workspaceCanSend: canSend,
+        workspaceReconnectPath: reconnectPath,
         workspaceIssue,
         clearWorkspaceIssue: () => setWorkspaceIssue(null),
         reconnectWorkspace,

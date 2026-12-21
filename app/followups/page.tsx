@@ -34,6 +34,29 @@ import type {
 
 type TabKey = "active" | "completed" | "stopped" | "failed";
 
+/** Scheduler-slice payload additions; optional until integration lands them. */
+interface FollowUpAutomation {
+  state:
+    | "live"
+    | "paused_disabled"
+    | "blocked_gmail_scope"
+    | "blocked_gmail_disconnected"
+    | "settings_unavailable";
+  canSend?: boolean | null;
+  reason?: string | null;
+  reconnectPath?: string | null;
+  gmail?: unknown;
+}
+type ActiveRow = AutoFollowUpActiveRow & {
+  parentSentAt?: string | null;
+  delayDays?: number | null;
+  delayAnchorLabel?: string | null;
+};
+type FollowUpsView = Omit<AutoFollowUpsViewPayload, "active"> & {
+  active: ActiveRow[];
+  automation?: FollowUpAutomation | null;
+};
+
 const DEFAULT_LOCAL_SETTINGS: AutoFollowUpSettings = {
   autoFollowUpEnabled: true,
   maxFollowUps: 5,
@@ -107,8 +130,8 @@ function StepDots({ sent, total }: { sent: number; total: number }) {
 }
 
 export default function FollowupsPage() {
-  const { user } = useAuth();
-  const [view, setView] = useState<AutoFollowUpsViewPayload | null>(null);
+  const { user, reconnectWorkspace } = useAuth();
+  const [view, setView] = useState<FollowUpsView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabKey>("active");
@@ -156,7 +179,7 @@ export default function FollowupsPage() {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
-      const data = await authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal });
+      const data = await authedGet<FollowUpsView & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal });
       setView(data);
       setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
     } catch (err) {
@@ -172,7 +195,7 @@ export default function FollowupsPage() {
     let active = true;
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 15_000);
-    authedGet<AutoFollowUpsViewPayload & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal })
+    authedGet<FollowUpsView & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal })
       .then((data) => {
         if (!active) return;
         setView(data);
@@ -231,7 +254,7 @@ export default function FollowupsPage() {
     }
     setBusyLeadId(row.leadId);
     try {
-      const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+      const next = await authedPost<FollowUpsView>("/api/follow-ups", {
         action,
         followUpId: row.nextMessageId,
         messageId: row.nextMessageId,
@@ -255,7 +278,7 @@ export default function FollowupsPage() {
   async function handleRetryFailed(row: AutoFollowUpFailedRow) {
     setBusyLeadId(row.followUpId);
     try {
-      const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+      const next = await authedPost<FollowUpsView>("/api/follow-ups", {
         action: "retry",
         followUpId: row.followUpId,
       });
@@ -275,7 +298,7 @@ export default function FollowupsPage() {
     }
     setSavingEdit(true);
     try {
-      const next = await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+      const next = await authedPost<FollowUpsView>("/api/follow-ups", {
         action: "update_message",
         followUpId: selectedRow.nextMessageId,
         messageId: selectedRow.nextMessageId,
@@ -296,7 +319,7 @@ export default function FollowupsPage() {
     setSendingNow(true);
     try {
       if (editBody.trim() !== selectedRow.body.trim() || editSubject.trim() !== selectedRow.subject.trim()) {
-        await authedPost<AutoFollowUpsViewPayload>("/api/follow-ups", {
+        await authedPost<FollowUpsView>("/api/follow-ups", {
           action: "update_message",
           followUpId: selectedRow.nextMessageId,
           messageId: selectedRow.nextMessageId,
@@ -344,7 +367,7 @@ export default function FollowupsPage() {
   async function handleSaveSettings() {
     setSavingSettings(true);
     try {
-      const res = await authedPut<{ settings: AutoFollowUpSettings; view: AutoFollowUpsViewPayload }>(
+      const res = await authedPut<{ settings: AutoFollowUpSettings; view: FollowUpsView }>(
         "/api/follow-ups/settings",
         draftSettings,
       );
@@ -360,6 +383,8 @@ export default function FollowupsPage() {
   }
 
   const settings = view?.settings ?? draftSettings;
+  const automation = view?.automation ?? null;
+  const automationLive = automation ? automation.state === "live" : settings.autoFollowUpEnabled;
   const activeRows = view?.active ?? [];
   const completedRows = view?.completed ?? [];
   const stoppedRows = view?.stopped ?? [];
@@ -440,11 +465,48 @@ export default function FollowupsPage() {
       )}
       {error && <ErrorBanner onRetry={() => void loadView(false)}>{error}</ErrorBanner>}
 
-      {!settings.autoFollowUpEnabled && (
+      {automation && automation.state !== "live" ? (
+        <Banner tone={automation.state === "paused_disabled" ? "warn" : "bad"}>
+          <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10, flexWrap: "wrap" }}>
+            <span>
+              <strong>
+                {automation.state === "paused_disabled"
+                  ? "Automatic follow-ups are turned off."
+                  : automation.state === "blocked_gmail_scope"
+                    ? "Follow-ups cannot send: Gmail has no send permission."
+                    : automation.state === "blocked_gmail_disconnected"
+                      ? "Follow-ups cannot send: Google is not connected."
+                      : "Follow-up settings could not be loaded."}
+              </strong>{" "}
+              {automation.reason && automation.reason.includes(" ")
+                ? automation.reason
+                : automation.state === "paused_disabled"
+                  ? "New sent emails won't queue follow-ups until you turn them back on in Sequence settings."
+                  : "Scheduled follow-ups stay queued and nothing goes out until this is fixed."}
+            </span>
+            {(automation.state === "blocked_gmail_scope" ||
+              automation.state === "blocked_gmail_disconnected") && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => {
+                  if (automation.reconnectPath && /^\/api\/google\/connect(\?|$)/.test(automation.reconnectPath)) {
+                    window.location.href = automation.reconnectPath;
+                  } else {
+                    void reconnectWorkspace(true);
+                  }
+                }}
+              >
+                Reconnect Gmail
+              </button>
+            )}
+          </div>
+        </Banner>
+      ) : !settings.autoFollowUpEnabled ? (
         <Banner tone="warn">
           <strong>Automatic follow-ups are turned off.</strong> New sent emails won&apos;t queue follow-ups until you turn automatic follow-ups back on in Sequence settings.
         </Banner>
-      )}
+      ) : null}
 
       <div className="followups-summary">
         <Stat
@@ -465,8 +527,8 @@ export default function FollowupsPage() {
         />
         <div className="followups-pulse">
           <div className="followups-pulse-heading">
-            <span className={`followups-status-dot${settings.autoFollowUpEnabled ? " is-live" : ""}`} />
-            <span>{settings.autoFollowUpEnabled ? "Automation is live" : "Automation is paused"}</span>
+            <span className={`followups-status-dot${automationLive ? " is-live" : ""}`} />
+            <span>{automationLive ? "Automation is live" : automation?.state?.startsWith("blocked") ? "Automation is blocked" : "Automation is paused"}</span>
           </div>
           <div className="followups-pulse-copy">
             {dueRows.length > 0
@@ -611,6 +673,11 @@ export default function FollowupsPage() {
                               {prospectLocalLabel && (
                                 <span style={{ fontSize: 12, color: "var(--muted)" }}>
                                   {prospectLocalLabel} · Sends automatically
+                                </span>
+                              )}
+                              {row.delayAnchorLabel && (
+                                <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                                  {row.delayAnchorLabel}
                                 </span>
                               )}
                             </div>
