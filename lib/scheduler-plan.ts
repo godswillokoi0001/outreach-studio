@@ -446,6 +446,22 @@ export function scheduleLabel(
   return `${yours} your time · ${theirs}${place ? ` ${place}` : " local"}`;
 }
 
+/**
+ * Prospect-local time only, for sublines under a primary date already shown
+ * in the user's timezone: "Tue 9:00 AM US" — never repeats "your time".
+ * Returns null when there is no prospect timezone or it matches the user's.
+ */
+export function prospectScheduleLabel(
+  iso: string,
+  userTimeZone: string,
+  leadTimeZone: string | null,
+  place?: string | null,
+): string | null {
+  if (!leadTimeZone || leadTimeZone === userTimeZone) return null;
+  const theirs = formatWallClock(zonedParts(new Date(iso), leadTimeZone));
+  return `${theirs}${place ? ` ${place}` : " local"}`;
+}
+
 /* ------------------------------------------------------------------ */
 /* Atomic claim (pure model of the SQL `FOR UPDATE SKIP LOCKED` claim)  */
 /* ------------------------------------------------------------------ */

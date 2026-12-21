@@ -10,9 +10,19 @@ import {
   missionIsActive,
 } from "@/lib/autopilot/plan";
 
-/** Repeated per-lead hiccup lines collapse into one honest summary line. */
-function collapseFeed(feed: { text: string; tone?: "ok" | "warn" | "bad"; at: string }[]) {
+/**
+ * Repeated per-lead hiccup lines collapse into one honest summary line.
+ * When the status line above already reports the hiccup, the feed drops its
+ * hiccup bullets entirely — one line total, never banner + near-duplicate.
+ */
+function collapseFeed(
+  feed: { text: string; tone?: "ok" | "warn" | "bad"; at: string }[],
+  statusLine: string,
+) {
   const unique = [...new Map(feed.map((e) => [e.text, e])).values()];
+  if (/hiccup/i.test(statusLine)) {
+    return unique.filter((e) => !/hiccup/i.test(e.text));
+  }
   const hiccups = unique.filter((e) => /hiccuped/i.test(e.text));
   if (hiccups.length < 2) return unique;
   const rest = unique.filter((e) => !/hiccuped/i.test(e.text));
@@ -143,7 +153,7 @@ export function AutopilotMissionStrip({
 
       {mission.activity_feed.length > 0 && (
         <ul className="autopilot-feed">
-          {collapseFeed(mission.activity_feed).slice(0, 3).map((entry, index) => (
+          {collapseFeed(mission.activity_feed, describeMissionStatus(mission)).slice(0, 3).map((entry, index) => (
             <li key={`${entry.at}-${index}`} className={`autopilot-feed-${entry.tone ?? "ok"}`}>
               {entry.text}
             </li>

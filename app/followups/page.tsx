@@ -23,7 +23,7 @@ import { toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
 import { stripTrackingPixels } from "@/lib/email-format";
 import { processDueScheduledSends } from "@/lib/pipeline-client";
-import { scheduleLabel } from "@/lib/scheduler-plan";
+import { prospectScheduleLabel } from "@/lib/scheduler-plan";
 import type {
   AutoFollowUpActiveRow,
   AutoFollowUpCompletedRow,
@@ -117,8 +117,11 @@ function StepDots({ sent, total }: { sent: number; total: number }) {
               height: 9,
               borderRadius: "999px",
               display: "inline-block",
-              background: isDone ? "var(--ok)" : isNext ? "var(--accent)" : "var(--line-strong)",
-              boxShadow: isNext ? "0 0 0 2px var(--accent-soft)" : undefined,
+              // Green means sent. The next step is a hollow ring, never
+              // filled — at "0 sent" no dot may look completed.
+              background: isDone ? "var(--ok)" : "transparent",
+              border: isDone ? "1px solid var(--ok)" : isNext ? "1.5px solid var(--accent)" : "1px solid var(--line-strong)",
+              boxSizing: "border-box",
             }}
           />
         );
@@ -509,18 +512,18 @@ export default function FollowupsPage() {
       <div className="followups-summary">
         <Stat
           label="Scheduled"
-          value={loading && !view ? "—" : view?.stats.activeCount ?? 0}
+          value={!view ? "—" : view.stats.activeCount}
           note={`Up to ${settings.maxFollowUps} per email`}
           accent
         />
         <Stat
           label="Finished"
-          value={loading && !view ? "—" : view?.stats.completedCount ?? 0}
+          value={!view ? "—" : view.stats.completedCount}
           note="Sent every step without a reply"
         />
         <Stat
           label="Stopped"
-          value={loading && !view ? "—" : view?.stats.stoppedCount ?? 0}
+          value={!view ? "—" : view.stats.stoppedCount}
           note="Replied, bounced, opted out, or stopped"
         />
         <div className="followups-pulse">
@@ -543,10 +546,10 @@ export default function FollowupsPage() {
             value={tab}
             onChange={setTab}
             options={[
-              { value: "active", label: "Scheduled", count: loading && !view ? null : view?.stats.activeCount ?? 0 },
-              { value: "completed", label: "Finished", count: loading && !view ? null : view?.stats.completedCount ?? 0 },
-              { value: "stopped", label: "Stopped", count: loading && !view ? null : view?.stats.stoppedCount ?? 0 },
-              { value: "failed", label: "Failed", count: loading && !view ? null : view?.stats.failedCount ?? 0 },
+              { value: "active", label: "Scheduled", count: !view ? null : view.stats.activeCount },
+              { value: "completed", label: "Finished", count: !view ? null : view.stats.completedCount },
+              { value: "stopped", label: "Stopped", count: !view ? null : view.stats.stoppedCount },
+              { value: "failed", label: "Failed", count: !view ? null : view.stats.failedCount },
             ]}
           />
         </div>
@@ -581,10 +584,9 @@ export default function FollowupsPage() {
                   {activeRows.map((row) => {
                     const isBusy = busyLeadId === row.leadId;
                     const userLocalExact = formatExactDateTime(row.scheduledFor, userTimeZone);
-                    const prospectLocalLabel =
-                      row.scheduledFor && row.leadTimeZone && row.leadTimeZone !== userTimeZone
-                        ? scheduleLabel(row.scheduledFor, userTimeZone, row.leadTimeZone, row.location)
-                        : null;
+                    const prospectLocalLabel = row.scheduledFor
+                      ? prospectScheduleLabel(row.scheduledFor, userTimeZone, row.leadTimeZone, row.location)
+                      : null;
                     return (
                       <tr key={row.leadId}>
                         <td>

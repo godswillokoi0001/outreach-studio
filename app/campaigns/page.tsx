@@ -10,6 +10,7 @@ import { BatchRunner } from "@/components/Runner";
 import { CriteriaForm } from "@/components/CriteriaForm";
 import { LocationPicker } from "@/components/LocationPicker";
 import { DEFAULT_CRITERIA, INDUSTRY_OPTIONS, criteriaToFocus, type ResearchCriteria } from "@/lib/criteria";
+import { prospectDisplayName } from "@/lib/review-queue";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
 import { Badge, Banner, Card, EmptyState, ErrorBanner, Field, LoadingState } from "@/components/ui";
 import { MoreActionsMenu, type ActionMenuItem } from "@/components/ui/PageActionBar";
@@ -897,7 +898,7 @@ function CampaignDetail({
                       />
                       <span className="pick-main">
                         <span className="pick-name">
-                          {lead.business || lead.email || lead.website || "Unnamed prospect"}
+                          {prospectDisplayName({ business: lead.business, contactName: lead.contact_name, email: lead.email, website: lead.website })}
                         </span>
                         <span className="pick-meta">
                           {[
@@ -968,7 +969,7 @@ function CampaignDetail({
             <ul className="mini-rows">
               {prospects.slice(0, 6).map((lead) => (
                 <li key={lead.id}>
-                  <span className="mini-name">{lead.business || lead.email || lead.website || "Unnamed prospect"}</span>
+                  <span className="mini-name">{prospectDisplayName({ business: lead.business, contactName: lead.contact_name, email: lead.email, website: lead.website })}</span>
                   <span className="mini-meta">{lead.industry || "—"}</span>
                   <span className="mini-badge" data-tone={statusTone(lead.status)}>
                     {label(lead.status)}

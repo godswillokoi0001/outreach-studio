@@ -423,28 +423,41 @@ export default function SettingsPage() {
     }
   };
 
-  // Highlight the section currently in view in the side navigation.
+  // Highlight the topmost section that has scrolled past the header line.
+  // (An IntersectionObserver band lagged one section behind: a section only
+  // "entered" once it reached the band, long after its heading was on top.)
   useEffect(() => {
     const ids = SETTINGS_NAV.flatMap((group) => group.items.map((item) => item.id));
-    const visible = new Set<string>();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) visible.add(entry.target.id);
-          else visible.delete(entry.target.id);
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const line = 96; // sticky header + breathing room
+      let best: string | null = null;
+      let bestTop = -Infinity;
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const top = el.getBoundingClientRect().top;
+        // Profile and Sign-in sit side by side at the same top: the earliest
+        // in nav order wins, so only a clearly lower section replaces it.
+        if (top <= line && top > bestTop + 4) {
+          best = id;
+          bestTop = top;
         }
-        // Profile and Sign-in sit side by side: the earliest section in nav
-        // order wins, not whichever entry the observer reported last.
-        const first = ids.find((id) => visible.has(id));
-        if (first) setActiveSection(first);
-      },
-      { rootMargin: "-80px 0px -70% 0px" },
-    );
-    for (const id of ids) {
-      const el = document.getElementById(id);
-      if (el) observer.observe(el);
-    }
-    return () => observer.disconnect();
+      }
+      setActiveSection(best ?? ids[0]);
+    };
+    const onScroll = () => {
+      if (!frame) frame = window.requestAnimationFrame(update);
+    };
+    update();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
   }, [loading]);
 
   const dirty = savedForm !== null && JSON.stringify(form) !== JSON.stringify(savedForm);
