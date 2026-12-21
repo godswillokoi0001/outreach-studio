@@ -3705,3 +3705,37 @@ img, svg { vertical-align: middle; }
   .kebab > summary { width: 44px; height: 44px; }
   .kebab-menu > a, .kebab-menu > button { min-height: 44px; }
 }
+
+/* Search text starts at the icon, never centred in the field. */
+.search-field .input { text-align: left; }
+input[type="search"] { text-align: left; }
+
+/* Phone header: primary takes its own full row, secondary + More share
+   the next row equally — no orphaned lone trigger. */
+@media (max-width: 560px) {
+  .wk-actions .action-split { flex: 1 1 100%; }
+  .wk-actions .action-split-main { flex: 1 1 auto; justify-content: center; }
+  .wk-actions > .btn { flex: 1 1 0; justify-content: center; }
+  .wk-actions .action-more { flex: 1 1 0; }
+  .wk-actions .action-more-trigger { width: 100%; justify-content: center; }
+  .filter-strip .select { flex: 1 1 160px; max-width: none; }
+  .search-field { flex: 1 1 100%; max-width: none; order: 3; }
+}
+.action-split-caret { flex: 0 0 30px; }
+.action-split-main { flex: 0 1 auto; min-width: 0; }
+.search-field .input { padding-left: 32px; }
+@media (max-width: 1023px) {
+  .action-split-caret { flex-basis: 36px; }
+  .wk-actions .action-split-main { flex: 1 1 auto; }
+}
+@media (pointer: coarse) {
+  .action-split-caret { flex-basis: 44px; }
+}
+/* mobile.css stretches every .wk-actions .btn; the caret must stay square. */
+.wk-actions .action-split-caret, .page-actions .action-split-caret { flex: 0 0 30px; }
+@media (max-width: 1023px) {
+  .wk-actions .action-split-caret, .page-actions .action-split-caret { flex: 0 0 36px; }
+}
+@media (pointer: coarse) {
+  .wk-actions .action-split-caret, .page-actions .action-split-caret { flex-basis: 44px; }
+}
