@@ -3,11 +3,19 @@ import test from "node:test";
 import { approvalGateRefusal, sendGateRefusal } from "./gatekeeper/approval-gate";
 import {
   bulkApprovalSummaryText,
+  checkAndApproveSummaryText,
   dedupeIds,
+  isGatekeeperUnchecked,
   partitionApprovalCandidates,
+  partitionCheckAndApprove,
   summarizeBulkApproval,
   type ApprovalCandidate,
 } from "./approval";
+import {
+  countRewriteStudioItems,
+  isRewriteItemReady,
+  rewriteContactBlocker,
+} from "./email-rewrite";
 import { assessResearchCompleteness } from "./research-completeness";
 import { cleanRowValues, guardMessageWrite, resolveColumns, slimListColumns } from "./data-write";
 
@@ -159,4 +167,86 @@ test("message write guard: approval requires pass, edits invalidate, sent is imm
   assert.ok(guardMessageWrite({ ...passed, status: "sent" }, { body: "x" }).refusal);
   assert.ok(guardMessageWrite(passed, { status: "sent" }).refusal);
   assert.equal(guardMessageWrite(passed, { status: "sent", gmail_id: "g123" }).refusal, null);
+});
+
+test("check & approve partitions unchecked, passed and explained skips", () => {
+  const rows = [
+    candidate({ id: "unchecked-1", gatekeeper_status: "not_checked" }),
+    candidate({ id: "unchecked-2", gatekeeper_status: null }),
+    candidate({ id: "unchecked-3", gatekeeper_status: "pending" }),
+    candidate({ id: "unchecked-4", gatekeeper_status: "unknown" }),
+    candidate({ id: "passed-1" }),
+    candidate({ id: "held-1", gatekeeper_status: "held" }),
+    candidate({ id: "blocked-1", gatekeeper_status: "blocked" }),
+    candidate({ id: "approved-1", status: "approved" }),
+    candidate({ id: "no-email", gatekeeper_status: "not_checked", sendable: false } as never),
+  ];
+  const { checkIds, passedIds, skipped } = partitionCheckAndApprove(rows as never);
+  assert.deepEqual(checkIds, ["unchecked-1", "unchecked-2", "unchecked-3", "unchecked-4"]);
+  assert.deepEqual(passedIds, ["passed-1"]);
+  assert.equal(skipped.length, 4);
+  assert.ok(skipped.every((s) => s.reason.length > 10));
+  // Held/blocked are never sent for checking-into-approval.
+  assert.ok(!checkIds.includes("held-1") && !checkIds.includes("blocked-1"));
+
+  assert.equal(isGatekeeperUnchecked("not_checked"), true);
+  assert.equal(isGatekeeperUnchecked(null), true);
+  assert.equal(isGatekeeperUnchecked("passed"), false);
+  assert.equal(isGatekeeperUnchecked("held"), false);
+  assert.equal(isGatekeeperUnchecked("blocked"), false);
+
+  const text = checkAndApproveSummaryText({
+    checked: 94, approved: 61, held: 30, blocked: 3, skipped: 2,
+  });
+  assert.match(text, /94 checked; 61 passed and approved; 30 held/);
+  assert.match(text, /3 blocked; 2 skipped/);
+  assert.match(text, /Nothing was sent/);
+});
+
+test("rewrite contact blocker mirrors promote: disqualified is never ready", () => {
+  const disqualified = rewriteContactBlocker({
+    email: "office@example.org",
+    status: "disqualified",
+    score: 42,
+    score_reason: { category: "not_qualified" as never },
+  });
+  assert.match(disqualified ?? "", /Contact is disqualified \(score 42\/100 · not qualified\)/);
+  for (const status of ["converted", "stopped", "suppressed", "opted_out", "unsubscribed", "do_not_contact", "bounced", "replied"]) {
+    assert.ok(rewriteContactBlocker({ email: "a@example.org", status }), status);
+  }
+  assert.match(rewriteContactBlocker({ email: null, status: "qualified" }) ?? "", /Missing email/);
+  assert.match(rewriteContactBlocker({ email: "nope", status: "qualified" }) ?? "", /Invalid email/);
+  assert.equal(rewriteContactBlocker({ email: "a@example.org", status: "qualified" }), null);
+  assert.equal(rewriteContactBlocker(null), "Missing prospect record");
+
+  assert.equal(isRewriteItemReady({ status: "rewritten", contactBlocker: null }), true);
+  assert.equal(
+    isRewriteItemReady({ status: "rewritten", contactBlocker: "Contact is disqualified" }),
+    false,
+  );
+
+  // The live incident shape: 6 rewritten but disqualified => 0 ready, 6 blocked.
+  const counts = countRewriteStudioItems(
+    Array.from({ length: 6 }, () => ({
+      status: "rewritten" as const,
+      contactBlocker: "Contact is disqualified",
+    })),
+  );
+  assert.deepEqual(counts, {
+    ready: 0, pending: 0, retry: 0, saved: 0, skipped: 0, blocked: 6, total: 6,
+  });
+  const mixed = countRewriteStudioItems([
+    { status: "rewritten", contactBlocker: null },
+    { status: "rewritten", contactBlocker: "Contact is disqualified" },
+    { status: "pending", contactBlocker: null },
+    { status: "accepted", contactBlocker: null },
+    { status: "skipped", contactBlocker: "Missing email address" },
+    { status: "failed", contactBlocker: null },
+  ]);
+  assert.equal(
+    mixed.ready + mixed.pending + mixed.retry + mixed.saved + mixed.skipped + mixed.blocked,
+    mixed.total,
+  );
+  assert.equal(mixed.ready, 1);
+  assert.equal(mixed.blocked, 2);
 });

@@ -20,7 +20,7 @@ export async function POST(req: NextRequest) {
     const messageIds = Array.isArray(body.messageIds)
       ? body.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)
       : [];
-    const intent = body.intent === "schedule" ? "schedule" : "send";
+    const intent = body.intent === "schedule" || body.intent === "approve" ? body.intent : "send";
     if (messageIds.length === 0) {
       return NextResponse.json({ error: "Select at least one email to check." }, { status: 400 });
     }

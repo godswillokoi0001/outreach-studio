@@ -11551,7 +11551,14 @@ test("the checkpoint releases the passing half by itself and never re-judges a v
     checkpoint.includes('current.intent !== "schedule"'),
     "scheduling auto-releases while sending still needs an explicit click",
   );
-  assert.ok(checkpoint.includes("need fixes"), "the split result is spelled out in plain words");
+  assert.ok(
+    checkpoint.includes("held") && checkpoint.includes("blocked"),
+    "the split result is spelled out in plain words, held and blocked counted separately",
+  );
+  assert.ok(
+    checkpoint.includes('current.intent !== "approve"'),
+    "check & approve auto-approves only the passing half",
+  );
 
   // Phase 2: a repaired, verified copy is scheduled by hash, not by a new audit.
   assert.ok(studio.includes("res.verifiedHashes"), "apply-fix's hashes reach the schedule call");

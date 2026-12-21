@@ -10,13 +10,21 @@ import type { GatekeeperInspection } from "@/lib/gatekeeper/types";
 import { Badge, Banner, Modal } from "./ui";
 import { useToast } from "./Feedback";
 
-export type GatekeeperIntent = "send" | "schedule";
+export type GatekeeperIntent = "send" | "schedule" | "approve";
+
+export interface GatekeeperRunSummary {
+  checked: number;
+  passed: number;
+  held: number;
+  blocked: number;
+}
 
 export interface GatekeeperRun {
   ids: string[];
   intent: GatekeeperIntent;
   /** Called with exactly the ids that passed, so the caller can act on them. */
-  onProceed: (ids: string[]) => Promise<void> | void;
+  /** May return how many were actually approved (approve intent), for honest counts. */
+  onProceed: (ids: string[], summary: GatekeeperRunSummary) => Promise<number | void> | number | void;
   /** Repair-only mode (from the Held tab): no send/schedule after a fix. */
   repairOnly?: boolean;
   labelFor?: (id: string) => string;
@@ -54,6 +62,7 @@ export function GatekeeperCheckpoint({
   const [done, setDone] = useState(0);
   const [passed, setPassed] = useState<GatekeeperInspection[]>([]);
   const [held, setHeld] = useState<GatekeeperInspection[]>([]);
+  const [blocked, setBlocked] = useState<GatekeeperInspection[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** Calm live status while a chunk is being retried automatically. */
@@ -62,6 +71,7 @@ export function GatekeeperCheckpoint({
   >(null);
   /** True once the passing half has actually been released (sent/scheduled). */
   const [advanced, setAdvanced] = useState(false);
+  const [approvedCount, setApprovedCount] = useState<number | null>(null);
   const cancelled = useRef(false);
   const runRef = useRef<GatekeeperRun | null>(null);
   const closeRef = useRef<() => void>(() => {});
@@ -72,7 +82,7 @@ export function GatekeeperCheckpoint({
     closeRef.current = onClose;
   }, [run, onClose]);
 
-  const intentLabel = run?.intent === "schedule" ? "Schedule" : "Send";
+  const intentLabel = run?.intent === "schedule" ? "Schedule" : run?.intent === "approve" ? "Approve" : "Send";
 
   const inspect = useCallback(async (ids: string[], intent: GatekeeperIntent) => {
     cancelled.current = false;
@@ -80,12 +90,15 @@ export function GatekeeperCheckpoint({
     setDone(0);
     setPassed([]);
     setHeld([]);
+    setBlocked([]);
     setError(null);
     setAdvanced(false);
+    setApprovedCount(null);
     const chunks: string[][] = [];
     for (let index = 0; index < ids.length; index += CHUNK) chunks.push(ids.slice(index, index + CHUNK));
     const passedAll: GatekeeperInspection[] = [];
     const heldAll: GatekeeperInspection[] = [];
+    const blockedAll: GatekeeperInspection[] = [];
     try {
       for (const chunk of chunks) {
         if (cancelled.current) return;
@@ -103,10 +116,12 @@ export function GatekeeperCheckpoint({
         });
         setRetry(null);
         passedAll.push(...result.passed);
-        // Blocked emails are shown with their reasons, never silently dropped.
-        heldAll.push(...result.held, ...(result.blocked ?? []));
+        heldAll.push(...result.held);
+        // Blocked emails are counted and shown separately, never dropped.
+        blockedAll.push(...(result.blocked ?? []));
         setPassed([...passedAll]);
         setHeld([...heldAll]);
+        setBlocked([...blockedAll]);
         setDone((prev) => prev + chunk.length);
         await sleep(150);
       }
@@ -116,14 +131,22 @@ export function GatekeeperCheckpoint({
       // Sending still waits for an explicit click on purpose.
       const current = runRef.current;
       if (cancelled.current || !current || current.repairOnly) return;
-      if (current.intent !== "schedule") return;
-      if (passedAll.length === 0) return;
+      if (current.intent !== "schedule" && current.intent !== "approve") return;
       setBusy("proceed");
       try {
-        await current.onProceed(passedAll.map((entry) => entry.messageId));
+        // Approve runs proceed even with zero passes so the caller can report
+        // honest checked/held/blocked counts; scheduling keeps its old law.
+        if (current.intent === "schedule" && passedAll.length === 0) return;
+        const approved = await current.onProceed(passedAll.map((entry) => entry.messageId), {
+          checked: passedAll.length + heldAll.length + blockedAll.length,
+          passed: passedAll.length,
+          held: heldAll.length,
+          blocked: blockedAll.length,
+        });
         if (cancelled.current) return;
+        if (typeof approved === "number") setApprovedCount(approved);
         setAdvanced(true);
-        if (heldAll.length === 0) closeRef.current();
+        if (heldAll.length === 0 && blockedAll.length === 0) closeRef.current();
       } catch (err) {
         setError(errorMessage(err));
       } finally {
@@ -157,11 +180,20 @@ export function GatekeeperCheckpoint({
     onClose();
   };
 
-  const proceed = async (ids: string[], closeWhenDone = true) => {
+  const proceed = async (ids: string[], closeWhenDone = true, summaryOverride?: GatekeeperRunSummary) => {
     if (ids.length === 0) return;
     setBusy("proceed");
     try {
-      await run.onProceed(ids);
+      const approved = await run.onProceed(
+        ids,
+        summaryOverride ?? {
+          checked: passed.length + held.length + blocked.length,
+          passed: passed.length,
+          held: held.length,
+          blocked: blocked.length,
+        },
+      );
+      if (typeof approved === "number") setApprovedCount(approved);
       setAdvanced(true);
       if (closeWhenDone) close();
     } catch (err) {
@@ -257,7 +289,12 @@ export function GatekeeperCheckpoint({
         );
         return;
       }
-      await proceed(result.ready, stillHeldAfter.length === 0);
+      await proceed(result.ready, stillHeldAfter.length === 0 && blocked.length === 0, {
+        checked: total,
+        passed: passed.length + result.ready.length,
+        held: stillHeldAfter.length,
+        blocked: blocked.length,
+      });
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -269,10 +306,12 @@ export function GatekeeperCheckpoint({
   const fixableHeld = held.filter((entry) => entry.report.fixable !== "human_only_blocker");
   const title = run.repairOnly
     ? "Gatekeeper fixes"
-    : `${intentLabel === "Send" ? "Sending" : "Scheduling"} ${total} email${total === 1 ? "" : "s"}`;
+    : run.intent === "approve"
+      ? `Checking & approving ${total} email${total === 1 ? "" : "s"}`
+      : `${intentLabel === "Send" ? "Sending" : "Scheduling"} ${total} email${total === 1 ? "" : "s"}`;
 
   return (
-    <Modal open onClose={close} title={title} large={held.length > 0}>
+    <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0}>
       <div className="stack" style={{ gap: 14 }}>
         {error && <Banner tone="bad">{error}</Banner>}
 
@@ -303,7 +342,11 @@ export function GatekeeperCheckpoint({
                 }}
               />
             </div>
-            <div className="row" style={{ justifyContent: "flex-end" }}>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span className="tiny muted">
+                {passed.length} passed · {held.length} held · {blocked.length} blocked so far. Cancel stops
+                checking; passes already recorded stay ready to approve.
+              </span>
               <button type="button" className="btn btn-sm btn-ghost" onClick={close}>
                 Cancel
               </button>
@@ -328,11 +371,16 @@ export function GatekeeperCheckpoint({
           >
             <CheckCircle2 size={16} style={{ color: "var(--ok, #15803d)" }} aria-hidden="true" />
             <span className="strong tiny">
-              {passed.length} email{passed.length === 1 ? "" : "s"}{" "}
-              {run.intent === "send" ? "sent immediately" : "scheduled immediately"}
-              {held.length > 0
-                ? ` · ${held.length} need fixes`
-                : " · nothing left behind"}
+              {run.intent === "approve" && approvedCount !== null ? approvedCount : passed.length} email
+              {(run.intent === "approve" && approvedCount !== null ? approvedCount : passed.length) === 1 ? "" : "s"}{" "}
+              {run.intent === "send"
+                ? "sent immediately"
+                : run.intent === "approve"
+                  ? "approved (only Gatekeeper passes)"
+                  : "scheduled immediately"}
+              {held.length > 0 ? ` · ${held.length} held` : ""}
+              {blocked.length > 0 ? ` · ${blocked.length} blocked` : ""}
+              {held.length === 0 && blocked.length === 0 ? " · nothing left behind" : ""}
             </span>
           </div>
         )}
@@ -362,14 +410,14 @@ export function GatekeeperCheckpoint({
                 onClick={() =>
                   void proceed(
                     passed.map((entry) => entry.messageId),
-                    held.length === 0,
+                    held.length === 0 && blocked.length === 0,
                   )
                 }
               >
                 {busy === "proceed" ? (
                   <>
                     <Loader2 size={13} className="spin" aria-hidden="true" />
-                    {intentLabel === "Send" ? "Sending…" : "Scheduling…"}
+                    {intentLabel === "Send" ? "Sending…" : intentLabel === "Approve" ? "Approving…" : "Scheduling…"}
                   </>
                 ) : (
                   <>
@@ -382,11 +430,12 @@ export function GatekeeperCheckpoint({
           </div>
         )}
 
-        {!checking && held.length > 0 && (
+        {!checking && (held.length > 0 || blocked.length > 0) && (
           <div className="stack" style={{ gap: 10 }}>
             <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <Badge tone="warn">{held.length} need{held.length === 1 ? "s" : ""} fixes</Badge>
-              <span className="tiny muted">These were kept back so nothing weak gets sent. Fix them here, or leave them in the Held tab.</span>
+              {held.length > 0 && <Badge tone="warn">{held.length} held</Badge>}
+              {blocked.length > 0 && <Badge tone="bad">{blocked.length} blocked</Badge>}
+              <span className="tiny muted">These were kept back so nothing weak gets approved or sent. Fix held emails here, or leave them in the Held tab.</span>
             </div>
 
             {fixableHeld.length > 1 && (
@@ -400,20 +449,23 @@ export function GatekeeperCheckpoint({
                 {busy
                   ? run.intent === "send"
                     ? "Fixing & sending…"
-                    : "Fixing & scheduling…"
+                    : run.intent === "approve"
+                      ? "Fixing & approving…"
+                      : "Fixing & scheduling…"
                   : run.repairOnly
                     ? `Fix all (${fixableHeld.length})`
                     : `Fix all & ${intentLabel.toLowerCase()} (${fixableHeld.length})`}
               </button>
             )}
 
-            {held.map((entry) => {
+            {[...held, ...blocked].map((entry) => {
               const label = gatekeeperCardLabel({
                 company: run.labelFor?.(entry.messageId) ?? null,
                 fallback: `Email ${entry.messageId.slice(-6)}`,
               });
               const fixing = busy?.split(",").includes(entry.messageId) ?? false;
               const humanOnly = entry.report.fixable === "human_only_blocker";
+              const isBlocked = entry.status === "blocked";
               return (
                 <div
                   key={entry.messageId}
@@ -428,7 +480,7 @@ export function GatekeeperCheckpoint({
                 >
                   <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                     <span className="strong tiny">{label}</span>
-                    <Badge tone="warn">Needs fixes</Badge>
+                    {isBlocked ? <Badge tone="bad">Blocked</Badge> : <Badge tone="warn">Needs fixes</Badge>}
                   </div>
                   {entry.report.reasons.length > 0 && (
                     <div className="tiny">{entry.report.reasons[0]}</div>
@@ -460,6 +512,10 @@ export function GatekeeperCheckpoint({
                         </div>
                       </div>
                     </details>
+                  ) : isBlocked ? (
+                    <span className="tiny muted">
+                      Blocked emails cannot be approved. Fix the contact in Leads if this is wrong, then check again.
+                    </span>
                   ) : humanOnly ? (
                     <span className="tiny muted">
                       This one needs a valid recipient first — add the address in Leads, then check again.
@@ -470,6 +526,7 @@ export function GatekeeperCheckpoint({
                       anything moves.
                     </span>
                   )}
+                  {!isBlocked && (
                   <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                     {entry.report.suggestedBody ? (
                       <button
@@ -481,7 +538,7 @@ export function GatekeeperCheckpoint({
                         {fixing ? (
                           <>
                             <Loader2 size={12} className="spin" aria-hidden="true" />
-                            {run.intent === "schedule" ? "Fixing & scheduling…" : "Fixing & sending…"}
+                            {run.intent === "schedule" ? "Fixing & scheduling…" : run.intent === "approve" ? "Fixing & approving…" : "Fixing & sending…"}
                           </>
                         ) : run.repairOnly ? (
                           "Apply fix"
@@ -520,6 +577,7 @@ export function GatekeeperCheckpoint({
                       Leave held
                     </button>
                   </div>
+                  )}
                 </div>
               );
             })}
@@ -536,7 +594,7 @@ export function GatekeeperCheckpoint({
           </div>
         )}
 
-        {!checking && passed.length === 0 && held.length === 0 && !error && (
+        {!checking && passed.length === 0 && held.length === 0 && blocked.length === 0 && !error && (
           <p className="tiny muted" style={{ margin: 0 }}>
             Nothing to check here — every email in this batch has been dealt with.
           </p>

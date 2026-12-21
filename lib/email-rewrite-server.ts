@@ -30,6 +30,7 @@ import {
   balanceRewritePronouns,
   enforceRewriteLength,
   filterReviewableMessageIds,
+  rewriteContactBlocker,
   runDeterministicRewriteAudit,
   stripTruncatedRewriteTail,
   type CrossLeadPatternSummary,
@@ -132,6 +133,26 @@ export interface EmailRewriteStoreAdapter {
     ownerId: string,
     messageIds: string[],
   ) => Promise<Array<{ id: string; status: Message["status"]; sent_at?: string | null }>>;
+  /**
+   * Slim owner-scoped lead read for just these ids, so Studio cards can be
+   * labelled with live contact blockers without a full owner snapshot.
+   */
+  loadLeadBlockers?: (
+    ownerId: string,
+    leadIds: string[],
+  ) => Promise<Array<{
+    id: string;
+    email: string | null;
+    status: string | null;
+    do_not_contact: boolean | null;
+    score: number | null;
+    score_reason: {
+      category?: string | null;
+      tier?: string | null;
+      disqualify_reason?: string | null;
+      disqualification_reason?: string | null;
+    } | null;
+  }>>;
 }
 
 let testStoreOverride: EmailRewriteStoreAdapter | null = null;
@@ -364,6 +385,31 @@ async function loadMessageStatusesFromSupabase(
   }));
 }
 
+async function loadLeadBlockersFromSupabase(ownerId: string, leadIds: string[]) {
+  if (!supabaseServer || leadIds.length === 0) return [];
+  const { data, error } = await supabaseServer
+    .from("leads")
+    .select("id, email, status, do_not_contact, score, score_reason")
+    .eq("owner_id", ownerId)
+    .in("id", leadIds);
+  if (error) {
+    throw new Error(`Could not read lead statuses: ${error.message}`);
+  }
+  return ((data ?? []) as Record<string, unknown>[]).map((row) => ({
+    id: String(row.id ?? ""),
+    email: row.email ? String(row.email) : null,
+    status: row.status ? String(row.status) : null,
+    do_not_contact: typeof row.do_not_contact === "boolean" ? row.do_not_contact : null,
+    score: typeof row.score === "number" ? row.score : null,
+    score_reason: (row.score_reason as {
+      category?: string | null;
+      tier?: string | null;
+      disqualify_reason?: string | null;
+      disqualification_reason?: string | null;
+    } | null) ?? null,
+  }));
+}
+
 async function loadWorkspaceFromSupabase(ownerId: string): Promise<EmailRewriteWorkspaceState | null> {
   const mem = memoryWorkspaceMirror.get(ownerId);
   if (!supabaseServer) return mem ?? null;
@@ -527,6 +573,7 @@ function getStore(): EmailRewriteStoreAdapter {
     saveWorkspace: saveWorkspaceToSupabase,
     updateMessageFields: updateMessageInSupabase,
     loadMessageStatuses: loadMessageStatusesFromSupabase,
+    loadLeadBlockers: loadLeadBlockersFromSupabase,
   };
 }
 
@@ -782,6 +829,7 @@ export async function getRewritePreflightAndWorkspace(input: {
   const workspace: EmailRewriteWorkspaceState = savedWs
     ? {
         ...savedWs,
+        itemsByMessageId: { ...savedWs.itemsByMessageId },
         kbSectionsUsed: kb.sectionsUsed,
         kbGaps: kb.gaps,
       }
@@ -790,6 +838,8 @@ export async function getRewritePreflightAndWorkspace(input: {
         kbSectionsUsed: kb.sectionsUsed,
         kbGaps: kb.gaps,
       };
+
+  enrichWorkspaceContactBlockers(workspace, snap.leads);
 
   return {
     preflight: {
@@ -2427,7 +2477,6 @@ function studioPruneNote(count: number): string {
 /** Rows in these states must never be pulled back into the approval queue. */
 const NON_APPROVABLE_STATUSES = new Set<Message["status"]>(["sent", "scheduled", "sending", "cancelled", "failed", "bounced", "skipped"]);
 
-const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 /**
  * "Needs attention" / "Sent to Gatekeeper" is reserved for blockers only a
@@ -2437,17 +2486,61 @@ export function rewriteHumanBlockerReason(lead: {
   email?: string | null;
   status?: string | null;
   do_not_contact?: boolean | null;
+  score?: number | null;
+  score_reason?: {
+    category?: string | null;
+    tier?: string | null;
+    disqualify_reason?: string | null;
+    disqualification_reason?: string | null;
+  } | null;
 }): string | null {
-  const email = (lead.email ?? "").trim();
-  const status = String(lead.status ?? "").toLowerCase();
-  if (status === "replied") return "Contact already replied";
-  if (status === "suppressed" || status === "opted_out" || status === "unsubscribed" || lead.do_not_contact === true) {
-    return "Contact opted out";
+  // One shared rule with the Studio UI (lib/email-rewrite.ts), mirroring the
+  // promote path: disqualified/converted/stopped contacts are blocked here
+  // too, so a rewrite is never labelled ready that scheduling will refuse.
+  return rewriteContactBlocker(lead);
+}
+
+/**
+ * Refresh each Studio item's live lead status/score/contact blocker from
+ * the owner's leads, so existing queue cards (rewritten before a lead was
+ * disqualified, or before this field existed) are labelled honestly.
+ * Returns true when anything changed and the workspace should be saved.
+ */
+export function enrichWorkspaceContactBlockers(
+  workspace: EmailRewriteWorkspaceState,
+  leads: Array<{
+    id: string;
+    email?: string | null;
+    status?: string | null;
+    do_not_contact?: boolean | null;
+    score?: number | null;
+    score_reason?: {
+      category?: string | null;
+      tier?: string | null;
+      disqualify_reason?: string | null;
+      disqualification_reason?: string | null;
+    } | null;
+  }>,
+): boolean {
+  const leadById = new Map(leads.map((lead) => [lead.id, lead] as const));
+  let changed = false;
+  for (const [id, item] of Object.entries(workspace.itemsByMessageId)) {
+    const lead = leadById.get(item.leadId);
+    const contactBlocker = lead ? rewriteContactBlocker(lead) : "Missing prospect record";
+    const leadStatus = lead?.status ?? null;
+    const leadScore = typeof lead?.score === "number" ? lead.score : null;
+    const leadEmail = lead?.email ?? item.leadEmail;
+    if (
+      item.contactBlocker !== contactBlocker ||
+      item.leadStatus !== leadStatus ||
+      item.leadScore !== leadScore ||
+      item.leadEmail !== leadEmail
+    ) {
+      workspace.itemsByMessageId[id] = { ...item, contactBlocker, leadStatus, leadScore, leadEmail };
+      changed = true;
+    }
   }
-  if (!email) return "Missing email address";
-  if (!EMAIL_SHAPE.test(email)) return "Invalid email address";
-  if (status === "bounced") return "Email previously bounced";
-  return null;
+  return changed;
 }
 
 /**
@@ -3572,6 +3665,16 @@ export async function getRewriteJobAndWorkspace(input: {
         changed = true;
       }
     }
+  }
+  // Refresh live lead status/blockers so a card rewritten before its lead
+  // was disqualified (or before blockers were stored) is never shown ready.
+  const queuedItems = Object.values(workspace.itemsByMessageId);
+  if (queuedItems.length > 0) {
+    const leadIds = Array.from(new Set(queuedItems.map((item) => item.leadId).filter(Boolean)));
+    const leads = store.loadLeadBlockers
+      ? await store.loadLeadBlockers(input.ownerId, leadIds)
+      : (await store.loadOwnerSnapshot(input.ownerId)).leads;
+    if (enrichWorkspaceContactBlockers(workspace, leads)) changed = true;
   }
   if (changed) await store.saveWorkspace(input.ownerId, workspace);
 

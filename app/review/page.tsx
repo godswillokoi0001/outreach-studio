@@ -34,7 +34,11 @@ import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { InlineProgressBar } from "@/components/ui/InlineProgressBar";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { EmailRewriteWorkspace } from "@/components/EmailRewriteWorkspace";
-import { GatekeeperCheckpoint, type GatekeeperRun } from "@/components/GatekeeperCheckpoint";
+import {
+  GatekeeperCheckpoint,
+  type GatekeeperRun,
+  type GatekeeperRunSummary,
+} from "@/components/GatekeeperCheckpoint";
 import { gatekeeperCardLabel } from "@/lib/gatekeeper/label";
 import { AutopilotMissionStrip } from "@/components/AutopilotMissionStrip";
 import type { AutopilotGoal, AutopilotMission } from "@/lib/autopilot/types";
@@ -67,7 +71,12 @@ import {
   updateMessageStatus,
 } from "@/lib/store";
 import { fmtDate, label } from "@/lib/format";
-import { bulkApprovalSummaryText, type BulkApproveScope } from "@/lib/approval";
+import {
+  bulkApprovalSummaryText,
+  checkAndApproveSummaryText,
+  partitionCheckAndApprove,
+  type BulkApproveScope,
+} from "@/lib/approval";
 import { isVerifiedSent } from "@/lib/send-counts";
 import { isFailureUnfixable, readFailureDiagnosisFromMessage } from "@/lib/send-failure";
 import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
@@ -679,6 +688,16 @@ export default function ReviewPage() {
   }).length;
   const viewApprovableCount = searched.filter(isApprovablePreview).length;
   const campaignApprovableCount = inCampaign.filter(isApprovablePreview).length;
+  // Unchecked awaiting emails are the bulk-approval dead end: they can never
+  // be approved until Gatekeeper has checked them, so the primary action
+  // checks them (in chunks) and approves only the passes.
+  const checkCandidate = (m: MessageRow) => ({ ...m, sendable: hasSendableEmail(m.lead_email) });
+  const viewCheckPartition = partitionCheckAndApprove(searched.map(checkCandidate));
+  const selectedCheckPartition = partitionCheckAndApprove(
+    rows.filter((m) => selectedIds.includes(m.id)).map(checkCandidate),
+  );
+  const viewUncheckedCount = viewCheckPartition.checkIds.length;
+  const selectedUncheckedCount = selectedCheckPartition.checkIds.length;
 
   const drawerTiming = useSendTiming({
     messages: review ? [review] : [],
@@ -971,8 +990,11 @@ export default function ReviewPage() {
   const gate = useCallback(
     (
       ids: string[],
-      intent: "send" | "schedule",
-      onProceed: (passing: string[]) => Promise<void> | void,
+      intent: "send" | "schedule" | "approve",
+      onProceed: (
+        passing: string[],
+        summary: GatekeeperRunSummary,
+      ) => Promise<number | void> | number | void,
       repairOnly = false,
     ) => {
       const unique = Array.from(new Set(ids.filter(Boolean)));
@@ -1529,6 +1551,81 @@ export default function ReviewPage() {
   };
 
   /**
+   * Check & approve: run Gatekeeper over every unchecked email in scope
+   * (chunked, cancellable, honest progress in the checkpoint), then approve
+   * only the passes plus any already-passed emails in scope. Held/blocked
+   * are never approved; final counts come from the server responses.
+   */
+  const checkAndApprove = async (scope: "selected" | "view") => {
+    const partition = scope === "selected" ? selectedCheckPartition : viewCheckPartition;
+    const scopeLabel =
+      scope === "selected"
+        ? `${selectedIds.length} selected email${selectedIds.length === 1 ? "" : "s"}`
+        : `the current filtered view (${searched.length} email${searched.length === 1 ? "" : "s"})`;
+    if (partition.checkIds.length === 0) {
+      // Nothing to check: fall back to plain bulk approval of the passes.
+      await bulkApprove(scope);
+      return;
+    }
+    const ok = await confirmDialog({
+      title: `Check & approve emails in ${scopeLabel}?`,
+      message:
+        `${partition.checkIds.length} email${partition.checkIds.length === 1 ? "" : "s"} will be checked by the Gatekeeper one at a time` +
+        (partition.passedIds.length
+          ? `, and ${partition.passedIds.length} already-passed email${partition.passedIds.length === 1 ? "" : "s"} will be approved with the new passes`
+          : "") +
+        `. Only Gatekeeper-passed emails are approved; held or blocked emails stay in review with their reasons` +
+        (partition.skipped.length
+          ? `, and ${partition.skipped.length} ineligible email${partition.skipped.length === 1 ? "" : "s"} will be skipped with a reason`
+          : "") +
+        `. Checking ${partition.checkIds.length} emails can take a while — you can cancel and keep the passes recorded so far. Nothing will be sent.`,
+      confirmLabel: `Check & approve (${partition.checkIds.length + partition.passedIds.length})`,
+    });
+    if (!ok) return;
+    setError(null);
+    setNotice(null);
+    // The checkpoint may call back twice (initial passes, then fixed held
+    // emails); accumulate so the final counts describe the whole run.
+    let totalApproved = 0;
+    let totalApprovalSkipped = 0;
+    let firstCall = true;
+    gate(partition.checkIds, "approve", async (passingIds, summary) => {
+      const approveIds = Array.from(
+        new Set([...(firstCall ? partition.passedIds : []), ...passingIds]),
+      );
+      firstCall = false;
+      let approved = 0;
+      let approvalSkipped = 0;
+      const skipReasons: string[] = [];
+      if (approveIds.length > 0) {
+        const result = await approveMessages(user.uid, { scope: "selected", ids: approveIds });
+        approved = result.counts.approved;
+        approvalSkipped = result.counts.skipped;
+        skipReasons.push(...result.skipped.slice(0, 3).map((skip) => skip.reason));
+        const approvedSet = new Set(result.approvedIds);
+        setSelectedIds((prev) => prev.filter((selected) => !approvedSet.has(selected)));
+      }
+      totalApproved += approved;
+      totalApprovalSkipped += approvalSkipped;
+      const text = checkAndApproveSummaryText({
+        checked: summary.checked,
+        approved: totalApproved,
+        held: summary.held,
+        blocked: summary.blocked,
+        skipped: partition.skipped.length + totalApprovalSkipped,
+      });
+      setNotice(skipReasons.length ? `${text} ${skipReasons.join(" ")}` : text);
+      if (approved > 0) {
+        toast.success(`Approved ${totalApproved} email${totalApproved === 1 ? "" : "s"}`, text);
+      } else {
+        toast.info("Nothing approved", text);
+      }
+      await reload();
+      return totalApproved;
+    });
+  };
+
+  /**
    * Approve a single Gatekeeper-passed email straight from its row, through
    * the same server approval service as bulk approval. The server re-checks
    * everything; a skip comes back with its reason instead of a fake success.
@@ -1984,13 +2081,47 @@ export default function ReviewPage() {
               />
             ) : (
               <ActionSplitButton
-                label={`Approve eligible (${viewApprovableCount})`}
+                label={
+                  viewUncheckedCount > 0
+                    ? `Check & approve (${viewUncheckedCount + viewApprovableCount})`
+                    : `Approve eligible (${viewApprovableCount})`
+                }
                 icon={<Check size={13} aria-hidden="true" />}
-                disabled={(viewApprovableCount === 0 && selectedApprovableCount === 0) || busy !== null}
+                disabled={
+                  (viewUncheckedCount === 0 &&
+                    viewApprovableCount === 0 &&
+                    selectedApprovableCount === 0 &&
+                    selectedUncheckedCount === 0) ||
+                  busy !== null
+                }
                 busy={busy !== null && busy.startsWith("bulk-approve")}
-                onClick={() => void bulkApprove("view")}
-                title="Approve every Gatekeeper-passed email in the current view. Nothing is sent."
+                onClick={() =>
+                  void (viewUncheckedCount > 0 ? checkAndApprove("view") : bulkApprove("view"))
+                }
+                title={
+                  viewUncheckedCount > 0
+                    ? `Gatekeeper-check the ${viewUncheckedCount} unchecked emails in this view and approve only the passes. Nothing is sent.`
+                    : "Approve every Gatekeeper-passed email in the current view. Nothing is sent."
+                }
                 options={[
+                  ...(selectedUncheckedCount > 0
+                    ? [
+                        {
+                          label: `Check & approve selected (${selectedUncheckedCount} unchecked of ${selectedIds.length} selected)`,
+                          onSelect: () => void checkAndApprove("selected"),
+                          disabled: busy !== null,
+                        },
+                      ]
+                    : []),
+                  ...(viewUncheckedCount > 0
+                    ? [
+                        {
+                          label: `Check & approve all in this view (${viewUncheckedCount} unchecked)`,
+                          onSelect: () => void checkAndApprove("view"),
+                          disabled: busy !== null,
+                        },
+                      ]
+                    : []),
                   {
                     label: `Approve selected (${selectedApprovableCount} eligible of ${selectedIds.length} selected)`,
                     onSelect: () => void bulkApprove("selected"),
@@ -2136,6 +2267,7 @@ export default function ReviewPage() {
         meta={
           <>
             <strong>{viewApprovableCount} ready to approve</strong>
+            {viewUncheckedCount > 0 ? `${viewUncheckedCount} not checked yet` : null}
             {counts.approved > 0
               ? `${counts.approved} approved · ready to schedule`
               : "Nothing waiting to schedule"}
@@ -2313,20 +2445,36 @@ export default function ReviewPage() {
                   <strong>{selectedIds.length} selected</strong>
                   {selectedApprovableCount > 0
                     ? ` · ${selectedApprovableCount} ready to approve`
-                    : " · none ready to approve yet"}
-                  {selectedIds.length > selectedApprovableCount
-                    ? ` · ${selectedIds.length - selectedApprovableCount} will be skipped with a reason`
+                    : ""}
+                  {selectedUncheckedCount > 0
+                    ? ` · ${selectedUncheckedCount} not checked yet`
+                    : selectedApprovableCount === 0
+                      ? " · none ready to approve yet"
+                      : ""}
+                  {selectedCheckPartition.skipped.length > 0
+                    ? ` · ${selectedCheckPartition.skipped.length} will be skipped with a reason`
                     : ""}
                 </span>
                 <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={selectedApprovableCount === 0 || busy !== null}
-                    onClick={() => void bulkApprove("selected")}
-                  >
-                    {busy === "bulk-approve:selected" ? "Approving…" : `Approve selected (${selectedApprovableCount})`}
-                  </button>
+                  {selectedUncheckedCount > 0 ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => void checkAndApprove("selected")}
+                    >
+                      {`Check & approve selected (${selectedUncheckedCount + selectedApprovableCount})`}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={selectedApprovableCount === 0 || busy !== null}
+                      onClick={() => void bulkApprove("selected")}
+                    >
+                      {busy === "bulk-approve:selected" ? "Approving…" : `Approve selected (${selectedApprovableCount})`}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"

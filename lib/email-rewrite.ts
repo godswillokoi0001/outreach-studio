@@ -148,6 +148,16 @@ export interface EmailRewriteItem {
   campaignId: string | null;
   business: string;
   leadEmail: string | null;
+  /** Live lead status, refreshed by the server when the Studio loads. */
+  leadStatus?: string | null;
+  /** Live qualification score, when the lead has one. */
+  leadScore?: number | null;
+  /**
+   * Why this contact must not be approved/scheduled (disqualified, opted
+   * out, missing/invalid email…), refreshed server-side from the live lead.
+   * A blocked item is never "Ready to approve" and never counted as ready.
+   */
+  contactBlocker?: string | null;
   kind: Message["kind"];
   step: number;
   originalSubject: string;
@@ -729,4 +739,100 @@ export function filterReviewableMessageIds(
       .map((m) => m.id);
   }
   return reviewable.map((m) => m.id);
+}
+
+export interface RewriteLeadBlockerInput {
+  email?: string | null;
+  status?: string | null;
+  do_not_contact?: boolean | null;
+  score?: number | null;
+  score_reason?: {
+    category?: string | null;
+    tier?: string | null;
+    disqualify_reason?: string | null;
+    disqualification_reason?: string | null;
+  } | null;
+}
+
+const REWRITE_EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+/**
+ * The one contact-blocker rule for Rewrite Studio, mirroring the promote
+ * path (lib/promote-server.ts) so the Studio can never label an email
+ * "Ready to approve" that scheduling will refuse. Disqualified/converted/
+ * stopped contacts are blocked here exactly as they are at promote time;
+ * rewriting copy cannot clear any of these.
+ */
+export function rewriteContactBlocker(lead: RewriteLeadBlockerInput | null | undefined): string | null {
+  if (!lead) return "Missing prospect record";
+  const status = String(lead.status ?? "").toLowerCase();
+  if (status === "replied") return "Contact already replied";
+  if (
+    status === "suppressed" ||
+    status === "opted_out" ||
+    status === "unsubscribed" ||
+    status === "do_not_contact" ||
+    lead.do_not_contact === true
+  ) {
+    return "Contact opted out";
+  }
+  if (status === "disqualified") {
+    const detail: string[] = [];
+    if (typeof lead.score === "number") detail.push(`score ${lead.score}/100`);
+    const category = lead.score_reason?.category;
+    if (category) detail.push(String(category).replace(/_/g, " "));
+    const reason = lead.score_reason?.disqualification_reason || lead.score_reason?.disqualify_reason;
+    if (reason) detail.push(String(reason));
+    return detail.length
+      ? `Contact is disqualified (${detail.join(" · ")})`
+      : "Contact is disqualified";
+  }
+  if (status === "converted") return "Contact is converted";
+  if (status === "stopped") return "Contact is stopped";
+  const email = (lead.email ?? "").trim();
+  if (!email) return "Missing email address";
+  if (!REWRITE_EMAIL_SHAPE.test(email)) return "Invalid email address";
+  if (status === "bounced") return "Email previously bounced";
+  return null;
+}
+
+/** A Studio item counts as ready only when rewritten AND not contact-blocked. */
+export function isRewriteItemReady(item: {
+  status: RewriteItemStatus;
+  contactBlocker?: string | null;
+}): boolean {
+  return item.status === "rewritten" && !item.contactBlocker;
+}
+
+export interface RewriteStudioCounts {
+  ready: number;
+  pending: number;
+  retry: number;
+  saved: number;
+  skipped: number;
+  blocked: number;
+  total: number;
+}
+
+/**
+ * One bucket per row, so the Studio counts always add up to the queue
+ * total. Contact-blocked rows are their own bucket — never ready, never
+ * pending — whatever their rewrite status.
+ */
+export function countRewriteStudioItems(
+  items: Array<{ status: RewriteItemStatus; contactBlocker?: string | null }>,
+): RewriteStudioCounts {
+  const counts: RewriteStudioCounts = {
+    ready: 0, pending: 0, retry: 0, saved: 0, skipped: 0, blocked: 0, total: items.length,
+  };
+  for (const item of items) {
+    if (item.contactBlocker && item.status !== "accepted") {
+      counts.blocked += 1;
+    } else if (item.status === "rewritten") counts.ready += 1;
+    else if (item.status === "accepted") counts.saved += 1;
+    else if (item.status === "skipped") counts.skipped += 1;
+    else if (item.status === "pending") counts.pending += 1;
+    else counts.retry += 1;
+  }
+  return counts;
 }

@@ -32,7 +32,7 @@ import type {
   GatekeeperReport,
 } from "./types";
 
-export type GatekeeperIntent = "send" | "schedule";
+export type GatekeeperIntent = "send" | "schedule" | "approve";
 
 export interface GatekeeperBatchResult {
   passed: GatekeeperInspection[];

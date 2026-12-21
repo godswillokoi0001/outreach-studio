@@ -24,6 +24,7 @@ import { runBatchUntilDone } from "@/lib/resilience/client-runner";
 import { MAX_PROCESS_ATTEMPTS } from "@/lib/resilience/policy";
 import { runStudioQueue, studioProspectLabel } from "@/lib/studio-queue";
 import {
+  countRewriteStudioItems,
   type ApprovedRewriteMessage,
   type EmailRewriteItem,
   type EmailRewriteWorkspaceState,
@@ -60,7 +61,7 @@ interface EmailRewriteWorkspaceProps {
   onOpenHeldByGatekeeper?: () => void;
 }
 
-type StatusFilter = "all" | "ready" | "pending" | "retry";
+type StatusFilter = "all" | "ready" | "pending" | "retry" | "blocked";
 
 interface ActionResponse {
   workspace: EmailRewriteWorkspaceState;
@@ -119,6 +120,8 @@ interface StudioRow extends EmailRewriteItem {
   label: string;
   effectiveStatus: RewriteItemStatus;
   failureReason?: string;
+  /** Contact blocker (disqualified/opted out/no email…): never ready. */
+  blocker: string | null;
 }
 
 const BATCH_SIZES = [10, 25] as const;
@@ -265,38 +268,38 @@ export function EmailRewriteWorkspace({
         }),
         effectiveStatus,
         failureReason: localFailure && !settled ? localFailure.reason : item.statusReason,
+        blocker: item.contactBlocker ?? promoteHolds[item.messageId] ?? null,
       };
     });
-  }, [workspace, itemFailures]);
+  }, [workspace, itemFailures, promoteHolds]);
 
   // Keep /review's direct-entry badge in step with what is actually queued.
   useEffect(() => {
     onQueueCountChange?.(rows.length);
   }, [rows.length, onQueueCountChange]);
 
-  const counts = useMemo(() => {
-    const c = { ready: 0, pending: 0, retry: 0, saved: 0, skipped: 0 };
-    for (const row of rows) {
-      if (row.effectiveStatus === "rewritten") c.ready += 1;
-      else if (row.effectiveStatus === "accepted") c.saved += 1;
-      else if (row.effectiveStatus === "skipped") c.skipped += 1;
-      else if (row.effectiveStatus === "pending") c.pending += 1;
-      // Anything else is a hard failure that survived every automatic retry.
-      else c.retry += 1;
-    }
-    return c;
-  }, [rows]);
+  const counts = useMemo(
+    () =>
+      countRewriteStudioItems(
+        rows.map((row) => ({ status: row.effectiveStatus, contactBlocker: row.blocker })),
+      ),
+    [rows],
+  );
 
   const filteredRows = useMemo(() => {
     if (statusFilter === "all") return rows;
-    if (statusFilter === "ready") return rows.filter((r) => r.effectiveStatus === "rewritten");
-    if (statusFilter === "pending") return rows.filter((r) => r.effectiveStatus === "pending");
+    if (statusFilter === "blocked") return rows.filter((r) => r.blocker && r.effectiveStatus !== "accepted");
+    if (statusFilter === "ready")
+      return rows.filter((r) => r.effectiveStatus === "rewritten" && !r.blocker);
+    if (statusFilter === "pending")
+      return rows.filter((r) => r.effectiveStatus === "pending" && !r.blocker);
     return rows.filter(
       (r) =>
-        r.effectiveStatus === "system_retry" ||
-        r.effectiveStatus === "failed" ||
-        r.effectiveStatus === "rejected" ||
-        r.effectiveStatus === "needs_attention",
+        !r.blocker &&
+        (r.effectiveStatus === "system_retry" ||
+          r.effectiveStatus === "failed" ||
+          r.effectiveStatus === "rejected" ||
+          r.effectiveStatus === "needs_attention"),
     );
   }, [rows, statusFilter]);
 
@@ -306,7 +309,10 @@ export function EmailRewriteWorkspace({
   }, [filteredRows, activeMessageId]);
 
   const readyIds = useMemo(
-    () => rows.filter((r) => r.effectiveStatus === "rewritten").map((r) => r.messageId),
+    () =>
+      rows
+        .filter((r) => r.effectiveStatus === "rewritten" && !r.blocker)
+        .map((r) => r.messageId),
     [rows],
   );
 
@@ -316,10 +322,11 @@ export function EmailRewriteWorkspace({
       rows
         .filter(
           (r) =>
-            r.effectiveStatus === "pending" ||
-            r.effectiveStatus === "system_retry" ||
-            r.effectiveStatus === "needs_attention" ||
-            r.effectiveStatus === "failed",
+            !r.blocker &&
+            (r.effectiveStatus === "pending" ||
+              r.effectiveStatus === "system_retry" ||
+              r.effectiveStatus === "needs_attention" ||
+              r.effectiveStatus === "failed"),
         )
         .map((r) => ({ messageId: r.messageId, label: r.label })),
     [rows],
@@ -968,7 +975,11 @@ export function EmailRewriteWorkspace({
     return () => onBusyChange?.(false);
   }, [busy, onBusyChange]);
   const isReadyRow = (row: StudioRow | null) =>
-    Boolean(row && (row.effectiveStatus === "rewritten" || row.effectiveStatus === "accepted"));
+    Boolean(
+      row &&
+        !row.blocker &&
+        (row.effectiveStatus === "rewritten" || row.effectiveStatus === "accepted"),
+    );
   const hasRewriteCopy = Boolean(
     activeRow?.rewrittenBody?.trim() && activeRow.rewrittenBody !== activeRow.originalBody,
   );
@@ -979,7 +990,7 @@ export function EmailRewriteWorkspace({
       ? `${job.currentStep || "Rewriting…"} · ${job.progressPct}%`
       : rows.length === 0
         ? "Nothing queued — load a batch to start."
-        : `${counts.ready} ready · ${counts.pending} pending${counts.retry > 0 ? ` · ${counts.retry} needs retry` : ""}`;
+        : `${counts.ready} ready · ${counts.pending} pending${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}${counts.retry > 0 ? ` · ${counts.retry} needs retry` : ""}`;
 
   const progressPct = queueRunning
     ? Math.round(((Math.max(1, queue!.index) - 1) / Math.max(1, queue!.total)) * 100)
@@ -993,6 +1004,9 @@ export function EmailRewriteWorkspace({
     ["all", "All", rows.length],
     ["ready", "Ready to approve", counts.ready],
     ["pending", "Pending", counts.pending],
+    ...(counts.blocked > 0
+      ? ([["blocked", "Blocked", counts.blocked]] as Array<[StatusFilter, string, number]>)
+      : []),
     ...(counts.retry > 0 ? ([["retry", "Needs Retry", counts.retry]] as Array<[StatusFilter, string, number]>) : []),
   ];
 
@@ -1467,6 +1481,7 @@ export function EmailRewriteWorkspace({
                                     (queueRunning && row.effectiveStatus === "needs_attention")
                                   }
                                   held={Boolean(holds[row.messageId])}
+                                  blocked={Boolean(row.blocker)}
                                 />
                               </div>
                               <div
@@ -1480,7 +1495,22 @@ export function EmailRewriteWorkspace({
                               >
                                 {row.rewrittenSubject || row.originalSubject || "(no subject)"}
                               </div>
-                              {row.failureReason &&
+                              {row.blocker && (
+                                <div
+                                  className="tiny"
+                                  title={row.blocker}
+                                  style={{
+                                    marginTop: 3,
+                                    color: "var(--bad, #dc2626)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {row.blocker}
+                                </div>
+                              )}
+                              {!row.blocker && row.failureReason &&
                                 row.effectiveStatus !== "rewritten" &&
                                 row.effectiveStatus !== "accepted" && (
                                   <div
@@ -1593,9 +1623,16 @@ export function EmailRewriteWorkspace({
                           </div>
                         </div>
 
-                        {promoteHolds[activeRow.messageId] && (
+                        {activeRow.blocker && (
                           <Banner tone="warn">
-                            <strong>Not saved:</strong> {promoteHolds[activeRow.messageId]}
+                            <strong>Blocked:</strong> {activeRow.blocker}. This email cannot be
+                            approved or scheduled while the contact is in this state, so it is
+                            not counted as ready.{" "}
+                            <Link href="/leads" style={{ textDecoration: "underline" }}>
+                              Review the contact in Leads
+                            </Link>{" "}
+                            — re-qualifying or fixing the address there, then reloading the
+                            Studio, clears this. Nothing was saved or sent.
                           </Banner>
                         )}
 
@@ -1634,7 +1671,7 @@ export function EmailRewriteWorkspace({
                           </Banner>
                         )}
 
-                        {activeRow.failureReason && !isReadyRow(activeRow) && (
+                        {activeRow.failureReason && !activeRow.blocker && !isReadyRow(activeRow) && (
                           <Banner tone={activeRow.effectiveStatus === "pending" ? "info" : "warn"}>
                             <strong>{activeRow.effectiveStatus === "failed" ? "Failed:" : "Note:"}</strong>{" "}
                             {activeRow.failureReason}
@@ -1864,7 +1901,12 @@ export function EmailRewriteWorkspace({
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
-                              disabled={busy}
+                              disabled={busy || Boolean(activeRow.blocker)}
+                              title={
+                                activeRow.blocker
+                                  ? "Rewriting cannot clear a contact blocker — fix the contact in Leads first"
+                                  : undefined
+                              }
                               onClick={() => setRegenOpen((v) => !v)}
                               aria-expanded={regenOpen}
                             >
@@ -1983,10 +2025,12 @@ function StatusBadge({
   status,
   rewriting,
   held,
+  blocked,
 }: {
   status: RewriteItemStatus;
   rewriting: boolean;
   held?: boolean;
+  blocked?: boolean;
 }) {
   if (rewriting) {
     return (
@@ -1996,6 +2040,7 @@ function StatusBadge({
       </span>
     );
   }
+  if (blocked && status !== "accepted") return <Badge tone="bad">Blocked</Badge>;
   if (status === "rewritten") return <Badge tone={held ? "warn" : "ok"}>{held ? "Needs fixes" : "Ready to approve"}</Badge>;
   if (status === "accepted") return <Badge tone="info">Saved</Badge>;
   if (status === "system_retry") return <Badge tone="warn">Needs retry</Badge>;

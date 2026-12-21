@@ -188,3 +188,92 @@ export function bulkApprovalSummaryText(result: BulkApprovalResult): string {
   if (other > 0) parts.push(`${other} skipped for other reasons (see details)`);
   return `${parts.join("; ")}. Nothing was sent.`;
 }
+
+/**
+ * Gatekeeper states that still need a check before approval is even
+ * possible. `held`/`blocked` already have a verdict (fix them, don't just
+ * re-check in bulk); `passed` needs no check. NULL/unknown/missing is
+ * unchecked — never treated as passed.
+ */
+export function isGatekeeperUnchecked(status: string | null | undefined): boolean {
+  return status !== "passed" && status !== "held" && status !== "blocked";
+}
+
+export interface CheckAndApproveCandidate extends ApprovalCandidate {
+  /** False when the recipient address is missing/invalid. Defaults to true. */
+  sendable?: boolean;
+}
+
+export interface CheckAndApprovePartition {
+  /** Awaiting-approval, sendable, not yet Gatekeeper-checked: check these. */
+  checkIds: string[];
+  /** Already Gatekeeper-passed: approve without re-checking. */
+  passedIds: string[];
+  /** Everything else, explained — never checked into approval, never approved. */
+  skipped: ApprovalSkip[];
+}
+
+/**
+ * Partition a bulk scope for the "Check & approve" flow. Only
+ * awaiting-approval initial emails enter the flow; held/blocked keep their
+ * verdict and are skipped with a reason, exactly like bulk approval.
+ */
+export function partitionCheckAndApprove(
+  rows: CheckAndApproveCandidate[],
+): CheckAndApprovePartition {
+  const checkIds: string[] = [];
+  const passedIds: string[] = [];
+  const skipped: ApprovalSkip[] = [];
+  for (const row of rows) {
+    const id = row.id;
+    if (row.kind === "followup" || row.kind === "reply" || (row.step != null && Number(row.step) > 1)) {
+      skipped.push({ id, category: "ineligible", reason: "Follow-ups and replies are approved in their own queues, not Email Review." });
+      continue;
+    }
+    if (row.status === "approved" || row.status === "scheduled") {
+      skipped.push({ id, category: "already_approved", reason: "Already approved — nothing to do." });
+      continue;
+    }
+    if (row.status !== "pending_approval") {
+      skipped.push({
+        id,
+        category: "ineligible",
+        reason: `This email is ${String(row.status ?? "in an unknown state").replace(/_/g, " ")}, so it cannot be checked or approved here.`,
+      });
+      continue;
+    }
+    if (row.sendable === false) {
+      skipped.push({ id, category: "ineligible", reason: "No usable recipient email address, so this email cannot be approved." });
+      continue;
+    }
+    if (row.gatekeeper_status === "passed") passedIds.push(id);
+    else if (row.gatekeeper_status === "held") {
+      skipped.push({ id, category: "held", reason: "Held by the Gatekeeper — fix it in the Held tab, then approve." });
+    } else if (row.gatekeeper_status === "blocked") {
+      skipped.push({ id, category: "blocked", reason: "Blocked by the Gatekeeper — it cannot be approved." });
+    } else if (isGatekeeperUnchecked(row.gatekeeper_status)) {
+      checkIds.push(id);
+    }
+  }
+  return { checkIds: dedupeIds(checkIds), passedIds: dedupeIds(passedIds), skipped };
+}
+
+export interface CheckAndApproveCounts {
+  checked: number;
+  approved: number;
+  held: number;
+  blocked: number;
+  skipped: number;
+}
+
+/** Honest final counts for a check-then-approve run; never overclaims. */
+export function checkAndApproveSummaryText(counts: CheckAndApproveCounts): string {
+  const parts = [
+    `${counts.checked} checked`,
+    `${counts.approved} passed and approved`,
+  ];
+  if (counts.held) parts.push(`${counts.held} held by the Gatekeeper`);
+  if (counts.blocked) parts.push(`${counts.blocked} blocked`);
+  if (counts.skipped) parts.push(`${counts.skipped} skipped with a reason`);
+  return `${parts.join("; ")}. Nothing was sent.`;
+}
