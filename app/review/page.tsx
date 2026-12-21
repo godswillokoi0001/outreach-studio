@@ -2272,9 +2272,10 @@ export default function ReviewPage() {
         meta={
           <>
             <strong>{viewApprovableCount} ready to approve</strong>
-            {viewUncheckedCount > 0 ? <span> · {viewUncheckedCount} not checked yet</span> : null}
-            <span>
-              {" · "}
+            {viewUncheckedCount > 0 ? (
+              <span className="wk-meta-line">{viewUncheckedCount} not checked yet</span>
+            ) : null}
+            <span className="wk-meta-line">
               {counts.approved > 0
                 ? `${counts.approved} approved · ready to schedule`
                 : "Nothing waiting to schedule"}

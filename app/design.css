@@ -1362,6 +1362,9 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
 .wk-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .wk-date { font-size: 12px; color: var(--muted); text-align: right; max-width: 260px; line-height: 1.6; }
 .wk-date strong { display: block; color: var(--ink-2); font-weight: 500; }
+/* Header meta segments stack as whole lines: a segment never wraps
+   mid-phrase and orphans its last word (e.g. "ready to / schedule"). */
+.wk-date .wk-meta-line { display: block; white-space: nowrap; }
 
 .dash-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .dash-kpi {
@@ -1498,7 +1501,7 @@ html[data-theme="dark"] .brand-loader-overlay { background: rgba(13, 16, 20, 0.7
 }
 .settings-nav a:hover { background: var(--surface-2); color: var(--ink); text-decoration: none; }
 .settings-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-#profile, #sign-in, #sender, #footer, #ai-engine, #operator, #sending, #suppression, #data { scroll-margin-top: 76px; }
+#profile, #sign-in, #google, #sender, #footer, #ai-engine, #operator, #sending, #suppression, #knowledge-base, #data, #activity { scroll-margin-top: 76px; }
 .settings-rail-title { font-size: 13px; font-weight: 600; color: var(--ink); }
 .settings-rail-text { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.5; }
 .settings-panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: 20px; }
@@ -3153,6 +3156,16 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
 }
 .segmented .btn.segmented-on:hover,
 .btn.segmented-on:hover { background: var(--ink); color: var(--surface); }
+
+/* Follow-ups status tabs render as filled pills inside the workspace head,
+   not underline tabs: size to content and pad the pill text properly. */
+.followups-workspace-head .segmented {
+  width: auto; border-bottom: 0; margin: 0; gap: 6px;
+  overflow: visible; flex-wrap: wrap;
+}
+.followups-workspace-head .segmented [role="tab"] {
+  min-height: 34px; padding: 0 12px; border-radius: 999px;
+}
 
 /* Overflow menus: roomy, readable items with a clear danger tone. */
 .action-menu { min-width: 260px; max-width: min(92vw, 360px); }

@@ -398,7 +398,9 @@ export default function SettingsPage() {
         <a href="#operator">Operator</a>
         <a href="#sending">Sending rules</a>
         <a href="#suppression">Suppression</a>
+        <a href="#knowledge-base">Knowledge base</a>
         <a href="#data">Data</a>
+        <a href="#activity">Activity</a>
       </nav>
 
       <div className="stack">
@@ -917,6 +919,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="knowledge-base"
           title="Knowledge Base & Onboarding Profile"
           sub="Your structured business Knowledge Base powers Growth Advisor, Analyse, Prospect Research, and Outreach."
         >
@@ -974,6 +977,7 @@ export default function SettingsPage() {
         </Card>
 
         <Card
+          id="activity"
           title="Recent activity log"
           sub="Audit trail entries recorded across your workspace. Clearing logs does not delete leads, campaigns, or analysis results."
           actions={

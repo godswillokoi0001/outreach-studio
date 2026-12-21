@@ -181,6 +181,7 @@
 }
 .camp-row {
   text-align: left; width: 100%; display: grid; gap: 5px;
+  grid-template-columns: minmax(0, 1fr);
   background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
   padding: 11px 12px; cursor: pointer; font: inherit; color: inherit;
   transition: border-color 0.16s var(--ease), box-shadow 0.16s var(--ease), background 0.16s var(--ease);
@@ -199,6 +200,7 @@
 .camp-row-status {
   font-size: 9.6px; letter-spacing: 0.09em; text-transform: uppercase;
   color: var(--muted); font-weight: 600; flex: 0 0 auto;
+  white-space: nowrap; margin-right: -0.09em;
 }
 .camp-row-bar { display: block; height: 5px; margin-top: 4px; border-radius: 20px; background: var(--line-soft); overflow: hidden; }
 .camp-row-bar > span {

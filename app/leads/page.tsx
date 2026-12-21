@@ -496,7 +496,7 @@ export default function LeadsPage() {
               {/* Qualification Filter */}
               <select
                 className="select"
-                style={{ width: 170 }}
+                style={{ width: 212, maxWidth: "100%" }}
                 value={qualFilter}
                 onChange={(e) => {
                   setQualFilter(e.target.value as "all" | "qualified" | "not_qualified" | "needs_review");
