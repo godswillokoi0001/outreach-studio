@@ -20,7 +20,7 @@ import { Badge, Banner, Card } from "@/components/ui";
 import { getAccessToken } from "@/lib/auth";
 import { getProviderMeta, type UserAiKeyPublic, type UserAiSettings } from "@/lib/llm/types";
 import { authedPost, errorMessage } from "@/lib/client";
-import { EMPTY_WORKSPACE_STATUS, workspaceCanSend, workspaceStatus, type WorkspaceStatus } from "@/lib/workspace";
+import { fetchWorkspaceStatus, workspaceCanSend, type WorkspaceStatus } from "@/lib/workspace";
 import { SenderIdentityDetails, useSenderIdentity } from "@/components/SenderIdentity";
 
 export default function IntegrationsPage() {
@@ -34,6 +34,8 @@ export default function IntegrationsPage() {
   const [aiGatewayState, setAiGatewayState] = useState<{ settings: UserAiSettings; keys: UserAiKeyPublic[] } | null>(null);
   // Until the AI settings load finishes, the card must not claim a mode.
   const [aiChecked, setAiChecked] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   // Read the OAuth result from the URL on render instead of mirroring it into
   // state from an effect.
@@ -52,36 +54,45 @@ export default function IntegrationsPage() {
     void (async () => {
       try {
         const token = await getAccessToken();
-        if (token) {
-          const res = await fetch("/api/account/ai-provider", {
-            headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-            cache: "no-store",
-          });
-          if (res.ok && active) {
-            const text = await res.text();
-            try {
-              const payload = (text ? JSON.parse(text) : null) as {
-                settings: UserAiSettings;
-                keys: UserAiKeyPublic[];
-              } | null;
-              if (payload) setAiGatewayState(payload);
-            } catch {
-              /* ignore non-JSON fallback */
-            }
-          }
+        if (!token) throw new Error("Sign in again to check the AI engine.");
+        const res = await fetch("/api/account/ai-provider", {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+          cache: "no-store",
+        });
+        const text = await res.text();
+        type AiPayload = { settings: UserAiSettings; keys: UserAiKeyPublic[]; error?: string };
+        let payload: AiPayload | null = null;
+        try {
+          payload = text ? (JSON.parse(text) as AiPayload) : null;
+        } catch {
+          payload = null;
         }
-      } catch {
-        if (active) setAiGatewayState(null);
+        if (!res.ok || !payload?.settings) {
+          throw new Error(payload?.error || `AI settings could not be loaded (HTTP ${res.status}).`);
+        }
+        if (active) {
+          setAiGatewayState(payload);
+          setAiError(null);
+        }
+      } catch (err) {
+        if (active) {
+          setAiGatewayState(null);
+          setAiError(errorMessage(err));
+        }
       } finally {
         if (active) setAiChecked(true);
       }
     })();
-    workspaceStatus().then(
+    fetchWorkspaceStatus().then(
       (next) => {
-        if (active) setStatus(next);
+        if (active) {
+          setStatus(next);
+          setStatusError(null);
+        }
       },
-      () => {
-        if (active) setStatus({ ...EMPTY_WORKSPACE_STATUS });
+      (err) => {
+        // Unknown is not "not connected": keep status null and say so.
+        if (active) setStatusError(errorMessage(err));
       },
     );
     return () => {
@@ -90,7 +101,13 @@ export default function IntegrationsPage() {
   }, [user.uid, workspaceToken]);
 
   const loadStatus = async () => {
-    setStatus(await workspaceStatus());
+    try {
+      setStatus(await fetchWorkspaceStatus());
+      setStatusError(null);
+    } catch (err) {
+      setStatusError(errorMessage(err));
+      throw err;
+    }
   };
 
   const testGemini = async () => {
@@ -144,6 +161,8 @@ export default function IntegrationsPage() {
       toast.success("Google disconnected", "Gmail and Sheets access was removed. Connect again any time.");
     } catch (err) {
       setNote({ tone: "bad", text: errorMessage(err) });
+      toast.error("Google was not fully disconnected", errorMessage(err));
+      await loadStatus().catch(() => undefined);
     } finally {
       setBusy(null);
     }
@@ -186,7 +205,9 @@ export default function IntegrationsPage() {
           title="Google — Gmail and Sheets"
           sub="Send approved email from your own inbox, read replies, and import or update spreadsheets."
           actions={
-            status === null && !workspaceToken ? (
+            statusError && !workspaceToken ? (
+              <Badge tone="bad">Couldn&apos;t check</Badge>
+            ) : status === null && !workspaceToken ? (
               <Badge tone="info">Checking…</Badge>
             ) : !connected ? (
               <Badge tone="warn">Not connected</Badge>
@@ -199,6 +220,18 @@ export default function IntegrationsPage() {
             )
           }
         >
+          {statusError && (
+            <div style={{ marginBottom: 12 }}>
+              <Banner tone="bad">
+                <div className="row" style={{ justifyContent: "space-between", width: "100%", gap: 10, flexWrap: "wrap" }}>
+                  <span>Google connection status could not be checked: {statusError}</span>
+                  <button type="button" className="btn btn-sm" disabled={busy !== null} onClick={() => void loadStatus().catch(() => undefined)}>
+                    Retry
+                  </button>
+                </div>
+              </Banner>
+            </div>
+          )}
           <div style={{ marginBottom: 14 }}>
             {connected ? (
               <SenderIdentityDetails
@@ -235,10 +268,16 @@ export default function IntegrationsPage() {
                 icon: FileSpreadsheet,
                 name: "Google Sheets",
                 body: "Import prospects from spreadsheets; write campaign statuses back.",
-                badge: connected ? (
-                  <Badge tone="ok">Connected</Badge>
-                ) : (
+                badge: statusError && !status ? (
+                  <Badge tone="bad">Couldn&apos;t check</Badge>
+                ) : !connected ? (
                   <Badge tone="warn">Not connected</Badge>
+                ) : status?.canUseSheets ? (
+                  <Badge tone="ok">Connected</Badge>
+                ) : status?.scopeState === "missing_scopes" ? (
+                  <Badge tone="bad">No Sheets permission</Badge>
+                ) : (
+                  <Badge tone="warn">Sheets permission not verified</Badge>
                 ),
               },
             ].map((service, index) => {
@@ -315,11 +354,13 @@ export default function IntegrationsPage() {
               </button>
             )}
             <span className="tiny">
-              {persistent
-                ? "Stays connected across reloads. Access is stored encrypted."
-                : connected
-                  ? "Connected for this session only — you may be asked to reconnect after a reload."
-                  : "Connect once to send approved email and sync replies."}
+              {statusError && !status
+                ? "Connection status is unknown until the check above succeeds."
+                : persistent
+                  ? "Stays connected across reloads. Access is stored encrypted."
+                  : connected
+                    ? "Connected for this session only — you may be asked to reconnect after a reload."
+                    : "Connect once to send approved email and sync replies."}
             </span>
           </div>
 
@@ -336,6 +377,8 @@ export default function IntegrationsPage() {
           actions={
             !aiChecked ? (
               <Badge tone="info">Checking…</Badge>
+            ) : aiError ? (
+              <Badge tone="bad">Couldn&apos;t check</Badge>
             ) : aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider ? (
               <Badge tone="ok">
                 Your own key · {getProviderMeta(aiGatewayState.settings.activeProvider).label}
@@ -349,7 +392,9 @@ export default function IntegrationsPage() {
             <span style={{ fontSize: 13 }}>
               {!aiChecked
                 ? "Checking which AI is active…"
-                : aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider
+                : aiError
+                  ? `AI settings could not be loaded: ${aiError}`
+                  : aiGatewayState?.settings.mode === "byok" && aiGatewayState.settings.activeProvider
                   ? `Your own key is active: every AI call uses ${getProviderMeta(aiGatewayState.settings.activeProvider).label} · ${aiGatewayState.settings.activeModel || "default model"}.`
                   : "Built-in AI is active and picks a working provider automatically. You can switch to your own key in Settings."}
             </span>

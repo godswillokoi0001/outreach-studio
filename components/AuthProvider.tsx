@@ -298,12 +298,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWorkspacePersistent(false);
     setCanSend(null);
     setWorkspaceIssue(null);
-    try {
-      const { disconnectWorkspace: clearOnServer } = await import("@/lib/workspace");
-      await clearOnServer();
-    } catch {
-      // The browser copy is already gone; the server copy is best-effort.
-    }
+    // Local state is cleared above; a server failure still propagates so
+    // the caller can warn that the stored connection may remain.
+    const { disconnectWorkspace: clearOnServer } = await import("@/lib/workspace");
+    await clearOnServer();
   }, []);
 
   const signOut = async () => {

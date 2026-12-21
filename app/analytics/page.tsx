@@ -17,11 +17,11 @@ type Metrics = Awaited<ReturnType<typeof loadAnalyticsBundle>>;
 
 const FUNNEL_STEPS: [string, string][] = [
   ["total", "Leads imported"],
-  ["researched", "Researched"],
-  ["qualified", "Qualified"],
-  ["contacted", "Contacted"],
-  ["replied", "Replied"],
-  ["converted", "Converted"],
+  ["researched", "Researched leads"],
+  ["qualified", "Qualified leads"],
+  ["contacted", "Contacted leads"],
+  ["replied", "Replied leads"],
+  ["converted", "Converted leads"],
 ];
 
 export default function AnalyticsPage() {
@@ -55,8 +55,10 @@ export default function AnalyticsPage() {
     };
   }, [user.uid, reloadKey]);
 
+  const isEmpty = Boolean(data && data.totals.leads === 0 && data.delivery.sent === 0 && data.totals.replies === 0);
+
   const analyse = async () => {
-    if (!data) return;
+    if (!data || isEmpty || busy) return;
     setBusy(true);
     setFailure(null);
     try {
@@ -86,8 +88,7 @@ export default function AnalyticsPage() {
   const funnelValue = (key: string): number => {
     if (!data) return 0;
     if (key === "total") return data.totals.leads;
-    if (key === "contacted") return data.delivery.sentInitial;
-    if (key === "replied") return data.totals.replies;
+    // Distinct leads at each stage (computed in the metrics bundle).
     return data.funnel[key] ?? 0;
   };
 
@@ -103,7 +104,8 @@ export default function AnalyticsPage() {
           <button
             className="btn btn-sm btn-primary"
             onClick={() => void analyse()}
-            disabled={busy || !data}
+            disabled={busy || !data || isEmpty}
+            title={isEmpty ? "Import leads and send email before reviewing performance" : undefined}
             type="button"
           >
             {busy ? "Reviewing…" : "Review performance"}
@@ -116,7 +118,7 @@ export default function AnalyticsPage() {
         {failure && <Banner tone="bad">{failure}</Banner>}
         {loading && !data && <LoadingState label="Loading analytics…" lines={3} />}
 
-        {data && data.totals.leads === 0 && data.delivery.sent === 0 && data.totals.replies === 0 ? (
+        {isEmpty ? (
           <Card>
             <EmptyState
               title="No data yet"
@@ -139,14 +141,14 @@ export default function AnalyticsPage() {
 
             <div className="grid grid-auto analytics-stats">
               <Stat label="Leads" value={data.totals.leads} note={`${data.totals.campaigns} campaign${data.totals.campaigns === 1 ? "" : "s"}`} />
-              <Stat label="Gmail sends" value={data.delivery.sent} note={`${data.delivery.sentInitial} initial · ${data.delivery.sentFollowups} follow-ups · ${data.delivery.failed} failed`} />
-              <Stat label="Replies" value={data.totals.replies} note={`${data.totals.replyRate}% of sends`} accent={data.totals.replies > 0} />
+              <Stat label="Gmail sends" value={data.delivery.sent} note={`${data.delivery.sentInitial} initial · ${data.delivery.sentFollowups} follow-ups${data.delivery.sentReplies ? ` · ${data.delivery.sentReplies} replies sent` : ""} · ${data.delivery.failed} failed`} />
+              <Stat label="Replies" value={data.totals.replies} note={`${data.totals.replyRate}% of contacted leads replied`} accent={data.totals.replies > 0} />
               <Stat label="Positive replies" value={data.totals.positive} note="Interested or asking for details" />
               <Stat label="Awaiting approval" value={data.delivery.pending} note="Drafts in Email Review" />
             </div>
 
             <div className="grid grid-2">
-              <Card title="Pipeline" sub="Leads at each stage">
+              <Card title="Pipeline" sub="Distinct leads at each stage">
                 <div className="stack" style={{ gap: 8 }}>
                   {FUNNEL_STEPS.map(([key, text]) => {
                     const value = funnelValue(key);
@@ -256,7 +258,7 @@ export default function AnalyticsPage() {
                     },
                     {
                       key: "sent",
-                      header: "Sent",
+                      header: "Initial sent",
                       align: "right",
                       meta: true,
                       width: "76px",

@@ -72,6 +72,7 @@ export default function SentPage() {
       setMessages(m);
       setLeads(l);
       setOpens(o);
+      setError(null);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -91,6 +92,7 @@ export default function SentPage() {
         setMessages(m);
         setLeads(l);
         setOpens(o);
+        setError(null);
         setLoading(false);
       },
       (err) => {
@@ -242,6 +244,28 @@ export default function SentPage() {
     }
   };
 
+  const reconnectGoogle = async () => {
+    if (busy !== null) return;
+    setBusy("reconnect");
+    setError(null);
+    try {
+      const redirecting = await startGoogleConnection();
+      if (!redirecting) {
+        const ok = await reconnectWorkspace(true);
+        if (!ok) {
+          toast.error(
+            "Could not open Google sign-in",
+            "Open Integrations and reconnect Gmail there.",
+          );
+        }
+      }
+    } catch (err) {
+      toast.error("Could not open Google sign-in", errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const openStats = useMemo(() => {
     const map = new Map<string, { count: number; last: string }>();
     for (const event of opens) {
@@ -310,12 +334,21 @@ export default function SentPage() {
     try {
       const res = await cancelScheduledMessages(user.uid, { messageIds: ids });
       await reload();
-      toast.success(
-        res.updatedIds.length === 1
-          ? "Moved back to Approved."
-          : `Moved ${res.updatedIds.length} cancelled emails back to Approved.`,
-        "You can send or schedule them from Email Review.",
-      );
+      if (res.updatedIds.length === 0) {
+        toast.error("Nothing was moved", "Those emails are no longer cancelled, so they were left as they are.");
+      } else if (res.updatedIds.length < ids.length) {
+        toast.info(
+          `Moved ${res.updatedIds.length} of ${ids.length} back to Approved`,
+          "The rest were no longer cancelled and were left as they are.",
+        );
+      } else {
+        toast.success(
+          res.updatedIds.length === 1
+            ? "Moved back to Approved."
+            : `Moved ${res.updatedIds.length} cancelled emails back to Approved.`,
+          "You can send or schedule them from Email Review.",
+        );
+      }
       if (open && ids.includes(open.id)) setOpen(null);
     } catch (err) {
       setError(errorMessage(err));
@@ -328,7 +361,12 @@ export default function SentPage() {
     setBusy(`send:${id}`);
     setError(null);
     try {
-      await cancelScheduledMessages(user.uid, { messageIds: [id] });
+      const recovered = await cancelScheduledMessages(user.uid, { messageIds: [id] });
+      if (!recovered.updatedIds.includes(id)) {
+        await reload();
+        toast.error("Nothing was sent", "That email is no longer cancelled, so it was left as it is.");
+        return;
+      }
       const res = await sendMessageNow(user.uid, id);
       await reload();
       toast.success("Sent now", res.info);
@@ -344,7 +382,12 @@ export default function SentPage() {
     setBusy(`schedule:${id}`);
     setError(null);
     try {
-      await cancelScheduledMessages(user.uid, { messageIds: [id] });
+      const recovered = await cancelScheduledMessages(user.uid, { messageIds: [id] });
+      if (!recovered.updatedIds.includes(id)) {
+        await reload();
+        toast.error("Nothing was scheduled", "That email is no longer cancelled, so it was left as it is.");
+        return;
+      }
       const res = await runWithAutoRetry({
         label: "Reschedule canceled email",
         execute: () => scheduleApprovedMessages(user.uid, { ids: [id] }),
@@ -405,10 +448,16 @@ export default function SentPage() {
     options?: { isBatchUnfixable?: boolean; deleteUncontactableLead?: boolean; skipConfirm?: boolean },
   ) => {
     if (ids.length === 0) return;
-    if (!options?.skipConfirm && (ids.length > 1 || options?.isBatchUnfixable)) {
+    if (!options?.skipConfirm) {
+      const leadNote = options?.deleteUncontactableLead
+        ? " The prospect record will also be deleted if it cannot be contacted."
+        : "";
       const ok = await confirmDialog({
-        title: `Delete ${ids.length} failed email${ids.length === 1 ? "" : "s"} that can't be fixed?`,
-        message: "They will be removed permanently and will not reappear.",
+        title:
+          ids.length === 1
+            ? "Delete this failed email?"
+            : `Delete ${ids.length} failed emails${options?.isBatchUnfixable ? " that can't be fixed" : ""}?`,
+        message: `${ids.length === 1 ? "It" : "They"} will be removed permanently and will not reappear.${leadNote}`,
         confirmLabel: "Delete",
         tone: "bad",
       });
@@ -437,9 +486,12 @@ export default function SentPage() {
       ),
     [rows, tab],
   );
+  const maxPage = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, maxPage);
+  // safePage clamps rendering and the pager when the list shrinks.
   const paged = useMemo(
-    () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-    [filtered, page],
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage],
   );
   const openDiag =
     open && (open.status === "failed" || open.status === "bounced")
@@ -593,7 +645,6 @@ export default function SentPage() {
                 onDismiss={() => setFixLiveState(null)}
                 onDeleteMessage={(id) =>
                   void deleteUnfixableFailed([id], {
-                    skipConfirm: true,
                     deleteUncontactableLead: true,
                   })
                 }
@@ -716,7 +767,6 @@ export default function SentPage() {
                               disabled={busy !== null}
                               onClick={() =>
                                 void deleteUnfixableFailed([message.id], {
-                                  skipConfirm: true,
                                   deleteUncontactableLead: true,
                                 })
                               }
@@ -741,9 +791,9 @@ export default function SentPage() {
                               type="button"
                               className="btn btn-sm btn-primary"
                               disabled={busy !== null}
-                              onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                              onClick={() => void reconnectGoogle()}
                             >
-                              Reconnect Google
+                              {busy === "reconnect" ? "Opening Google…" : "Reconnect Google"}
                             </button>
                             <button
                               type="button"
@@ -751,7 +801,7 @@ export default function SentPage() {
                               title="Delete this failed email"
                               aria-label="Delete this failed email"
                               disabled={busy !== null}
-                              onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                              onClick={() => void deleteUnfixableFailed([message.id], {})}
                             >
                               <Trash2 size={12} aria-hidden="true" />
                             </button>
@@ -772,7 +822,7 @@ export default function SentPage() {
                               title="Delete this failed email"
                               aria-label="Delete this failed email"
                               disabled={busy !== null}
-                              onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                              onClick={() => void deleteUnfixableFailed([message.id], {})}
                             >
                               <Trash2 size={12} aria-hidden="true" />
                             </button>
@@ -874,7 +924,6 @@ export default function SentPage() {
                                     disabled={busy !== null}
                                     onClick={() =>
                                       void deleteUnfixableFailed([message.id], {
-                                        skipConfirm: true,
                                         deleteUncontactableLead: true,
                                       })
                                     }
@@ -899,7 +948,7 @@ export default function SentPage() {
                                     type="button"
                                     className="btn btn-sm btn-primary"
                                     disabled={busy !== null}
-                                    onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                                    onClick={() => void reconnectGoogle()}
                                   >
                                     Reconnect Google
                                   </button>
@@ -909,7 +958,7 @@ export default function SentPage() {
                                     title="Delete this failed email"
                                     aria-label="Delete this failed email"
                                     disabled={busy !== null}
-                                    onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                                    onClick={() => void deleteUnfixableFailed([message.id], {})}
                                   >
                                     <Trash2 size={12} aria-hidden="true" />
                                   </button>
@@ -930,7 +979,7 @@ export default function SentPage() {
                                     title="Delete this failed email"
                                     aria-label="Delete this failed email"
                                     disabled={busy !== null}
-                                    onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
+                                    onClick={() => void deleteUnfixableFailed([message.id], {})}
                                   >
                                     <Trash2 size={12} aria-hidden="true" />
                                   </button>
@@ -983,7 +1032,7 @@ export default function SentPage() {
             </>
           )}
           <div style={{ padding: "0 16px 14px" }}>
-            <Pager page={page} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
+            <Pager page={safePage} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
           </div>
         </Card>
       </div>
@@ -1071,7 +1120,6 @@ export default function SentPage() {
                         disabled={busy !== null}
                         onClick={() =>
                           void deleteUnfixableFailed([open.id], {
-                            skipConfirm: true,
                             deleteUncontactableLead: true,
                           })
                         }
@@ -1095,15 +1143,15 @@ export default function SentPage() {
                         type="button"
                         className="btn btn-sm btn-primary"
                         disabled={busy !== null}
-                        onClick={() => void startGoogleConnection().catch(() => reconnectWorkspace())}
+                        onClick={() => void reconnectGoogle()}
                       >
-                        Reconnect Google
+                        {busy === "reconnect" ? "Opening Google…" : "Reconnect Google"}
                       </button>
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
                         disabled={busy !== null}
-                        onClick={() => void deleteUnfixableFailed([open.id], { skipConfirm: true })}
+                        onClick={() => void deleteUnfixableFailed([open.id], {})}
                       >
                         <Trash2 size={12} aria-hidden="true" />
                         Delete
@@ -1123,7 +1171,7 @@ export default function SentPage() {
                         type="button"
                         className="btn btn-sm btn-danger"
                         disabled={busy !== null}
-                        onClick={() => void deleteUnfixableFailed([open.id], { skipConfirm: true })}
+                        onClick={() => void deleteUnfixableFailed([open.id], {})}
                       >
                         <Trash2 size={12} aria-hidden="true" />
                         Delete

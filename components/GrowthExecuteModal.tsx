@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePersistedPageState } from "@/lib/usePersistedPageState";
 import {
   AlertTriangle,
@@ -84,8 +84,13 @@ export function GrowthExecuteModal({
     draftsCreated: number;
   } | null>(null);
   const [activeTab, setActiveTab] = useState<"prospects" | "plan">("prospects");
+  // One pipeline/save at a time; a second click must not start a parallel
+  // run whose results overwrite the first.
+  const busyRef = useRef(false);
 
   const runPipeline = async (startFrom: GrowthExecuteStage = "strategy") => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setGenerating(true);
     setError(null);
     setFailedStage(null);
@@ -140,6 +145,7 @@ export function GrowthExecuteModal({
       setFailedStage(PROGRESS_STEPS.find((s) => s.key === activeStage)?.key ?? startFrom);
       setError(errorMessage(err));
     } finally {
+      busyRef.current = false;
       setGenerating(false);
     }
   };
@@ -199,7 +205,12 @@ export function GrowthExecuteModal({
   };
 
   const handleApproveAndSave = async () => {
-    if (!blueprint) return;
+    if (!blueprint || busyRef.current) return;
+    if (blueprint.prospects.filter((prospect) => prospect.selected).length === 0) {
+      setError("Select at least one prospect before creating the campaign.");
+      return;
+    }
+    busyRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -218,6 +229,7 @@ export function GrowthExecuteModal({
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      busyRef.current = false;
       setSaving(false);
     }
   };
@@ -228,6 +240,7 @@ export function GrowthExecuteModal({
     <Modal
       open={open}
       onClose={onClose}
+      closeDisabled={generating || saving}
       title={recommendation ? recommendation.title : "Turn the plan into a campaign"}
       large
     >
@@ -294,12 +307,12 @@ export function GrowthExecuteModal({
               <div>{error}</div>
               <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                 {failedStage && runId && (
-                  <button type="button" className="btn btn-sm btn-primary" onClick={() => void runPipeline(failedStage)}>
+                  <button type="button" className="btn btn-sm btn-primary" disabled={generating || saving} onClick={() => void runPipeline(failedStage)}>
                     <RotateCcw size={13} />
                     Retry this step
                   </button>
                 )}
-                <button type="button" className="btn btn-sm" onClick={() => void runPipeline("strategy")}>
+                <button type="button" className="btn btn-sm" disabled={generating || saving} onClick={() => void runPipeline("strategy")}>
                   <RotateCcw size={13} />
                   Start over
                 </button>
@@ -387,6 +400,7 @@ export function GrowthExecuteModal({
                         <label className="row" style={{ gap: 8, cursor: "pointer", flex: 1 }}>
                           <input
                             type="checkbox"
+                            disabled={saving}
                             checked={prospect.selected}
                             onChange={() => toggleProspect(prospect.id)}
                           />
@@ -422,6 +436,7 @@ export function GrowthExecuteModal({
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm btn-icon"
+                            disabled={saving}
                             onClick={() => removeProspect(prospect.id)}
                             title="Remove prospect"
                             aria-label={`Remove ${prospect.business}`}
@@ -641,7 +656,7 @@ export function GrowthExecuteModal({
             )}
 
             <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10, marginTop: 6 }}>
-              <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
+              <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving || generating}>
                 Cancel
               </button>
               <div className="row" style={{ gap: 8 }}>
@@ -658,9 +673,10 @@ export function GrowthExecuteModal({
                   type="button"
                   className="btn btn-primary"
                   onClick={() => void handleApproveAndSave()}
-                  disabled={saving}
+                  disabled={saving || generating || selectedCount === 0}
+                  title={selectedCount === 0 ? "Select at least one prospect first" : undefined}
                 >
-                  {saving ? "Saving…" : `Create campaign (${selectedCount} selected)`}
+                  {saving ? "Saving…" : selectedCount === 0 ? "Select a prospect to continue" : `Create campaign (${selectedCount} selected)`}
                 </button>
               </div>
             </div>

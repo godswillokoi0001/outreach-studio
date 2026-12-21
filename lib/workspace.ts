@@ -107,9 +107,14 @@ export async function ensureWorkspaceToken(force = false): Promise<boolean> {
   return inFlight;
 }
 
+/** Strict status read: failures throw instead of posing as "not connected". */
+export async function fetchWorkspaceStatus(): Promise<WorkspaceStatus> {
+  return post<WorkspaceStatus>("/api/google/status");
+}
+
 export async function workspaceStatus(): Promise<WorkspaceStatus> {
   try {
-    return await post<WorkspaceStatus>("/api/google/status");
+    return await fetchWorkspaceStatus();
   } catch {
     return { ...EMPTY_WORKSPACE_STATUS };
   }
@@ -151,10 +156,14 @@ export async function startGoogleConnection(reconnectPath?: string | null): Prom
 
 export async function disconnectWorkspace(): Promise<void> {
   clearWorkspaceToken();
-  try {
-    await post("/api/google/status", "DELETE");
-  } catch {
-    // browser copy cleared
+  // Propagate server failures: the stored connection may still exist and
+  // scheduled sends may still use it, so callers must not claim success.
+  const result = await post<{ ok?: boolean; warning?: string }>("/api/google/status", "DELETE");
+  if (result && result.ok === false) {
+    throw new Error(
+      result.warning ||
+        "Disconnected in this browser, but removing the stored Google connection failed. Scheduled sends may still use it.",
+    );
   }
 }
 

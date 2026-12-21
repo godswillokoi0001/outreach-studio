@@ -5,6 +5,7 @@ import { RotateCcw } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { EmptyState, ErrorBanner } from "@/components/ui";
 import { ClearActivityModal } from "@/components/ClearActivityModal";
+import { useToast } from "@/components/Feedback";
 import { DashboardView } from "@/components/dashboard/DashboardView";
 import { errorMessage } from "@/lib/client";
 import {
@@ -20,6 +21,10 @@ type DashboardData = Awaited<ReturnType<typeof loadDashboardBundle>>;
 
 export default function DashboardPage() {
   const { user, workspaceToken, reconnectWorkspace } = useAuth();
+  const toast = useToast();
+  const [sendingDue, setSendingDue] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +33,7 @@ export default function DashboardPage() {
   const [structuredKb, setStructuredKb] = useState<StructuredKnowledgeBase | null>(null);
 
   const loadData = useCallback(async () => {
+    setReloading(true);
     setError(null);
     try {
       const [bundle, onb, kb] = await Promise.all([
@@ -40,6 +46,8 @@ export default function DashboardPage() {
       setStructuredKb(kb);
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setReloading(false);
     }
   }, [user]);
 
@@ -82,16 +90,40 @@ export default function DashboardPage() {
   }, [data, loading, loadData, user.uid]);
 
   const sendDueNow = useCallback(() => {
+    if (sendingDue) return;
+    setSendingDue(true);
     lastDueFlushAt.current = Date.now();
     void processDueScheduledSends(user.uid, { limit: 8 })
       .then((result) => {
-        if (!result.ok && (result.blockedReason || result.skippedReason)) {
+        if (result.blockedReason || result.skippedReason) {
           setError(result.blockedReason || result.skippedReason);
+          toast.error("Due emails were not sent", result.blockedReason || result.skippedReason || undefined);
+        } else if (result.sentCount > 0) {
+          toast.success(
+            `Sent ${result.sentCount} due email${result.sentCount === 1 ? "" : "s"}`,
+            result.dailyCapReached ? "Daily send limit reached; the rest stay queued." : undefined,
+          );
+        } else {
+          toast.info("Nothing was sent", result.dailyCapReached ? "Daily send limit reached." : "No due email could be sent right now.");
         }
         void loadData();
       })
-      .catch((err) => setError(errorMessage(err)));
-  }, [loadData, user.uid]);
+      .catch((err) => {
+        setError(errorMessage(err));
+        toast.error("Could not send due emails", errorMessage(err));
+      })
+      .finally(() => setSendingDue(false));
+  }, [loadData, sendingDue, toast, user.uid]);
+
+  const connectGoogle = useCallback(() => {
+    if (connecting) return;
+    setConnecting(true);
+    // reconnectWorkspace resolves false both when redirecting to Google and
+    // when it cannot, so only a thrown error is reported here.
+    void reconnectWorkspace()
+      .catch((err) => toast.error("Could not open Google sign-in", errorMessage(err)))
+      .finally(() => setConnecting(false));
+  }, [connecting, reconnectWorkspace, toast]);
 
   const profile = useMemo(
     () => computeOnboardingCompleteness(onboardingState?.answers ?? DEFAULT_ONBOARDING_ANSWERS, structuredKb),
@@ -109,7 +141,7 @@ export default function DashboardPage() {
 
   return (
     <main className="page">
-      {error && <ErrorBanner onRetry={() => void loadData()}>{error}</ErrorBanner>}
+      {error && <ErrorBanner onRetry={() => void loadData()} retrying={reloading}>{error}</ErrorBanner>}
 
       {loading && !data && (
         <div className="db" aria-busy="true" aria-label="Loading your workspace">
@@ -186,8 +218,10 @@ export default function DashboardPage() {
             greeting={greeting}
             firstName={firstName}
             todayLabel={todayLabel}
-            onConnectGoogle={() => void reconnectWorkspace()}
+            onConnectGoogle={connectGoogle}
+            connecting={connecting}
             onSendDue={sendDueNow}
+            sendingDue={sendingDue}
             onClearActivity={() => setClearActivityOpen(true)}
           />
           <ClearActivityModal
@@ -205,9 +239,9 @@ export default function DashboardPage() {
             title="Dashboard could not load"
             actions={
               <>
-                <button type="button" className="btn btn-sm btn-primary" onClick={() => void loadData()}>
+                <button type="button" className="btn btn-sm btn-primary" disabled={reloading} onClick={() => void loadData()}>
                   <RotateCcw size={13} aria-hidden="true" />
-                  Try again
+                  {reloading ? "Retrying…" : "Try again"}
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => window.location.reload()}>
                   Reload page

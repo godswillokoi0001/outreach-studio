@@ -43,15 +43,18 @@ function readAll(uid: string): DraftMap {
   }
 }
 
-function writeAll(uid: string, map: DraftMap): void {
-  if (typeof window === "undefined") return;
+function writeAll(uid: string, map: DraftMap): boolean {
+  if (typeof window === "undefined") return false;
   try {
     const entries = Object.entries(map)
       .sort((a, b) => b[1].saved_at.localeCompare(a[1].saved_at))
       .slice(0, MAX_ENTRIES);
     window.localStorage.setItem(key(uid), JSON.stringify(Object.fromEntries(entries)));
+    return true;
   } catch {
-    // Storage can be full or blocked; the draft still lives in page state.
+    // Storage can be full or blocked; the draft still lives in page state,
+    // and the caller must not claim it was saved.
+    return false;
   }
 }
 
@@ -64,7 +67,7 @@ export function loadReplyDrafts(uid: string): Record<string, string> {
 }
 
 /** Mirror one draft. An empty body removes it. */
-export function saveReplyDraft(uid: string, replyId: string, body: string): void {
+export function saveReplyDraft(uid: string, replyId: string, body: string): boolean {
   const all = readAll(uid);
   const trimmed = body.slice(0, MAX_BODY);
   if (!trimmed.trim()) {
@@ -72,7 +75,7 @@ export function saveReplyDraft(uid: string, replyId: string, body: string): void
   } else {
     all[replyId] = { body: trimmed, saved_at: new Date().toISOString() };
   }
-  writeAll(uid, all);
+  return writeAll(uid, all);
 }
 
 /** Drop a draft once it has been sent (or the user reset it). */
