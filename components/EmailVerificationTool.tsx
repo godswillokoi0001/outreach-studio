@@ -4,6 +4,8 @@ import { useMemo, useRef, useState } from "react";
 import { Badge, Banner, Card, Empty, Field } from "@/components/ui";
 import { authedPost, errorMessage } from "@/lib/client";
 import { importSheetRows } from "@/lib/store";
+import { useToast } from "@/components/Feedback";
+import { formatImportReport } from "@/lib/import-report";
 import type { Campaign } from "@/lib/types";
 import {
   VERIFY_CHUNK_SIZE,
@@ -70,6 +72,7 @@ export function EmailVerificationTool({
   const [includeUnverifiableMx, setIncludeUnverifiableMx] = useState(false);
   const [campaignId, setCampaignId] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
+  const toast = useToast();
 
   const parsed = useMemo(() => parsePastedEmails(text), [text]);
   const counts = useMemo(() => countByState(results), [results]);
@@ -78,10 +81,26 @@ export function EmailVerificationTool({
   const unverifiableMx = countUnverifiableMx(results);
   const blocked = smtpAppearsBlocked(results);
 
+  // Editing the list invalidates earlier results: importing from a stale
+  // result set would add addresses the user no longer sees.
+  const changeText = (next: string) => {
+    setText(next);
+    setResults([]);
+    setFilter("all");
+    setNotice(null);
+    setError(null);
+  };
+
   const onFile = async (file: File | undefined) => {
     if (!file) return;
-    const content = await file.text();
-    setText((prev) => (prev ? `${prev}\n${content}` : content));
+    try {
+      const content = await file.text();
+      changeText(text ? `${text}\n${content}` : content);
+    } catch (err) {
+      const message = errorMessage(err);
+      setError(`Could not read that file: ${message}`);
+      toast.error("Could not read that file", message);
+    }
   };
 
   const verify = async () => {
@@ -126,10 +145,14 @@ export function EmailVerificationTool({
         );
       }
       if (chunkErrors.length > 0) {
-        setError(
-          `${chunkErrors.length} verification ${chunkErrors.length === 1 ? "batch" : "batches"} failed (${collected.length} of ${parsed.length} checked). Server error: ${chunkErrors[0]}`,
-        );
+        const message = `${chunkErrors.length} verification ${chunkErrors.length === 1 ? "batch" : "batches"} failed (${collected.length} of ${parsed.length} checked). Server error: ${chunkErrors[0]}`;
+        setError(message);
+        toast.error("Some addresses could not be checked", message);
       }
+    } catch (err) {
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Verification failed", message);
     } finally {
       setBusy(null);
       setProgress(null);
@@ -137,7 +160,15 @@ export function EmailVerificationTool({
   };
 
   const importVerified = async () => {
-    if (!campaignId || importable.length === 0) return;
+    if (!campaignId || importable.length === 0 || busy !== null) return;
+    // Snapshot everything the import uses, so edits during the import
+    // cannot change what gets added halfway through.
+    const snapshot = {
+      campaignId,
+      rows: importRowsFor(results, includeRisky, includeUnverifiableMx),
+      limit: importable.length,
+      includeUnverifiableMx,
+    };
     setBusy("import");
     setError(null);
     setNotice(null);
@@ -145,23 +176,18 @@ export function EmailVerificationTool({
       const result = await importSheetRows(uid, {
         spreadsheetId: "email-verification-tool",
         tab: "verified",
-        rows: importRowsFor(results, includeRisky, includeUnverifiableMx),
-        campaignId,
-        limit: importable.length,
-        includeUnverifiableMx,
+        rows: snapshot.rows,
+        campaignId: snapshot.campaignId,
+        limit: snapshot.limit,
+        includeUnverifiableMx: snapshot.includeUnverifiableMx,
       });
-      const rejectedText = result.rejected.length
-        ? ` ${result.rejected.length} not added on re-verification (${result.rejected
-            .slice(0, 5)
-            .map((r) => `${r.email ?? "no email"}: ${r.state}`)
-            .join(", ")}${result.rejected.length > 5 ? ", …" : ""}).`
-        : "";
-      setNotice(
-        `Imported ${result.created} prospects into the campaign (${result.held} held as needs-contact, ${result.duplicates} duplicates skipped).${rejectedText}`,
-      );
+      setNotice(formatImportReport(result, { rejectedDetail: 5 }));
+      toast.success("Import finished", `${result.created} added, ${result.duplicates} duplicates skipped.`);
       await onImported?.();
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Import failed", message);
     } finally {
       setBusy(null);
     }
@@ -194,7 +220,8 @@ export function EmailVerificationTool({
             rows={6}
             placeholder={"info@examplechurch.org\npastor@examplechurch.org"}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            disabled={busy !== null}
+            onChange={(e) => changeText(e.target.value)}
             style={{ width: "100%", resize: "vertical", fontFamily: "inherit" }}
           />
         </Field>
@@ -218,7 +245,11 @@ export function EmailVerificationTool({
             type="file"
             accept=".csv,.txt,text/csv,text/plain"
             style={{ display: "none" }}
-            onChange={(e) => void onFile(e.target.files?.[0])}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              void onFile(file);
+            }}
           />
           {parsed.length > 0 && (
             <span className="tiny muted">{parsed.length} unique addresses ready</span>
@@ -252,6 +283,7 @@ export function EmailVerificationTool({
                   key={s}
                   type="button"
                   className={`btn btn-sm${filter === s ? " btn-primary" : ""}`}
+                  disabled={busy !== null}
                   onClick={() => setFilter(s)}
                 >
                   {s === "all" ? `All (${results.length})` : `${STATE_LABEL[s]} (${counts[s]})`}
@@ -316,9 +348,10 @@ export function EmailVerificationTool({
                   className="select"
                   style={{ width: 320, maxWidth: "100%" }}
                   value={campaignId}
+                  disabled={busy !== null || campaigns.length === 0}
                   onChange={(e) => setCampaignId(e.target.value)}
                 >
-                  <option value="">Select a campaign…</option>
+                  <option value="">{campaigns.length === 0 ? "No campaigns yet" : "Select a campaign…"}</option>
                   {campaigns.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
@@ -330,6 +363,7 @@ export function EmailVerificationTool({
                 <input
                   type="checkbox"
                   checked={includeRisky}
+                  disabled={busy !== null || counts.risky === 0}
                   onChange={(e) => setIncludeRisky(e.target.checked)}
                 />
                 Also import risky as needs-contact ({counts.risky})
@@ -338,6 +372,7 @@ export function EmailVerificationTool({
                 <input
                   type="checkbox"
                   checked={includeUnverifiableMx}
+                  disabled={busy !== null || unverifiableMx === 0}
                   onChange={(e) => setIncludeUnverifiableMx(e.target.checked)}
                 />
                 Import unverifiable (MX present) as Needs contact ({unverifiableMx})

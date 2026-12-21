@@ -12,6 +12,7 @@ import { SegmentedTabs } from "@/components/ui/SegmentedTabs";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
+import { normalizeEmail } from "@/lib/columns";
 import { isLeadMissingVerifiedContact } from "@/lib/search/contactGate";
 import { NarratorControl } from "@/components/NarratorControl";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
@@ -62,7 +63,9 @@ export default function LeadsPage() {
   const [page, setPage, resetPage] = usePersistedPageState<number>("leads:page", 1);
   const [selected, setSelected] = useState<Lead | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ tone: "ok" | "bad" | "info"; text: string } | null>(null);
+  const [addError, setAddError] = useState<string | null>(null);
+  const [deleteProgress, setDeleteProgress] = useState<{ done: number; total: number } | null>(null);
 
   const [addOpen, setAddOpen] = useState(false);
   const [newLead, setNewLead] = useState({
@@ -333,23 +336,32 @@ export default function LeadsPage() {
     hasSocialFilter,
   ].filter(Boolean).length;
 
+  const maxPage = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const clampedPage = Math.min(Math.max(1, page), maxPage);
+  useEffect(() => {
+    if (!loading && page !== clampedPage) setPage(clampedPage);
+  }, [loading, page, clampedPage, setPage]);
   const paged = useMemo(
-    () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-    [filtered, page],
+    () => filtered.slice((clampedPage - 1) * PAGE_SIZE, clampedPage * PAGE_SIZE),
+    [filtered, clampedPage],
   );
 
   const update = async (
     id: string,
     patch: { manual_research?: string | null; notes?: string | null; status?: LeadStatus; action?: "requeue" },
-  ) => {
+  ): Promise<string | null> => {
     setBusy(id);
     setNotice(null);
     try {
       await updateLeadFields(user.uid, id, patch);
       await load();
-      setNotice("Saved.");
+      setNotice({ tone: "ok", text: "Saved." });
+      return null;
     } catch (err) {
-      setNotice(errorMessage(err));
+      const message = errorMessage(err);
+      setNotice({ tone: "bad", text: message });
+      toast.error("Could not save prospect", message);
+      return message;
     } finally {
       setBusy(null);
     }
@@ -376,15 +388,15 @@ export default function LeadsPage() {
       await load();
     } catch (err) {
       const message = errorMessage(err);
-      setNotice(message);
+      setNotice({ tone: "bad", text: message });
       toast.error("Could not delete prospect", message);
     } finally {
       setBusy(null);
     }
   };
 
-  const moveTo = async (ids: string[], campaignId: string | null) => {
-    if (ids.length === 0) return;
+  const moveTo = async (ids: string[], campaignId: string | null): Promise<string | null> => {
+    if (ids.length === 0) return null;
     setBusy("move");
     setNotice(null);
     try {
@@ -392,12 +404,13 @@ export default function LeadsPage() {
       setChecked([]);
       await load();
       if (moved === 0) {
-        setNotice("Nothing to move: those prospects are already there.");
+        setNotice({ tone: "info", text: "Nothing to move: those prospects are already there." });
       } else if (campaignId) {
         const campaignName = campaignNames[campaignId] ?? "the campaign";
-        setNotice(
-          `Moved ${moved} prospect${moved === 1 ? "" : "s"} to ${campaignName}. Untouched ones joined its research queue; contacted ones keep their stage.`,
-        );
+        setNotice({
+          tone: "ok",
+          text: `Moved ${moved} prospect${moved === 1 ? "" : "s"} to ${campaignName}. Untouched ones joined its research queue; contacted ones keep their stage.`,
+        });
         toast.toast({
           tone: "ok",
           title: `Added ${moved} prospect${moved === 1 ? "" : "s"} to ${campaignName}`,
@@ -406,22 +419,32 @@ export default function LeadsPage() {
           hrefLabel: "Open Campaign →",
         });
       } else {
-        setNotice(`Took ${moved} prospect${moved === 1 ? "" : "s"} out of their campaign.`);
+        setNotice({ tone: "ok", text: `Took ${moved} prospect${moved === 1 ? "" : "s"} out of their campaign.` });
       }
+      return null;
     } catch (err) {
-      setNotice(errorMessage(err));
+      const message = errorMessage(err);
+      setNotice({ tone: "bad", text: message });
+      toast.error("Could not move prospects", message);
+      return message;
     } finally {
       setBusy(null);
     }
   };
 
   const handleAddLead = async () => {
+    if (busy !== null) return;
     if (!newLead.business.trim() && !newLead.email.trim()) {
-      setNotice("Enter a business name or email address.");
+      setAddError("Enter a business name or email address.");
+      return;
+    }
+    if (newLead.email.trim() && !normalizeEmail(newLead.email)) {
+      setAddError("That email address does not look valid. Fix it, or clear it to add the prospect without one.");
       return;
     }
     setBusy("create");
     setNotice(null);
+    setAddError(null);
     try {
       const res = await createLead(user.uid, {
         ...newLead,
@@ -440,9 +463,21 @@ export default function LeadsPage() {
         campaignId: "",
       });
       await load();
-      setNotice(res.duplicate ? "That email is already in your leads, so nothing was added." : "Prospect added.");
+      if (res.duplicate && res.linked && newLead.campaignId) {
+        const campaignName = campaignNames[newLead.campaignId] ?? "the selected campaign";
+        setNotice({
+          tone: "ok",
+          text: `That email was already in your leads, so no duplicate was created — the existing prospect was linked to ${campaignName}.`,
+        });
+      } else if (res.duplicate) {
+        setNotice({ tone: "info", text: "That email is already in your leads, so nothing was added." });
+      } else {
+        setNotice({ tone: "ok", text: "Prospect added." });
+      }
     } catch (err) {
-      setNotice(errorMessage(err));
+      const message = errorMessage(err);
+      setAddError(message);
+      toast.error("Could not add prospect", message);
     } finally {
       setBusy(null);
     }
@@ -457,21 +492,38 @@ export default function LeadsPage() {
       tone: "bad",
     });
     if (!ok) return;
+    const targets = [...unverifiedLeads];
     setBusy("clean_unverified");
     setNotice(null);
+    setDeleteProgress({ done: 0, total: targets.length });
+    let removed = 0;
+    const failures: string[] = [];
     try {
-      let removed = 0;
-      for (const item of unverifiedLeads) {
-        await deleteLeadCascade(user.uid, item.id);
-        removed += 1;
+      for (const item of targets) {
+        try {
+          await deleteLeadCascade(user.uid, item.id);
+          removed += 1;
+        } catch (err) {
+          failures.push(`${item.business ?? item.email ?? item.id}: ${errorMessage(err)}`);
+        }
+        setDeleteProgress({ done: removed + failures.length, total: targets.length });
       }
-      setNeedsVerificationFilter(false);
-      setChecked([]);
-      await load();
-      setNotice(`Deleted ${removed} unverified prospect${removed === 1 ? "" : "s"}.`);
-    } catch (err) {
-      setNotice(errorMessage(err));
+      if (removed > 0) {
+        setNeedsVerificationFilter(false);
+        setChecked((prev) => prev.filter((id) => !targets.some((t) => t.id === id)));
+      }
+      if (failures.length > 0) {
+        const text = `Deleted ${removed} of ${targets.length} unverified prospects. ${failures.length} could not be deleted: ${failures.slice(0, 3).join("; ")}${failures.length > 3 ? "; …" : ""}`;
+        setNotice({ tone: "bad", text });
+        toast.error("Some prospects could not be deleted", text);
+      } else {
+        setNotice({ tone: "ok", text: `Deleted ${removed} unverified prospect${removed === 1 ? "" : "s"}.` });
+        toast.success("Unverified prospects deleted", `${removed} removed.`);
+      }
     } finally {
+      // Always reload: partial progress must be reflected even on failure.
+      await load();
+      setDeleteProgress(null);
       setBusy(null);
     }
   };
@@ -485,14 +537,15 @@ export default function LeadsPage() {
         meta={
           loading ? null : (
             <>
-              <strong>{allLeads.length}</strong> prospects
+              <strong>{allLeads.length}</strong> prospects{allLeads.length >= 1000 ? " (first 1,000 loaded)" : ""}
               <br />
               {bucketCounts.qualified} qualified (all campaigns) · {bucketCounts.needsReview} need review
+              {allLeads.length >= 1000 ? " · counts cover loaded rows only" : ""}
             </>
           )
         }
         primary={
-          <button className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)} type="button">
+          <button className="btn btn-sm btn-primary" onClick={() => { setAddError(null); setNotice(null); setAddOpen(true); }} type="button">
             <Plus size={14} aria-hidden="true" />
             <span>Add lead</span>
           </button>
@@ -506,7 +559,10 @@ export default function LeadsPage() {
           unverifiedLeads.length > 0
             ? [
                 {
-                  label: busy === "clean_unverified" ? "Deleting…" : "Delete unverified prospects",
+                  label:
+                    busy === "clean_unverified"
+                      ? `Deleting… ${deleteProgress?.done ?? 0} of ${deleteProgress?.total ?? unverifiedLeads.length}`
+                      : "Delete unverified prospects",
                   section: "List maintenance",
                   hint: String(unverifiedLeads.length),
                   tone: "danger" as const,
@@ -528,6 +584,7 @@ export default function LeadsPage() {
               onChange={(value) => {
                 setQualFilter(value);
                 setPage(1);
+                setNotice(null);
               }}
               options={[
                 { value: "all", label: "All prospects", count: allLeads.length },
@@ -545,7 +602,7 @@ export default function LeadsPage() {
                   placeholder="Search business, contact, email, location…"
                   aria-label="Search prospects"
                   value={search}
-                  onChange={(e) => { setSearch(e.target.value); setQuery(e.target.value); setPage(1); }}
+                  onChange={(e) => { setSearch(e.target.value); setQuery(e.target.value); setPage(1); setNotice(null); }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       setQuery(search);
@@ -564,6 +621,7 @@ export default function LeadsPage() {
                 onChange={(e) => {
                   setCampaignFilter(e.target.value);
                   setPage(1);
+                  setNotice(null);
                 }}
                 aria-label="Filter by campaign"
               >
@@ -857,9 +915,16 @@ export default function LeadsPage() {
             </div>
           </div>
 
+          {deleteProgress && (
+            <div style={{ padding: "0 16px 12px" }} role="status" aria-live="polite">
+              <Banner tone="info">
+                Deleting unverified prospects… {deleteProgress.done} of {deleteProgress.total}
+              </Banner>
+            </div>
+          )}
           {notice && (
             <div style={{ padding: "0 16px 12px" }}>
-              <Banner tone="info">{notice}</Banner>
+              <Banner tone={notice.tone}>{notice.text}</Banner>
             </div>
           )}
           {error && (
@@ -870,6 +935,17 @@ export default function LeadsPage() {
 
           {loading && allLeads.length === 0 ? (
             <LoadingState label="Loading prospects…" lines={3} />
+          ) : error && allLeads.length === 0 ? (
+            <EmptyState
+              title="Prospects could not be loaded"
+              actions={
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void load()}>
+                  Try again
+                </button>
+              }
+            >
+              This does not mean you have no prospects. Check your connection and try again.
+            </EmptyState>
           ) : paged.length === 0 ? (
             <EmptyState
               title={hasActiveFilters || query ? "Nothing matches this view" : "No prospects yet"}
@@ -880,7 +956,7 @@ export default function LeadsPage() {
                   </button>
                 ) : (
                   <>
-                    <button type="button" className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)}>
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => { setAddError(null); setNotice(null); setAddOpen(true); }}>
                       <Plus size={13} aria-hidden="true" />
                       Add a prospect
                     </button>
@@ -1146,7 +1222,7 @@ export default function LeadsPage() {
             </>
           )}
           <div style={{ padding: "0 16px 14px" }}>
-            <Pager page={page} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
+            <Pager page={clampedPage} pageSize={PAGE_SIZE} total={filtered.length} onPage={setPage} />
           </div>
         </Card>
       </div>
@@ -1158,19 +1234,21 @@ export default function LeadsPage() {
         campaigns={campaigns}
         busy={busy === selected?.id || busy === "move"}
         onClose={closeLead}
-        onSave={async (patch) => {
-          if (selected) await update(selected.id, patch);
-        }}
-        onMove={async (campaignId) => {
-          if (selected) await moveTo([selected.id], campaignId);
-        }}
+        onSave={async (patch) => (selected ? update(selected.id, patch) : "No prospect is open.")}
+        onMove={async (campaignId) => (selected ? moveTo([selected.id], campaignId) : "No prospect is open.")}
         onDelete={() => selected && void remove(selected)}
       />
 
-      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add a prospect">
+      <Modal open={addOpen} onClose={() => { if (busy !== "create") setAddOpen(false); }} title="Add a prospect">
         <p className="hint" style={{ marginBottom: 12 }}>
           A business name or an email address is enough to start. Everything else can be added later.
         </p>
+        {addError && (
+          <div style={{ marginBottom: 12 }}>
+            <Banner tone="bad">{addError}</Banner>
+          </div>
+        )}
+        <fieldset disabled={busy === "create"} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
         <div className="grid grid-2">
           <Field label="Business name">
             <input
@@ -1245,6 +1323,7 @@ export default function LeadsPage() {
             onChange={(e) => setNewLead((p) => ({ ...p, notes: e.target.value }))}
           />
         </Field>
+        </fieldset>
         <div className="row" style={{ gap: 8, marginTop: 4 }}>
           <button className="btn btn-primary" disabled={busy === "create"} onClick={() => void handleAddLead()} type="button">
             {busy === "create" ? "Adding…" : "Add lead"}
@@ -1273,29 +1352,60 @@ function LeadDetail({
   campaigns: Campaign[];
   busy: boolean;
   onClose: () => void;
-  onSave: (patch: { manual_research?: string | null; status?: LeadStatus; action?: "requeue" }) => Promise<void>;
-  onMove: (campaignId: string | null) => Promise<void>;
+  onSave: (patch: { manual_research?: string | null; status?: LeadStatus; action?: "requeue" }) => Promise<string | null>;
+  onMove: (campaignId: string | null) => Promise<string | null>;
   onDelete: () => void;
 }) {
   const [hydratedLead, setHydratedLead] = useState<Lead | null>(lead);
   const [manualOverride, setManualOverride] = useState<string | null>(null);
   const [askAiOpen, setAskAiOpen] = useState(false);
+  const [hydrating, setHydrating] = useState(Boolean(lead));
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [hydrationAttempt, setHydrationAttempt] = useState(0);
+  const leadId = lead?.id ?? null;
 
+  // List rows omit research and manual notes, so the drawer always loads
+  // the full record. Until it arrives, saving notes is disabled: the
+  // empty box would otherwise overwrite stored notes with blank text.
   useEffect(() => {
-    if (!lead || lead.research) return;
+    if (!leadId) return;
     let active = true;
-    void getLeadDetail(ownerId, lead.id)
+    void getLeadDetail(ownerId, leadId)
       .then((full) => {
-        if (!active || !full) return;
-        setHydratedLead(full);
+        if (!active) return;
+        if (full) {
+          setHydratedLead((prev) =>
+            prev?.id === full.id
+              ? { ...full, status: prev.status, campaign_id: prev.campaign_id }
+              : full,
+          );
+        } else {
+          setHydrationError("This prospect could not be found. It may have been deleted.");
+        }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (active) setHydrationError(errorMessage(err));
+      })
+      .finally(() => {
+        if (active) setHydrating(false);
+      });
     return () => {
       active = false;
     };
-  }, [ownerId, lead]);
+  }, [ownerId, leadId, hydrationAttempt]);
 
-  const activeLead = hydratedLead?.id === lead?.id ? hydratedLead : lead;
+  // Merge the freshest list row over the hydrated record, keeping the
+  // research/notes that list rows do not carry.
+  const activeLead =
+    lead && hydratedLead?.id === lead.id
+      ? {
+          ...hydratedLead,
+          ...lead,
+          research: lead.research ?? hydratedLead.research,
+          manual_research: lead.manual_research ?? hydratedLead.manual_research,
+        }
+      : lead;
   const manual = manualOverride ?? activeLead?.manual_research ?? "";
   if (!activeLead) return null;
 
@@ -1328,6 +1438,31 @@ function LeadDetail({
             </button>
           </div>
         </div>
+
+      {hydrating && (
+        <div style={{ marginBottom: 12 }} role="status" aria-live="polite">
+          <Banner tone="info">Loading full prospect details…</Banner>
+        </div>
+      )}
+      {hydrationError && (
+        <div style={{ marginBottom: 12 }}>
+          <Banner tone="bad">
+            Could not load full details: {hydrationError} Saving is disabled so stored notes are not overwritten.{" "}
+            <button className="btn btn-sm" style={{ marginLeft: 8 }} type="button" onClick={() => {
+                setHydrating(true);
+                setHydrationError(null);
+                setHydrationAttempt((n) => n + 1);
+              }}>
+              Retry
+            </button>
+          </Banner>
+        </div>
+      )}
+      {localError && (
+        <div style={{ marginBottom: 12 }}>
+          <Banner tone="bad">{localError}</Banner>
+        </div>
+      )}
 
       <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Contact</div>
       <dl className="kv" style={{ marginBottom: 20 }}>
@@ -1516,23 +1651,44 @@ function LeadDetail({
             <textarea
               className="textarea"
               value={manual}
+              disabled={hydrating || Boolean(hydrationError)}
               onChange={(e) => setManualOverride(e.target.value)}
               placeholder="What you know about this business, and anything the email should take into account."
             />
             <div className="row" style={{ marginTop: 8 }}>
               <button
                 className="btn btn-sm"
-                disabled={busy}
+                disabled={busy || hydrating || Boolean(hydrationError)}
                 type="button"
-                onClick={() => void onSave({ manual_research: manual })}
+                onClick={() =>
+                  void onSave({ manual_research: manual }).then((err) => {
+                    setLocalError(err);
+                    if (!err) {
+                      setManualOverride(null);
+                      setHydratedLead((prev) => (prev ? { ...prev, manual_research: manual } : prev));
+                    }
+                  })
+                }
               >
-                {busy ? "Saving…" : "Save notes"}
+                {busy ? "Saving…" : hydrating ? "Loading…" : "Save notes"}
               </button>
               <button
                 className="btn btn-sm"
-                disabled={busy}
+                disabled={busy || hydrating || Boolean(hydrationError)}
                 type="button"
-                onClick={() => void onSave({ manual_research: manual, action: "requeue" })}
+                onClick={() =>
+                  void onSave({ manual_research: manual, action: "requeue" }).then((err) => {
+                    setLocalError(err);
+                    if (!err) {
+                      setManualOverride(null);
+                      setHydratedLead((prev) =>
+                        prev
+                          ? { ...prev, manual_research: manual, research: null, research_at: null, score: null, score_reason: null }
+                          : prev,
+                      );
+                    }
+                  })
+                }
               >
                 Save and re-research
               </button>
@@ -1547,18 +1703,31 @@ function LeadDetail({
             <select
               className="select"
               value={activeLead.status}
-              onChange={(e) => void onSave({ status: e.target.value as LeadStatus })}
+              disabled={busy || hydrating}
+              onChange={(e) =>
+                void onSave({ status: e.target.value as LeadStatus }).then((err) => setLocalError(err))
+              }
             >
-              {[
-                "new",
-                "queued_research",
-                "qualified",
-                "disqualified",
-                "needs_research",
-                "converted",
-                "email_generated",
-                "approved",
-              ].map((value) => (
+              {(
+                [
+                  "new",
+                  "queued_research",
+                  "researched",
+                  "qualified",
+                  "disqualified",
+                  "needs_research",
+                  "needs_contact",
+                  "email_generated",
+                  "approved",
+                  "sent",
+                  "replied",
+                  "bounced",
+                  "followup_pending",
+                  "converted",
+                  "unsubscribed",
+                  "suppressed",
+                ] as LeadStatus[]
+              ).map((value) => (
                 <option key={value} value={value}>
                   {label(value)}
                 </option>
@@ -1570,8 +1739,8 @@ function LeadDetail({
             <select
               className="select"
               value={activeLead.campaign_id ?? ""}
-              disabled={busy}
-              onChange={(e) => void onMove(e.target.value || null)}
+              disabled={busy || hydrating}
+              onChange={(e) => void onMove(e.target.value || null).then((err) => setLocalError(err))}
             >
               <option value="">No campaign</option>
               {campaigns.map((c) => (
@@ -1595,7 +1764,7 @@ function LeadDetail({
           )}
           <div style={{ borderTop: "1px solid var(--line-soft)", paddingTop: 12 }}>
             <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 8 }}>Danger zone</div>
-            <button className="btn btn-sm btn-danger" onClick={onDelete} type="button">
+            <button className="btn btn-sm btn-danger" disabled={busy || hydrating} onClick={onDelete} type="button">
               Delete prospect
             </button>
             <p className="hint" style={{ marginTop: 6 }}>

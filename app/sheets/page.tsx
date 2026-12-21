@@ -8,7 +8,8 @@ import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { BrandLoader } from "@/components/BrandLoader";
 import { EmailVerificationTool } from "@/components/EmailVerificationTool";
-import { confirmDialog } from "@/components/Feedback";
+import { confirmDialog, useToast } from "@/components/Feedback";
+import { formatImportReport } from "@/lib/import-report";
 import { authedPost, errorMessage } from "@/lib/client";
 import { LEAD_FIELDS } from "@/lib/columns";
 import { importSheetRows, listCampaigns } from "@/lib/store";
@@ -32,6 +33,7 @@ interface PreviewResponse {
 
 export default function SheetsPage() {
   const { user, workspaceToken, reconnectWorkspace } = useAuth();
+  const toast = useToast();
   const [url, setUrl] = useState("");
   const [sheet, setSheet] = useState<TabsResponse | null>(null);
   const [tab, setTab] = useState("");
@@ -42,12 +44,19 @@ export default function SheetsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [writeCampaign, setWriteCampaign] = useState("");
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [campaignsLoading, setCampaignsLoading] = useState(true);
+  const [campaignsError, setCampaignsError] = useState<string | null>(null);
 
   const loadCampaigns = useCallback(async () => {
+    setCampaignsLoading(true);
     try {
       setCampaigns(await listCampaigns(user.uid));
-    } catch {
-      // ignore non-fatal dropdown refresh error
+      setCampaignsError(null);
+    } catch (err) {
+      // A failed load must not read as "no campaigns yet".
+      setCampaignsError(errorMessage(err));
+    } finally {
+      setCampaignsLoading(false);
     }
   }, [user.uid]);
 
@@ -55,10 +64,15 @@ export default function SheetsPage() {
     let active = true;
     listCampaigns(user.uid).then(
       (res) => {
-        if (active) setCampaigns(res);
+        if (!active) return;
+        setCampaigns(res);
+        setCampaignsError(null);
+        setCampaignsLoading(false);
       },
-      () => {
-        // ignore non-fatal dropdown refresh error
+      (err) => {
+        if (!active) return;
+        setCampaignsError(errorMessage(err));
+        setCampaignsLoading(false);
       },
     );
     return () => {
@@ -72,11 +86,15 @@ export default function SheetsPage() {
   };
 
   const load = async (action: "tabs" | "preview") => {
-    if (!(await ensureWorkspace())) return;
+    if (busy !== null) return;
     setBusy(action);
     setError(null);
     setNotice(null);
     try {
+      if (!(await ensureWorkspace())) {
+        setError("Connect Google first, then try again.");
+        return;
+      }
       if (action === "tabs") {
         const data = await authedPost<TabsResponse>(
           "/api/workspace/sheets",
@@ -98,17 +116,24 @@ export default function SheetsPage() {
         );
       }
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error(action === "tabs" ? "Could not load worksheets" : "Could not preview that worksheet", message);
     } finally {
       setBusy(null);
     }
   };
 
   const runImport = async () => {
-    if (!(await ensureWorkspace())) return;
+    if (busy !== null || !preview || preview.totalRows === 0) return;
     setBusy("import");
     setError(null);
+    setNotice(null);
     try {
+      if (!(await ensureWorkspace())) {
+        setError("Connect Google first, then try again.");
+        return;
+      }
       const sheetData = await authedPost<{ spreadsheetId: string; tab: string; values: string[][] }>(
         "/api/workspace/sheets",
         { action: "values", url, tab },
@@ -120,37 +145,36 @@ export default function SheetsPage() {
         rows: sheetData.values,
         limit,
       });
-      const rejectedText = result.rejected.length
-        ? ` ${result.rejected.length} rows not added (email verification): ${result.rejected
-            .slice(0, 8)
-            .map((r) => `row ${r.row} ${r.email ?? "no email"} — ${r.state}: ${r.reason}`)
-            .join("; ")}${result.rejected.length > 8 ? "; …" : ""}`
-        : "";
-      setNotice(
-        `Imported ${result.created} verified leads (${result.held} held as needs-contact, ${result.duplicates} duplicates skipped, ${result.skipped} empty rows).${rejectedText}`,
-      );
+      setNotice(formatImportReport(result));
+      toast.success("Import finished", `${result.created} added, ${result.duplicates} duplicates skipped.`);
       await loadCampaigns();
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Import failed", message);
     } finally {
       setBusy(null);
     }
   };
 
   const writeback = async () => {
-    if (!writeCampaign) return;
-    if (!(await ensureWorkspace())) return;
-    const proceed = await confirmDialog({
-      title: "Write statuses to Google Sheets?",
-      message:
-        "Current prospect statuses are written to the Status column. Existing columns are not overwritten.",
-      confirmLabel: "Write statuses",
-      tone: "info",
-    });
-    if (!proceed) return;
+    if (!writeCampaign || busy !== null) return;
     setBusy("writeback");
     setError(null);
+    setNotice(null);
     try {
+      if (!(await ensureWorkspace())) {
+        setError("Connect Google first, then try again.");
+        return;
+      }
+      const proceed = await confirmDialog({
+        title: "Write statuses to Google Sheets?",
+        message:
+          "Current prospect statuses are written to the Status column. Existing columns are not overwritten.",
+        confirmLabel: "Write statuses",
+        tone: "info",
+      });
+      if (!proceed) return;
       const result = await writebackCampaignStatuses(user.uid, writeCampaign);
       setNotice(
         result.updated
@@ -158,7 +182,25 @@ export default function SheetsPage() {
           : "Nothing to write for that campaign.",
       );
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Write-back failed", message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const connectGoogle = async () => {
+    if (busy !== null) return;
+    setBusy("connect");
+    setError(null);
+    try {
+      const ok = await reconnectWorkspace();
+      if (!ok) setError("Google connection was not completed. Nothing was changed.");
+    } catch (err) {
+      const message = errorMessage(err);
+      setError(message);
+      toast.error("Could not connect Google", message);
     } finally {
       setBusy(null);
     }
@@ -181,13 +223,24 @@ export default function SheetsPage() {
         {!workspaceToken && (
           <Banner tone="warn">
             <strong>Connect Google to read and write sheets.</strong>{" "}
-            <button className="btn btn-sm" style={{ marginLeft: 8 }} onClick={() => void reconnectWorkspace()} type="button">
-              Connect Google
+            <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={busy !== null} onClick={() => void connectGoogle()} type="button">
+              {busy === "connect" ? "Connecting…" : "Connect Google"}
             </button>
           </Banner>
         )}
         {error && <Banner tone="bad">{error}</Banner>}
         {notice && <Banner tone="ok">{notice}</Banner>}
+        {campaignsError && (
+          <Banner tone="bad">
+            Could not load campaigns: {campaignsError}{" "}
+            <button className="btn btn-sm" style={{ marginLeft: 8 }} disabled={campaignsLoading} onClick={() => void loadCampaigns()} type="button">
+              {campaignsLoading ? "Retrying…" : "Retry"}
+            </button>
+          </Banner>
+        )}
+        {campaigns.length >= 1000 && (
+          <Banner tone="warn">Showing the first 1,000 campaigns loaded. Counts and lists cover loaded rows only.</Banner>
+        )}
 
         <Card
           title="1. Choose a spreadsheet"
@@ -200,7 +253,17 @@ export default function SheetsPage() {
                   className="input"
                   placeholder="https://docs.google.com/spreadsheets/d/..."
                   value={url}
-                  onChange={(e) => setUrl(e.target.value)}
+                  disabled={busy !== null}
+                  onChange={(e) => {
+                    setUrl(e.target.value);
+                    // A different spreadsheet invalidates the worksheet
+                    // list and preview from the previous one.
+                    setSheet(null);
+                    setPreview(null);
+                    setTab("");
+                    setNotice(null);
+                    setError(null);
+                  }}
                 />
               </Field>
             </div>
@@ -229,9 +292,12 @@ export default function SheetsPage() {
                 className="select"
                 style={{ width: 320, maxWidth: "100%" }}
                 value={tab}
+                disabled={busy !== null}
                 onChange={(e) => {
                   setTab(e.target.value);
                   setPreview(null);
+                  setNotice(null);
+                  setError(null);
                 }}
               >
                 {sheet.tabs.map((t) => (
@@ -326,6 +392,7 @@ export default function SheetsPage() {
                       min={1}
                       max={500}
                       value={limit}
+                      disabled={busy !== null}
                       onChange={(e) => setLimit(Number(e.target.value))}
                       style={{ width: 120 }}
                     />
@@ -334,12 +401,14 @@ export default function SheetsPage() {
                     <button
                       className="btn btn-primary"
                       onClick={() => void runImport()}
-                      disabled={busy !== null || !Number.isFinite(limit) || limit < 1 || limit > 500}
+                      disabled={busy !== null || preview.totalRows === 0 || !Number.isFinite(limit) || limit < 1 || limit > 500}
                       type="button"
                     >
                       {busy === "import"
                         ? "Importing…"
-                        : `Import up to ${Math.min(limit || 0, preview.totalRows)} prospects`}
+                        : preview.totalRows === 0
+                          ? "No data rows to import"
+                          : `Import up to ${Math.min(limit || 0, preview.totalRows)} prospects`}
                     </button>
                   </div>
                   <p className="tiny muted" style={{ margin: 0, paddingTop: 30, maxWidth: 380, lineHeight: 1.55 }}>
@@ -387,7 +456,13 @@ export default function SheetsPage() {
               </p>
             </div>
           )}
-          {campaigns.length === 0 ? (
+          {campaignsLoading && campaigns.length === 0 ? (
+            <Empty title="Loading campaigns…" />
+          ) : campaignsError && campaigns.length === 0 ? (
+            <Empty title="Campaigns could not be loaded">
+              Use Retry above. This does not mean you have no campaigns.
+            </Empty>
+          ) : campaigns.length === 0 ? (
             <Empty title="No campaigns yet">
               Import prospects above, or create a campaign, then come back to write statuses.
             </Empty>
