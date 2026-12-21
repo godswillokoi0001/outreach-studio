@@ -125,21 +125,40 @@ export interface DrawerActionGate {
   canDelete: boolean;
 }
 
+/** Research-incomplete rows can never be sent/scheduled, same as approve. */
+export function researchBlocksSend(row: {
+  research_ok?: boolean | null;
+  lead_status?: string | null;
+}): boolean {
+  if (row.research_ok === false) return true;
+  return (
+    row.lead_status === "needs_research" ||
+    row.lead_status === "needs_contact" ||
+    row.lead_status === "not_qualified" ||
+    row.lead_status === "disqualified"
+  );
+}
+
+export const RESEARCH_BLOCKS_SEND_REASON =
+  "Research is incomplete or identity does not match — re-research in Leads first";
+
 /**
  * Which drawer actions a status allows. This is the single gate the drawer
  * renders from, so a sent email can never show Approve/Send/Rewrite, a
  * scheduled email's copy is read-only (cancel/reschedule/send-now remain),
- * and a Gatekeeper-blocked email can be inspected or deleted but never
- * edited into an approval or sent.
+ * and a Gatekeeper-blocked or research-incomplete email can be inspected
+ * but never edited into an approval or sent.
  */
 export function drawerActionGate(row: {
   status: string;
   gatekeeper_status?: string | null;
+  research_ok?: boolean | null;
+  lead_status?: string | null;
 }): DrawerActionGate {
-  const blocked = row.gatekeeper_status === "blocked";
+  const blocked = row.gatekeeper_status === "blocked" || researchBlocksSend(row);
   const finalized = row.status === "sent" || row.status === "sending";
   const scheduled = row.status === "scheduled";
-  const readOnly = finalized || scheduled || blocked;
+  const readOnly = finalized || scheduled || row.gatekeeper_status === "blocked";
   const canEdit = !readOnly;
   return {
     readOnly,

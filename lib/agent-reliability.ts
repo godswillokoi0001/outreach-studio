@@ -9,6 +9,36 @@ export const AGENT_BATCH_CHUNK_TIMEOUT_MS = 75_000;
 export const AGENT_SUMMARY_TIMEOUT_MS = 20_000;
 export const MISSION_TICK_TIMEOUT_MS = 75_000;
 
+/** Friendly terminal state for a user Stop — never a raw abort error. */
+export const AGENT_STOPPED_MESSAGE =
+  "Stopped — I cancelled the current step. Anything already completed stays saved.";
+
+/** True for DOMException/Error aborts ("signal is aborted without reason"). */
+export function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = (err as { name?: unknown }).name;
+  if (name === "AbortError") return true;
+  const message = err instanceof Error ? err.message : "";
+  return /signal is aborted|operation was aborted|request (was )?aborted/i.test(message);
+}
+
+/** A Stop is a clean terminal state, not an error and not retryable. */
+export function isUserStop(err: unknown, cancelled: boolean): boolean {
+  return cancelled || isAbortLikeError(err);
+}
+
+/**
+ * Cursor preference: on by default in the Operator. The legacy
+ * `showCursor` key was auto-persisted as false by the old default-off
+ * build, so only the versioned key counts as an explicit user choice.
+ */
+export function resolveShowCursor(prefs: {
+  showCursor?: boolean;
+  showCursorV2?: boolean;
+} | null | undefined): boolean {
+  return typeof prefs?.showCursorV2 === "boolean" ? prefs.showCursorV2 : true;
+}
+
 export interface AgentRunCheckpoint {
   prompt: string;
   phase: string;

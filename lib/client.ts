@@ -452,6 +452,17 @@ export const DEPLOY_ROLLOUT_MESSAGE =
   "Knowrevo just updated. Give it a few seconds, then try again — nothing was lost.";
 
 export function errorMessage(err: unknown): string {
+  // A user Stop aborts the in-flight fetch; the raw DOMException text
+  // ("signal is aborted without reason") must never reach the UI.
+  if (
+    err &&
+    typeof err === "object" &&
+    ((err as { name?: unknown }).name === "AbortError" ||
+      (err instanceof Error &&
+        /signal is aborted|operation was aborted|request (was )?aborted/i.test(err.message)))
+  ) {
+    return "Stopped.";
+  }
   const raw = err instanceof Error ? err.message : describeError(err);
   if (raw && isDeployRolloutMessage(raw)) return DEPLOY_ROLLOUT_MESSAGE;
   if (err instanceof Error) {

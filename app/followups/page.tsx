@@ -63,7 +63,9 @@ type FollowUpsView = Omit<AutoFollowUpsViewPayload, "active"> & {
 };
 
 const DEFAULT_LOCAL_SETTINGS: AutoFollowUpSettings = {
-  autoFollowUpEnabled: true,
+  // Neutral until the server settings load: never flash "on" before the
+  // real state arrives (the account may have follow-ups turned off).
+  autoFollowUpEnabled: false,
   maxFollowUps: 5,
   cadenceDays: [1, 3, 5, 7, 14],
 };
@@ -427,7 +429,7 @@ export default function FollowupsPage() {
 
   const settings = view?.settings ?? draftSettings;
   const automation = view?.automation ?? null;
-  const automationLive = automation ? automation.state === "live" : settings.autoFollowUpEnabled;
+  const automationLive = !view ? false : automation ? automation.state === "live" : settings.autoFollowUpEnabled;
   const activeRows = view?.active ?? [];
   const completedRows = view?.completed ?? [];
   const stoppedRows = view?.stopped ?? [];
@@ -593,11 +595,13 @@ export default function FollowupsPage() {
         <div className="followups-pulse">
           <div className="followups-pulse-heading">
             <span className={`followups-status-dot${automationLive ? " is-live" : ""}`} />
-            <span>{!view ? "Follow-up status unavailable" : automationLive ? "Automatic follow-ups are on" : automation?.state?.startsWith("blocked") ? "Automatic follow-ups cannot send" : "Automatic follow-ups are off"}</span>
+            <span>{!view ? (loading ? "Checking follow-up status…" : "Follow-up status unavailable") : automationLive ? "Automatic follow-ups are on" : automation?.state?.startsWith("blocked") ? "Automatic follow-ups cannot send" : "Automatic follow-ups are off"}</span>
           </div>
           <div className="followups-pulse-copy">
             {!view
-              ? "Refresh to load your follow-up settings and schedule."
+              ? loading
+                ? "Loading your follow-up settings…"
+                : "Refresh to load your follow-up settings and schedule."
               : dueRows.length > 0
                 ? `${dueRows.length} follow-up${dueRows.length === 1 ? " is" : "s are"} due now.`
                 : `Steps send ${settings.cadenceDays.slice(0, settings.maxFollowUps).join(", ")} days after the first email.`}

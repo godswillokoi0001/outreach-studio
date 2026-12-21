@@ -62,6 +62,8 @@ import {
   isHeldReviewRow,
   MAX_REWRITE_BATCH,
   prospectDisplayName,
+  researchBlocksSend,
+  RESEARCH_BLOCKS_SEND_REASON,
   QUICK_REWRITE_BATCH,
 } from "@/lib/review-queue";
 import {
@@ -3222,7 +3224,7 @@ export default function ReviewPage() {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                           onClick={() => void sendCancelledNow(message.id)}
                         >
                           Send now
@@ -3230,7 +3232,7 @@ export default function ReviewPage() {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                           onClick={() => void rescheduleCancelled(message.id)}
                         >
                           Reschedule
@@ -3242,7 +3244,7 @@ export default function ReviewPage() {
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                           onClick={() => void sendScheduledNow(message.id)}
                         >
                           Send now
@@ -3250,7 +3252,7 @@ export default function ReviewPage() {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                          disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                           onClick={() => void scheduleOne(message.id)}
                         >
                           Reschedule
@@ -3674,9 +3676,9 @@ export default function ReviewPage() {
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost btn-icon"
-                              title="Send now, ahead of its scheduled time"
+                              title={researchBlocksSend(message) ? RESEARCH_BLOCKS_SEND_REASON : "Send now, ahead of its scheduled time"}
                               aria-label={`Send ${message.displayName} now, outside its window`}
-                              disabled={busy !== null}
+                              disabled={busy !== null || researchBlocksSend(message)}
                               onClick={() => void sendScheduledNow(message.id)}
                             >
                               <Send size={12} aria-hidden="true" />
@@ -3700,7 +3702,7 @@ export default function ReviewPage() {
                               className="btn btn-sm btn-primary btn-icon"
                               title="Send this approved email right now"
                               aria-label={`Send ${message.displayName} now`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                               onClick={() => void sendScheduledNow(message.id)}
                             >
                               <Send size={12} aria-hidden="true" />
@@ -3708,9 +3710,9 @@ export default function ReviewPage() {
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost btn-icon"
-                              title="Schedule for their best send time"
+                              title={researchBlocksSend(message) ? RESEARCH_BLOCKS_SEND_REASON : "Schedule for their best send time"}
                               aria-label={`Schedule ${message.displayName} for their best send time`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                               onClick={() => void scheduleOne(message.id)}
                             >
                               <CalendarClock size={12} aria-hidden="true" />
@@ -3742,7 +3744,7 @@ export default function ReviewPage() {
                               className="btn btn-sm btn-ghost btn-icon"
                               title="Send now"
                               aria-label={`Send ${message.displayName} now`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                               onClick={() => void sendCancelledNow(message.id)}
                             >
                               <Send size={12} aria-hidden="true" />
@@ -3752,7 +3754,7 @@ export default function ReviewPage() {
                               className="btn btn-sm btn-ghost btn-icon"
                               title="Reschedule"
                               aria-label={`Reschedule ${message.displayName}`}
-                              disabled={busy !== null || !hasSendableEmail(message.lead_email)}
+                              disabled={busy !== null || !hasSendableEmail(message.lead_email) || researchBlocksSend(message)}
                               onClick={() => void rescheduleCancelled(message.id)}
                             >
                               <CalendarClock size={12} aria-hidden="true" />
@@ -4124,7 +4126,7 @@ export default function ReviewPage() {
                       !hasSendableEmail(review.lead_email)
                     }
                     type="button"
-                    title="Schedule for their best send time"
+                    title={researchBlocksSend(review) ? RESEARCH_BLOCKS_SEND_REASON : "Schedule for their best send time"}
                   >
                     <CalendarClock size={12} aria-hidden="true" />
                     {review.status === "cancelled" || review.status === "scheduled"
@@ -4148,9 +4150,11 @@ export default function ReviewPage() {
                     }
                     type="button"
                     title={
-                      drawerCta.primaryAction === "schedule" && review.status !== "cancelled"
-                        ? "Send right now, outside the usual send window"
-                        : "Send this email right now"
+                      researchBlocksSend(review)
+                        ? RESEARCH_BLOCKS_SEND_REASON
+                        : drawerCta.primaryAction === "schedule" && review.status !== "cancelled"
+                          ? "Send right now, outside the usual send window"
+                          : "Send this email right now"
                     }
                   >
                     <Send size={12} aria-hidden="true" />
