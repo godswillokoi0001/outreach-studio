@@ -312,6 +312,9 @@ export default function ReviewPage() {
       setLeads(l);
       setMessages(m);
       setDailyCap(settings.daily_limit ?? 200);
+      // Sidebar badge + held counts re-verify after every approve/check
+      // reload, instead of waiting for the badge poll.
+      window.dispatchEvent(new Event("os:counts-refresh"));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -2269,10 +2272,13 @@ export default function ReviewPage() {
         meta={
           <>
             <strong>{viewApprovableCount} ready to approve</strong>
-            {viewUncheckedCount > 0 ? `${viewUncheckedCount} not checked yet` : null}
-            {counts.approved > 0
-              ? `${counts.approved} approved · ready to schedule`
-              : "Nothing waiting to schedule"}
+            {viewUncheckedCount > 0 ? <span> · {viewUncheckedCount} not checked yet</span> : null}
+            <span>
+              {" · "}
+              {counts.approved > 0
+                ? `${counts.approved} approved · ready to schedule`
+                : "Nothing waiting to schedule"}
+            </span>
           </>
         }
       />

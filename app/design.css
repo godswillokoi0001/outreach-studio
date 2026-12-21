@@ -3239,3 +3239,28 @@ summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     scroll-behavior: auto !important;
   }
 }
+
+/* Live-findings polish (2026-12-21) */
+/* Split-button menus open rightwards from their trigger; anchoring them to
+   the right edge pushed them off the left of ~1037px viewports. */
+.action-split .action-menu { left: 0; right: auto; }
+.action-menu, .menu-panel { max-width: calc(100vw - 24px); }
+.action-menu-item:disabled, .menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Sidebar: nav scrolls on its own with a visible affordance; the foot
+   (Google status + profile) stays put instead of sitting below the fold. */
+.sidebar { overflow: hidden; }
+.sidebar .nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  box-shadow: inset 0 -18px 14px -18px rgba(17, 24, 39, 0.35);
+}
+.sidebar-foot { flex: 0 0 auto; background: var(--nav-bg); }
+
+/* Operator button must never cover the last table actions. */
+.page { padding-bottom: 104px; }
+@media (max-width: 720px) {
+  .page { padding-bottom: 140px; }
+}

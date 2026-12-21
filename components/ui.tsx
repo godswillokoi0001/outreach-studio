@@ -175,15 +175,11 @@ export function Pager({
   if (total === 0) return null;
   return (
     <div className="pager">
-      <span>
-        {total === 0 ? "0" : `${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, total)}`} of {total}
-      </span>
+      <span>{`${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, total)} of ${total}`}</span>
       <button className="btn btn-sm" disabled={page <= 1} onClick={() => onPage(page - 1)} type="button">
         Previous
       </button>
-      <span className="num">
-        {page} / {pages}
-      </span>
+      <span className="num">{`${page} / ${pages}`}</span>
       <button className="btn btn-sm" disabled={page >= pages} onClick={() => onPage(page + 1)} type="button">
         Next
       </button>

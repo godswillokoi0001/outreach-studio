@@ -143,7 +143,7 @@ export default function AnalyticsPage() {
           <>
 
             <div className="grid grid-auto">
-              <Stat label="Leads" value={data.totals.leads} note={`${data.totals.campaigns} campaigns`} />
+              <Stat label="Leads" value={data.totals.leads} note={`${data.totals.campaigns} campaign${data.totals.campaigns === 1 ? "" : "s"}`} />
               <Stat label="Emails sent" value={data.delivery.sent} note={`${data.delivery.failed} failed`} />
               <Stat label="Replies" value={data.totals.replies} note={`${data.totals.replyRate}% of sends`} accent />
               <Stat label="Positive replies" value={data.totals.positive} note="Interested, info, pricing" />

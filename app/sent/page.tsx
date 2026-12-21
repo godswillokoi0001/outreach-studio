@@ -627,7 +627,7 @@ export default function SentPage() {
                   ? "Emails you cancel before they go out appear here, ready to move back to Approved."
                   : tab === "sending"
                     ? "Approved emails appear here while Gmail is sending them, then move to Sent."
-                    : "Only a message Gmail confirms appears here. Approve an email first and it shows up in this tab once sent."}
+                    : "Only a message Gmail confirms appears here. Approving is not sending: an approved email still needs scheduling (or Send now) and a Gmail connection that can send."}
             </EmptyState>
           ) : (
             <>

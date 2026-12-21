@@ -326,6 +326,16 @@ export default function SheetsPage() {
           title="Write statuses back"
           sub="Adds or updates a Status column for prospects in a campaign. Other columns are never modified."
         >
+          {campaigns.some((c) => c.sheet_source) && (
+            <p className="tiny muted" style={{ margin: "0 0 10px" }}>
+              Linked to a sheet:{" "}
+              {campaigns
+                .filter((c) => c.sheet_source)
+                .map((c) => `${c.name} (campaign updated ${new Date(c.updated_at).toLocaleString()})`)
+                .join(" · ")}
+              . Write-back time is not recorded yet, so no last-sync time is shown.
+            </p>
+          )}
           <div className="row">
             <select
               className="select"

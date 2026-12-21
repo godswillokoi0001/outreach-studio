@@ -514,12 +514,6 @@ export default function KnowledgePage() {
             <Card
               title="Structured Knowledge Base"
               sub="Edit any section directly or click Regenerate with AI to review a side-by-side rewrite without losing your text."
-              actions={
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => void handleDeleteAllData()}>
-                  <Trash2 size={12} />
-                  Delete all data
-                </button>
-              }
             >
               <div className="stack" style={{ gap: 12 }}>
                 {structuredKb.sections.map((sec) => {
@@ -958,6 +952,22 @@ Rules: Never discount below $2,000. Always mention the 3-week timeline.`}
           </Card>
         </div>
       )}
+
+      <Card
+        title="Danger zone"
+        sub="Permanent deletion. This cannot be undone."
+      >
+        <div className="row" style={{ justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+          <span className="tiny muted" style={{ maxWidth: 560 }}>
+            Delete every Knowledge Base section, note, source and version. Your leads, campaigns and
+            emails are not touched.
+          </span>
+          <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleDeleteAllData()}>
+            <Trash2 size={12} aria-hidden="true" />
+            Delete all Knowledge Base data
+          </button>
+        </div>
+      </Card>
 
       <Modal
         open={historyOpen}

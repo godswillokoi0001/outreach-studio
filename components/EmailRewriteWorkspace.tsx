@@ -1311,7 +1311,12 @@ export function EmailRewriteWorkspace({
               );
             })()}
 
-            {rows.length === 0 ? (
+            {workspace === null && !error ? (
+              <div className="stack" style={{ gap: 8, padding: "26px 18px", alignItems: "center" }} role="status" aria-live="polite">
+                <Loader2 size={18} className="spin" aria-hidden="true" />
+                <span className="tiny muted">Loading your saved Studio queue…</span>
+              </div>
+            ) : rows.length === 0 ? (
               <div
                 className="stack"
                 style={{

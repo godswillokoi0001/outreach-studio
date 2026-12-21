@@ -26,8 +26,8 @@ const shortDate = (iso: string) =>
   new Date(iso).toLocaleDateString(undefined, { day: "2-digit", month: "short" });
 
 /** Consecutive identical log rows read as one line with a count. */
-function collapseActivity(rows: { action: string; created_at: string }[]) {
-  const out: { action: string; created_at: string; count: number }[] = [];
+function collapseActivity(rows: { action: string; created_at: string; detail?: string | null }[]) {
+  const out: { action: string; created_at: string; detail?: string | null; count: number }[] = [];
   for (const row of rows) {
     const previous = out[out.length - 1];
     if (previous && previous.action === row.action) {
@@ -56,7 +56,18 @@ const ACTION_COPY: Record<string, string> = {
   knowledge_updated: "Knowledge updated",
 };
 
-function activityLabel(action: string): string {
+function activityLabel(action: string, detail?: string | null): string {
+  if (action === "messages_approved_bulk") {
+    try {
+      const parsed = detail ? (JSON.parse(detail) as { approved?: number }) : null;
+      if (typeof parsed?.approved === "number") {
+        return `${parsed.approved} email${parsed.approved === 1 ? "" : "s"} approved`;
+      }
+    } catch {
+      /* fall through to the plain label */
+    }
+    return "Emails approved";
+  }
   if (ACTION_COPY[action]) return ACTION_COPY[action];
   const text = action.replace(/_/g, " ").trim();
   return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
@@ -302,14 +313,14 @@ export function DashboardView({
               <span className="db-meta-label">Next send</span>
               <strong>
                 {data.nextScheduledAt
-                  ? formatInTimeZone(data.nextScheduledAt, data.userTimeZone)
+                  ? `${formatInTimeZone(data.nextScheduledAt, data.userTimeZone)} (${data.userTimeZone})`
                   : data.sendWindow.leadCount > 0
                     ? data.sendWindow.headline
                     : "Nothing queued"}
               </strong>
               <span className="db-meta-note">
                 {data.nextScheduledAt
-                  ? "Lands in each prospect's local morning."
+                  ? `Shown in your time zone (${data.userTimeZone}); lands in each prospect's local morning.`
                   : data.sendWindow.leadCount > 0
                     ? data.sendWindow.detail || "Approved emails wait for the send window."
                     : "Approve a draft and it appears here."}
@@ -655,7 +666,7 @@ export function DashboardView({
                     <li key={`${item.created_at}-${index}`}>
                       <span className="db-feed-dot" aria-hidden="true" />
                       <span className="db-feed-text">
-                        {activityLabel(item.action)}
+                        {activityLabel(item.action, item.detail)}
                         {item.count > 1 ? <span className="db-feed-mult">×{item.count}</span> : null}
                       </span>
                       <time className="db-feed-time" dateTime={item.created_at}>

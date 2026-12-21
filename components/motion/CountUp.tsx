@@ -26,6 +26,13 @@ export function CountUp({
   const fromRef = useRef(0);
 
   useEffect(() => {
+    // A count that animates through wrong values reads as a wrong number,
+    // and reduced-motion users asked for no animation at all: land instantly.
+    if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      fromRef.current = target;
+      setDisplay(target);
+      return;
+    }
     const from = fromRef.current;
 
     if (durationMs <= 0 || from === target) {
