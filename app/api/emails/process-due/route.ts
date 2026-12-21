@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { verifyRequest } from "@/lib/server-auth";
 import { processScheduledBatch } from "@/lib/scheduler-server";
 import { supabaseServer } from "@/lib/supabase-server";
+import { workerSummaryHealth } from "@/lib/send-safety";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -51,7 +52,10 @@ export async function POST(req: NextRequest) {
       (dailyCapReached ? "Daily send limit reached. Remaining emails were moved to the next prime sending window." : null);
     return NextResponse.json(
       {
-        ok: summary.errors.length === 0,
+        ok: workerSummaryHealth(summary).ok,
+        partial: workerSummaryHealth(summary).partial,
+        failed: summary.failed,
+        skipped: summary.skipped,
         processed: summary.claimed,
         sentCount: summary.sent,
         initialProcessed: summary.initialProcessed ?? 0,

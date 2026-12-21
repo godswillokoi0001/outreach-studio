@@ -16,6 +16,50 @@ import type { Campaign, Lead } from "@/lib/types";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
+/**
+ * Conditional follow-up update that confirms a row actually changed.
+ * Returns an error response for nonexistent (404) or wrong-status (409)
+ * targets instead of the old unconditional ok:true.
+ */
+async function confirmedFollowUpUpdate(input: {
+  ownerId: string;
+  targetId: string;
+  patch: Record<string, unknown>;
+  allowedStatuses: string[];
+  actionLabel: string;
+}): Promise<NextResponse | null> {
+  const { data, error } = await supabaseServer!
+    .from("scheduled_followups")
+    .update(input.patch as never)
+    .eq("owner_id", input.ownerId)
+    .eq("id", input.targetId)
+    .in("status", input.allowedStatuses)
+    .select("id");
+  if (error) throw new Error(error.message);
+  if (Array.isArray(data) && data.length > 0) return null;
+  const { data: existing } = await supabaseServer!
+    .from("scheduled_followups")
+    .select("id, status")
+    .eq("owner_id", input.ownerId)
+    .eq("id", input.targetId)
+    .maybeSingle();
+  if (!existing) {
+    return NextResponse.json({ error: "Scheduled follow-up not found." }, { status: 404 });
+  }
+  const status = String((existing as { status?: string }).status ?? "unknown");
+  return NextResponse.json(
+    {
+      error:
+        status === "send_unknown"
+          ? "This follow-up's send outcome is unknown and must be reconciled against Gmail before it can be changed or resent."
+          : `This follow-up is ${status.replace(/_/g, " ")}, so it cannot be ${input.actionLabel}.`,
+      code: status === "send_unknown" ? "SEND_UNKNOWN" : "INVALID_STATUS",
+      status,
+    },
+    { status: 409 },
+  );
+}
+
 export async function GET(req: NextRequest) {
   try {
     const user = await verifyRequest(req);
@@ -84,13 +128,14 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      const { error } = await supabaseServer
-        .from("scheduled_followups")
-        .update(patch as never)
-        .eq("owner_id", user.ownerId)
-        .eq("id", targetId)
-        .in("status", ["scheduled", "failed"]);
-      if (error) throw new Error(error.message);
+      const refusal = await confirmedFollowUpUpdate({
+        ownerId: user.ownerId,
+        targetId,
+        patch,
+        allowedStatuses: ["scheduled", "failed", "held", "blocked_auth"],
+        actionLabel: "edited",
+      });
+      if (refusal) return refusal;
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });
@@ -100,19 +145,20 @@ export async function POST(req: NextRequest) {
       if (!targetId) {
         return NextResponse.json({ error: "followUpId is required." }, { status: 400 });
       }
-      const { error } = await supabaseServer
-        .from("scheduled_followups")
-        .update({
+      const refusal = await confirmedFollowUpUpdate({
+        ownerId: user.ownerId,
+        targetId,
+        patch: {
           status: "cancelled",
           scheduled_for: null,
           processing_started_at: null,
           last_send_error: CANCELLED_MANUAL_MARKER,
           updated_at: nowIso,
-        } as never)
-        .eq("owner_id", user.ownerId)
-        .eq("id", targetId)
-        .in("status", ["scheduled", "failed"]);
-      if (error) throw new Error(error.message);
+        },
+        allowedStatuses: ["scheduled", "failed", "held", "blocked_auth"],
+        actionLabel: "cancelled",
+      });
+      if (refusal) return refusal;
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });
@@ -132,6 +178,21 @@ export async function POST(req: NextRequest) {
       if (fuErr) throw new Error(fuErr.message);
       if (!fuRow) {
         return NextResponse.json({ error: "Scheduled follow-up not found." }, { status: 404 });
+      }
+
+      const fuStatus = String((fuRow as { status?: string }).status ?? "");
+      if (!["failed", "cancelled", "scheduled", "held", "blocked_auth"].includes(fuStatus)) {
+        return NextResponse.json(
+          {
+            error:
+              fuStatus === "send_unknown"
+                ? "This follow-up's send outcome is unknown and must be reconciled against Gmail before it can be resent."
+                : `This follow-up is ${fuStatus.replace(/_/g, " ")}, so it cannot be retried.`,
+            code: fuStatus === "send_unknown" ? "SEND_UNKNOWN" : "INVALID_STATUS",
+            status: fuStatus,
+          },
+          { status: 409 },
+        );
       }
 
       const leadId = String((fuRow as { lead_id?: string }).lead_id ?? "");
@@ -175,9 +236,10 @@ export async function POST(req: NextRequest) {
         scheduleReason = snap.reason;
       }
 
-      const { error: upErr } = await supabaseServer
-        .from("scheduled_followups")
-        .update({
+      const refusal = await confirmedFollowUpUpdate({
+        ownerId: user.ownerId,
+        targetId,
+        patch: {
           status: "scheduled",
           scheduled_for: scheduledFor,
           ...(scheduleTimezone ? { schedule_timezone: scheduleTimezone } : {}),
@@ -185,11 +247,11 @@ export async function POST(req: NextRequest) {
           processing_started_at: null,
           last_send_error: null,
           updated_at: nowIso,
-        } as never)
-        .eq("owner_id", user.ownerId)
-        .eq("id", targetId)
-        .in("status", ["failed", "cancelled", "scheduled"]);
-      if (upErr) throw new Error(upErr.message);
+        },
+        allowedStatuses: ["failed", "cancelled", "scheduled", "held", "blocked_auth"],
+        actionLabel: "retried",
+      });
+      if (refusal) return refusal;
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });
@@ -201,13 +263,18 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "leadId is required." }, { status: 400 });
       }
 
-      await supabaseServer
+      const { data: leadRows, error: leadErr } = await supabaseServer
         .from("leads")
         .update({ status: "suppressed", updated_at: nowIso } as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", leadId);
+        .eq("id", leadId)
+        .select("id");
+      if (leadErr) throw new Error(leadErr.message);
+      if (!Array.isArray(leadRows) || leadRows.length === 0) {
+        return NextResponse.json({ error: "Lead not found." }, { status: 404 });
+      }
 
-      await supabaseServer
+      const { error: fuStopErr } = await supabaseServer
         .from("scheduled_followups")
         .update({
           status: "cancelled",
@@ -218,7 +285,8 @@ export async function POST(req: NextRequest) {
         } as never)
         .eq("owner_id", user.ownerId)
         .eq("lead_id", leadId)
-        .in("status", ["scheduled", "sending", "failed"]);
+        .in("status", ["scheduled", "failed", "held", "blocked_auth"]);
+      if (fuStopErr) throw new Error(fuStopErr.message);
 
       const view = await buildAutoFollowUpsView(user.ownerId);
       return NextResponse.json({ ok: true, ...view });

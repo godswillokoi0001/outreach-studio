@@ -72,6 +72,15 @@ import {
   type AutoFollowUpSettings,
 } from "./followups/auto-sequence";
 import {
+  BLOCKED_AUTH_REASON,
+  classifyGmailHttpFailure,
+  classifyGmailThrownError,
+  fetchAllPages,
+  SEND_UNKNOWN_REASON,
+  type GmailFailureKind,
+} from "./send-safety";
+import { inspectEmailDeterministically } from "./gatekeeper/inspect";
+import {
   appendLeadBouncedEmailToResearch,
   classifySendFailure,
   getLeadBouncedEmails,
@@ -186,12 +195,17 @@ export async function loadGoogleAccessToken(ownerId: string): Promise<string | n
 /* Row mapping                                                         */
 /* ------------------------------------------------------------------ */
 
-function leadFromRow(row: Row): Lead {
+export function leadFromRow(row: Row): Lead {
   return {
     id: str(row.id),
     campaign_id: row.campaign_id ? str(row.campaign_id) : null,
     business: row.business ? str(row.business) : null,
     contact_name: row.contact_name ? str(row.contact_name) : null,
+    contact_name_verified: row.contact_name_verified === true,
+    contact_name_evidence:
+      row.contact_name_evidence && typeof row.contact_name_evidence === "object"
+        ? (row.contact_name_evidence as Lead["contact_name_evidence"])
+        : null,
     role: row.role ? str(row.role) : null,
     email: row.email ? str(row.email) : null,
     email_norm: row.email_norm ? str(row.email_norm) : null,
@@ -211,6 +225,11 @@ function leadFromRow(row: Row): Lead {
     research: (row.research as Lead["research"]) ?? null,
     research_at: iso(row.research_at),
     research_ok: Boolean(row.research_ok),
+    email_source: row.email_source ? str(row.email_source) : null,
+    email_evidence_url: row.email_evidence_url ? str(row.email_evidence_url) : null,
+    email_verified_at: iso(row.email_verified_at),
+    email_verified: row.email_verified === true ? true : row.email_verified === false ? false : null,
+    do_not_contact: row.do_not_contact === true,
     manual_research: row.manual_research ? str(row.manual_research) : null,
     last_contacted_at: iso(row.last_contacted_at),
     created_at: iso(row.created_at) ?? new Date().toISOString(),
@@ -263,6 +282,7 @@ function messageFromRow(row: Row): Message {
     last_opened_at: iso(row.last_opened_at),
     open_count: row.open_count === null || row.open_count === undefined ? 0 : num(row.open_count, 0),
     gatekeeper_status:
+      row.gatekeeper_status === "not_checked" ||
       row.gatekeeper_status === "passed" ||
       row.gatekeeper_status === "held" ||
       row.gatekeeper_status === "blocked" ||
@@ -296,6 +316,8 @@ export const SCHEDULER_LEAD_COLUMNS = [
   "campaign_id",
   "business",
   "contact_name",
+  "contact_name_verified",
+  "contact_name_evidence",
   "role",
   "email",
   "email_norm",
@@ -313,6 +335,7 @@ export const SCHEDULER_LEAD_COLUMNS = [
   "email_evidence_url",
   "email_verified_at",
   "do_not_contact",
+  "research_ok",
   "last_contacted_at",
   "created_at",
   "updated_at",
@@ -490,34 +513,53 @@ export async function countSentTodayExact(
 export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   const client = requireClient();
   const now = new Date();
-  const [
-    leadsRes,
-    campaignsRes,
-    messagesRes,
-    suppressionsRes,
-    repliesRes,
-    remoteSettings,
-    autoFollowUpSettings,
-    exactSentToday,
-  ] = await Promise.all([
-    client.from("leads").select(SCHEDULER_LEAD_COLUMNS).eq("owner_id", ownerId).limit(5000),
-    client.from("campaigns").select(SCHEDULER_CAMPAIGN_COLUMNS).eq("owner_id", ownerId).limit(500),
-    client
-      .from("messages")
-      .select(SCHEDULER_MESSAGE_COLUMNS)
-      .eq("owner_id", ownerId)
-      .order("updated_at", { ascending: false })
-      .limit(2000),
-    client.from("suppressions").select("email").eq("owner_id", ownerId).limit(5000),
-    client.from("replies").select("lead_id, thread_id, received_at, classification").eq("owner_id", ownerId).limit(5000),
-    getSupabaseSettingsServer(ownerId).catch(() => null),
-    getAutoFollowUpSettings(ownerId).catch(() => undefined),
-    countSentTodayExact(ownerId, client, now),
-  ]);
-
-  if (leadsRes.error) throw new Error(`Failed to load leads: ${leadsRes.error.message}`);
-  if (campaignsRes.error) throw new Error(`Failed to load campaigns: ${campaignsRes.error.message}`);
-  if (messagesRes.error) throw new Error(`Failed to load messages: ${messagesRes.error.message}`);
+  // Every safety-relevant set is paginated to completion. Suppression/reply
+  // query errors abort the lane (throw) instead of sending blind, and a set
+  // larger than the safety ceiling refuses the run rather than truncating.
+  const [leadRows, campaignRows, messageRows, suppressionRows, replyRows, remoteSettings, autoFollowUpSettings, exactSentToday] =
+    await Promise.all([
+      fetchAllPages<Row>(
+        (from, to) =>
+          client.from("leads").select(SCHEDULER_LEAD_COLUMNS).eq("owner_id", ownerId).order("id", { ascending: true }).range(from, to) as never,
+        { label: "leads" },
+      ),
+      fetchAllPages<Row>(
+        (from, to) =>
+          client.from("campaigns").select(SCHEDULER_CAMPAIGN_COLUMNS).eq("owner_id", ownerId).order("id", { ascending: true }).range(from, to) as never,
+        { label: "campaigns" },
+      ),
+      fetchAllPages<Row>(
+        (from, to) =>
+          client
+            .from("messages")
+            .select(SCHEDULER_MESSAGE_COLUMNS)
+            .eq("owner_id", ownerId)
+            .order("updated_at", { ascending: false })
+            .order("id", { ascending: true })
+            .range(from, to) as never,
+        { label: "messages" },
+      ),
+      fetchAllPages<Row>(
+        (from, to) =>
+          client.from("suppressions").select("email").eq("owner_id", ownerId).order("email", { ascending: true }).range(from, to) as never,
+        { label: "suppressions" },
+      ),
+      fetchAllPages<Row>(
+        (from, to) =>
+          client
+            .from("replies")
+            .select("id, lead_id, thread_id, received_at, classification")
+            .eq("owner_id", ownerId)
+            .order("id", { ascending: true })
+            .range(from, to) as never,
+        { label: "replies" },
+      ),
+      getSupabaseSettingsServer(ownerId).catch(() => null),
+      // Fail-closed on read error (disabled + unavailable flag), never
+      // fail-open enabled/max.
+      getAutoFollowUpSettings(ownerId),
+      countSentTodayExact(ownerId, client, now),
+    ]);
 
   const settings = remoteSettings ?? { ...DEFAULT_SETTINGS };
   const startOfTodayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
@@ -525,7 +567,7 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
     exactSentToday !== null
       ? exactSentToday
       : countVerifiedSentSince(
-          ((messagesRes.data ?? []) as Row[]).map((row) => ({
+          messageRows.map((row) => ({
             status: str(row.status),
             gmail_id: row.gmail_id ? str(row.gmail_id) : null,
             sent_at: iso(row.sent_at),
@@ -537,13 +579,13 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
     ownerId,
     settings,
     autoFollowUpSettings,
-    leads: ((leadsRes.data ?? []) as Row[]).map(leadFromRow),
-    campaigns: ((campaignsRes.data ?? []) as Row[]).map(campaignFromRow),
-    messages: ((messagesRes.data ?? []) as Row[]).map(messageFromRow),
+    leads: leadRows.map(leadFromRow),
+    campaigns: campaignRows.map(campaignFromRow),
+    messages: messageRows.map(messageFromRow),
     suppressions: new Set(
-      ((suppressionsRes.data ?? []) as Row[]).map((row) => str(row.email).toLowerCase()).filter(Boolean),
+      suppressionRows.map((row) => str(row.email).toLowerCase()).filter(Boolean),
     ),
-    replies: ((repliesRes.data ?? []) as Row[]).map((row) => ({
+    replies: replyRows.map((row) => ({
       lead_id: row.lead_id ? str(row.lead_id) : null,
       thread_id: row.thread_id ? str(row.thread_id) : null,
       received_at: iso(row.received_at),
@@ -995,13 +1037,24 @@ export async function scheduleFollowupForBestWindow(
 /* Atomic locking                                                      */
 /* ------------------------------------------------------------------ */
 
-/** Put initial email rows abandoned by a dead worker back in the queue. */
+/**
+ * Rows abandoned in `sending` by a dead worker have an UNKNOWN outcome: the
+ * worker may have died after Gmail accepted the email. Requeueing them risks
+ * a duplicate, so they park as `send_unknown` for reconciliation (the
+ * deterministic Message-ID makes that checkable in Gmail).
+ */
 export async function releaseStaleLocks(now: Date = new Date()): Promise<number> {
   const client = requireClient();
   const cutoff = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
   const { data, error } = await client
     .from("messages")
-    .update({ status: "scheduled", processing_started_at: null } as never)
+    .update({
+      status: "send_unknown",
+      processing_started_at: null,
+      last_send_error: SEND_UNKNOWN_REASON,
+      error: SEND_UNKNOWN_REASON,
+      updated_at: now.toISOString(),
+    } as never)
     .eq("status", "sending")
     .eq("kind", "initial")
     .lt("processing_started_at", cutoff)
@@ -1014,7 +1067,7 @@ export async function releaseStaleLocks(now: Date = new Date()): Promise<number>
   return ((data ?? []) as Row[]).length;
 }
 
-/** Put follow-up rows abandoned by a dead worker back in `public.scheduled_followups`. */
+/** Follow-up rows abandoned in `sending`: unknown outcome, park — never requeue blind. */
 export async function releaseStaleFollowUpLocks(
   now: Date = new Date(),
   clientOverride?: unknown,
@@ -1023,7 +1076,12 @@ export async function releaseStaleFollowUpLocks(
   const cutoff = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
   const { data, error } = await client
     .from("scheduled_followups")
-    .update({ status: "scheduled", processing_started_at: null } as never)
+    .update({
+      status: "send_unknown",
+      processing_started_at: null,
+      last_send_error: SEND_UNKNOWN_REASON,
+      updated_at: now.toISOString(),
+    } as never)
     .eq("status", "sending")
     .lt("processing_started_at", cutoff)
     .not("scheduled_for", "is", null)
@@ -1033,6 +1091,40 @@ export async function releaseStaleFollowUpLocks(
     return 0;
   }
   return ((data ?? []) as Row[]).length;
+}
+
+const BLOCKED_AUTH_RETRY_MS = 30 * 60_000;
+
+/**
+ * Parked-for-reconnect rows re-enter the queue after a cooldown, so fixing
+ * the Gmail connection is enough — no manual retry needed. If auth is still
+ * broken they simply park again without burning send attempts.
+ */
+export async function unparkBlockedAuth(
+  table: "messages" | "scheduled_followups",
+  now: Date = new Date(),
+  clientOverride?: unknown,
+): Promise<number> {
+  const client = (clientOverride ?? supabaseServer) as NonNullable<typeof supabaseServer> | null;
+  if (!client) return 0;
+  const cutoff = new Date(now.getTime() - BLOCKED_AUTH_RETRY_MS).toISOString();
+  try {
+    const { data, error } = await client
+      .from(table)
+      .update({
+        status: "scheduled",
+        scheduled_for: now.toISOString(),
+        processing_started_at: null,
+        updated_at: now.toISOString(),
+      } as never)
+      .eq("status", "blocked_auth")
+      .lt("updated_at", cutoff)
+      .select("id");
+    if (error) return 0;
+    return ((data ?? []) as Row[]).length;
+  } catch {
+    return 0;
+  }
 }
 
 export async function claimDueMessages(
@@ -1236,6 +1328,34 @@ export interface SendOutcome {
   error?: string;
   gmailId?: string;
   threadId?: string;
+  /** Failure classification: auth parks, ambiguous never auto-retries. */
+  kind?: GmailFailureKind;
+}
+
+/**
+ * Update one row and confirm it actually changed. Counters in the lanes may
+ * only increment when this returns true; an {error} or zero-row update is a
+ * surfaced failure, never a counted success.
+ */
+export async function updateRowConfirmed(
+  client: unknown,
+  table: "messages" | "scheduled_followups",
+  ownerId: string,
+  id: string,
+  patch: Record<string, unknown>,
+): Promise<boolean> {
+  try {
+    const db = client as NonNullable<typeof supabaseServer>;
+    const { data, error } = await db
+      .from(table)
+      .update(patch as never)
+      .eq("owner_id", ownerId)
+      .eq("id", id)
+      .select("id");
+    return !error && Array.isArray(data) && data.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1248,7 +1368,7 @@ export async function markServerMessageFailed(input: {
   message: Pick<Message, "id" | "send_attempts" | "gatekeeper_report">;
   diagnosis: SendFailureDiagnosis;
   attempts?: number;
-}): Promise<void> {
+}): Promise<boolean> {
   const client = requireClient();
   const nextAttempt = input.attempts ?? num(input.message.send_attempts, 0) + 1;
   const errorText = input.diagnosis.failureReason.trim() || "Send failed with no error detail returned.";
@@ -1266,19 +1386,11 @@ export async function markServerMessageFailed(input: {
     updated_at: nowIso,
   };
 
-  const { error } = await client
-    .from("messages")
-    .update(patch as never)
-    .eq("owner_id", input.ownerId)
-    .eq("id", input.message.id);
-  if (error && /gatekeeper_report/.test(error.message)) {
-    delete patch.gatekeeper_report;
-    await client
-      .from("messages")
-      .update(patch as never)
-      .eq("owner_id", input.ownerId)
-      .eq("id", input.message.id);
+  if (await updateRowConfirmed(client, "messages", input.ownerId, input.message.id, patch)) {
+    return true;
   }
+  delete patch.gatekeeper_report;
+  return updateRowConfirmed(client, "messages", input.ownerId, input.message.id, patch);
 }
 
 function publicOrigin(): string {
@@ -1383,7 +1495,13 @@ export async function sendWithGmail(input: {
     senderRole: settings.sender_role,
     senderCompany: settings.sender_company,
   };
-  const rfcMessageId = createRfcMessageId(message.id, senderEmail);
+  // Deterministic (or previously stored) RFC Message-ID, persisted BEFORE
+  // dispatch so an ambiguous outcome can be reconciled in Gmail.
+  const rfcMessageId = message.rfc_message_id?.trim() || createRfcMessageId(message.id, senderEmail);
+  await updateRowConfirmed(client, "messages", input.ownerId, message.id, {
+    rfc_message_id: rfcMessageId,
+    ...(trackingId ? { tracking_id: trackingId } : {}),
+  });
   const previousSent = context.messages
     .filter((row) => row.lead_id === lead.id && row.status === "sent")
     .sort((a, b) => (b.sent_at ?? "").localeCompare(a.sent_at ?? ""))[0];
@@ -1402,23 +1520,38 @@ export async function sendWithGmail(input: {
     plainTextOnly: deliverability.preferPlainText,
   });
 
-  const res = await fetch(`${GMAIL_API}/messages/send`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${input.accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      raw: encodeBase64Url(raw),
-      ...(message.kind === "followup" && previousSent?.thread_id
-        ? { threadId: previousSent.thread_id }
-        : {}),
-    }),
-    cache: "no-store",
-    // A hung Gmail call would burn the whole serverless budget and leave the
-    // row locked. Time out cleanly and treat it as a transient failure.
-    signal: AbortSignal.timeout(GMAIL_TIMEOUT_MS),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${GMAIL_API}/messages/send`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        raw: encodeBase64Url(raw),
+        ...(message.kind === "followup" && previousSent?.thread_id
+          ? { threadId: previousSent.thread_id }
+          : {}),
+      }),
+      cache: "no-store",
+      // A hung Gmail call would burn the whole serverless budget. A timeout
+      // is AMBIGUOUS (Gmail may have accepted it): park, never blind-retry.
+      signal: AbortSignal.timeout(GMAIL_TIMEOUT_MS),
+    });
+  } catch (error) {
+    const cls = classifyGmailThrownError(error);
+    return {
+      sent: false,
+      retryable: cls.retryable,
+      kind: cls.kind,
+      error: cls.needsReconciliation
+        ? SEND_UNKNOWN_REASON
+        : error instanceof Error
+          ? error.message
+          : String(error),
+    };
+  }
 
   const text = await res.text().catch(() => "");
   if (!res.ok) {
@@ -1429,7 +1562,13 @@ export async function sendWithGmail(input: {
     } catch {
       /* keep the status line */
     }
-    return { sent: false, retryable: res.status === 429 || res.status >= 500, error: detail };
+    const cls = classifyGmailHttpFailure(res.status, detail);
+    return {
+      sent: false,
+      retryable: cls.retryable,
+      kind: cls.kind,
+      error: cls.parkForReconnect ? BLOCKED_AUTH_REASON : detail,
+    };
   }
 
   let sentId = "";
@@ -1445,11 +1584,9 @@ export async function sendWithGmail(input: {
   // `sent` is a claim about Gmail, not about our own HTTP call: without a real
   // message id the email is not marked sent.
   if (!sentId) {
-    return {
-      sent: false,
-      retryable: false,
-      error: "Gmail returned no message id, so this email was not confirmed as sent.",
-    };
+    // 2xx without an id: Gmail may have accepted it. Ambiguous — park for
+    // reconciliation instead of retrying into a duplicate.
+    return { sent: false, retryable: false, kind: "ambiguous", error: SEND_UNKNOWN_REASON };
   }
 
   const nowIso = new Date().toISOString();
@@ -1467,12 +1604,24 @@ export async function sendWithGmail(input: {
     nowIso,
   });
   if (!persisted.ok) {
+    // Gmail CONFIRMED the send; only our bookkeeping failed. Never report
+    // this as a failed send inviting a duplicate requeue: park the row as
+    // send_unknown carrying the Gmail id, and report sent with the error.
+    await updateRowConfirmed(client, "messages", input.ownerId, message.id, {
+      status: "send_unknown",
+      gmail_id: sentId,
+      thread_id: threadId || null,
+      rfc_message_id: rfcMessageId,
+      processing_started_at: null,
+      last_send_error: `Gmail sent this email (id ${sentId}) but the database update failed: ${persisted.error ?? "unconfirmed"}. Do not resend; reconcile the row to sent.`,
+      updated_at: nowIso,
+    });
     return {
-      sent: false,
+      sent: true,
       retryable: false,
       gmailId: sentId,
       threadId: threadId || undefined,
-      error: persisted.error ?? "Database did not confirm status=sent with a Gmail message id.",
+      error: `Gmail sent the email but saving that fact failed (${persisted.error ?? "database unconfirmed"}); the row is parked as send_unknown with its Gmail id so it cannot be resent.`,
     };
   }
 
@@ -1687,8 +1836,25 @@ export async function hasDueScheduledInitialMessages(
     }
   };
 
-  const [hasDue, hasStale] = await Promise.all([probeDue(), probeStaleLock()]);
-  return hasDue || hasStale;
+  const probeBlockedAuth = async () => {
+    try {
+      let q = client
+        .from("messages")
+        .select("id")
+        .eq("status", "blocked_auth")
+        .eq("kind", "initial")
+        .lt("updated_at", new Date(now.getTime() - BLOCKED_AUTH_RETRY_MS).toISOString());
+      if (onlyOwnerId) q = q.eq("owner_id", onlyOwnerId);
+      const { data, error } = await q.limit(1);
+      if (error) return false;
+      return Array.isArray(data) && data.length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const [hasDue, hasStale, hasBlocked] = await Promise.all([probeDue(), probeStaleLock(), probeBlockedAuth()]);
+  return hasDue || hasStale || hasBlocked;
 }
 
 /** 0-egress indexed probe strictly for Follow-Ups (`public.scheduled_followups`). */
@@ -1729,8 +1895,24 @@ export async function hasDueScheduledFollowUps(
     }
   };
 
-  const [hasDue, hasStale] = await Promise.all([probeDue(), probeStaleLock()]);
-  return hasDue || hasStale;
+  const probeBlockedAuth = async () => {
+    try {
+      let q = client
+        .from("scheduled_followups")
+        .select("id")
+        .eq("status", "blocked_auth")
+        .lt("updated_at", new Date(now.getTime() - BLOCKED_AUTH_RETRY_MS).toISOString());
+      if (onlyOwnerId) q = q.eq("owner_id", onlyOwnerId);
+      const { data, error } = await q.limit(1);
+      if (error) return false;
+      return Array.isArray(data) && data.length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const [hasDue, hasStale, hasBlocked] = await Promise.all([probeDue(), probeStaleLock(), probeBlockedAuth()]);
+  return hasDue || hasStale || hasBlocked;
 }
 
 /** Combined 0-egress probe across BOTH isolated queues (`messages` initial AND `scheduled_followups`). */
@@ -1985,8 +2167,63 @@ export function scheduledFollowUpStopReason(
 }
 
 /**
+ * Deterministic Gatekeeper inspection for follow-up copy (Lane 2).
+ *
+ * Follow-ups previously sent with no Gatekeeper inspection at all. They now
+ * run the same deterministic Layer-1 inspection as initial emails, enforcing
+ * the safety-critical checks: contact safety, verified-name greeting,
+ * greeting hygiene, link format, placeholder/hygiene, and subject quality.
+ * Initial-touch style checks (first-line appreciation, proof point, smooth
+ * bridge, parroting) are not enforced: a same-thread follow-up is a short
+ * nudge, not a cold opener, and the initial email already passed the full
+ * Gatekeeper (including semantic review) before approval. Full semantic
+ * inspection of follow-ups is documented as deferred in the slice report.
+ */
+export const FOLLOWUP_GATEKEEPER_ENFORCED_CHECKS = new Set([
+  "contact_safety",
+  "name_title_verified",
+  "greeting_hygiene",
+  "salutation_hygiene",
+  "link_format",
+  "hygiene_and_format",
+  "subject_quality_and_case",
+]);
+
+export function followUpGatekeeperRefusal(input: {
+  followUp: Pick<ScheduledFollowUp, "id" | "lead_id" | "subject" | "body">;
+  lead: Lead;
+  senderName: string;
+  senderCompany?: string | null;
+}): string | null {
+  if (!input.followUp.body?.trim()) {
+    return "Held by the Gatekeeper: this follow-up has no body copy.";
+  }
+  const result = inspectEmailDeterministically({
+    message: {
+      id: input.followUp.id,
+      lead_id: input.followUp.lead_id,
+      subject: input.followUp.subject,
+      body: input.followUp.body,
+      kind: "followup",
+      status: "scheduled",
+    },
+    lead: input.lead as never,
+    senderName: input.senderName,
+    senderCompany: input.senderCompany ?? "",
+    allowCallAsk: true,
+  });
+  const failed = result.checks.filter(
+    (check) => !check.passed && FOLLOWUP_GATEKEEPER_ENFORCED_CHECKS.has(check.id),
+  );
+  if (failed.length === 0) return null;
+  const reason = failed.find((check) => check.reason)?.reason ?? "copy did not pass inspection";
+  return `Held by the Gatekeeper before sending: ${reason}`;
+}
+
+/**
  * Send one follow-up from `public.scheduled_followups` VERBATIM via Gmail API.
- * Never passes through initial-email Rewrite, initial-email Gatekeeper, or copy repair.
+ * Copy is sent as saved (no rewrite/repair), but only after the deterministic
+ * follow-up Gatekeeper inspection in the lane passes.
  * Always attaches `threadId`, `In-Reply-To`, and `References` from the parent email thread.
  */
 export async function sendFollowUpWithGmail(input: {
@@ -2045,7 +2282,18 @@ export async function sendFollowUpWithGmail(input: {
     senderRole: settings.sender_role,
     senderCompany: settings.sender_company,
   };
-  const rfcMessageId = createRfcMessageId(followUp.id, senderEmail);
+  const rfcMessageId = followUp.rfc_message_id?.trim() || createRfcMessageId(followUp.id, senderEmail);
+  // Persist before dispatch for reconciliation. If the rfc_message_id column
+  // migration is not applied yet this update simply fails and the
+  // deterministic id (derivable from the row id) still rides in the header.
+  {
+    const preClient = (input.clientOverride ?? supabaseServer) as NonNullable<typeof supabaseServer> | null;
+    if (preClient) {
+      await updateRowConfirmed(preClient, "scheduled_followups", input.ownerId, followUp.id, {
+        rfc_message_id: rfcMessageId,
+      });
+    }
+  }
   const deliverability = checkSendingTierDeliverability({
     tier: resolveUserSendingTier(senderEmail),
     subject: exactSubject,
@@ -2069,19 +2317,34 @@ export async function sendFollowUpWithGmail(input: {
   });
 
   const doFetch = input.fetchFn ?? fetch;
-  const res = await doFetch(`${GMAIL_API}/messages/send`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${input.accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      raw: encodeBase64Url(raw),
-      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
-    }),
-    cache: "no-store",
-    signal: AbortSignal.timeout(GMAIL_TIMEOUT_MS),
-  });
+  let res: Response;
+  try {
+    res = await doFetch(`${GMAIL_API}/messages/send`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        raw: encodeBase64Url(raw),
+        ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(GMAIL_TIMEOUT_MS),
+    });
+  } catch (error) {
+    const cls = classifyGmailThrownError(error);
+    return {
+      sent: false,
+      retryable: cls.retryable,
+      kind: cls.kind,
+      error: cls.needsReconciliation
+        ? SEND_UNKNOWN_REASON
+        : error instanceof Error
+          ? error.message
+          : String(error),
+    };
+  }
 
   const text = await res.text().catch(() => "");
   if (!res.ok) {
@@ -2092,7 +2355,13 @@ export async function sendFollowUpWithGmail(input: {
     } catch {
       /* keep HTTP status detail */
     }
-    return { sent: false, retryable: res.status === 429 || res.status >= 500, error: detail };
+    const cls = classifyGmailHttpFailure(res.status, detail);
+    return {
+      sent: false,
+      retryable: cls.retryable,
+      kind: cls.kind,
+      error: cls.parkForReconnect ? BLOCKED_AUTH_REASON : detail,
+    };
   }
 
   let sentId = "";
@@ -2106,11 +2375,7 @@ export async function sendFollowUpWithGmail(input: {
   }
 
   if (!sentId) {
-    return {
-      sent: false,
-      retryable: false,
-      error: "Gmail returned no message id, so this follow-up was not confirmed as sent.",
-    };
+    return { sent: false, retryable: false, kind: "ambiguous", error: SEND_UNKNOWN_REASON };
   }
 
   const client = (input.clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
@@ -2126,12 +2391,20 @@ export async function sendFollowUpWithGmail(input: {
   });
 
   if (!persisted.ok) {
+    await updateRowConfirmed(client, "scheduled_followups", input.ownerId, followUp.id, {
+      status: "send_unknown",
+      gmail_id: sentId,
+      thread_id: threadId || null,
+      processing_started_at: null,
+      last_send_error: `Gmail sent this follow-up (id ${sentId}) but the database update failed: ${persisted.error ?? "unconfirmed"}. Do not resend; reconcile the row to sent.`,
+      updated_at: nowIso,
+    });
     return {
-      sent: false,
+      sent: true,
       retryable: false,
       gmailId: sentId,
       threadId: threadId || undefined,
-      error: persisted.error ?? "Database did not confirm follow-up status=sent.",
+      error: `Gmail sent the follow-up but saving that fact failed (${persisted.error ?? "database unconfirmed"}); the row is parked as send_unknown with its Gmail id so it cannot be resent.`,
     };
   }
 
@@ -2213,9 +2486,17 @@ export async function processDueInitialEmails(
   const triggerFuFn = options.deps?.triggerFollowUp ?? triggerAutoFollowUpAfterSend;
 
   summary.released = await releaseLocks(now);
+  summary.released += await unparkBlockedAuth("messages", now);
 
   let remaining = limit;
-  for (const ownerId of await listDueOwners(now, limit, options.ownerId)) {
+  let dueOwners: string[];
+  try {
+    dueOwners = await listDueOwners(now, limit, options.ownerId);
+  } catch (error) {
+    summary.errors.push(error instanceof Error ? error.message : String(error));
+    return summary;
+  }
+  for (const ownerId of dueOwners) {
     if (remaining <= 0) break;
 
     if (options.syncPerOwner) {
@@ -2230,7 +2511,13 @@ export async function processDueInitialEmails(
       continue;
     }
 
-    const claimed = await claimFn(ownerId, remaining, now);
+    let claimed: Message[];
+    try {
+      claimed = await claimFn(ownerId, remaining, now);
+    } catch (error) {
+      summary.errors.push(`${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
     if (claimed.length === 0) continue;
     summary.claimed += claimed.length;
     remaining -= claimed.length;
@@ -2275,54 +2562,54 @@ export async function processDueInitialEmails(
       const client = requireClient();
       try {
         if (!isInitialOutreachMessage(message)) {
-          await client
-            .from("messages")
-            .update({
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
               status: "cancelled",
               scheduled_for: null,
               processing_started_at: null,
               error: MIGRATED_FOLLOWUP_MARKER,
               last_send_error: MIGRATED_FOLLOWUP_MARKER,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
-          summary.skipped += 1;
+            })) {
+            summary.skipped += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as skipped.`);
+          }
           continue;
         }
 
         if (message.gmail_id && String(message.gmail_id).trim()) {
           const repairedSentAt = message.sent_at ?? new Date().toISOString();
-          await client
-            .from("messages")
-            .update({
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
               status: "sent",
               sent_at: repairedSentAt,
               processing_started_at: null,
               last_send_error: null,
               error: null,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
-          summary.skipped += 1;
+            })) {
+            summary.skipped += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as skipped.`);
+          }
           continue;
         }
 
         const stop = scheduledStopReason(context, message);
         if (stop) {
-          await client
-            .from("messages")
-            .update({
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
               status: "cancelled",
               error: stop,
               last_send_error: stop,
               processing_started_at: null,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
-          summary.cancelled += 1;
+            })) {
+            summary.cancelled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as cancelled.`);
+          }
           continue;
         }
 
@@ -2339,7 +2626,9 @@ export async function processDueInitialEmails(
             email: message.to_email ?? null,
             bouncedEmails: getLeadBouncedEmails(lead),
           });
-          await markServerMessageFailed({ ownerId, message, diagnosis });
+          if (!(await markServerMessageFailed({ ownerId, message, diagnosis }))) {
+            summary.errors.push(`${message.id}: could not persist the failed state.`);
+          }
           summary.failed += 1;
           continue;
         }
@@ -2354,8 +2643,12 @@ export async function processDueInitialEmails(
         );
         if (duplicate) {
           const reason = "Duplicate scheduled email cancelled: an earlier recipient/campaign step already exists.";
-          await client.from("messages").update({ status: "cancelled", scheduled_for: null, error: reason, last_send_error: reason, processing_started_at: null, updated_at: new Date().toISOString() } as never).eq("owner_id", ownerId).eq("id", message.id);
-          summary.cancelled += 1;
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, { status: "cancelled", scheduled_for: null, error: reason, last_send_error: reason, processing_started_at: null, updated_at: new Date().toISOString() })) {
+            summary.cancelled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as cancelled.`);
+          }
           continue;
         }
 
@@ -2368,7 +2661,9 @@ export async function processDueInitialEmails(
             email: targetRecipient,
             bouncedEmails: getLeadBouncedEmails(lead),
           });
-          await markServerMessageFailed({ ownerId, message, diagnosis });
+          if (!(await markServerMessageFailed({ ownerId, message, diagnosis }))) {
+            summary.errors.push(`${message.id}: could not persist the failed state.`);
+          }
           summary.failed += 1;
           continue;
         }
@@ -2376,8 +2671,12 @@ export async function processDueInitialEmails(
         if (message.gatekeeper_status !== "passed") {
           const nowIso = new Date().toISOString();
           const reason = "Not Gatekeeper-passed: returned to Awaiting approval. Run the Gatekeeper and approve it before scheduling.";
-          await client.from("messages").update({ status: "pending_approval", approved_at: null, scheduled_for: null, schedule_timezone: null, schedule_reason: null, processing_started_at: null, last_send_error: reason, error: reason, updated_at: nowIso } as never).eq("owner_id", ownerId).eq("id", message.id);
-          summary.skipped += 1;
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, { status: "pending_approval", approved_at: null, scheduled_for: null, schedule_timezone: null, schedule_reason: null, processing_started_at: null, last_send_error: reason, error: reason, updated_at: nowIso })) {
+            summary.skipped += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as skipped.`);
+          }
           continue;
         }
 
@@ -2401,9 +2700,7 @@ export async function processDueInitialEmails(
         if (!repaired.passed) {
           const nowIso = new Date().toISOString();
           const report = repaired.report ?? heldReportFor(repaired, repaired);
-          await client
-            .from("messages")
-            .update({
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
               status: "pending_approval",
               approved_at: null,
               scheduled_for: null,
@@ -2416,10 +2713,12 @@ export async function processDueInitialEmails(
               last_send_error: repaired.reasons[0] ?? "Held by the outreach protocol before sending.",
               processing_started_at: null,
               updated_at: nowIso,
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
-          summary.skipped += 1;
+            })) {
+            summary.skipped += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as skipped.`);
+          }
           continue;
         }
 
@@ -2434,19 +2733,19 @@ export async function processDueInitialEmails(
         });
         if (sentRecently) {
           const dupReason = "Duplicate prevented: an identical email was already sent to this address in the last 24 hours.";
-          await client
-            .from("messages")
-            .update({
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
               status: "cancelled",
               scheduled_for: null,
               error: dupReason,
               last_send_error: dupReason,
               processing_started_at: null,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
-          summary.cancelled += 1;
+            })) {
+            summary.cancelled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as cancelled.`);
+          }
           continue;
         }
 
@@ -2456,20 +2755,29 @@ export async function processDueInitialEmails(
           // Gatekeeper pass, and changed copy is never sent unchecked.
           const nowIso = new Date().toISOString();
           const reason = "Copy needed repair before sending, so it was returned to Awaiting approval for a fresh Gatekeeper check.";
-          await client.from("messages").update({ subject: repaired.subject, body: repaired.body, status: "pending_approval", approved_at: null, scheduled_for: null, schedule_timezone: null, schedule_reason: null, processing_started_at: null, gatekeeper_status: "pending", gatekeeper_verified_hash: null, last_send_error: reason, error: reason, updated_at: nowIso } as never).eq("owner_id", ownerId).eq("id", message.id);
-          summary.skipped += 1;
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, { subject: repaired.subject, body: repaired.body, status: "pending_approval", approved_at: null, scheduled_for: null, schedule_timezone: null, schedule_reason: null, processing_started_at: null, gatekeeper_status: "pending", gatekeeper_verified_hash: null, last_send_error: reason, error: reason, updated_at: nowIso })) {
+            summary.skipped += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as skipped.`);
+          }
           continue;
         }
 
         if (!accessToken) {
-          const reason = authLoadError || "Google is not connected for scheduled sends. Reconnect Gmail in Settings -> Integrations.";
-          await client
-            .from("messages")
-            .update({ status: "scheduled", processing_started_at: null, last_send_error: reason, error: reason, updated_at: new Date().toISOString() } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
+          // Park for reconnect instead of failing or hot-looping the row.
+          const reason = BLOCKED_AUTH_REASON;
+          const parked = await updateRowConfirmed(client, "messages", ownerId, message.id, {
+            status: "blocked_auth",
+            processing_started_at: null,
+            last_send_error: authLoadError ? `${reason} (${authLoadError})` : reason,
+            error: reason,
+            updated_at: new Date().toISOString(),
+          });
           summary.blockedReason = reason;
-          summary.errors.push(`${lead.email}: ${reason}`);
+          summary.errors.push(`${lead.email}: ${reason}${parked ? "" : " (parking update was not confirmed)"}`);
+          if (parked) summary.skipped += 1;
+          else summary.failed += 1;
           continue;
         }
 
@@ -2484,19 +2792,19 @@ export async function processDueInitialEmails(
             earliestDueMs: now.getTime() + 20 * 60 * 60_000,
             now,
           });
-          await client
-            .from("messages")
-            .update({
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
               status: "scheduled",
               scheduled_for: snap.scheduledFor,
               schedule_timezone: snap.timeZone,
               schedule_reason: "Daily send cap reached — moved to the next prime window.",
               processing_started_at: null,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", message.id);
-          summary.rescheduled += 1;
+            })) {
+            summary.rescheduled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as rescheduled.`);
+          }
           continue;
         }
 
@@ -2518,14 +2826,21 @@ export async function processDueInitialEmails(
             recipientEmail: deliverability?.email ?? undefined,
           });
         } catch (error) {
+          const cls = classifyGmailThrownError(error);
           outcome = {
             sent: false,
-            retryable: true,
-            error: error instanceof Error ? error.message : String(error),
+            retryable: cls.retryable,
+            kind: cls.kind,
+            error: cls.needsReconciliation
+              ? SEND_UNKNOWN_REASON
+              : error instanceof Error
+                ? error.message
+                : String(error),
           };
         }
 
         if (outcome.sent) {
+          if (outcome.error) summary.errors.push(`${lead.email}: ${outcome.error}`);
           summary.sent += 1;
           summary.initialProcessed = (summary.initialProcessed ?? 0) + 1;
           context.sentToday += 1;
@@ -2549,10 +2864,31 @@ export async function processDueInitialEmails(
           const nextAttempt = num(message.send_attempts, 0) + 1;
           const errorText = (outcome.error ?? "").trim() || "Send failed with no error detail returned.";
           summary.errors.push(`${lead.email}: ${errorText}`);
-          if (outcome.retryable && nextAttempt < MAX_ATTEMPTS && !outcome.gmailId) {
-            await client
-              .from("messages")
-              .update({
+          if (outcome.kind === "auth") {
+            const parked = await updateRowConfirmed(client, "messages", ownerId, message.id, {
+              status: "blocked_auth",
+              processing_started_at: null,
+              last_send_error: errorText,
+              error: errorText,
+              updated_at: new Date().toISOString(),
+            });
+            summary.blockedReason = errorText;
+            if (parked) summary.skipped += 1;
+            else summary.failed += 1;
+          } else if (outcome.kind === "ambiguous" || outcome.gmailId) {
+            // Never blind-retry: Gmail may already have accepted this email.
+            const parked = await updateRowConfirmed(client, "messages", ownerId, message.id, {
+              status: "send_unknown",
+              ...(outcome.gmailId ? { gmail_id: outcome.gmailId } : {}),
+              processing_started_at: null,
+              last_send_error: errorText,
+              error: errorText,
+              updated_at: new Date().toISOString(),
+            });
+            if (parked) summary.skipped += 1;
+            else summary.failed += 1;
+          } else if (outcome.retryable && nextAttempt < MAX_ATTEMPTS) {
+            if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
                 status: "scheduled",
                 scheduled_for: new Date(now.getTime() + RETRY_DELAY_MS).toISOString(),
                 schedule_reason: `Retrying after a temporary Gmail error (try ${nextAttempt + 1} of ${MAX_ATTEMPTS}).`,
@@ -2560,21 +2896,25 @@ export async function processDueInitialEmails(
                 last_send_error: errorText,
                 processing_started_at: null,
                 updated_at: new Date().toISOString(),
-              } as never)
-              .eq("owner_id", ownerId)
-              .eq("id", message.id);
-            summary.rescheduled += 1;
+              })) {
+              summary.rescheduled += 1;
+            } else {
+              summary.failed += 1;
+              summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as rescheduled.`);
+            }
           } else {
             const diagnosis = classifySendFailure(errorText, {
               email: targetRecipient,
               bouncedEmails: getLeadBouncedEmails(lead),
             });
-            await markServerMessageFailed({
+            if (!(await markServerMessageFailed({
               ownerId,
               message,
               diagnosis,
               attempts: nextAttempt,
-            });
+            }))) {
+              summary.errors.push(`${message.id}: could not persist the failed state.`);
+            }
             summary.failed += 1;
           }
         }
@@ -2607,8 +2947,8 @@ export async function processDueInitialEmails(
 
 /**
  * LANE 2 WORKER — Dedicated Follow-Up Queue (`public.scheduled_followups`).
- * Claims strictly via `claim_scheduled_followups()`, NEVER runs initial-email Rewrite
- * or initial-email Gatekeeper, sends verbatim inside the parent Gmail thread,
+ * Claims strictly via `claim_scheduled_followups()`, checks the auto-follow-up
+ * toggle and deterministic follow-up Gatekeeper, sends inside the parent thread,
  * guarantees post-send DB commit with minimal retry, and auto-chains up to step 5.
  */
 export async function processDueFollowUps(
@@ -2664,9 +3004,17 @@ export async function processDueFollowUps(
   const loadTokenFn = options.deps?.loadToken ?? loadGoogleAccessToken;
 
   summary.released = await releaseLocks(now);
+  summary.released += await unparkBlockedAuth("scheduled_followups", now, client);
 
   let remaining = limit;
-  for (const ownerId of await listDueOwners(now, limit, options.ownerId)) {
+  let dueOwners: string[];
+  try {
+    dueOwners = await listDueOwners(now, limit, options.ownerId);
+  } catch (error) {
+    summary.errors.push(error instanceof Error ? error.message : String(error));
+    return summary;
+  }
+  for (const ownerId of dueOwners) {
     if (remaining <= 0) break;
 
     if (options.syncPerOwner) {
@@ -2681,7 +3029,26 @@ export async function processDueFollowUps(
       continue;
     }
 
-    const claimed = await claimFn(ownerId, remaining, now);
+    const autoSettings = context.autoFollowUpSettings;
+    if (!autoSettings?.autoFollowUpEnabled) {
+      if (!autoSettings || autoSettings.settingsUnavailable) {
+        summary.skippedReason = "auto_followup_settings_unavailable";
+        summary.errors.push(
+          `${ownerId}: auto-follow-up settings could not be read, so follow-ups were not sent (fail-closed).`,
+        );
+      } else {
+        summary.skippedReason = "auto_followups_disabled";
+      }
+      continue;
+    }
+
+    let claimed: ScheduledFollowUp[];
+    try {
+      claimed = await claimFn(ownerId, remaining, now);
+    } catch (error) {
+      summary.errors.push(`${ownerId}: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
     if (claimed.length === 0) continue;
     summary.claimed += claimed.length;
     remaining -= claimed.length;
@@ -2704,7 +3071,7 @@ export async function processDueFollowUps(
       const followUp = claimed[index];
       try {
         if (followUp.gmail_id && String(followUp.gmail_id).trim()) {
-          await persistFollowUpSentStatus({
+          const repaired = await persistFollowUpSentStatus({
             client: db,
             ownerId,
             followUpId: followUp.id,
@@ -2713,41 +3080,45 @@ export async function processDueFollowUps(
             sendAttempts: Math.max(1, num(followUp.send_attempts, 1)),
             nowIso: followUp.sent_at ?? now.toISOString(),
           });
-          summary.skipped += 1;
+          if (repaired.ok) summary.skipped += 1;
+          else {
+            summary.failed += 1;
+            summary.errors.push(`${followUp.id}: could not persist sent state (${repaired.error ?? "unconfirmed"}).`);
+          }
           continue;
         }
 
         const stop = scheduledFollowUpStopReason(context, followUp);
         if (stop) {
-          await db
-            .from("scheduled_followups")
-            .update({
+          if (await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
               status: stop.stopStatus,
               scheduled_for: null,
               processing_started_at: null,
               last_send_error: stop.reason,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", followUp.id);
-          summary.cancelled += 1;
+            })) {
+            summary.cancelled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${followUp.id}: database update was not confirmed, so it was not counted as cancelled.`);
+          }
           continue;
         }
 
-        const maxFollowUps = context.autoFollowUpSettings?.maxFollowUps ?? 5;
+        const maxFollowUps = autoSettings.maxFollowUps;
         if (followUp.followup_step > maxFollowUps) {
-          await db
-            .from("scheduled_followups")
-            .update({
+          if (await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
               status: "cancelled",
               scheduled_for: null,
               processing_started_at: null,
               last_send_error: `Sequence complete (max ${maxFollowUps} follow-ups)`,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", followUp.id);
-          summary.cancelled += 1;
+            })) {
+            summary.cancelled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${followUp.id}: database update was not confirmed, so it was not counted as cancelled.`);
+          }
           continue;
         }
 
@@ -2755,36 +3126,52 @@ export async function processDueFollowUps(
         if (!lead) {
           const errorText = "Prospect record not found.";
           const nextAttempt = num(followUp.send_attempts, 0) + 1;
-          await db
-            .from("scheduled_followups")
-            .update({
+          if (!(await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
               status: "failed",
               scheduled_for: null,
               processing_started_at: null,
               last_send_error: errorText,
               send_attempts: nextAttempt,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", followUp.id);
+            }))) {
+            summary.errors.push(`${followUp.id}: database update was not confirmed.`);
+          }
           summary.failed += 1;
           continue;
         }
 
+        const gateRefusal = followUpGatekeeperRefusal({
+          followUp,
+          lead,
+          senderName: context.settings.sender_name,
+          senderCompany: context.settings.sender_company,
+        });
+        if (gateRefusal) {
+          const parked = await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
+            status: "held",
+            scheduled_for: null,
+            processing_started_at: null,
+            last_send_error: gateRefusal,
+            updated_at: new Date().toISOString(),
+          });
+          summary.errors.push(`${lead.email ?? followUp.id}: ${gateRefusal}`);
+          if (parked) summary.skipped += 1;
+          else summary.failed += 1;
+          continue;
+        }
+
         if (!accessToken) {
-          const reason = authLoadError || "Google is not connected for scheduled follow-ups. Reconnect Gmail in Settings -> Integrations.";
-          await db
-            .from("scheduled_followups")
-            .update({
-              status: "scheduled",
-              processing_started_at: null,
-              last_send_error: reason,
-              updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", followUp.id);
+          const reason = BLOCKED_AUTH_REASON;
+          const parked = await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
+            status: "blocked_auth",
+            processing_started_at: null,
+            last_send_error: authLoadError ? `${reason} (${authLoadError})` : reason,
+            updated_at: new Date().toISOString(),
+          });
           summary.blockedReason = reason;
-          summary.errors.push(`${lead.email ?? followUp.id}: ${reason}`);
+          summary.errors.push(`${lead.email ?? followUp.id}: ${reason}${parked ? "" : " (parking update was not confirmed)"}`);
+          if (parked) summary.skipped += 1;
+          else summary.failed += 1;
           continue;
         }
 
@@ -2799,19 +3186,19 @@ export async function processDueFollowUps(
             earliestDueMs: now.getTime() + 20 * 60 * 60_000,
             now,
           });
-          await db
-            .from("scheduled_followups")
-            .update({
+          if (await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
               status: "scheduled",
               scheduled_for: snap.scheduledFor,
               schedule_timezone: snap.timeZone,
               schedule_reason: "Daily send cap reached — moved to the next prime window.",
               processing_started_at: null,
               updated_at: new Date().toISOString(),
-            } as never)
-            .eq("owner_id", ownerId)
-            .eq("id", followUp.id);
-          summary.rescheduled += 1;
+            })) {
+            summary.rescheduled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${followUp.id}: database update was not confirmed, so it was not counted as rescheduled.`);
+          }
           continue;
         }
 
@@ -2827,14 +3214,21 @@ export async function processDueFollowUps(
             clientOverride: db,
           });
         } catch (err) {
+          const cls = classifyGmailThrownError(err);
           outcome = {
             sent: false,
-            retryable: true,
-            error: err instanceof Error ? err.message : String(err),
+            retryable: cls.retryable,
+            kind: cls.kind,
+            error: cls.needsReconciliation
+              ? SEND_UNKNOWN_REASON
+              : err instanceof Error
+                ? err.message
+                : String(err),
           };
         }
 
         if (outcome.sent) {
+          if (outcome.error) summary.errors.push(`${followUp.id}: ${outcome.error}`);
           summary.sent += 1;
           summary.followupsProcessed = (summary.followupsProcessed ?? 0) + 1;
           context.sentToday += 1;
@@ -2849,10 +3243,28 @@ export async function processDueFollowUps(
           const nextAttempt = num(followUp.send_attempts, 0) + 1;
           const errorText = (outcome.error ?? "").trim() || "Follow-up send failed with no error detail returned.";
           summary.errors.push(`${followUp.to_email ?? lead.email ?? followUp.id}: ${errorText}`);
-          if (outcome.retryable && nextAttempt < MAX_ATTEMPTS && !outcome.gmailId) {
-            await db
-              .from("scheduled_followups")
-              .update({
+          if (outcome.kind === "auth") {
+            const parked = await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
+              status: "blocked_auth",
+              processing_started_at: null,
+              last_send_error: errorText,
+              updated_at: new Date().toISOString(),
+            });
+            summary.blockedReason = errorText;
+            if (parked) summary.skipped += 1;
+            else summary.failed += 1;
+          } else if (outcome.kind === "ambiguous" || outcome.gmailId) {
+            const parked = await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
+              status: "send_unknown",
+              ...(outcome.gmailId ? { gmail_id: outcome.gmailId } : {}),
+              processing_started_at: null,
+              last_send_error: errorText,
+              updated_at: new Date().toISOString(),
+            });
+            if (parked) summary.skipped += 1;
+            else summary.failed += 1;
+          } else if (outcome.retryable && nextAttempt < MAX_ATTEMPTS) {
+            if (await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
                 status: "scheduled",
                 scheduled_for: new Date(now.getTime() + RETRY_DELAY_MS).toISOString(),
                 schedule_reason: `Retrying after a temporary Gmail error (try ${nextAttempt + 1} of ${MAX_ATTEMPTS}).`,
@@ -2860,23 +3272,23 @@ export async function processDueFollowUps(
                 last_send_error: errorText,
                 processing_started_at: null,
                 updated_at: new Date().toISOString(),
-              } as never)
-              .eq("owner_id", ownerId)
-              .eq("id", followUp.id);
-            summary.rescheduled += 1;
+              })) {
+              summary.rescheduled += 1;
+            } else {
+              summary.failed += 1;
+              summary.errors.push(`${followUp.id}: database update was not confirmed, so it was not counted as rescheduled.`);
+            }
           } else {
-            await db
-              .from("scheduled_followups")
-              .update({
+            if (!(await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
                 status: "failed",
                 scheduled_for: null,
                 send_attempts: nextAttempt,
                 last_send_error: errorText,
                 processing_started_at: null,
                 updated_at: new Date().toISOString(),
-              } as never)
-              .eq("owner_id", ownerId)
-              .eq("id", followUp.id);
+              }))) {
+              summary.errors.push(`${followUp.id}: database update was not confirmed.`);
+            }
             summary.failed += 1;
           }
         }

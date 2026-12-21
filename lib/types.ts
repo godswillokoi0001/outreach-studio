@@ -211,6 +211,10 @@ export type MessageStatus =
   | "scheduled"
   | "sending"
   | "sent"
+  /** Gmail outcome unconfirmed; parked for reconciliation, never auto-retried. */
+  | "send_unknown"
+  /** Parked until Gmail is reconnected; not a failure. */
+  | "blocked_auth"
   | "failed"
   | "bounced"
   | "skipped"
@@ -268,6 +272,9 @@ export type ScheduledFollowUpStatus =
   | "scheduled"
   | "sending"
   | "sent"
+  | "send_unknown"
+  | "blocked_auth"
+  | "held"
   | "failed"
   | "stopped_replied"
   | "stopped_bounced"
@@ -285,6 +292,8 @@ export interface ScheduledFollowUp {
   body: string;
   thread_id: string | null;
   in_reply_to_message_id: string | null;
+  /** Deterministic RFC Message-ID stored before dispatch (migration-flagged column). */
+  rfc_message_id?: string | null;
   status: ScheduledFollowUpStatus;
   scheduled_for: string | null;
   schedule_timezone: string | null;

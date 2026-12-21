@@ -6,6 +6,7 @@ import {
   triggerAutoFollowUpAfterSend,
 } from "@/lib/followups/auto-sequence";
 import {
+  followUpGatekeeperRefusal,
   loadGoogleAccessToken,
   loadOwnerContext,
   scheduledFollowUpStopReason,
@@ -35,7 +36,7 @@ export async function POST(req: NextRequest) {
       .select(SCHEDULED_FOLLOWUP_COLUMNS)
       .eq("owner_id", user.ownerId)
       .eq("id", followUpId)
-      .in("status", ["scheduled", "failed"])
+      .in("status", ["scheduled", "failed", "held", "blocked_auth"])
       .maybeSingle();
     if (readError) throw new Error(readError.message);
     if (!row) {
@@ -64,8 +65,31 @@ export async function POST(req: NextRequest) {
           updated_at: new Date().toISOString(),
         } as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", followUpId);
+        .eq("id", followUpId)
+        .in("status", ["scheduled", "failed", "held", "blocked_auth"]);
       return NextResponse.json({ ok: false, error: stop.reason }, { status: 409 });
+    }
+
+    const gateRefusal = followUpGatekeeperRefusal({
+      followUp,
+      lead,
+      senderName: context.settings.sender_name,
+      senderCompany: context.settings.sender_company,
+    });
+    if (gateRefusal) {
+      await supabaseServer
+        .from("scheduled_followups")
+        .update({
+          status: "held",
+          scheduled_for: null,
+          processing_started_at: null,
+          last_send_error: gateRefusal,
+          updated_at: new Date().toISOString(),
+        } as never)
+        .eq("owner_id", user.ownerId)
+        .eq("id", followUpId)
+        .in("status", ["scheduled", "failed", "held", "blocked_auth"]);
+      return NextResponse.json({ ok: false, error: gateRefusal, code: "GATEKEEPER_HELD" }, { status: 409 });
     }
 
     const { data: claimed, error: claimError } = await supabaseServer
@@ -77,7 +101,7 @@ export async function POST(req: NextRequest) {
       } as never)
       .eq("owner_id", user.ownerId)
       .eq("id", followUpId)
-      .in("status", ["scheduled", "failed"])
+      .in("status", ["scheduled", "failed", "held", "blocked_auth"])
       .select("id, status")
       .maybeSingle();
     if (claimError) throw new Error(claimError.message);
@@ -96,16 +120,18 @@ export async function POST(req: NextRequest) {
       await supabaseServer
         .from("scheduled_followups")
         .update({
-          status: "scheduled",
+          status: "blocked_auth",
           processing_started_at: null,
           last_send_error: error,
+          updated_at: new Date().toISOString(),
         } as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", followUpId);
+        .eq("id", followUpId)
+        .eq("status", "sending");
       return NextResponse.json({ ok: false, blockedReason: error, error }, { status: 409 });
     }
 
-    // Send verbatim via Lane 2 helper — never passes through initial-email Rewrite/Gatekeeper.
+    // Send via Lane 2 helper after the deterministic follow-up Gatekeeper above.
     const outcome = await sendFollowUpWithGmail({
       ownerId: user.ownerId,
       accessToken,
@@ -116,19 +142,37 @@ export async function POST(req: NextRequest) {
     });
     if (!outcome.sent || !outcome.gmailId) {
       const error = outcome.error || "Gmail did not confirm this follow-up.";
+      const nextStatus =
+        outcome.kind === "auth"
+          ? "blocked_auth"
+          : outcome.kind === "ambiguous" || outcome.gmailId
+            ? "send_unknown"
+            : outcome.retryable
+              ? "scheduled"
+              : "failed";
       await supabaseServer
         .from("scheduled_followups")
         .update({
-          status: "failed",
-          scheduled_for: null,
+          status: nextStatus,
+          scheduled_for:
+            nextStatus === "scheduled"
+              ? new Date(Date.now() + 10 * 60_000).toISOString()
+              : nextStatus === "blocked_auth"
+                ? followUp.scheduled_for
+                : null,
           processing_started_at: null,
           last_send_error: error,
+          ...(outcome.gmailId ? { gmail_id: outcome.gmailId } : {}),
           send_attempts: followUp.send_attempts + 1,
           updated_at: new Date().toISOString(),
         } as never)
         .eq("owner_id", user.ownerId)
-        .eq("id", followUpId);
-      return NextResponse.json({ ok: false, error }, { status: 502 });
+        .eq("id", followUpId)
+        .eq("status", "sending");
+      return NextResponse.json(
+        { ok: false, error, code: nextStatus === "send_unknown" ? "SEND_UNKNOWN" : undefined, status: nextStatus },
+        { status: 502 },
+      );
     }
 
     const { data: confirmed, error: confirmError } = await supabaseServer
@@ -141,7 +185,12 @@ export async function POST(req: NextRequest) {
     const confirmedRow = confirmed as unknown as { status?: string; gmail_id?: string | null } | null;
     if (!confirmedRow || confirmedRow.status !== "sent" || !confirmedRow.gmail_id) {
       return NextResponse.json(
-        { ok: false, error: "Gmail sent the message, but the database did not confirm it as sent." },
+        {
+          ok: false,
+          code: "SEND_UNKNOWN",
+          error:
+            "Gmail sent the message, but the database did not confirm it as sent. It is parked for reconciliation — do not resend.",
+        },
         { status: 502 },
       );
     }

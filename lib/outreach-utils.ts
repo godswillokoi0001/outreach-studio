@@ -301,9 +301,17 @@ export function encodeBase64Url(value: string): string {
   return b64url(new TextEncoder().encode(value));
 }
 
+/**
+ * Deterministic RFC Message-ID derived only from the stored message id.
+ * The same row always produces the same Message-ID across retries, so an
+ * ambiguous send can be reconciled in Gmail with `rfc822msgid:` search and a
+ * retry can never look like a brand-new message. (Previously embedded
+ * Date.now(), which made reconciliation unreliable.)
+ */
 export function createRfcMessageId(messageId: string, senderEmail: string): string {
-  const domain = senderEmail.split("@")[1] || "outreach.local";
-  return `<outreach.${messageId}.${Date.now().toString(36)}@${domain}>`;
+  const domain = (senderEmail.split("@")[1] || "outreach.local").trim().toLowerCase();
+  const safeId = String(messageId ?? "").replace(/[^A-Za-z0-9._-]+/g, "-") || "message";
+  return `<outreach.${safeId}@${domain}>`;
 }
 
 // ---------------------------------------------------------------------------

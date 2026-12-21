@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { timingSafeEqual } from "@/lib/crypto";
 import { hasDueScheduledWork, processScheduledBatch } from "@/lib/scheduler-server";
+import { workerSummaryHealth } from "@/lib/send-safety";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -62,15 +63,21 @@ async function handle(req: NextRequest) {
         hasDueWork: async () => work,
       },
     });
+    // Honest health: ok only when nothing failed/errored/blocked. A run
+    // with failures reports ok:false (partial when some sends succeeded)
+    // and a 500 so cron monitoring alerts instead of showing green.
+    const health = workerSummaryHealth(summary);
     return NextResponse.json(
       {
-        ok: true,
+        ...summary,
+        ok: health.ok,
+        partial: health.partial,
         initialProcessed: summary.initialProcessed ?? 0,
         followupsProcessed: summary.followupsProcessed ?? 0,
-        ...summary,
+        processed: summary.claimed,
         at: new Date().toISOString(),
       },
-      { headers: { "Cache-Control": "no-store" } },
+      { status: health.ok ? 200 : 500, headers: { "Cache-Control": "no-store" } },
     );
   } catch (error) {
     console.error("[cron/process-scheduled] failed:", error);

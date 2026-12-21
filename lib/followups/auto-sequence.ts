@@ -41,7 +41,20 @@ export interface AutoFollowUpSettings {
   autoFollowUpEnabled: boolean;
   maxFollowUps: number;
   cadenceDays: number[];
+  /**
+   * True when stored settings could not be read. Auto-send fails closed in
+   * that state (disabled, max 0) instead of assuming enabled + max.
+   */
+  settingsUnavailable?: boolean;
 }
+
+/** Fail-closed settings used when the stored settings cannot be read. */
+export const FAIL_CLOSED_AUTO_FOLLOWUP_SETTINGS: AutoFollowUpSettings = {
+  autoFollowUpEnabled: false,
+  maxFollowUps: 0,
+  cadenceDays: [1, 3, 5, 7, 14],
+  settingsUnavailable: true,
+};
 
 export const DEFAULT_AUTO_FOLLOWUP_SETTINGS: AutoFollowUpSettings = {
   autoFollowUpEnabled: true,
@@ -110,6 +123,9 @@ export function scheduledFollowUpFromRow(row: Row): ScheduledFollowUp {
     rawStatus === "failed" ||
     rawStatus === "stopped_replied" ||
     rawStatus === "stopped_bounced" ||
+    rawStatus === "send_unknown" ||
+    rawStatus === "blocked_auth" ||
+    rawStatus === "held" ||
     rawStatus === "cancelled"
       ? rawStatus
       : "scheduled";
@@ -144,7 +160,7 @@ export function normalizeAutoFollowUpSettings(
 ): AutoFollowUpSettings {
   const maxFollowUps = clampInt(
     raw?.maxFollowUps,
-    1,
+    0,
     5,
     DEFAULT_AUTO_FOLLOWUP_SETTINGS.maxFollowUps,
   );
@@ -168,47 +184,62 @@ function settingsDocId(ownerId: string): string {
   return `system_followup_settings_${ownerId}`;
 }
 
-export async function getAutoFollowUpSettings(ownerId: string): Promise<AutoFollowUpSettings> {
-  if (!supabaseServer || !ownerId) return { ...DEFAULT_AUTO_FOLLOWUP_SETTINGS };
+export async function getAutoFollowUpSettings(
+  ownerId: string,
+  clientOverride?: unknown,
+): Promise<AutoFollowUpSettings> {
+  const client = (clientOverride ?? supabaseServer) as typeof supabaseServer;
+  // No database / no owner: we cannot know the user's toggle, so auto-send
+  // fails closed rather than assuming enabled at max follow-ups.
+  if (!client || !ownerId) return { ...FAIL_CLOSED_AUTO_FOLLOWUP_SETTINGS };
   try {
-    const { data } = await supabaseServer
+    const { data, error } = await client
       .from("knowledge")
       .select("content")
       .eq("id", settingsDocId(ownerId))
       .eq("owner_id", ownerId)
       .maybeSingle();
+    if (error) return { ...FAIL_CLOSED_AUTO_FOLLOWUP_SETTINGS };
     const raw = (data as { content?: string } | null)?.content;
+    // No stored row yet is a genuine first run: documented defaults apply.
     if (!raw) return { ...DEFAULT_AUTO_FOLLOWUP_SETTINGS };
     return normalizeAutoFollowUpSettings(JSON.parse(raw) as Partial<AutoFollowUpSettings>);
   } catch {
-    return { ...DEFAULT_AUTO_FOLLOWUP_SETTINGS };
+    return { ...FAIL_CLOSED_AUTO_FOLLOWUP_SETTINGS };
   }
 }
 
 export async function saveAutoFollowUpSettings(
   ownerId: string,
   patch: Partial<AutoFollowUpSettings>,
+  clientOverride?: unknown,
 ): Promise<AutoFollowUpSettings> {
-  const current = await getAutoFollowUpSettings(ownerId);
+  const client = (clientOverride ?? supabaseServer) as typeof supabaseServer;
+  if (!client || !ownerId) {
+    throw new Error("Follow-up settings could not be saved: server database unavailable.");
+  }
+  const current = await getAutoFollowUpSettings(ownerId, client);
+  if (current.settingsUnavailable) {
+    throw new Error(
+      "Follow-up settings could not be saved because the current settings could not be read. Nothing was changed; try again.",
+    );
+  }
   const merged = normalizeAutoFollowUpSettings({ ...current, ...patch });
-  if (supabaseServer && ownerId) {
-    try {
-      await supabaseServer.from("knowledge").upsert(
-        {
-          id: settingsDocId(ownerId),
-          owner_id: ownerId,
-          category: "system_followup_settings",
-          title: "Automatic Follow-Up Settings",
-          content: JSON.stringify(merged),
-          sort: 996,
-          is_master: false,
-          updated_at: new Date().toISOString(),
-        } as never,
-        { onConflict: "id" },
-      );
-    } catch {
-      /* non-blocking */
-    }
+  const { error } = await client.from("knowledge").upsert(
+    {
+      id: settingsDocId(ownerId),
+      owner_id: ownerId,
+      category: "system_followup_settings",
+      title: "Automatic Follow-Up Settings",
+      content: JSON.stringify(merged),
+      sort: 996,
+      is_master: false,
+      updated_at: new Date().toISOString(),
+    } as never,
+    { onConflict: "id" },
+  );
+  if (error) {
+    throw new Error(`Follow-up settings could not be saved: ${error.message}`);
   }
   return merged;
 }

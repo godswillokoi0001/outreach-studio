@@ -18,7 +18,13 @@ export async function GET(req: NextRequest) {
     const user = await verifyRequest(req);
     const settings = await getAutoFollowUpSettings(user.ownerId);
     return NextResponse.json(
-      { ok: true, settings },
+      {
+        ok: !settings.settingsUnavailable,
+        settings,
+        ...(settings.settingsUnavailable
+          ? { warning: "Follow-up settings could not be read; automatic follow-ups are paused until they can be." }
+          : {}),
+      },
       { headers: { "Cache-Control": "private, no-store, max-age=0" } },
     );
   } catch (err) {
@@ -32,8 +38,11 @@ export async function PUT(req: NextRequest) {
     const patch = (await req.json().catch(() => ({}))) as Partial<AutoFollowUpSettings>;
     const settings = await saveAutoFollowUpSettings(user.ownerId, patch);
 
-    if (supabaseServer && settings.autoFollowUpEnabled === false) {
-      await supabaseServer
+    let legacyPaused = 0;
+    let followupsHeldByToggle = 0;
+    if (settings.autoFollowUpEnabled === false) {
+      if (!supabaseServer) throw new Error("Server database unavailable.");
+      const { data: pausedRows, error: pauseError } = await supabaseServer
         .from("messages")
         .update({
           status: "approved",
@@ -45,13 +54,28 @@ export async function PUT(req: NextRequest) {
         } as never)
         .eq("owner_id", user.ownerId)
         .eq("kind", "followup")
+        .eq("status", "scheduled")
+        .select("id");
+      if (pauseError) throw new Error(`Could not pause legacy follow-ups: ${pauseError.message}`);
+      legacyPaused = Array.isArray(pausedRows) ? pausedRows.length : 0;
+      // Lane 2 rows stay scheduled but the worker checks the toggle before
+      // claiming, so they will not send while disabled and resume cleanly
+      // when re-enabled. Count them so the response is honest about scope.
+      const { count, error: countError } = await supabaseServer
+        .from("scheduled_followups")
+        .select("id", { count: "exact", head: true })
+        .eq("owner_id", user.ownerId)
         .eq("status", "scheduled");
+      if (countError) throw new Error(`Could not count scheduled follow-ups: ${countError.message}`);
+      followupsHeldByToggle = count ?? 0;
     }
 
     const view = await buildAutoFollowUpsView(user.ownerId);
     return NextResponse.json({
       ok: true,
       settings,
+      legacyPaused,
+      followupsHeldByToggle,
       view,
     });
   } catch (err) {
