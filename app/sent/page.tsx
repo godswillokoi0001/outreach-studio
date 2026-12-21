@@ -42,6 +42,8 @@ interface SentRow extends Message {
 
 const PAGE_SIZE = 20;
 
+const OPEN_TIP = "Opening the email in Gmail can record an open. View it here instead.";
+
 export default function SentPage() {
   const { user, reconnectWorkspace } = useAuth();
   const confirmDialog = useConfirm();
@@ -188,7 +190,7 @@ export default function SentPage() {
       }
       setOpen(null);
       await reload();
-      toast.success("Moved back to review", "The email is waiting in Email review.");
+      toast.success("Moved back to review", "The email is waiting in Email Review.");
     } catch (err) {
       toast.error("Could not move the email", errorMessage(err));
     } finally {
@@ -309,8 +311,8 @@ export default function SentPage() {
       toast.success(
         res.updatedIds.length === 1
           ? "Moved back to Approved."
-          : `Moved ${res.updatedIds.length} canceled emails back to Approved.`,
-        "You can Send Now or Re-schedule them from Email review.",
+          : `Moved ${res.updatedIds.length} cancelled emails back to Approved.`,
+        "You can send or schedule them from Email Review.",
       );
       if (open && ids.includes(open.id)) setOpen(null);
     } catch (err) {
@@ -342,12 +344,12 @@ export default function SentPage() {
     try {
       await cancelScheduledMessages(user.uid, { messageIds: [id] });
       const res = await runWithAutoRetry({
-        label: "Re-schedule canceled email",
+        label: "Reschedule canceled email",
         execute: () => scheduleApprovedMessages(user.uid, { ids: [id] }),
       });
       await reload();
       if (res.scheduled > 0) {
-        toast.success("Scheduled for next prime window", res.info);
+        toast.success("Scheduled", res.info);
       } else {
         toast.info("Moved to Approved", res.info);
       }
@@ -383,9 +385,9 @@ export default function SentPage() {
       });
       await reload();
       if (outcome.sentNowIds.length > 0 || outcome.scheduledIds.length > 0) {
-        toast.success("Fix & Re-run complete", outcome.summary);
+        toast.success("Fix and resend finished", outcome.summary);
       } else {
-        toast.info("Fix & Re-run checked", outcome.summary);
+        toast.info("Fix and resend checked", outcome.summary);
       }
       if (open && ids.includes(open.id)) setOpen(null);
     } catch (err) {
@@ -403,10 +405,9 @@ export default function SentPage() {
     if (ids.length === 0) return;
     if (!options?.skipConfirm && (ids.length > 1 || options?.isBatchUnfixable)) {
       const ok = await confirmDialog({
-        title: `Permanently delete ${ids.length} unfixable failed email${ids.length === 1 ? "" : "s"} from the system?`,
-        message:
-          "They will be permanently removed from your account, queues, and tracking history so they never reappear.",
-        confirmLabel: "Delete All Unfixable",
+        title: `Delete ${ids.length} failed email${ids.length === 1 ? "" : "s"} that can't be fixed?`,
+        message: "They will be removed permanently and will not reappear.",
+        confirmLabel: "Delete",
         tone: "bad",
       });
       if (!ok) return;
@@ -419,10 +420,7 @@ export default function SentPage() {
       });
       await reload();
       if (open && ids.includes(open.id)) setOpen(null);
-      toast.success(
-        removed === 1 ? "Failed email permanently deleted" : `Permanently deleted ${removed} emails`,
-        "Removed from the system.",
-      );
+      toast.success(removed === 1 ? "Failed email deleted" : `${removed} failed emails deleted`);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -454,7 +452,7 @@ export default function SentPage() {
       <WorkspaceHeader
         eyebrow="Outreach"
         title="Sent emails"
-        summary="Every message Gmail confirmed, with its open activity and the thread it belongs to."
+        summary="Emails Gmail confirmed as sent, plus any that failed or were cancelled."
         more={[
           {
             label: `Clear open history (${opens.length})`,
@@ -483,8 +481,7 @@ export default function SentPage() {
         />
 
         <p className="ledger-note">
-          A read-only ledger of what Gmail confirmed. Open counts come from the tracking pixel image loading
-          &mdash; an automated signal, not proof that a person read the email.
+          Opens are recorded when the tracking image loads, so an open is a signal, not proof the email was read.
         </p>
 
         <Card tight>
@@ -503,10 +500,10 @@ export default function SentPage() {
             >
               <div className="stack" style={{ gap: 2 }}>
                 <span className="strong" style={{ fontSize: 13 }}>
-                  {cancelledIds.length} cancelled email{cancelledIds.length === 1 ? "" : "s"} can return to Approved
+                  {cancelledIds.length} cancelled email{cancelledIds.length === 1 ? "" : "s"}
                 </span>
                 <span className="tiny muted">
-                  Moves them back to Approved with the checked copy intact, so you can send now or schedule again.
+                  Move them back to Approved to send now or schedule again.
                 </span>
               </div>
               <button
@@ -517,7 +514,7 @@ export default function SentPage() {
               >
                 {busy === "recover_all_cancelled"
                   ? "Moving…"
-                  : `Move all cancelled to Approved (${cancelledIds.length})`}
+                  : `Move all to Approved (${cancelledIds.length})`}
               </button>
             </div>
           )}
@@ -537,13 +534,13 @@ export default function SentPage() {
                   <span className="strong" style={{ fontSize: 13 }}>
                     {fixProgress ??
                       (fixableFailedIds.length > 0
-                        ? `${fixableFailedIds.length} fixable failed email${fixableFailedIds.length === 1 ? "" : "s"}${
-                            unfixableIds.length > 0 ? ` · ${unfixableIds.length} unfixable` : ""
+                        ? `${fixableFailedIds.length} failed email${fixableFailedIds.length === 1 ? "" : "s"} can be fixed${
+                            unfixableIds.length > 0 ? ` · ${unfixableIds.length} can't be fixed` : ""
                           }`
-                        : `${unfixableIds.length} unfixable failed email${unfixableIds.length === 1 ? "" : "s"} ready to remove`)}
+                        : `${unfixableIds.length} failed email${unfixableIds.length === 1 ? "" : "s"} can't be fixed`)}
                   </span>
                   <span className="tiny muted">
-                    Fixable emails get their wording, subject and prospect address repaired one by one. Emails that cannot be fixed can be deleted permanently.
+                    Fixing repairs the wording, subject and address, then resends. Emails that can&apos;t be fixed can be deleted.
                   </span>
                 </div>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -562,7 +559,7 @@ export default function SentPage() {
                       <Trash2 size={12} aria-hidden="true" />
                       {busy === "delete_unfixable"
                         ? "Deleting…"
-                        : `Delete All Unfixable (${unfixableIds.length})`}
+                        : `Delete (${unfixableIds.length})`}
                     </button>
                   )}
                   {fixableFailedIds.length > 0 && (
@@ -578,7 +575,7 @@ export default function SentPage() {
                           Fixing…
                         </>
                       ) : (
-                        `Fix & Re-run Fixable (${fixableFailedIds.length})`
+                        `Fix and resend (${fixableFailedIds.length})`
                       )}
                     </button>
                   )}
@@ -618,16 +615,27 @@ export default function SentPage() {
                   <Link className="btn btn-sm btn-primary" href="/review">
                     Open Email Review
                   </Link>
-                ) : undefined
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setTab("sent");
+                      setPage(1);
+                    }}
+                  >
+                    Show sent emails
+                  </button>
+                )
               }
             >
               {tab === "failed"
-                ? "If Gmail ever refuses an email, it lands here with the reason and a fix button."
+                ? "If Gmail refuses an email, it will appear here with the reason."
                 : tab === "cancelled"
                   ? "Emails you cancel before they go out appear here, ready to move back to Approved."
                   : tab === "sending"
                     ? "Approved emails appear here while Gmail is sending them, then move to Sent."
-                    : "Only a message Gmail confirms appears here. Approving is not sending: an approved email still needs scheduling (or Send now) and a Gmail connection that can send."}
+                    : "Only emails Gmail confirms appear here. Approved emails still need to be scheduled or sent."}
             </EmptyState>
           ) : (
             <>
@@ -641,14 +649,14 @@ export default function SentPage() {
                 return (
                   <div key={message.id} className="stack" style={{ gap: 6 }}>
                     <MobileFeedRow
-                      title={message.business ?? "Untitled prospect"}
+                      title={message.business ?? "Unknown prospect"}
                       subtitle={diag ? diag.cantBeFixedReason || diag.failureReason : message.subject ?? "No subject"}
                       meta={diag ? diag.recommendedAction : fmtDate(message.sent_at)}
                       status={
                         openStats.get(message.id)
                           ? `Opened ${openStats.get(message.id)!.count}×`
                           : isUnfixable
-                            ? "Can't Be Fixed"
+                            ? "Can't be fixed"
                             : label(message.status)
                       }
                       statusTone={openStats.get(message.id) ? "ok" : isFailed ? "bad" : "info"}
@@ -659,7 +667,7 @@ export default function SentPage() {
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
-                          title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel"
+                          title={OPEN_TIP}
                           disabled={busy !== null}
                           onClick={() => void resetMessageOpen(message)}
                         >
@@ -675,7 +683,7 @@ export default function SentPage() {
                           disabled={busy !== null}
                           onClick={() => void moveCancelledToApproved([message.id])}
                         >
-                          {busy === `recover:${message.id}` ? "Moving…" : "Move to Approved"}
+                          {busy === `recover:${message.id}` ? "Moving…" : "Move to approved"}
                         </button>
                         <button
                           type="button"
@@ -683,7 +691,7 @@ export default function SentPage() {
                           disabled={busy !== null || !message.lead_email}
                           onClick={() => void sendCancelledNow(message.id)}
                         >
-                          Send Now
+                          Send now
                         </button>
                         <button
                           type="button"
@@ -691,7 +699,7 @@ export default function SentPage() {
                           disabled={busy !== null || !message.lead_email}
                           onClick={() => void rescheduleCancelled(message.id)}
                         >
-                          Re-schedule
+                          Reschedule
                         </button>
                       </div>
                     )}
@@ -716,7 +724,7 @@ export default function SentPage() {
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost btn-icon"
-                              title="Retry fix & re-run anyway"
+                              title="Try fixing again"
                               aria-label={`Retry fix for ${message.business ?? "prospect"}`}
                               disabled={busy !== null}
                               onClick={() => void fixAndRerun([message.id])}
@@ -737,7 +745,7 @@ export default function SentPage() {
                             <button
                               type="button"
                               className="btn btn-sm btn-danger btn-icon"
-                              title="Permanently delete this failed email"
+                              title="Delete this failed email"
                               aria-label="Delete this failed email"
                               disabled={busy !== null}
                               onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
@@ -753,12 +761,12 @@ export default function SentPage() {
                               disabled={busy !== null}
                               onClick={() => void fixAndRerun([message.id])}
                             >
-                              {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                              {busy === `fix:${message.id}` ? "Fixing…" : "Fix and resend"}
                             </button>
                             <button
                               type="button"
                               className="btn btn-sm btn-danger btn-icon"
-                              title="Permanently delete this failed email"
+                              title="Delete this failed email"
                               aria-label="Delete this failed email"
                               disabled={busy !== null}
                               onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
@@ -774,14 +782,14 @@ export default function SentPage() {
               })}
             </div>
             <div className="table-wrap desktop-only">
-              <table>
+              <table className="table">
                 <thead>
                   <tr>
                     <th>Prospect</th>
                     <th>Subject</th>
                     <th>Type</th>
                     <th>Status</th>
-                    <th title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel">
+                    <th title={OPEN_TIP}>
                       Opened
                     </th>
                     <th>Sent</th>
@@ -811,7 +819,7 @@ export default function SentPage() {
                       <td onClick={(e) => (isFailed || message.status === "cancelled") && e.stopPropagation()}>
                         <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
                           {rowUnfixable ? (
-                            <Badge tone="bad">Can&apos;t Be Fixed</Badge>
+                            <Badge tone="bad">Can&apos;t be fixed</Badge>
                           ) : (
                             <Badge tone={statusTone(message.status)}>{label(message.status)}</Badge>
                           )}
@@ -824,33 +832,33 @@ export default function SentPage() {
                               disabled={busy !== null}
                               onClick={() => void moveCancelledToApproved([message.id])}
                             >
-                              {busy === `recover:${message.id}` ? "Moving…" : "Move to Approved"}
+                              {busy === `recover:${message.id}` ? "Moving…" : "Move to approved"}
                             </button>
                             <button
                               type="button"
                               className="btn btn-sm"
-                              title="Send Now"
+                              title="Send now"
                               disabled={busy !== null || !message.lead_email}
                               onClick={() => void sendCancelledNow(message.id)}
                             >
                               <Send size={12} aria-hidden="true" />
-                              Send Now
+                              Send now
                             </button>
                             <button
                               type="button"
                               className="btn btn-sm"
-                              title="Re-schedule"
+                              title="Reschedule"
                               disabled={busy !== null || !message.lead_email}
                               onClick={() => void rescheduleCancelled(message.id)}
                             >
                               <CalendarClock size={12} aria-hidden="true" />
-                              Re-schedule
+                              Reschedule
                             </button>
                           </div>
                         )}
                         {diag ? (
                           <div className="stack" style={{ gap: 4, marginTop: 4 }}>
-                            <div className="tiny" style={{ color: "var(--bad, #b91c1c)", fontWeight: 600 }}>
+                            <div className="tiny" style={{ color: "var(--bad)", fontWeight: 600 }}>
                               {diag.cantBeFixedReason || diag.failureReason}
                             </div>
                             <div className="tiny muted">{diag.recommendedAction}</div>
@@ -874,7 +882,7 @@ export default function SentPage() {
                                   <button
                                     type="button"
                                     className="btn btn-sm btn-ghost btn-icon"
-                                    title="Retry fix & re-run anyway"
+                                    title="Try fixing again"
                                     aria-label={`Retry fix for ${message.business ?? "prospect"}`}
                                     disabled={busy !== null}
                                     onClick={() => void fixAndRerun([message.id])}
@@ -895,7 +903,7 @@ export default function SentPage() {
                                   <button
                                     type="button"
                                     className="btn btn-sm btn-danger btn-icon"
-                                    title="Permanently delete this failed email"
+                                    title="Delete this failed email"
                                     aria-label="Delete this failed email"
                                     disabled={busy !== null}
                                     onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
@@ -911,12 +919,12 @@ export default function SentPage() {
                                     disabled={busy !== null}
                                     onClick={() => void fixAndRerun([message.id])}
                                   >
-                                    {busy === `fix:${message.id}` ? "Fixing…" : "Fix & Re-run"}
+                                    {busy === `fix:${message.id}` ? "Fixing…" : "Fix and resend"}
                                   </button>
                                   <button
                                     type="button"
                                     className="btn btn-sm btn-danger btn-icon"
-                                    title="Permanently delete this failed email"
+                                    title="Delete this failed email"
                                     aria-label="Delete this failed email"
                                     disabled={busy !== null}
                                     onClick={() => void deleteUnfixableFailed([message.id], { skipConfirm: true })}
@@ -934,7 +942,7 @@ export default function SentPage() {
                       <td>
                         {openStats.get(message.id) ? (
                           <div className="row-actions-start">
-                            <span title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel">
+                            <span title={OPEN_TIP}>
                               <Badge tone="ok">
                                 Opened ·{" "}
                                 {new Date(openStats.get(message.id)!.last).toLocaleTimeString([], {
@@ -946,7 +954,7 @@ export default function SentPage() {
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
-                              title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel"
+                              title={OPEN_TIP}
                               disabled={busy !== null}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -957,7 +965,7 @@ export default function SentPage() {
                             </button>
                           </div>
                         ) : message.status === "sent" ? (
-                          <span className="tiny">Sent · Not opened yet</span>
+                          <span className="tiny">Not opened</span>
                         ) : (
                           <span className="tiny">—</span>
                         )}
@@ -1008,11 +1016,11 @@ export default function SentPage() {
                     padding: 10,
                     marginTop: 12,
                     borderRadius: 8,
-                    border: "1px solid rgba(185, 28, 28, 0.28)",
-                    background: "rgba(185, 28, 28, 0.05)",
+                    border: "1px solid color-mix(in srgb, var(--bad) 28%, var(--line))",
+                    background: "var(--bad-soft)",
                   }}
                 >
-                  <span className="strong" style={{ color: "var(--bad, #b91c1c)" }}>
+                  <span className="strong" style={{ color: "var(--bad)" }}>
                     {diag.failureReason}
                   </span>
                   <span className="muted">{diag.recommendedAction}</span>
@@ -1029,7 +1037,7 @@ export default function SentPage() {
                       disabled={busy !== null}
                       onClick={() => void moveCancelledToApproved([open.id])}
                     >
-                      {busy === `recover:${open.id}` ? "Moving…" : "Move to Approved"}
+                      {busy === `recover:${open.id}` ? "Moving…" : "Move to approved"}
                     </button>
                     <button
                       type="button"
@@ -1038,7 +1046,7 @@ export default function SentPage() {
                       onClick={() => void sendCancelledNow(open.id)}
                     >
                       <Send size={12} aria-hidden="true" />
-                      Send Now
+                      Send now
                     </button>
                     <button
                       type="button"
@@ -1047,7 +1055,7 @@ export default function SentPage() {
                       onClick={() => void rescheduleCancelled(open.id)}
                     >
                       <CalendarClock size={12} aria-hidden="true" />
-                      Re-schedule
+                      Reschedule
                     </button>
                   </>
                 )}
@@ -1075,7 +1083,7 @@ export default function SentPage() {
                         onClick={() => void fixAndRerun([open.id])}
                       >
                         <RotateCcw size={12} aria-hidden="true" />
-                        Retry Fix
+                        Try fixing again
                       </button>
                     </>
                   ) : openDiag.failureCategory === "gmail_auth" ? (
@@ -1106,7 +1114,7 @@ export default function SentPage() {
                         disabled={busy !== null}
                         onClick={() => void fixAndRerun([open.id])}
                       >
-                        {busy === `fix:${open.id}` ? "Fixing…" : "Fix & Re-run"}
+                        {busy === `fix:${open.id}` ? "Fixing…" : "Fix and resend"}
                       </button>
                       <button
                         type="button"
@@ -1146,7 +1154,7 @@ export default function SentPage() {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    title="Tip: view sent emails here in Knowrevo rather than Gmail Sent so Gmail doesn't trigger your pixel"
+                    title={OPEN_TIP}
                     disabled={busy !== null}
                     onClick={() => void resetMessageOpen(open)}
                   >
@@ -1155,14 +1163,14 @@ export default function SentPage() {
                 </div>
               ) : (
                 <span>
-                  <strong>No open recorded</strong> — either it has not been read yet, or the recipient&apos;s mail
-                  client blocks remote images.
+                  <strong>No open recorded</strong> — it may not have been read yet, or the recipient&apos;s mail
+                  app blocks images.
                 </span>
               )}
             </div>
             <div className="divider" />
             <dl className="kv">
-              <dt>Gmail message ID</dt>
+              <dt>Message ID</dt>
               <dd className="mono">{open.gmail_id ?? "—"}</dd>
               <dt>Thread ID</dt>
               <dd className="mono">{open.thread_id ?? "—"}</dd>

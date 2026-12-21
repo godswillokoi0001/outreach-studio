@@ -1,11 +1,9 @@
 "use client";
 
-import { BrandLoader } from "@/components/BrandLoader";
-
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, Empty, EmptyState, ErrorBanner, Stat } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, ErrorBanner, LoadingState, Stat } from "@/components/ui";
 import { ResponsiveDataList } from "@/components/ui/ResponsiveDataList";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { NarratorControl } from "@/components/NarratorControl";
@@ -98,9 +96,9 @@ export default function AnalyticsPage() {
   return (
     <main className="page">
       <WorkspaceHeader
-        eyebrow="Strategy"
+        eyebrow="Plan"
         title="Analytics"
-        summary="Only measured numbers. Sent means Gmail accepted the message; replies come from mailbox sync."
+        summary="Sends, replies and campaign results, from Gmail and mailbox sync."
         primary={
           <button
             className="btn btn-sm btn-primary"
@@ -108,7 +106,7 @@ export default function AnalyticsPage() {
             disabled={busy || !data}
             type="button"
           >
-            {busy ? "Analysing…" : "Analyse performance"}
+            {busy ? "Reviewing…" : "Review performance"}
           </button>
         }
       />
@@ -116,25 +114,24 @@ export default function AnalyticsPage() {
       <div className="stack">
         {error && <ErrorBanner onRetry={() => { setLoading(true); setError(null); setReloadKey((k) => k + 1); }}>{error}</ErrorBanner>}
         {failure && <Banner tone="bad">{failure}</Banner>}
-        {loading && !data && <BrandLoader />}
+        {loading && !data && <LoadingState label="Loading analytics…" lines={3} />}
 
-                {data && data.totals.leads === 0 && data.delivery.sent === 0 && data.totals.replies === 0 ? (
-          <Card title="No numbers to measure yet" sub="This page fills in from real leads, sends and replies.">
+        {data && data.totals.leads === 0 && data.delivery.sent === 0 && data.totals.replies === 0 ? (
+          <Card>
             <EmptyState
-              title="Your first campaign starts the data"
+              title="No data yet"
               actions={
                 <>
                   <Link className="btn btn-sm btn-primary" href="/sheets">
-                    Import prospects
+                    Import leads
                   </Link>
                   <Link className="btn btn-sm" href="/campaigns">
-                    Plan a campaign
+                    Create a campaign
                   </Link>
                 </>
               }
             >
-              Import a prospect list, research and approve the first emails, and this page will show the funnel, reply
-              types and campaign performance from recorded activity only.
+              Once you import leads and send your first emails, results will appear here.
             </EmptyState>
           </Card>
         ) : data && (
@@ -144,12 +141,12 @@ export default function AnalyticsPage() {
               <Stat label="Leads" value={data.totals.leads} note={`${data.totals.campaigns} campaign${data.totals.campaigns === 1 ? "" : "s"}`} />
               <Stat label="Emails sent" value={data.delivery.sent} note={`${data.delivery.failed} failed`} />
               <Stat label="Replies" value={data.totals.replies} note={`${data.totals.replyRate}% of sends`} accent />
-              <Stat label="Positive replies" value={data.totals.positive} note="Interested, info, pricing" />
-              <Stat label="Awaiting approval" value={data.delivery.pending} />
+              <Stat label="Positive replies" value={data.totals.positive} note="Interested or asking for details" />
+              <Stat label="Awaiting approval" value={data.delivery.pending} note="Drafts in Email Review" />
             </div>
 
             <div className="grid grid-2">
-              <Card title="Pipeline funnel" sub="Counting real records in each stage">
+              <Card title="Pipeline" sub="Leads at each stage">
                 <div className="stack" style={{ gap: 8 }}>
                   {FUNNEL_STEPS.map(([key, text]) => {
                     const value = funnelValue(key);
@@ -174,7 +171,7 @@ export default function AnalyticsPage() {
                           />
                         </div>
                         <span className="tiny num" style={{ width: 38, textAlign: "right" }}>
-                          {value}
+                          {value.toLocaleString()}
                         </span>
                       </div>
                     );
@@ -182,9 +179,18 @@ export default function AnalyticsPage() {
                 </div>
               </Card>
 
-              <Card title="Replies by type" sub="Classified from the actual message text">
+              <Card title="Replies by type" sub="Based on what each reply says">
                 {Object.keys(data.replyTypes).length === 0 ? (
-                  <Empty title="No replies recorded" />
+                  <EmptyState
+                    title="No replies yet"
+                    actions={
+                      <Link className="btn btn-sm" href="/conversations">
+                        Open Conversations
+                      </Link>
+                    }
+                  >
+                    Replies will be grouped here by type.
+                  </EmptyState>
                 ) : (
                   <ul style={{ listStyle: "none", padding: 0, margin: 0 }} className="stack">
                     {Object.entries(data.replyTypes).map(([type, count]) => (
@@ -192,7 +198,7 @@ export default function AnalyticsPage() {
                         <Badge tone={["interested", "more_info", "pricing"].includes(type) ? "ok" : undefined}>
                           {label(type)}
                         </Badge>
-                        <span className="num row-end">{count}</span>
+                        <span className="num row-end">{count.toLocaleString()}</span>
                       </li>
                     ))}
                   </ul>
@@ -200,9 +206,18 @@ export default function AnalyticsPage() {
               </Card>
             </div>
 
-            <Card title="Campaign performance" sub="Per campaign, from recorded sends and replies">
+            <Card title="Campaigns" sub="Sends and replies per campaign">
               {data.campaigns.length === 0 ? (
-                <Empty title="No campaigns yet" />
+                <EmptyState
+                  title="No campaigns yet"
+                  actions={
+                    <Link className="btn btn-sm" href="/campaigns">
+                      Create a campaign
+                    </Link>
+                  }
+                >
+                  Campaign results will appear here once you create one.
+                </EmptyState>
               ) : (
                 <ResponsiveDataList
                   rows={data.campaigns}
@@ -229,7 +244,7 @@ export default function AnalyticsPage() {
                       align: "right",
                       side: true,
                       width: "84px",
-                      render: (campaign) => campaign.replies,
+                      render: (campaign) => <span className="num">{campaign.replies.toLocaleString()}</span>,
                     },
                     {
                       key: "leads",
@@ -237,7 +252,7 @@ export default function AnalyticsPage() {
                       align: "right",
                       meta: true,
                       width: "76px",
-                      render: (campaign) => campaign.leads,
+                      render: (campaign) => <span className="num">{campaign.leads.toLocaleString()}</span>,
                     },
                     {
                       key: "sent",
@@ -245,7 +260,7 @@ export default function AnalyticsPage() {
                       align: "right",
                       meta: true,
                       width: "76px",
-                      render: (campaign) => campaign.sent,
+                      render: (campaign) => <span className="num">{campaign.sent.toLocaleString()}</span>,
                     },
                     {
                       key: "positive",
@@ -253,7 +268,7 @@ export default function AnalyticsPage() {
                       align: "right",
                       meta: true,
                       width: "88px",
-                      render: (campaign) => campaign.positive,
+                      render: (campaign) => <span className="num">{campaign.positive.toLocaleString()}</span>,
                     },
                     {
                       key: "rate",
@@ -261,8 +276,11 @@ export default function AnalyticsPage() {
                       align: "right",
                       meta: true,
                       width: "110px",
-                      render: (campaign) =>
-                        campaign.sent ? `${Math.round((campaign.replies / campaign.sent) * 100)}%` : "—",
+                      render: (campaign) => (
+                        <span className="num">
+                          {campaign.sent ? `${Math.round((campaign.replies / campaign.sent) * 100)}%` : "—"}
+                        </span>
+                      ),
                     },
                   ]}
                 />
@@ -270,9 +288,11 @@ export default function AnalyticsPage() {
             </Card>
 
             <div className="grid grid-2">
-              <Card title="By industry" sub="Contacted means at least one send attempt">
+              <Card title="By industry" sub="Contacted means at least one email sent">
                 {data.industries.length === 0 ? (
-                  <Empty title="No industry data yet" />
+                  <EmptyState title="No industry data yet">
+                    Results by industry will appear after your first sends.
+                  </EmptyState>
                 ) : (
                   <ResponsiveDataList
                     rows={data.industries}
@@ -280,26 +300,35 @@ export default function AnalyticsPage() {
                     ariaLabel="Performance by industry"
                     columns={[
                       { key: "industry", header: "Industry", primary: true, render: (row) => row.industry },
-                      { key: "leads", header: "Leads", align: "right", side: true, meta: true, width: "76px", render: (row) => row.leads },
-                      { key: "contacted", header: "Contacted", align: "right", meta: true, width: "100px", render: (row) => row.contacted },
-                      { key: "replied", header: "Replied", align: "right", meta: true, width: "88px", render: (row) => row.replied },
+                      { key: "leads", header: "Leads", align: "right", side: true, meta: true, width: "76px", render: (row) => <span className="num">{row.leads.toLocaleString()}</span> },
+                      { key: "contacted", header: "Contacted", align: "right", meta: true, width: "100px", render: (row) => <span className="num">{row.contacted.toLocaleString()}</span> },
+                      { key: "replied", header: "Replied", align: "right", meta: true, width: "88px", render: (row) => <span className="num">{row.replied.toLocaleString()}</span> },
                     ]}
                   />
                 )}
               </Card>
 
-              <Card title="By approach" sub="Which angles actually got answers">
+              <Card title="By approach" sub="Which approaches got replies">
                 {data.angles.length === 0 ? (
-                  <Empty title="No sent emails yet" />
+                  <EmptyState
+                    title="No emails sent yet"
+                    actions={
+                      <Link className="btn btn-sm" href="/review">
+                        Open Email Review
+                      </Link>
+                    }
+                  >
+                    Results by approach will appear after your first sends.
+                  </EmptyState>
                 ) : (
                   <ResponsiveDataList
                     rows={data.angles}
                     getKey={(row) => row.angle}
                     ariaLabel="Performance by approach"
                     columns={[
-                      { key: "angle", header: "Angle", primary: true, render: (row) => row.angle },
-                      { key: "sent", header: "Sent", align: "right", side: true, meta: true, width: "76px", render: (row) => row.sent },
-                      { key: "replied", header: "Replied", align: "right", meta: true, width: "88px", render: (row) => row.replied },
+                      { key: "angle", header: "Approach", primary: true, render: (row) => row.angle },
+                      { key: "sent", header: "Sent", align: "right", side: true, meta: true, width: "76px", render: (row) => <span className="num">{row.sent.toLocaleString()}</span> },
+                      { key: "replied", header: "Replied", align: "right", meta: true, width: "88px", render: (row) => <span className="num">{row.replied.toLocaleString()}</span> },
                     ]}
                   />
                 )}
@@ -309,7 +338,7 @@ export default function AnalyticsPage() {
             {insight && (
               <div ref={resultsRef} className={highlightResults ? "analysis-highlight" : ""}>
                 <Card
-                  title="AI performance review"
+                  title="Performance review"
                   sub={insight.headline}
                   actions={
                     <NarratorControl
@@ -341,7 +370,7 @@ export default function AnalyticsPage() {
                                   : undefined
                             }
                           >
-                            {recommendation.priority}
+                            {label(recommendation.priority)}
                           </Badge>
                         </div>
                       </div>

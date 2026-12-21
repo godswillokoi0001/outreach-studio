@@ -44,9 +44,10 @@ export function MobileTabBar({
           <Link
             key={tab.href}
             href={tab.href}
-            className="m-tab"
+            className={`m-tab${active ? " active" : ""}`}
             data-active={active ? "true" : "false"}
             aria-current={active ? "page" : undefined}
+            aria-label={count > 0 ? `${tab.label}, ${count} waiting` : tab.label}
           >
             <span className="m-tab-icon">
               <Icon size={21} strokeWidth={active ? 2.1 : 1.7} aria-hidden="true" />
@@ -60,7 +61,7 @@ export function MobileTabBar({
       })}
       <button
         type="button"
-        className="m-tab"
+        className={`m-tab${menuOpen ? " active" : ""}`}
         data-active={menuOpen ? "true" : "false"}
         onClick={onMenu}
         aria-expanded={menuOpen}

@@ -1,11 +1,9 @@
 "use client";
 
-import { BrandLoader } from "@/components/BrandLoader";
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Lightbulb, Save, Trash2 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
-import { Badge, Banner, Card, Empty, Pager } from "@/components/ui";
+import { Badge, Banner, Card, EmptyState, LoadingState, Pager } from "@/components/ui";
 import { UnderlineTabs } from "@/components/ui/UnderlineTabs";
 import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
@@ -318,7 +316,7 @@ export default function ConversationsPage() {
     setNotice(null);
     try {
       await updateReplyHandled(user.uid, reply.id, !reply.handled);
-      setNotice(reply.handled ? "Marked as not handled." : "Marked as handled.");
+      setNotice(reply.handled ? "Marked as needing a reply." : "Marked as handled.");
       await reload();
     } catch (err) {
       setError(errorMessage(err));
@@ -333,9 +331,9 @@ export default function ConversationsPage() {
    */
   const deleteReplyRecord = async (reply: ReplyRow) => {
     const proceed = await confirmDialog({
-      title: "Delete this reply record?",
+      title: "Delete this reply?",
       message:
-        "It disappears from Conversations and stops counting as an unread reply. The email itself stays in your Gmail inbox, and syncing will not bring this reply back. This cannot be undone.",
+        "It will be removed from Conversations. The email stays in your Gmail inbox, and syncing will not bring it back. This cannot be undone.",
       confirmLabel: "Delete reply",
       tone: "bad",
     });
@@ -348,7 +346,7 @@ export default function ConversationsPage() {
       clearReplyDraft(user.uid, reply.id);
       setDrafts((current) => ({ ...current, [reply.id]: "" }));
       await reload();
-      setNotice("Reply deleted from your workspace.");
+      setNotice("Reply deleted.");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -358,8 +356,8 @@ export default function ConversationsPage() {
 
   const suppressReply = async (reply: ReplyRow) => {
     const proceed = await confirmDialog({
-      title: "Stop all contact with this prospect?",
-      message: "They are added to the suppression list and will never be emailed again.",
+      title: "Stop contact with this prospect?",
+      message: "They will be added to the do-not-contact list and never emailed again.",
       confirmLabel: "Stop contact",
       tone: "bad",
     });
@@ -387,7 +385,7 @@ export default function ConversationsPage() {
       if (!result.ok || !result.stopped) {
         throw new Error("The server did not confirm that contact was stopped.");
       }
-      setNotice(result.message || "Prospect stopped. No further emails will be sent.");
+      setNotice(result.message || "Contact stopped. No further emails will be sent.");
       await reload();
     } catch (err) {
       setError(errorMessage(err));
@@ -438,7 +436,7 @@ export default function ConversationsPage() {
       setSubjects((current) => ({ ...current, [reply.id]: subjectValue }));
       setSavedDraftAt((current) => ({ ...current, [reply.id]: new Date().toISOString() }));
       setNotice(
-        `Draft saved for ${reply.business ?? reply.from_email ?? "this reply"}. Open it again on any device to continue.`,
+        `Draft saved for ${reply.business ?? reply.from_email ?? "this reply"}.`,
       );
     } catch (err) {
       setError(errorMessage(err));
@@ -460,7 +458,7 @@ export default function ConversationsPage() {
         delete next[reply.id];
         return next;
       });
-      setNotice("Draft discarded. The suggested reply is still here if you want it.");
+      setNotice("Draft discarded.");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -471,7 +469,7 @@ export default function ConversationsPage() {
   const suggestSubject = async (reply: ReplyRow) => {
     const bodyText = (drafts[reply.id] ?? reply.draft_reply ?? "").trim();
     if (!bodyText) {
-      setError("Write the reply first — subjects come from what you actually say.");
+      setError("Write your reply first, then suggest a subject.");
       return;
     }
     setSubjectBusy(reply.id);
@@ -563,7 +561,7 @@ export default function ConversationsPage() {
         delete next[reply.id];
         return next;
       });
-      setNotice(`Reply sent to ${to}. Follow-ups for this prospect stay stopped.`);
+      setNotice(`Reply sent to ${to}.`);
       clearReplyDraft(user.uid, reply.id);
       setDrafts((current) => ({ ...current, [reply.id]: "" }));
       setDraftStatus((current) => ({ ...current, [reply.id]: "saved" }));
@@ -578,9 +576,9 @@ export default function ConversationsPage() {
   const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      setNotice("Suggested reply copied to your clipboard.");
+      setNotice("Suggested reply copied.");
     } catch {
-      setError("Could not copy automatically. Select the text and copy it manually.");
+      setError("Copy failed. Select the text and copy it manually.");
     }
   };
 
@@ -589,21 +587,7 @@ export default function ConversationsPage() {
       <WorkspaceHeader
         eyebrow="Outreach"
         title="Conversations"
-        summary="Replies, classified and ready to answer. Follow-ups stop the moment someone replies."
-        meta={
-          rows.length > 0 ? (
-            <>
-              <strong>
-                {rows.length} {rows.length === 1 ? "reply" : "replies"}
-              </strong>
-              {(() => {
-                const waiting = rows.filter((row) => !row.handled).length;
-                if (waiting === 0) return "All answered";
-                return waiting === 1 ? "1 still needs an answer" : `${waiting} still need an answer`;
-              })()}
-            </>
-          ) : null
-        }
+        summary="Replies from prospects, ready to answer. Follow-ups stop as soon as someone replies."
       />
 
       <div className="stack">
@@ -618,8 +602,8 @@ export default function ConversationsPage() {
             setPage(1);
           }}
           options={[
-            { value: "all", label: "All replies", count: rows.length },
-            { value: "needs_attention", label: "Needs attention", count: rows.filter((r) => !r.handled).length },
+            { value: "all", label: "All", count: rows.length },
+            { value: "needs_attention", label: "Needs a reply", count: rows.filter((r) => !r.handled).length },
             { value: "positive", label: "Positive", count: rows.filter((r) => POSITIVE_CLASSES.has(r.classification)).length },
             { value: "pricing", label: "Pricing", count: rows.filter((r) => r.classification === "pricing").length },
             { value: "objection", label: "Objections", count: rows.filter((r) => r.classification === "objection").length },
@@ -628,28 +612,38 @@ export default function ConversationsPage() {
 
         <Card tight>
           {loading && replies.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              <BrandLoader />
-            </div>
+            <LoadingState label="Loading replies…" lines={3} />
           ) : paged.length === 0 ? (
-            <div style={{ padding: 18 }}>
-              {rows.length === 0 ? (
-                <Empty title="No replies yet">
-                  Replies sync automatically when the app loads. You can also press &ldquo;Sync&rdquo; in the top bar.
-                  Replies are matched by sender address and classified automatically.
-                </Empty>
-              ) : (
-                <Empty title="No replies in this view">
-                  {rows.length} {rows.length === 1 ? "reply is" : "replies are"} in All replies — none match this
-                  filter.
-                  <div style={{ marginTop: 10 }}>
-                    <button type="button" className="btn btn-sm" onClick={() => { setFilter("all"); setPage(1); }}>
-                      Show all replies
-                    </button>
-                  </div>
-                </Empty>
-              )}
-            </div>
+            rows.length === 0 ? (
+              <EmptyState
+                title="No replies yet"
+                actions={
+                  <button type="button" className="btn btn-sm" onClick={() => void reload()}>
+                    Refresh
+                  </button>
+                }
+              >
+                Replies are synced from Gmail automatically. Use Sync in the top bar to check now.
+              </EmptyState>
+            ) : (
+              <EmptyState
+                title="No replies in this view"
+                actions={
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setFilter("all");
+                      setPage(1);
+                    }}
+                  >
+                    Show all replies
+                  </button>
+                }
+              >
+                None of your {rows.length} {rows.length === 1 ? "reply matches" : "replies match"} this filter.
+              </EmptyState>
+            )
           ) : (
             <div className="inbox" data-view={mobileThread ? "thread" : "list"}>
               <div className="inbox-list" role="list">
@@ -698,7 +692,7 @@ export default function ConversationsPage() {
                         className="btn btn-sm btn-ghost mobile-only"
                         onClick={() => setMobileThread(false)}
                       >
-                        ← Back to threads
+                        ← Back
                       </button>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="strong truncate">{displayNameFor(activeReply)}</div>
@@ -788,10 +782,10 @@ export default function ConversationsPage() {
                         onClick={() => void suggestSubject(reply)}
                         disabled={subjectBusy === reply.id || sending !== null}
                         type="button"
-                        title="Ask AI for subject lines based on this reply"
+                        title="Suggest subject lines from your reply"
                       >
                         <Lightbulb size={12} aria-hidden="true" />
-                        {subjectBusy === reply.id ? "Thinking…" : "Suggest"}
+                        {subjectBusy === reply.id ? "Suggesting…" : "Suggest"}
                       </button>
                     </div>
                     {(subjectIdeas[reply.id]?.length ?? 0) > 0 && (
@@ -810,7 +804,7 @@ export default function ConversationsPage() {
                       </div>
                     )}
                     <EmailBodyEditor
-                      label="Send a reply from here"
+                      label="Your reply"
                       kind="reply"
                       minHeight={120}
                       value={drafts[reply.id] ?? reply.draft_reply ?? ""}
@@ -831,7 +825,7 @@ export default function ConversationsPage() {
                         onClick={() => void saveDraft(reply)}
                         disabled={draftBusy === reply.id || sending !== null}
                         type="button"
-                        title="Save this reply so you can finish it later, on any device"
+                        title="Save this draft to finish later"
                       >
                         <Save size={12} aria-hidden="true" />
                         {draftBusy === reply.id ? "Saving…" : "Save draft"}
@@ -843,7 +837,7 @@ export default function ConversationsPage() {
                           disabled={sending !== null}
                           type="button"
                         >
-                          Reset to suggestion
+                          Use suggested reply
                         </button>
                       )}
                       {(savedDraftAt[reply.id] || draftStatus[reply.id]) && (
@@ -852,7 +846,7 @@ export default function ConversationsPage() {
                           title={
                             savedDraftAt[reply.id]
                               ? `Saved ${new Date(savedDraftAt[reply.id]).toLocaleString()}`
-                              : "Saved in this browser, so it survives reloads and page changes"
+                              : "Saved in this browser"
                           }
                         >
                           {draftStatus[reply.id] === "saving"
@@ -883,7 +877,7 @@ export default function ConversationsPage() {
                       disabled={busy === reply.id}
                       type="button"
                     >
-                      {reply.handled ? "Mark unhandled" : "Mark handled"}
+                      {reply.handled ? "Mark as needing a reply" : "Mark handled"}
                     </button>
                     <button
                       className="btn btn-sm btn-danger"
@@ -898,7 +892,7 @@ export default function ConversationsPage() {
                       onClick={() => void deleteReplyRecord(reply)}
                       disabled={busy === reply.id}
                       type="button"
-                      title="Delete this reply from your workspace"
+                      title="Delete this reply"
                     >
                       <Trash2 size={12} aria-hidden="true" /> Delete
                     </button>
