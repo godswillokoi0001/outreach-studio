@@ -91,7 +91,7 @@ function mapLeadRow(row: Record<string, unknown>): GatekeeperLead {
 export interface GatekeeperStore {
   loadMessages: (ownerId: string, ids: string[]) => Promise<Record<string, unknown>[]>;
   loadLeads: (ownerId: string, ids: string[]) => Promise<Record<string, unknown>[]>;
-  loadSettings: (ownerId: string) => Promise<{ sender_name: string; sender_company: string }>;
+  loadSettings: (ownerId: string) => Promise<{ sender_name: string; sender_company: string; sender_role?: string }>;
   updateMessage: (
     ownerId: string,
     id: string,
@@ -190,6 +190,7 @@ function gatekeeperStore(): GatekeeperStore {
       return {
         sender_name: settings?.sender_name || "",
         sender_company: settings?.sender_company || "",
+        sender_role: settings?.sender_role || "",
       };
     },
     updateMessage: async (ownerId, id, patch) => {
@@ -300,6 +301,7 @@ function sanitizeSuggested(
   lead: GatekeeperLead | null,
   senderName: string,
   senderCompany: string,
+  senderRole = "",
 ): GatekeeperFix | null {
   const cleaned = sanitizeGatekeeperCopy({
     subject: input.subject,
@@ -307,6 +309,7 @@ function sanitizeSuggested(
     lead,
     senderName,
     senderCompany,
+    senderRole,
   });
   if (!cleaned) return null;
   return {
@@ -322,10 +325,12 @@ async function checkOne(input: {
   lead: GatekeeperLead | null;
   senderName: string;
   senderCompany: string;
+  senderRole?: string;
   allowCallAsk: boolean;
   knowledge: { masterKnowledge: string; samples: string };
 }): Promise<GatekeeperInspection & { autoFixedSubject?: string }> {
   const { ownerId, senderName, senderCompany } = input;
+  const senderRole = input.senderRole ?? "";
   let message = input.message;
   let lead = input.lead;
   const reasons: string[] = [];
@@ -468,7 +473,8 @@ async function checkOne(input: {
     lead,
     senderName,
     senderCompany,
-    allowCallAsk: input.allowCallAsk,
+    // Scheduling gate uses allowCallAsk=false; pass verdict must match it.
+    allowCallAsk: false,
   });
   const checks: GatekeeperCheck[] = [...deterministic.checks];
   // Research evidence is mandatory: incomplete research can never pass,
@@ -534,7 +540,8 @@ async function checkOne(input: {
       lead,
       senderName,
       senderCompany,
-      allowCallAsk: input.allowCallAsk,
+      senderRole,
+      allowCallAsk: false,
     }).passed;
 
   const generateVerifiedFix = async (seed: string[]): Promise<GatekeeperFix | null> =>
@@ -544,7 +551,8 @@ async function checkOne(input: {
       lead,
       senderName,
       senderCompany,
-      allowCallAsk: input.allowCallAsk,
+      senderRole,
+      allowCallAsk: false,
       knowledge: input.knowledge,
       failedReasons: seed,
       previousBody: message.body ?? "",
@@ -565,7 +573,7 @@ async function checkOne(input: {
       reasons.push(...semantic.reasons);
       if (!fix) {
         const candidate = semantic.suggested
-          ? sanitizeSuggested(semantic.suggested, lead, senderName, senderCompany)
+          ? sanitizeSuggested(semantic.suggested, lead, senderName, senderCompany, senderRole)
           : null;
         fix = candidate && passesVerification(candidate) ? candidate : await generateVerifiedFix(semantic.reasons);
       }
@@ -607,7 +615,8 @@ async function checkOne(input: {
     lead: lead as unknown as ProtocolLead,
     senderName,
     senderCompany,
-    intent: "draft",
+    senderRole,
+    intent: "schedule",
   });
   if (!protocol.passed) {
     const protocolReasons = receiptReasons(protocol);
@@ -619,6 +628,37 @@ async function checkOne(input: {
       reason: protocolReasons[0] ?? "The outreach protocol rejected this copy.",
       layer: "deterministic",
     });
+  }
+
+  if (
+    protocol.passed &&
+    (protocol.subject !== (message.subject ?? "") || protocol.body !== (message.body ?? ""))
+  ) {
+    const reason =
+      "Copy needs protocol normalisation (greeting, sign-off or subject) before it can pass; use the normalised copy.";
+    reasons.push(reason);
+    checks.push({
+      id: "semantic_quality",
+      label: "Protocol normalisation",
+      passed: false,
+      reason,
+      layer: "deterministic",
+    });
+    if (!fix) {
+      const normalized = { subject: protocol.subject, body: protocol.body };
+      if (
+        verifyGatekeeperCopy({
+          message: { ...message, subject: normalized.subject, body: normalized.body },
+          lead,
+          senderName,
+          senderCompany,
+          senderRole,
+          allowCallAsk: false,
+        }).passed
+      ) {
+        fix = { ...normalized, summary: "Normalised greeting, sign-off and subject to the protocol form" };
+      }
+    }
   }
 
   const passed = checks.every((check) => check.passed) && protocol.passed;
@@ -709,6 +749,7 @@ export async function inspectGatekeeperBatch(input: {
 
   const senderName = settings.sender_name || "";
   const senderCompany = settings.sender_company || "";
+  const senderRole = settings.sender_role || "";
   const allowCallAsk = /book (a|some) time|call|calendar|meeting/i.test(
     `${knowledge.masterKnowledge} ${knowledge.samples}`,
   );
@@ -755,6 +796,7 @@ export async function inspectGatekeeperBatch(input: {
       lead: leads.get(message.lead_id) ?? null,
       senderName,
       senderCompany,
+      senderRole,
       allowCallAsk,
       knowledge,
     });
@@ -828,9 +870,6 @@ export async function verifyTrustedCopy(input: {
   const leadIds = Array.from(new Set(rows.map((row) => String(row.lead_id ?? "")).filter(Boolean)));
   const leadRows = leadIds.length > 0 ? await store.loadLeads(input.ownerId, leadIds) : [];
   const leads = new Map(leadRows.map((row) => [String(row.id ?? ""), mapLeadRow(row)] as const));
-  const allowCallAsk = /book (a|some) time|call|calendar|meeting/i.test(
-    `${knowledge.masterKnowledge} ${knowledge.samples}`,
-  );
 
   for (const id of ids) {
     const row = rows.find((candidate) => String(candidate.id ?? "") === id);
@@ -857,7 +896,8 @@ export async function verifyTrustedCopy(input: {
       lead: leads.get(message.lead_id) ?? null,
       senderName: settings.sender_name || "",
       senderCompany: settings.sender_company || "",
-      allowCallAsk,
+      senderRole: settings.sender_role || "",
+      allowCallAsk: false,
     });
     if (!verdict.passed) {
       held.push({ id, reasons: verdict.reasons.slice(0, 4) });
@@ -956,9 +996,7 @@ export async function applyGatekeeperFixes(input: {
   const leads = new Map(leadRows.map((row) => [String(row.id ?? ""), mapLeadRow(row)] as const));
   const senderName = settings.sender_name || "";
   const senderCompany = settings.sender_company || "";
-  const allowCallAsk = /book (a|some) time|call|calendar|meeting/i.test(
-    `${knowledge.masterKnowledge} ${knowledge.samples}`,
-  );
+  const senderRole = settings.sender_role || "";
 
   for (const id of ids) {
     const row = rowsById.get(id);
@@ -1030,6 +1068,7 @@ export async function applyGatekeeperFixes(input: {
           lead,
           senderName,
           senderCompany,
+          senderRole,
         })
       : null;
     let fixSummary = report?.fixSummary ?? "Applied the Gatekeeper's verified fix";
@@ -1040,7 +1079,8 @@ export async function applyGatekeeperFixes(input: {
           lead,
           senderName,
           senderCompany,
-          allowCallAsk,
+          senderRole,
+          allowCallAsk: false,
         })
       : null;
 
@@ -1051,7 +1091,8 @@ export async function applyGatekeeperFixes(input: {
         lead,
         senderName,
         senderCompany,
-        allowCallAsk,
+        senderRole,
+        allowCallAsk: false,
         knowledge,
         failedReasons: verdict?.reasons ?? report?.reasons ?? ["The copy needs a full rewrite."],
         previousBody: message.body ?? "",
@@ -1066,7 +1107,8 @@ export async function applyGatekeeperFixes(input: {
           lead,
           senderName,
           senderCompany,
-          allowCallAsk,
+          senderRole,
+          allowCallAsk: false,
         });
       }
     }
@@ -1110,6 +1152,32 @@ export async function applyGatekeeperFixes(input: {
       continue;
     }
 
+    // Adopt protocol-normalised copy BEFORE saving/hashing: the stored,
+    // approved text must be byte-identical to what scheduling checks.
+    if (
+      verdict &&
+      (verdict.normalizedSubject !== candidate.subject || verdict.normalizedBody !== candidate.body)
+    ) {
+      candidate = { subject: verdict.normalizedSubject, body: verdict.normalizedBody };
+      verdict = verifyGatekeeperCopy({
+        message: { ...message, subject: candidate.subject, body: candidate.body },
+        lead,
+        senderName,
+        senderCompany,
+        senderRole,
+        allowCallAsk: false,
+      });
+      if (!verdict.passed) {
+        held.push({
+          id,
+          reasons: verdict.reasons.slice(0, 4),
+          attempts: priorAttempts + 1,
+          maxAttempts: MAX_AUTO_FIX_ATTEMPTS,
+        });
+        continue;
+      }
+    }
+
     // 2. Persist FIRST, and verify the row the database actually returns.
     const saved = await store.updateMessage(input.ownerId, id, {
       subject: candidate.subject,
@@ -1134,7 +1202,8 @@ export async function applyGatekeeperFixes(input: {
       lead,
       senderName,
       senderCompany,
-      allowCallAsk,
+      senderRole,
+      allowCallAsk: false,
     });
     if (!finalVerdict.passed) {
       held.push({ id, reasons: finalVerdict.reasons.slice(0, 4), attempts: priorAttempts + 1, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });

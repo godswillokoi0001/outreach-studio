@@ -46,6 +46,7 @@ export interface VerifyCopyInput {
   lead: GatekeeperLead | null;
   senderName: string;
   senderCompany: string;
+  senderRole?: string;
   allowCallAsk: boolean;
 }
 
@@ -53,6 +54,9 @@ export interface VerifyCopyResult {
   passed: boolean;
   checks: GatekeeperCheck[];
   reasons: string[];
+  /** Protocol-normalised copy (schedule intent). A pass requires input === this. */
+  normalizedSubject: string;
+  normalizedBody: string;
 }
 
 /** Layer 1 + the deterministic protocol: no LLM, identical verdict every time. */
@@ -86,6 +90,8 @@ export function verifyGatekeeperCopy(input: VerifyCopyInput): VerifyCopyResult {
   }
   const reasons: string[] = [];
   for (const check of checks) if (!check.passed && check.reason) reasons.push(check.reason);
+  let normalizedSubject = input.message.subject ?? "";
+  let normalizedBody = input.message.body ?? "";
 
   if (input.lead) {
     const protocol = runProtocol({
@@ -99,8 +105,12 @@ export function verifyGatekeeperCopy(input: VerifyCopyInput): VerifyCopyResult {
       lead: input.lead as unknown as ProtocolLead,
       senderName: input.senderName,
       senderCompany: input.senderCompany,
-      intent: "draft",
+      senderRole: input.senderRole ?? "",
+      // Same intent scheduling uses: a fix/approve pass must be a schedule pass.
+      intent: "schedule",
     });
+    normalizedSubject = protocol.subject;
+    normalizedBody = protocol.body;
     if (!protocol.passed) {
       for (const reason of receiptReasons(protocol)) if (!reasons.includes(reason)) reasons.push(reason);
       checks.push({
@@ -110,6 +120,24 @@ export function verifyGatekeeperCopy(input: VerifyCopyInput): VerifyCopyResult {
         reason: reasons[0] ?? "The outreach protocol rejected this copy.",
         layer: "deterministic",
       });
+    } else if (
+      protocol.subject !== (input.message.subject ?? "") ||
+      protocol.body !== (input.message.body ?? "")
+    ) {
+      // Protocol would normalise greeting/sign-off/subject. That normalised
+      // text is the only schedulable copy; the un-normalised input must not
+      // be hashed/passed, or scheduling holds it unchanged. Callers adopt
+      // normalizedSubject/Body before saving.
+      const reason =
+        "Copy needs protocol normalisation (greeting, sign-off or subject) before it can pass; use the normalised copy.";
+      reasons.push(reason);
+      checks.push({
+        id: "semantic_quality",
+        label: "Protocol normalisation",
+        passed: false,
+        reason,
+        layer: "deterministic",
+      });
     }
   }
 
@@ -117,6 +145,8 @@ export function verifyGatekeeperCopy(input: VerifyCopyInput): VerifyCopyResult {
     passed: checks.every((check) => check.passed),
     checks,
     reasons: Array.from(new Set(reasons)).slice(0, 6),
+    normalizedSubject,
+    normalizedBody,
   };
 }
 
@@ -138,6 +168,7 @@ export function sanitizeGatekeeperCopy(input: {
   lead: GatekeeperLead | null;
   senderName: string;
   senderCompany: string;
+  senderRole?: string;
   kind?: GatekeeperMessageInput["kind"];
 }): { subject: string; body: string } | null {
   let body = String(input.body ?? "")
@@ -171,7 +202,7 @@ export function sanitizeGatekeeperCopy(input: {
   // Exactly one canonical sign-off, whatever closings arrived.
   const sender = splitSenderName(input.senderName || "");
   if (sender.full) {
-    body = enforceSingleCanonicalSignOff(body, sender.full, { company: input.senderCompany ?? "" });
+    body = enforceSingleCanonicalSignOff(body, sender.full, { company: input.senderCompany ?? "", role: input.senderRole ?? "" });
   }
 
   body = body
@@ -205,6 +236,7 @@ export interface GenerateVerifiedFixInput {
   lead: GatekeeperLead | null;
   senderName: string;
   senderCompany: string;
+  senderRole?: string;
   allowCallAsk: boolean;
   knowledge: { masterKnowledge: string; samples: string };
   /** Exact failures from the rejected copy, fed back to the writer. */
@@ -270,6 +302,7 @@ export async function generateVerifiedGatekeeperFix(
       lead,
       senderName: input.senderName,
       senderCompany: input.senderCompany,
+      senderRole: input.senderRole,
       kind: input.message.kind,
     });
     if (!cleaned) {
@@ -303,13 +336,29 @@ export async function generateVerifiedGatekeeperFix(
       continue;
     }
 
-    const verdict = verifyGatekeeperCopy({
+    let verdict = verifyGatekeeperCopy({
       message: { ...input.message, subject: cleaned.subject, body: cleaned.body },
       lead,
       senderName: input.senderName,
       senderCompany: input.senderCompany,
-      allowCallAsk: input.allowCallAsk,
+      senderRole: input.senderRole,
+      allowCallAsk: false,
     });
+    if (
+      !verdict.passed &&
+      (verdict.normalizedSubject !== cleaned.subject || verdict.normalizedBody !== cleaned.body)
+    ) {
+      cleaned.subject = verdict.normalizedSubject;
+      cleaned.body = verdict.normalizedBody;
+      verdict = verifyGatekeeperCopy({
+        message: { ...input.message, subject: cleaned.subject, body: cleaned.body },
+        lead,
+        senderName: input.senderName,
+        senderCompany: input.senderCompany,
+        senderRole: input.senderRole,
+        allowCallAsk: false,
+      });
+    }
     if (verdict.passed) {
       return {
         subject: cleaned.subject,

@@ -273,13 +273,28 @@ export async function fastSelfHealScheduledCopy(
   }
   if (!fix) return deterministic;
 
-  const verification = verifyGatekeeperCopy({
+  let verification = verifyGatekeeperCopy({
     message: inspectionInput(context, fix.subject, fix.body).message,
     lead: context.lead,
     senderName: context.senderName,
     senderCompany: context.senderCompany ?? "",
+    senderRole: context.senderRole ?? "",
     allowCallAsk: false,
   });
+  if (
+    !verification.passed &&
+    (verification.normalizedSubject !== fix.subject || verification.normalizedBody !== fix.body)
+  ) {
+    fix = { subject: verification.normalizedSubject, body: verification.normalizedBody };
+    verification = verifyGatekeeperCopy({
+      message: inspectionInput(context, fix.subject, fix.body).message,
+      lead: context.lead,
+      senderName: context.senderName,
+      senderCompany: context.senderCompany ?? "",
+      senderRole: context.senderRole ?? "",
+      allowCallAsk: false,
+    });
+  }
   if (!verification.passed) {
     return {
       ...deterministic,

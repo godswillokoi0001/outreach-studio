@@ -163,10 +163,13 @@ export async function approveMessagesServer(
           senderName: settings?.sender_name ?? "",
           senderCompany: settings?.sender_company ?? "",
           senderRole: settings?.sender_role ?? "",
-          intent: "approve",
+          intent: "schedule",
           explicitIds: [row.id],
         });
         if (!protocol.passed) protocolReason = receiptReasons(protocol)[0] ?? "Failed the outreach protocol.";
+        else if (protocol.subject !== (row.subject ?? "") || protocol.body !== (row.body ?? ""))
+          protocolReason =
+            "Copy needs protocol normalisation before approval, so the approved copy schedules unchanged.";
       }
       return {
         prospectName: prospectDisplayName({
