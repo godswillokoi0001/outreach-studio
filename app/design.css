@@ -3182,3 +3182,22 @@ html[data-theme="dark"] .db-chart-bar { background: #2b323c; }
 .card { box-shadow: none; }
 .card:hover { transform: none; }
 .card-title { margin: 0; }
+
+/* Filter chips: the remove control is a real, reachable target. */
+.chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: -4px -6px -4px 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+.chip-remove:hover { background: var(--surface-2); }
+@media (pointer: coarse) {
+  .chip-remove { width: 36px; height: 36px; margin: -8px -10px -8px 0; }
+}

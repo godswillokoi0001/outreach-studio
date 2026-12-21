@@ -816,13 +816,14 @@ export default function ResearchPage() {
         {notice && <Banner tone="ok">{notice}</Banner>}
 
         <Card title="Research queue" sub="Runs in small, resumable batches so nothing is lost if you close the tab.">
-          <div className="row" style={{ marginBottom: 14 }}>
+          <div className="row" style={{ marginBottom: 14, alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <label className="tiny strong" htmlFor="research-campaign">Campaign</label>
             <select
+              id="research-campaign"
               className="select"
-              style={{ maxWidth: 380 }}
+              style={{ maxWidth: 380, flex: "1 1 220px" }}
               value={campaignId}
               onChange={(e) => setCampaignId(e.target.value)}
-              aria-label="Campaign"
             >
               <option value="">Select a campaign…</option>
               {campaigns.map((c) => (
@@ -831,22 +832,27 @@ export default function ResearchPage() {
                 </option>
               ))}
             </select>
-            <Link className="btn btn-sm" href="/campaigns">
-              New campaign
-            </Link>
+            {campaigns.length > 0 && (
+              <Link className="btn btn-sm" href="/campaigns">
+                New campaign
+              </Link>
+            )}
           </div>
 
           {!campaignId ? (
             <EmptyState
-              title="Select a campaign"
+              title={campaigns.length === 0 ? "Create your first campaign" : "Select a campaign above"}
               actions={
-                <Link className="btn btn-sm btn-primary" href="/campaigns">
-                  New campaign
-                </Link>
+                campaigns.length === 0 ? (
+                  <Link className="btn btn-sm btn-primary" href="/campaigns">
+                    New campaign
+                  </Link>
+                ) : undefined
               }
             >
-              Nothing is selected yet, so research is paused. Results stay grouped per campaign and every prospect
-              can be traced back to the outreach it belongs to.
+              {campaigns.length === 0
+                ? "Research is grouped by campaign, so create one first and every prospect stays traceable to its outreach."
+                : "Nothing is selected yet, so research is paused. Pick a campaign above — results stay grouped per campaign."}
             </EmptyState>
           ) : (
             <>
@@ -896,7 +902,6 @@ export default function ResearchPage() {
                 more={[
                   { label: "Write emails", onSelect: () => void runComposeFromMenu(), disabled: busy !== null },
                   { label: "Review and send", onSelect: () => router.push("/review") },
-                  { label: "New campaign", onSelect: () => router.push("/campaigns") },
                 ]}
               />
               {resumableJob && !researchBatch && (
@@ -1016,11 +1021,6 @@ export default function ResearchPage() {
               {busy === "discover" ? "Searching…" : "Discover prospects"}
             </button>
             {candidates.length > 0 && (
-              <button className="btn" onClick={() => void saveSelected()} disabled={busy !== null} type="button">
-                Save selected ({selectedCount})
-              </button>
-            )}
-            {candidates.length > 0 && (
               <button
                 className="btn btn-sm btn-ghost"
                 type="button"
@@ -1057,30 +1057,24 @@ export default function ResearchPage() {
           )}
 
           {candidates.length > 0 && (
-            <div className="row" style={{ marginTop: 12, gap: 8, flexWrap: "wrap" }}>
-              <select
-                className="select"
-                style={{ maxWidth: 280 }}
-                value={campaignId}
-                onChange={(e) => setCampaignId(e.target.value)}
-                aria-label="Campaign for these results"
-              >
-                <option value="">Add to campaign…</option>
-                {campaigns.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+            <div className="row" style={{ marginTop: 12, gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <button
                 className="btn btn-sm btn-primary"
                 type="button"
-                disabled={busy !== null || selectedCount === 0 || !campaignId}
-                onClick={() => void saveSelected({ requireCampaign: true })}
+                disabled={busy !== null || selectedCount === 0}
+                onClick={() => void saveSelected()}
               >
-                {busy === "save" ? "Adding to campaign…" : `Add selected to campaign (${selectedCount})`}
+                {busy === "save"
+                  ? "Saving…"
+                  : campaignId
+                    ? `Add selected to ${active?.name ?? "campaign"} (${selectedCount})`
+                    : `Save selected without a campaign (${selectedCount})`}
               </button>
-              {!campaignId && <span className="tiny muted">Pick a campaign to link these prospects.</span>}
+              <span className="tiny muted">
+                {campaignId
+                  ? "They will be added to the campaign selected at the top of this page."
+                  : "No campaign is selected at the top of this page, so they will be saved unassigned."}
+              </span>
             </div>
           )}
 

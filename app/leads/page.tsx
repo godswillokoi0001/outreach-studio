@@ -347,6 +347,19 @@ export default function LeadsPage() {
     query,
   );
 
+  // Only the filters hidden behind the toggle count here, so the button can
+  // warn that the list is narrowed even while the panel is closed.
+  const advancedFilterCount = [
+    locationFilter.trim(),
+    industryFilter.trim(),
+    companySizeFilter !== "all",
+    dateAddedFilter !== "all",
+    scoreFilter !== "all",
+    hasEmailFilter,
+    hasPhoneFilter,
+    hasSocialFilter,
+  ].filter(Boolean).length;
+
   const paged = useMemo(
     () => filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
     [filtered, page],
@@ -486,6 +499,7 @@ export default function LeadsPage() {
                   className="input"
                   style={{ width: "100%" }}
                   placeholder="Search business, contact, email, location…"
+                  aria-label="Search prospects"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   onKeyDown={(e) => {
@@ -516,7 +530,7 @@ export default function LeadsPage() {
                   setQualFilter(e.target.value as "all" | "qualified" | "not_qualified" | "needs_review");
                   setPage(1);
                 }}
-                title="Filter by Qualification Status"
+                aria-label="Filter by qualification"
               >
                 <option value="all">Qualification: All</option>
                 <option value="qualified">Qualified</option>
@@ -533,7 +547,7 @@ export default function LeadsPage() {
                   setCampaignFilter(e.target.value);
                   setPage(1);
                 }}
-                title="Filter by Campaign"
+                aria-label="Filter by campaign"
               >
                 <option value="all">All campaigns</option>
                 <option value="unassigned">Unassigned ({campaignCounts.unassigned ?? 0})</option>
@@ -550,7 +564,7 @@ export default function LeadsPage() {
                 style={{ width: 160 }}
                 value={sortOption}
                 onChange={(e) => setSortOption(e.target.value as typeof sortOption)}
-                title="Sort options"
+                aria-label="Sort prospects"
               >
                 <option value="newest">Sort: Newest first</option>
                 <option value="oldest">Sort: Oldest first</option>
@@ -563,24 +577,27 @@ export default function LeadsPage() {
               {/* Advanced Filters Toggle */}
               <button
                 type="button"
-                className={`btn btn-sm ${showAdvancedFilters ? "btn-primary" : "btn-ghost"}`}
+                className={`btn btn-sm ${showAdvancedFilters || advancedFilterCount > 0 ? "segmented-on" : "btn-ghost"}`}
                 onClick={() => setShowAdvancedFilters((prev) => !prev)}
                 style={{ gap: 6 }}
+                aria-expanded={showAdvancedFilters}
+                aria-controls="leads-advanced-filters"
               >
                 <SlidersHorizontal size={13} aria-hidden="true" />
-                Filters
+                More filters{advancedFilterCount > 0 ? ` (${advancedFilterCount} on)` : ""}
               </button>
 
               {unverifiedLeads.length > 0 && (
                 <>
                   <button
                     type="button"
-                    className={`btn btn-sm ${needsVerificationFilter ? "btn-primary" : "btn-ghost"}`}
+                    className={`btn btn-sm ${needsVerificationFilter ? "segmented-on" : "btn-ghost"}`}
                     onClick={() => {
                       setNeedsVerificationFilter((prev) => !prev);
                       setPage(1);
                     }}
-                    title="Filter legacy or placeholder leads missing verified contacts"
+                    aria-pressed={needsVerificationFilter}
+                    title="Show only leads missing a verified contact"
                   >
                     Unverified ({unverifiedLeads.length})
                   </button>
@@ -625,9 +642,10 @@ export default function LeadsPage() {
             {/* Advanced Filters Drawer */}
             {showAdvancedFilters && (
               <div
+                id="leads-advanced-filters"
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(200px, 100%), 1fr))",
                   gap: 12,
                   padding: "12px 14px",
                   borderRadius: 8,
@@ -636,10 +654,11 @@ export default function LeadsPage() {
                 }}
               >
                 <div>
-                  <label className="tiny strong" style={{ display: "block", marginBottom: 4 }}>Location</label>
+                  <label className="tiny strong" htmlFor="leads-filter-location" style={{ display: "block", marginBottom: 4 }}>Location</label>
                   <input
                     className="input"
-                    style={{ width: "100%", height: 32, fontSize: 12 }}
+                    id="leads-filter-location"
+                    style={{ width: "100%", minHeight: 40, fontSize: 13 }}
                     placeholder="e.g. Austin, Lagos, London"
                     value={locationFilter}
                     onChange={(e) => {
@@ -650,10 +669,11 @@ export default function LeadsPage() {
                 </div>
 
                 <div>
-                  <label className="tiny strong" style={{ display: "block", marginBottom: 4 }}>Industry / Niche</label>
+                  <label className="tiny strong" htmlFor="leads-filter-industry" style={{ display: "block", marginBottom: 4 }}>Industry / Niche</label>
                   <input
                     className="input"
-                    style={{ width: "100%", height: 32, fontSize: 12 }}
+                    id="leads-filter-industry"
+                    style={{ width: "100%", minHeight: 40, fontSize: 13 }}
                     placeholder="e.g. Dental, Legal, SaaS"
                     value={industryFilter}
                     onChange={(e) => {
@@ -664,10 +684,11 @@ export default function LeadsPage() {
                 </div>
 
                 <div>
-                  <label className="tiny strong" style={{ display: "block", marginBottom: 4 }}>Company Size</label>
+                  <label className="tiny strong" htmlFor="leads-filter-size" style={{ display: "block", marginBottom: 4 }}>Company Size</label>
                   <select
                     className="select"
-                    style={{ width: "100%", height: 32, fontSize: 12 }}
+                    id="leads-filter-size"
+                    style={{ width: "100%", minHeight: 40, fontSize: 13 }}
                     value={companySizeFilter}
                     onChange={(e) => {
                       setCompanySizeFilter(e.target.value);
@@ -683,10 +704,11 @@ export default function LeadsPage() {
                 </div>
 
                 <div>
-                  <label className="tiny strong" style={{ display: "block", marginBottom: 4 }}>Date Added</label>
+                  <label className="tiny strong" htmlFor="leads-filter-date" style={{ display: "block", marginBottom: 4 }}>Date Added</label>
                   <select
                     className="select"
-                    style={{ width: "100%", height: 32, fontSize: 12 }}
+                    id="leads-filter-date"
+                    style={{ width: "100%", minHeight: 40, fontSize: 13 }}
                     value={dateAddedFilter}
                     onChange={(e) => {
                       setDateAddedFilter(e.target.value as typeof dateAddedFilter);
@@ -701,10 +723,11 @@ export default function LeadsPage() {
                 </div>
 
                 <div>
-                  <label className="tiny strong" style={{ display: "block", marginBottom: 4 }}>Lead Score / Intent</label>
+                  <label className="tiny strong" htmlFor="leads-filter-score" style={{ display: "block", marginBottom: 4 }}>Lead Score / Intent</label>
                   <select
                     className="select"
-                    style={{ width: "100%", height: 32, fontSize: 12 }}
+                    id="leads-filter-score"
+                    style={{ width: "100%", minHeight: 40, fontSize: 13 }}
                     value={scoreFilter}
                     onChange={(e) => {
                       setScoreFilter(e.target.value as typeof scoreFilter);
@@ -759,6 +782,14 @@ export default function LeadsPage() {
               </div>
             )}
 
+            {showAdvancedFilters && advancedFilterCount > 0 && (
+              <div className="row" style={{ justifyContent: "flex-end" }}>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={clearAllFilters}>
+                  Clear all filters
+                </button>
+              </div>
+            )}
+
             {/* Active Filter Chips & Results Count Bar */}
             <div className="row" style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, borderTop: "1px solid var(--line-soft)", paddingTop: 8 }}>
               <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -780,7 +811,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Status: {qualFilter.replace("_", " ")}
-                    <button type="button" onClick={() => setQualFilter("all")} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setQualFilter("all")}>
                       <X size={10} />
                     </button>
                   </span>
@@ -800,7 +831,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Campaign: {campaignFilter === "unassigned" ? "Unassigned" : campaignNames[campaignFilter] ?? campaignFilter}
-                    <button type="button" onClick={() => setCampaignFilter("all")} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setCampaignFilter("all")}>
                       <X size={10} />
                     </button>
                   </span>
@@ -820,7 +851,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Location: {locationFilter}
-                    <button type="button" onClick={() => setLocationFilter("")} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setLocationFilter("")}>
                       <X size={10} />
                     </button>
                   </span>
@@ -840,7 +871,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Industry: {industryFilter}
-                    <button type="button" onClick={() => setIndustryFilter("")} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setIndustryFilter("")}>
                       <X size={10} />
                     </button>
                   </span>
@@ -860,7 +891,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Size: {companySizeFilter}
-                    <button type="button" onClick={() => setCompanySizeFilter("all")} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setCompanySizeFilter("all")}>
                       <X size={10} />
                     </button>
                   </span>
@@ -880,7 +911,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Has Email
-                    <button type="button" onClick={() => setHasEmailFilter(false)} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setHasEmailFilter(false)}>
                       <X size={10} />
                     </button>
                   </span>
@@ -900,7 +931,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Has Phone
-                    <button type="button" onClick={() => setHasPhoneFilter(false)} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setHasPhoneFilter(false)}>
                       <X size={10} />
                     </button>
                   </span>
@@ -920,7 +951,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Has Socials
-                    <button type="button" onClick={() => setHasSocialFilter(false)} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setHasSocialFilter(false)}>
                       <X size={10} />
                     </button>
                   </span>
@@ -940,7 +971,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Added: {dateAddedFilter === "today" ? "Today" : dateAddedFilter === "7d" ? "Last 7 days" : "Last 30 days"}
-                    <button type="button" onClick={() => setDateAddedFilter("all")} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setDateAddedFilter("all")}>
                       <X size={10} />
                     </button>
                   </span>
@@ -960,7 +991,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Score: {scoreFilter === "high" ? "80+" : scoreFilter === "medium" ? "60-79" : "<60"}
-                    <button type="button" onClick={() => setScoreFilter("all")} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove this filter" onClick={() => setScoreFilter("all")}>
                       <X size={10} />
                     </button>
                   </span>
@@ -980,7 +1011,7 @@ export default function LeadsPage() {
                     }}
                   >
                     Search: &ldquo;{query}&rdquo;
-                    <button type="button" onClick={() => { setQuery(""); setSearch(""); }} style={{ border: 0, background: "none", cursor: "pointer", padding: 0 }}>
+                    <button type="button" className="chip-remove" aria-label="Remove search filter" onClick={() => { setQuery(""); setSearch(""); }}>
                       <X size={10} />
                     </button>
                   </span>
@@ -1124,7 +1155,8 @@ export default function LeadsPage() {
                   </span>
                   <select
                     className="select"
-                    style={{ width: 220 }}
+                    style={{ width: 220, maxWidth: "100%" }}
+                    aria-label="Campaign to move selected prospects to"
                     value={bulkCampaign}
                     onChange={(e) => setBulkCampaign(e.target.value)}
                   >
