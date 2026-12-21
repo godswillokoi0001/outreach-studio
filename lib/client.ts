@@ -5,6 +5,17 @@ import { ensureWorkspaceToken, readWorkspaceToken } from "./workspace";
 import { extractErrorMessageFromJson } from "./gemini-utils";
 import { aiConfigHeader, ensureAiConfigLoaded, setActiveAiConfig } from "./ai-client";
 import { toast } from "@/components/Feedback";
+import {
+  isRequestTimeout,
+  requestDeadline,
+  requestTimeoutError,
+} from "./request-timeout";
+
+export {
+  AI_REQUEST_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  resolveRequestTimeoutMs,
+} from "./request-timeout";
 
 /**
  * Turn anything the API can return into a readable sentence.
@@ -90,8 +101,12 @@ export async function authedPost<T>(
     silent?: boolean;
     /** Per-request deadline owned by the caller (Studio queue items). */
     signal?: AbortSignal;
-    /** Hard deadline: abort the fetch instead of hanging forever. */
-    timeoutMs?: number;
+    /**
+     * Hard deadline: abort the fetch instead of hanging forever.
+     * Defaults to 20s (90s on /api/ai/*); pass a longer budget for chunked
+     * work, or null only when the caller signal is the sole deadline.
+     */
+    timeoutMs?: number | null;
   },
 ): Promise<T> {
   const sessionToken = await getAccessToken();
@@ -140,10 +155,11 @@ export async function authedPost<T>(
   void rotateAiProvider;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const deadline = options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined;
-    const signal = deadline && options?.signal
-      ? AbortSignal.any([deadline, options.signal])
-      : deadline ?? options?.signal;
+    const { signal, deadline, timeoutMs } = requestDeadline(
+      path,
+      options?.timeoutMs,
+      options?.signal,
+    );
     let res: Response;
     try {
       res = await fetch(path, {
@@ -155,11 +171,8 @@ export async function authedPost<T>(
         signal,
       });
     } catch (err) {
-      if (deadline?.aborted && !options?.signal?.aborted) {
-        throw Object.assign(
-          new Error(`Request to ${path} timed out after ${Math.round((options?.timeoutMs ?? 0) / 1000)}s.`),
-          { status: 408, retryable: true },
-        );
+      if (isRequestTimeout(deadline, options?.signal)) {
+        throw requestTimeoutError(path, timeoutMs);
       }
       throw err;
     }
@@ -275,7 +288,10 @@ export async function authedPost<T>(
   throw new Error("Request failed after retrying. Please try again.");
 }
 
-export async function authedGet<T>(path: string, options?: { signal?: AbortSignal }): Promise<T> {
+export async function authedGet<T>(
+  path: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number | null },
+): Promise<T> {
   const sessionToken = await getAccessToken();
   if (!sessionToken) {
     throw new Error("Sign in with Google to continue.");
@@ -284,13 +300,26 @@ export async function authedGet<T>(path: string, options?: { signal?: AbortSigna
   // DEPLOYMENT_ROLLED_OUT body) usually succeeds seconds later, and a calm
   // retry beats a scary error banner over zeroed counts.
   for (let attempt = 0; attempt < 2; attempt++) {
-    const res = await fetch(path, {
-      method: "GET",
-      headers: { Accept: "application/json", Authorization: `Bearer ${sessionToken}` },
-      cache: "no-store",
-      credentials: "same-origin",
-      signal: options?.signal,
-    });
+    const { signal, deadline, timeoutMs } = requestDeadline(
+      path,
+      options?.timeoutMs,
+      options?.signal,
+    );
+    let res: Response;
+    try {
+      res = await fetch(path, {
+        method: "GET",
+        headers: { Accept: "application/json", Authorization: `Bearer ${sessionToken}` },
+        cache: "no-store",
+        credentials: "same-origin",
+        signal,
+      });
+    } catch (err) {
+      if (isRequestTimeout(deadline, options?.signal)) {
+        throw requestTimeoutError(path, timeoutMs);
+      }
+      throw err;
+    }
     const text = await res.text();
     let data: unknown = null;
     try {
@@ -317,24 +346,38 @@ export async function authedGet<T>(path: string, options?: { signal?: AbortSigna
 export async function authedPut<T>(
   path: string,
   body?: unknown,
-  options?: { keepalive?: boolean },
+  options?: { keepalive?: boolean; signal?: AbortSignal; timeoutMs?: number | null },
 ): Promise<T> {
   const sessionToken = await getAccessToken();
   if (!sessionToken) {
     throw new Error("Sign in with Google to continue.");
   }
-  const res = await fetch(path, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      Authorization: `Bearer ${sessionToken}`,
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    cache: "no-store",
-    credentials: "same-origin",
-    keepalive: options?.keepalive,
-  });
+  const { signal, deadline, timeoutMs } = requestDeadline(
+    path,
+    options?.timeoutMs,
+    options?.signal,
+  );
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+      credentials: "same-origin",
+      keepalive: options?.keepalive,
+      signal,
+    });
+  } catch (err) {
+    if (isRequestTimeout(deadline, options?.signal)) {
+      throw requestTimeoutError(path, timeoutMs);
+    }
+    throw err;
+  }
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -352,16 +395,36 @@ export async function authedPut<T>(
   return data as T;
 }
 
-export async function authedUpload<T>(path: string, form: FormData): Promise<T> {
+export async function authedUpload<T>(
+  path: string,
+  form: FormData,
+  options?: { signal?: AbortSignal; timeoutMs?: number | null },
+): Promise<T> {
   const sessionToken = await getAccessToken();
   if (!sessionToken) throw new Error("Sign in with Google to continue.");
-  const res = await fetch(path, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${sessionToken}`, Accept: "application/json" },
-    body: form,
-    cache: "no-store",
-    credentials: "same-origin",
-  });
+  const { signal, deadline, timeoutMs } = requestDeadline(
+    path,
+    options?.timeoutMs,
+    options?.signal,
+  );
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${sessionToken}`, Accept: "application/json" },
+      body: form,
+      cache: "no-store",
+      credentials: "same-origin",
+      signal,
+    });
+  } catch (err) {
+    if (isRequestTimeout(deadline, options?.signal)) {
+      const timeout = requestTimeoutError(path, timeoutMs);
+      toast({ tone: "bad", title: "Upload timed out", message: timeout.message });
+      throw timeout;
+    }
+    throw err;
+  }
   const text = await res.text();
   let data: unknown = null;
   try {

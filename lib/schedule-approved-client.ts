@@ -122,7 +122,7 @@ export async function scheduleApprovedWithAutoFix(input: {
           attempt,
           maxAttempts: MAX_PROCESS_ATTEMPTS,
         },
-        { attachWorkspace: true, retryTransient: false, signal },
+        { attachWorkspace: true, retryTransient: false, signal, timeoutMs: 60_000 },
       );
 
       retryingSet.delete(id);

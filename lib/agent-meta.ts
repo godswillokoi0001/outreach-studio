@@ -213,6 +213,37 @@ export const MUTATING_TOOLS = new Set<string>([
   "suppress_email",
 ]);
 
+export function isMutatingTool(toolName: string): boolean {
+  return MUTATING_TOOLS.has(toolName);
+}
+
+/**
+ * Only read-only tools may be retried automatically. A mutating tool that
+ * reports failure may already have landed server-side (send, delete,
+ * create, approve…); running it again can duplicate the effect. Unknown
+ * tools are treated as mutating.
+ */
+export function shouldRetryAgentTool(toolName: string): boolean {
+  const knownReadOnly = new Set([
+    "navigate_to_page",
+    "get_dashboard_overview",
+    "get_analytics_summary",
+    "get_knowledge_base",
+    "list_leads",
+    "inspect_google_sheet",
+    "list_campaigns",
+    "list_messages",
+    "count_emails",
+    "list_emails",
+    "get_workspace_summary",
+    "get_autopilot_status",
+    "list_replies",
+    "get_settings",
+    "test_gemini_connection",
+  ]);
+  return knownReadOnly.has(toolName) && !MUTATING_TOOLS.has(toolName);
+}
+
 export function isConfirmationRequired(toolName: string, args?: Record<string, unknown>): boolean {
   if (
     toolName === "send_approved_emails" ||

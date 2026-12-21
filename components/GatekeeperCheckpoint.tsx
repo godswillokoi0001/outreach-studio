@@ -126,7 +126,7 @@ export function GatekeeperCheckpoint({
             authedPost<{ passed: GatekeeperInspection[]; held: GatekeeperInspection[]; blocked?: GatekeeperInspection[] }>(
               "/api/gatekeeper/inspect-batch",
               { messageIds: chunk, intent },
-              { signal, retryTransient: false },
+              { signal, retryTransient: false, timeoutMs: 60_000 },
             ),
         });
         setRetry(null);
@@ -177,6 +177,11 @@ export function GatekeeperCheckpoint({
 
   useEffect(() => {
     if (!run) return undefined;
+    if (run.ids.length === 0) {
+      // Empty guard: never open a checkpoint with nothing to check.
+      const timer = window.setTimeout(() => closeRef.current(), 0);
+      return () => window.clearTimeout(timer);
+    }
     // Deferred one tick: starting the run sets state immediately, which must
     // not happen synchronously inside the effect body.
     const timer = window.setTimeout(() => {
@@ -190,7 +195,11 @@ export function GatekeeperCheckpoint({
 
   if (!run) return null;
 
+  const proceeding = busy === "proceed";
   const close = () => {
+    // While the passing emails are being sent/scheduled/approved, closing
+    // must not cancel or hide that outcome.
+    if (proceeding) return;
     cancelled.current = true;
     cancelController.current?.abort();
     onClose();
@@ -203,7 +212,7 @@ export function GatekeeperCheckpoint({
   };
 
   const proceed = async (ids: string[], closeWhenDone = true, summaryOverride?: GatekeeperRunSummary) => {
-    if (ids.length === 0) return;
+    if (ids.length === 0 || busy !== null) return;
     setBusy("proceed");
     try {
       const approved = await run.onProceed(
@@ -231,7 +240,7 @@ export function GatekeeperCheckpoint({
    * Gatekeeper, so only genuinely passing emails are ever released.
    */
   const runFix = async (ids: string[], endpoint: "/api/gatekeeper/auto-fix" | "/api/gatekeeper/apply-fix") => {
-    if (ids.length === 0) return;
+    if (ids.length === 0 || busy !== null) return;
     setBusy(ids.join(","));
     setError(null);
     cancelled.current = false;
@@ -275,7 +284,7 @@ export function GatekeeperCheckpoint({
           const single = await authedPost<FixResponse>(
             endpoint,
             { messageIds: [id], intent: run.intent },
-            { retryTransient: false, signal: combined },
+            { retryTransient: false, signal: combined, timeoutMs: 60_000 },
           );
           result.ready.push(...(single.ready ?? []));
           result.held.push(...(single.held ?? []));
@@ -382,7 +391,7 @@ export function GatekeeperCheckpoint({
           : "Fixing & scheduling…";
 
   return (
-    <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0}>
+    <Modal open onClose={close} title={title} large={held.length > 0 || blocked.length > 0} closeDisabled={proceeding}>
       <div className="stack" style={{ gap: 14 }}>
         {error && <Banner tone="bad">{error}</Banner>}
 
@@ -697,9 +706,10 @@ export function GatekeeperCheckpoint({
               <button
                 type="button"
                 className={fixableHeld.length > 1 ? "btn btn-sm" : "btn btn-sm btn-primary"}
+                disabled={proceeding}
                 onClick={close}
               >
-                {busy !== null ? "Cancel and close" : "Done"}
+                {proceeding ? "Working…" : busy !== null ? "Cancel and close" : "Done"}
               </button>
             </div>
           </div>
@@ -710,7 +720,7 @@ export function GatekeeperCheckpoint({
             <p className="tiny muted" style={{ margin: 0 }}>
               All done — nothing left to check.
             </p>
-            <button type="button" className="btn btn-sm btn-primary" onClick={close}>
+            <button type="button" className="btn btn-sm btn-primary" disabled={proceeding} onClick={close}>
               Done
             </button>
           </div>

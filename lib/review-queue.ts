@@ -94,3 +94,95 @@ export function hasSendableEmail(email?: string | null): boolean {
 
 export const MAX_REWRITE_BATCH = 20;
 export const QUICK_REWRITE_BATCH = 10;
+
+/** Held means held-and-actionable: a sent/scheduled email is never "held". */
+export function isHeldReviewRow(row: {
+  status: string;
+  gatekeeper_status?: string | null;
+}): boolean {
+  if (row.status === "sent" || row.status === "sending" || row.status === "scheduled") {
+    return false;
+  }
+  return row.gatekeeper_status === "held" || row.gatekeeper_status === "blocked";
+}
+
+export interface DrawerActionGate {
+  /** Copy cannot be edited: sent/sending/scheduled, or Gatekeeper-blocked. */
+  readOnly: boolean;
+  canEdit: boolean;
+  canApprove: boolean;
+  canSave: boolean;
+  canRewrite: boolean;
+  /** Send an approved (or recovered cancelled) email now. */
+  canSend: boolean;
+  /** Send a scheduled email now instead of at its window. */
+  canSendScheduledNow: boolean;
+  canSchedule: boolean;
+  canCancelSchedule: boolean;
+  canMoveBack: boolean;
+  canRecover: boolean;
+  canReject: boolean;
+  canDelete: boolean;
+}
+
+/**
+ * Which drawer actions a status allows. This is the single gate the drawer
+ * renders from, so a sent email can never show Approve/Send/Rewrite, a
+ * scheduled email's copy is read-only (cancel/reschedule/send-now remain),
+ * and a Gatekeeper-blocked email can be inspected or deleted but never
+ * edited into an approval or sent.
+ */
+export function drawerActionGate(row: {
+  status: string;
+  gatekeeper_status?: string | null;
+}): DrawerActionGate {
+  const blocked = row.gatekeeper_status === "blocked";
+  const finalized = row.status === "sent" || row.status === "sending";
+  const scheduled = row.status === "scheduled";
+  const readOnly = finalized || scheduled || blocked;
+  const canEdit = !readOnly;
+  return {
+    readOnly,
+    canEdit,
+    canApprove: row.status === "pending_approval" && !blocked,
+    canSave: canEdit,
+    canRewrite: canEdit,
+    canSend: !blocked && (row.status === "approved" || row.status === "cancelled"),
+    canSendScheduledNow: scheduled && !blocked,
+    canSchedule:
+      !blocked &&
+      (row.status === "approved" || row.status === "scheduled" || row.status === "cancelled"),
+    canCancelSchedule: scheduled,
+    canMoveBack: row.status === "approved",
+    canRecover: row.status === "cancelled",
+    canReject: !finalized && !scheduled,
+    canDelete: !finalized && !scheduled,
+  };
+}
+
+/**
+ * The delete confirmation copy. When the delete also removes an
+ * uncontactable lead, that must be disclosed before confirming — the old
+ * copy promised the prospect stays in Leads even when it did not.
+ */
+export function deleteConfirmationMessage(input: {
+  count: number;
+  deleteUncontactableLead?: boolean;
+}): string {
+  const base =
+    "The email record is permanently removed from your account, queues, and tracking history so it never reappears. Nothing is sent. This cannot be undone.";
+  if (!input.deleteUncontactableLead) {
+    return `${base} The prospect stays in Leads.`;
+  }
+  return input.count === 1
+    ? `${base} The prospect may also be deleted from Leads if it has no usable contact (no email, bounced, or opted out) and no other active email.`
+    : `${base} Prospects with no usable contact (no email, bounced, or opted out) and no other active email may also be deleted from Leads.`;
+}
+
+/**
+ * A zero count is never a success. Returns the toast tone for an action
+ * that reports how many rows it actually changed.
+ */
+export function countToastTone(changed: number): "success" | "info" {
+  return changed > 0 ? "success" : "info";
+}

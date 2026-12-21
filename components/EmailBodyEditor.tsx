@@ -33,12 +33,15 @@ export function EmailBodyEditor({
   minHeight = 260,
   placeholder,
   kind = "email",
+  readOnly = false,
 }: {
   value: string;
   onChange: (value: string) => void;
   label?: string;
   minHeight?: number;
   placeholder?: string;
+  /** Sent/scheduled/blocked copy: viewable, never editable or refinable. */
+  readOnly?: boolean;
   /** Tells the refiner whether this is a first/follow-up email or a reply. */
   kind?: "email" | "reply";
 }) {
@@ -120,7 +123,7 @@ export function EmailBodyEditor({
           type="button"
           className="btn btn-sm btn-ghost"
           onClick={() => wrapSelection("**", "**", "bold text")}
-          disabled={preview}
+          disabled={preview || readOnly}
           title="Bold"
         >
           <Bold size={12} aria-hidden="true" /> Bold
@@ -129,7 +132,7 @@ export function EmailBodyEditor({
           type="button"
           className="btn btn-sm btn-ghost"
           onClick={() => wrapSelection("*", "*", "italic text")}
-          disabled={preview}
+          disabled={preview || readOnly}
           title="Italic"
         >
           <Italic size={12} aria-hidden="true" /> Italic
@@ -138,7 +141,7 @@ export function EmailBodyEditor({
           type="button"
           className="btn btn-sm btn-ghost"
           onClick={bulletLines}
-          disabled={preview}
+          disabled={preview || readOnly}
           title="Bulleted list"
         >
           <List size={12} aria-hidden="true" /> List
@@ -147,7 +150,7 @@ export function EmailBodyEditor({
           type="button"
           className="btn btn-sm btn-ghost"
           onClick={() => wrapSelection("[", "](https://)", "link text")}
-          disabled={preview}
+          disabled={preview || readOnly}
           title="Link"
         >
           <Link2 size={12} aria-hidden="true" /> Link
@@ -173,7 +176,7 @@ export function EmailBodyEditor({
               key={tone.label}
               type="button"
               className="btn btn-sm btn-ghost"
-              disabled={refining || preview}
+              disabled={refining || preview || readOnly}
               onClick={() => void refine(tone.instruction)}
               title={tone.instruction}
             >
@@ -194,12 +197,12 @@ export function EmailBodyEditor({
             }}
             placeholder="Or describe the change — e.g. shorter, less salesy, mention the price"
             aria-label="Custom refine instruction"
-            disabled={refining || preview}
+            disabled={refining || preview || readOnly}
           />
           <button
             type="button"
             className="btn btn-sm"
-            disabled={refining || preview || !instruction.trim()}
+            disabled={refining || preview || readOnly || !instruction.trim()}
             onClick={() => void refine(instruction)}
           >
             <Check size={12} aria-hidden="true" />
@@ -209,7 +212,7 @@ export function EmailBodyEditor({
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              disabled={refining}
+              disabled={refining || readOnly}
               onClick={() => {
                 onChange(previous);
                 setPrevious(null);
@@ -248,7 +251,11 @@ export function EmailBodyEditor({
           style={{ minHeight }}
           value={value}
           placeholder={placeholder}
-          onChange={(event) => onChange(event.target.value)}
+          readOnly={readOnly}
+          aria-readonly={readOnly || undefined}
+          onChange={(event) => {
+            if (!readOnly) onChange(event.target.value);
+          }}
         />
       )}
       <span className="tiny">

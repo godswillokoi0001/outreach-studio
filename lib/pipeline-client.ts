@@ -1011,7 +1011,7 @@ export async function processDueScheduledSends(
     ok: boolean; processed: number; sentCount: number; skippedReason: string | null;
     blockedReason: string | null;
     dailyCapReached: boolean; nextDueAt: string | null; errors: string[];
-  }>("/api/emails/process-due", { limit: options.limit ?? 8 }, { attachWorkspace: true });
+  }>("/api/emails/process-due", { limit: options.limit ?? 8 }, { attachWorkspace: true, timeoutMs: 35_000 });
   invalidateDataCache("messages");
   return result;
 }
