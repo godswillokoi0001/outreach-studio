@@ -54,6 +54,13 @@ const PROVIDER_NAMES: Record<string, string> = {
   "z.ai": "Z.ai",
   zai: "Z.ai",
   openai: "OpenAI",
+  sambanova: "SambaNova",
+  mistral: "Mistral",
+  cohere: "Cohere",
+  huggingface: "Hugging Face",
+  together: "Together AI",
+  fireworks: "Fireworks AI",
+  deepinfra: "DeepInfra",
   anthropic: "Anthropic",
   claude: "Anthropic",
 };

@@ -9,6 +9,10 @@ export type AiProviderId =
   | "xai"
   | "together"
   | "fireworks"
+  | "sambanova"
+  | "cohere"
+  | "huggingface"
+  | "deepinfra"
   | "perplexity"
   | "numes"
   | "custom";
