@@ -1,6 +1,7 @@
 "use client";
 
 import { normalizeEmail } from "./columns";
+import { campaignDailyCap, sentTodayByCampaign } from "./campaign-cap";
 import { invalidateDataCache } from "./db-client";
 import { authedPost, errorMessage, isQuotaError, sleep } from "./client";
 import { ensureWorkspaceToken } from "./workspace";
@@ -902,14 +903,14 @@ export async function runSendBatch(
     };
   }
 
-  const sentPerCampaign = new Map<string, number>();
+  // Per-campaign cap basis is verified sends TODAY (UTC), same as the
+  // server scheduler — counting all-time sends permanently blocked a
+  // campaign once its lifetime total reached the daily limit.
+  const sentPerCampaign = sentTodayByCampaign(messages, Date.now());
   const sentLeadSteps = new Set<string>();
   for (const m of messages) {
     if (m.status === "sent") {
       sentLeadSteps.add(`${m.lead_id}:${m.kind}:${m.step}`);
-      if (m.campaign_id) {
-        sentPerCampaign.set(m.campaign_id, (sentPerCampaign.get(m.campaign_id) ?? 0) + 1);
-      }
     }
   }
 
@@ -968,7 +969,7 @@ export async function runSendBatch(
       continue;
     }
     if (camp) {
-      const cap = camp.config.send_limit ?? settings.campaign_limit;
+      const cap = campaignDailyCap({ campaignSendLimit: camp.config.send_limit, settingsCampaignLimit: settings.campaign_limit });
       const used = sentPerCampaign.get(msg.campaign_id!) ?? 0;
       if (used >= cap) {
         errors.push(`Campaign limit (${cap}) reached for ${camp.name ?? msg.campaign_id}.`);

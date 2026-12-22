@@ -601,13 +601,20 @@ async function isAddressSuppressed(
 }
 
 async function persistRecoveredEmail(input: {
+  ownerId?: string | null;
   lead: VerifyLeadLike;
   previousEmail: string;
   email: string;
   source: string;
   evidenceUrl: string | null;
 }): Promise<{ messagesUpdated: number; greetingUpdated: boolean }> {
-  if (!supabaseServer || !input.lead.id) return { messagesUpdated: 0, greetingUpdated: false };
+  // Owner scope is mandatory for writes: a lead id alone must never let one
+  // account's recovery rewrite another account's lead/messages.
+  const ownerScope = input.ownerId ?? input.lead.owner_id ?? null;
+  if (!supabaseServer || !input.lead.id || !ownerScope) return { messagesUpdated: 0, greetingUpdated: false };
+  if (input.ownerId && input.lead.owner_id && input.ownerId !== input.lead.owner_id) {
+    return { messagesUpdated: 0, greetingUpdated: false };
+  }
   const client = supabaseServer;
   const nowIso = new Date().toISOString();
   const leadPatch: Record<string, unknown> = {
@@ -634,7 +641,8 @@ async function persistRecoveredEmail(input: {
     const { error } = await client
       .from("leads")
       .update(leadPatch as never)
-      .eq("id", input.lead.id);
+      .eq("id", input.lead.id)
+      .eq("owner_id", ownerScope);
     if (!error) break;
     // A deployment behind the migration: drop the evidence column and retry so
     // the recovered address still lands.
@@ -670,6 +678,7 @@ async function persistRecoveredEmail(input: {
       .from("messages")
       .select("id, body, status")
       .eq("lead_id", input.lead.id)
+      .eq("owner_id", ownerScope)
       .not("status", "in", "(sent,bounced)");
     for (const row of (data ?? []) as { id: string; body: string | null; status: string }[]) {
       const patch: Record<string, unknown> = { to_email: input.email, updated_at: nowIso };
@@ -686,14 +695,14 @@ async function persistRecoveredEmail(input: {
           greetingUpdated = true;
         }
       }
-      const { error } = await client.from("messages").update(patch as never).eq("id", row.id);
+      const { error } = await client.from("messages").update(patch as never).eq("id", row.id).eq("owner_id", ownerScope);
       if (!error) {
         messagesUpdated += 1;
       } else if (/to_email/.test(error.message)) {
         // Column not migrated yet: the lead address is still authoritative.
         const fallback = { ...patch };
         delete fallback.to_email;
-        const { error: retryError } = await client.from("messages").update(fallback as never).eq("id", row.id);
+        const { error: retryError } = await client.from("messages").update(fallback as never).eq("id", row.id).eq("owner_id", ownerScope);
         if (!retryError) messagesUpdated += 1;
       }
     }
@@ -960,6 +969,7 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
       if (verdict !== "invalid") {
         const persisted = persist
           ? await persistRecoveredEmail({
+              ownerId: input.ownerId,
               lead,
               previousEmail,
               email: previousEmail,
@@ -1002,6 +1012,7 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     const source = sourceFor(candidate.via === "public_web_exact" ? "public_web_exact" : "live_site");
     const persisted = persist
       ? await persistRecoveredEmail({
+          ownerId: input.ownerId,
           lead,
           previousEmail,
           email: candidate.email,
@@ -1024,12 +1035,14 @@ export async function verifyOrRecoverRealEmail(input: VerifyRecoverInput): Promi
     };
   }
 
-  if (persist && lead.id && supabaseServer) {
+  const persistOwnerScope = input.ownerId ?? lead.owner_id ?? null;
+  if (persist && lead.id && supabaseServer && persistOwnerScope) {
     try {
       await supabaseServer
         .from("leads")
         .update({ email_verified: false, updated_at: new Date().toISOString() } as never)
-        .eq("id", lead.id);
+        .eq("id", lead.id)
+        .eq("owner_id", persistOwnerScope);
     } catch {
       /* best-effort */
     }

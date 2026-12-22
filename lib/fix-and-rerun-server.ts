@@ -31,8 +31,11 @@ import {
   type ScheduledRepairResult,
 } from "./scheduled-repair";
 import { planEmailSchedule } from "./scheduler-plan";
+import { campaignCapDecision } from "./campaign-cap";
 import {
+  ensureSentTodayByCampaign,
   loadGoogleAccessToken,
+  recordCampaignSend,
   loadOwnerContext,
   markServerMessageFailed,
   sendWithGmail,
@@ -863,7 +866,14 @@ export async function fixAndRerunFailedMessages(input: {
     // 4. Smart Send-Now vs Schedule decision (inside prime window + under daily cap).
     const campaign = message.campaign_id ? campaignMap.get(message.campaign_id) ?? null : null;
     const insidePrime = isInsidePrimeWindowNow(lead, campaign, context.settings, now);
-    const underCap = sentToday < context.settings.daily_limit;
+    const campaignCap = campaignCapDecision({
+      campaignId: message.campaign_id,
+      campaignName: campaign?.name,
+      campaignSendLimit: campaign?.config?.send_limit,
+      settingsCampaignLimit: context.settings.campaign_limit,
+      sentTodayByCampaign: ensureSentTodayByCampaign(context, now.getTime()),
+    });
+    const underCap = sentToday < context.settings.daily_limit && !campaignCap.capped;
 
     if (existingDiagnosis.failureCategory === "gmail_auth" && !accessToken) {
       const diagnosis = classifySendFailure(
@@ -952,6 +962,7 @@ export async function fixAndRerunFailedMessages(input: {
       if (outcome.sent) {
         sentNowIds.push(message.id);
         sentToday += 1;
+        recordCampaignSend(context, message.campaign_id, now.getTime());
         fixesApplied.push("Sent immediately via Gmail — confirmed");
         await deps.persistMessagePatch(input.ownerId, message.id, {
           subject: repaired.subject,
@@ -1053,7 +1064,11 @@ export async function fixAndRerunFailedMessages(input: {
         },
       ],
       now,
-      capacity: { usedToday: sentToday, dailyCap: context.settings.daily_limit },
+      // Campaign-capped rows roll to the next prime day, like daily-cap rows.
+      capacity: {
+        usedToday: campaignCap.capped ? context.settings.daily_limit : sentToday,
+        dailyCap: context.settings.daily_limit,
+      },
       bookedSlots,
     });
     const entry = plan.entries[0];

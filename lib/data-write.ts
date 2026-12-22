@@ -165,6 +165,35 @@ export const INTERNAL_KNOWLEDGE_CATEGORIES = [
 export const INTERNAL_KNOWLEDGE_CATEGORY_PREFIXES = ["system_", "growth_advisor_"] as const;
 export const INTERNAL_KNOWLEDGE_ID_PREFIXES = ["system_", "growth_advisor_", "adm_log_"] as const;
 
+/**
+ * Server-owned records the browser must never read, write or delete through
+ * /api/data — even its own owner's. Password hashes
+ * (`system_user_password_<owner>`), BYOK/LLM key vaults
+ * (`system_llm_user_keys_<owner>`, `system_user_byok_<owner>`), platform and
+ * admin documents all live in `knowledge` under an owner id, and the old
+ * prefix list missed several of them: a signed-in user could fetch their
+ * password-hash / encrypted-key documents with `?id=` or `include_internal=1`,
+ * and PATCH had no check at all.
+ *
+ * The only `system_*` documents the client itself owns are its onboarding
+ * state and structured knowledge base; everything else `system_*` (and
+ * `adm_log_*`) is protected.
+ */
+const CLIENT_OWNED_SYSTEM_ID_PREFIXES = ["system_onboarding_", "system_kb_structured_"] as const;
+const CLIENT_OWNED_SYSTEM_CATEGORIES = new Set(["system_onboarding_state", "system_kb_structured"]);
+
+export function isProtectedClientRecordId(id: string): boolean {
+  if (CLIENT_OWNED_SYSTEM_ID_PREFIXES.some((prefix) => id.startsWith(prefix))) return false;
+  return id.startsWith("system_") || id.startsWith("adm_log_");
+}
+
+/** True when a client write tries to file a row under a server-owned category. */
+export function isProtectedClientCategory(category: unknown): boolean {
+  const value = typeof category === "string" ? category.trim() : "";
+  if (!value || CLIENT_OWNED_SYSTEM_CATEGORIES.has(value)) return false;
+  return value.startsWith("system_") || value.startsWith("adm_log_");
+}
+
 /** True when PostgREST/Postgres failed with a 57014 statement timeout — never retry full-table scans on it. */
 export function isStatementTimeoutError(error: { code?: unknown; message?: unknown } | null | undefined): boolean {
   if (!error) return false;

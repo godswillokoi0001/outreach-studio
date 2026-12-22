@@ -2,6 +2,7 @@
 
 import { getAccessToken } from "./auth";
 import { batchFailureError, planBatchCommits, type BatchOperation } from "./batch-plan";
+import type { OwnerAggregates } from "./owner-aggregates";
 import {
   isRequestTimeout,
   requestDeadline,
@@ -290,6 +291,12 @@ export interface ReadOptions {
   includeInternal?: boolean;
   /** Deadline override; defaults to 20s like every other authed request. */
   timeoutMs?: number | null;
+  /**
+   * Page through the whole table (1,000-row pages, stable order) instead of
+   * silently truncating at the first page. For loaders whose counts must
+   * agree with the server badges (leads/messages/replies/opens).
+   */
+  paginateAll?: boolean;
 }
 
 interface CacheEntry {
@@ -313,7 +320,7 @@ function cacheKey(table: string, path: string, options?: ReadOptions): string {
     : options?.excludeCategoryPrefixes?.length
       ? options.excludeCategoryPrefixes.join(",")
       : "default";
-  return `${owner}|${table}|${options?.columns?.join(",") ?? "*"}|${options?.order ?? ""}|${options?.limit ?? ""}|${options?.offset ?? ""}|${filterFlag}`;
+  return `${owner}|${table}|${options?.columns?.join(",") ?? "*"}|${options?.order ?? ""}|${options?.limit ?? ""}|${options?.offset ?? ""}|${filterFlag}|${options?.paginateAll ? "all" : "page"}`;
 }
 
 /** Drops cached rows for a table (all column variants). */
@@ -350,20 +357,72 @@ function snapshotFromRows(ref: CollectionReference, rows: Record<string, unknown
   return { docs, empty: docs.length === 0 };
 }
 
-async function readRows(table: string, options?: ReadOptions): Promise<Record<string, unknown>[]> {
+async function readRowsPage(
+  table: string,
+  options: ReadOptions | undefined,
+  limit: number,
+  offset: number,
+): Promise<{ rows: Record<string, unknown>[]; total: number | null; hasMore: boolean }> {
   const params = new URLSearchParams({ table });
   if (options?.columns?.length) params.set("columns", options.columns.join(","));
-  if (options?.order) params.set("order", options.order);
-  if (options?.limit && options.limit > 0) params.set("limit", String(options.limit));
-  if (options?.offset && options.offset > 0) params.set("offset", String(options.offset));
+  const order = options?.order ?? (options?.paginateAll ? "id.asc" : undefined);
+  if (order) params.set("order", order);
+  if (limit > 0) params.set("limit", String(limit));
+  if (offset > 0) params.set("offset", String(offset));
   if (options?.excludeCategoryPrefixes?.length) {
     params.set("exclude_category_prefix", options.excludeCategoryPrefixes.join(","));
   }
   if (options?.includeInternal) params.set("include_internal", "1");
-  const data = await api<{ rows?: Record<string, unknown>[] }>(`/api/data?${params.toString()}`, {
-    timeoutMs: options?.timeoutMs,
-  });
-  return data.rows ?? [];
+  const data = await api<{
+    rows?: Record<string, unknown>[];
+    total?: number | null;
+    hasMore?: boolean;
+  }>(`/api/data?${params.toString()}`, { timeoutMs: options?.timeoutMs });
+  const rows = data.rows ?? [];
+  return {
+    rows,
+    total: typeof data.total === "number" ? data.total : null,
+    hasMore: data.hasMore ?? rows.length === limit,
+  };
+}
+
+const MAX_PAGINATED_ROWS = 50_000;
+
+async function readRows(table: string, options?: ReadOptions): Promise<Record<string, unknown>[]> {
+  if (!options?.paginateAll) {
+    const page = await readRowsPage(table, options, options?.limit ?? 0, options?.offset ?? 0);
+    return page.rows;
+  }
+  const pageSize = Math.min(1000, Math.max(1, options.limit ?? 1000));
+  const rows: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  for (let offset = options.offset ?? 0; ; offset += pageSize) {
+    const page = await readRowsPage(table, options, pageSize, offset);
+    for (const row of page.rows) {
+      const id = String(row.id ?? "");
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      rows.push(row);
+    }
+    if (page.rows.length < pageSize || !page.hasMore) return rows;
+    if (page.total !== null && rows.length >= page.total) return rows;
+    if (rows.length >= MAX_PAGINATED_ROWS) {
+      throw new Error(
+        `Refusing to show a truncated ${table} list: more than ${MAX_PAGINATED_ROWS} rows. ` +
+          "Use the server aggregates for counts at this size.",
+      );
+    }
+  }
+}
+
+/** Exact headline counts from the server (HEAD counts, no rows transferred). */
+export async function fetchOwnerAggregates(): Promise<OwnerAggregates | null> {
+  try {
+    const data = await api<{ aggregates?: OwnerAggregates }>("/api/data?aggregates=1");
+    return data.aggregates ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function collection(_database: unknown, path: string): CollectionReference {

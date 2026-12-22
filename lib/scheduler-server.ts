@@ -60,6 +60,7 @@ import {
 } from "./email-verification/verifyAndRecover";
 import { countVerifiedSentSince, isVerifiedSent } from "./send-counts";
 import { capDeferralEarliestMs, dailyCapBlockedReason, fixedDeferredSlot, settingsDailyCap } from "./daily-cap";
+import { campaignCapDecision, sentTodayByCampaign } from "./campaign-cap";
 import { detectBounceMessage, isBounceOrDaemonMessage } from "./gmail-bounce";
 import { syncGmailRepliesForOwner } from "./gmail-reply-sync";
 import {
@@ -319,6 +320,8 @@ export interface OwnerContext {
   suppressions: Set<string>;
   replies: { lead_id: string | null; thread_id: string | null; received_at: string | null; classification?: string | null }[];
   sentToday: number;
+  /** Verified sends today per campaign (initial + follow-up lanes). */
+  sentTodayByCampaign?: Map<string, number>;
 }
 
 /** Lightweight column projections for bulk scheduler reads (zero research/body blobs). */
@@ -490,11 +493,15 @@ export async function countSentTodayExact(
     ).toISOString();
     const shouldCheckFollowUps = options.includeFollowUps ?? !clientOverride;
 
+    // Verified sends only (Gmail id present) — the same definition as
+    // isVerifiedSent; status alone counted rows Gmail never accepted.
     const msgPromise = client
       .from("messages")
       .select("id", { count: "exact", head: true })
       .eq("owner_id", ownerId)
       .eq("status", "sent")
+      .not("gmail_id", "is", null)
+      .neq("gmail_id", "")
       .gte("sent_at", startOfTodayUtc);
 
     const fuPromise = shouldCheckFollowUps
@@ -504,6 +511,8 @@ export async function countSentTodayExact(
             .select("id", { count: "exact", head: true })
             .eq("owner_id", ownerId)
             .eq("status", "sent")
+            .not("gmail_id", "is", null)
+            .neq("gmail_id", "")
             .gte("sent_at", startOfTodayUtc),
         ).catch(() => ({ count: 0, error: null }))
       : Promise.resolve({ count: 0, error: null });
@@ -528,7 +537,7 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
   // Every safety-relevant set is paginated to completion. Suppression/reply
   // query errors abort the lane (throw) instead of sending blind, and a set
   // larger than the safety ceiling refuses the run rather than truncating.
-  const [leadRows, campaignRows, messageRows, suppressionRows, replyRows, remoteSettings, autoFollowUpSettings, exactSentToday] =
+  const [leadRows, campaignRows, messageRows, suppressionRows, replyRows, remoteSettings, autoFollowUpSettings, exactSentToday, followUpSentTodayRows] =
     await Promise.all([
       fetchAllPages<Row>(
         (from, to) =>
@@ -571,6 +580,20 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
       // fail-open enabled/max.
       getAutoFollowUpSettings(ownerId),
       countSentTodayExact(ownerId, client, now),
+      // Per-campaign cap basis for the follow-up lane (slim columns, today
+      // only). A missing table pre-migration must not block initial sends.
+      fetchAllPages<Row>(
+        (from, to) =>
+          client
+            .from("scheduled_followups")
+            .select("campaign_id, status, gmail_id, sent_at")
+            .eq("owner_id", ownerId)
+            .eq("status", "sent")
+            .gte("sent_at", new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString())
+            .order("id", { ascending: true })
+            .range(from, to) as never,
+        { label: "scheduled_followups sent today" },
+      ).catch(() => [] as Row[]),
     ]);
 
   const settings = remoteSettings ?? { ...DEFAULT_SETTINGS };
@@ -604,7 +627,36 @@ export async function loadOwnerContext(ownerId: string): Promise<OwnerContext> {
       classification: row.classification ? str(row.classification) : null,
     })),
     sentToday,
+    sentTodayByCampaign: sentTodayByCampaign(
+      messageRows.map((row) => ({
+        campaign_id: row.campaign_id ? str(row.campaign_id) : null,
+        status: str(row.status),
+        gmail_id: row.gmail_id ? str(row.gmail_id) : null,
+        sent_at: iso(row.sent_at),
+      })),
+      now.getTime(),
+      followUpSentTodayRows.map((row) => ({
+        campaign_id: row.campaign_id ? str(row.campaign_id) : null,
+        status: str(row.status),
+        gmail_id: row.gmail_id ? str(row.gmail_id) : null,
+        sent_at: iso(row.sent_at),
+      })),
+    ),
   };
+}
+
+/** Lazily seed + return the per-campaign sent-today map for a context. */
+export function ensureSentTodayByCampaign(context: OwnerContext, nowMs: number): Map<string, number> {
+  if (!context.sentTodayByCampaign) {
+    context.sentTodayByCampaign = sentTodayByCampaign(context.messages, nowMs);
+  }
+  return context.sentTodayByCampaign;
+}
+
+export function recordCampaignSend(context: OwnerContext, campaignId: string | null | undefined, nowMs: number): void {
+  if (!campaignId) return;
+  const map = ensureSentTodayByCampaign(context, nowMs);
+  map.set(campaignId, (map.get(campaignId) ?? 0) + 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -719,29 +771,31 @@ export async function scheduleEmailsForBestWindows(
       .filter(Boolean),
   );
   try {
+    // Paged: limit(5000) still returns at most 1,000 rows from PostgREST,
+    // so booked minutes past that were invisible and could collide.
+    const bookedRows = (table: string) =>
+      fetchAllPages<Row>(
+        (from, to) =>
+          requireClient()
+            .from(table as never)
+            .select("scheduled_for")
+            .eq("owner_id", ownerId)
+            .in("status", ["scheduled", "sending"])
+            .not("scheduled_for", "is", null)
+            .order("scheduled_for", { ascending: true })
+            .order("id", { ascending: true })
+            .range(from, to) as never,
+        { label: `${table} booked slots` },
+      ).catch(() => [] as Row[]);
     const [liveBookedMsgs, liveBookedFollowUps] = await Promise.all([
-      requireClient()
-        .from("messages")
-        .select("scheduled_for")
-        .eq("owner_id", ownerId)
-        .in("status", ["scheduled", "sending"])
-        .not("scheduled_for", "is", null)
-        .limit(5000),
-      Promise.resolve(
-        requireClient()
-          .from("scheduled_followups")
-          .select("scheduled_for")
-          .eq("owner_id", ownerId)
-          .in("status", ["scheduled", "sending"])
-          .not("scheduled_for", "is", null)
-          .limit(5000),
-      ).catch(() => ({ data: [] })),
+      bookedRows("messages"),
+      bookedRows("scheduled_followups"),
     ]);
-    for (const row of ((liveBookedMsgs.data ?? []) as Row[])) {
+    for (const row of liveBookedMsgs) {
       const slot = str(row.scheduled_for);
       if (slot) bookedSlotSet.add(slot);
     }
-    for (const row of ((liveBookedFollowUps.data ?? []) as Row[])) {
+    for (const row of liveBookedFollowUps) {
       const slot = str(row.scheduled_for);
       if (slot) bookedSlotSet.add(slot);
     }
@@ -1045,10 +1099,12 @@ export async function scheduleFollowupForBestWindow(
  * a duplicate, so they park as `send_unknown` for reconciliation (the
  * deterministic Message-ID makes that checkable in Gmail).
  */
-export async function releaseStaleLocks(now: Date = new Date()): Promise<number> {
+export async function releaseStaleLocks(now: Date = new Date(), onlyOwnerId?: string): Promise<number> {
   const client = requireClient();
   const cutoff = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
-  const { data, error } = await client
+  // A user-triggered run must never mutate another owner's rows; only the
+  // system cron (no owner) sweeps everyone.
+  let query = client
     .from("messages")
     .update({
       status: "send_unknown",
@@ -1060,8 +1116,9 @@ export async function releaseStaleLocks(now: Date = new Date()): Promise<number>
     .eq("status", "sending")
     .eq("kind", "initial")
     .lt("processing_started_at", cutoff)
-    .not("scheduled_for", "is", null)
-    .select("id");
+    .not("scheduled_for", "is", null);
+  if (onlyOwnerId) query = query.eq("owner_id", onlyOwnerId);
+  const { data, error } = await query.select("id");
   if (error) {
     console.warn("[scheduler] stale initial lock release failed:", error.message);
     return 0;
@@ -1073,10 +1130,11 @@ export async function releaseStaleLocks(now: Date = new Date()): Promise<number>
 export async function releaseStaleFollowUpLocks(
   now: Date = new Date(),
   clientOverride?: unknown,
+  onlyOwnerId?: string,
 ): Promise<number> {
   const client = (clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
   const cutoff = new Date(now.getTime() - STALE_LOCK_MS).toISOString();
-  const { data, error } = await client
+  let query = client
     .from("scheduled_followups")
     .update({
       status: "send_unknown",
@@ -1086,8 +1144,9 @@ export async function releaseStaleFollowUpLocks(
     } as never)
     .eq("status", "sending")
     .lt("processing_started_at", cutoff)
-    .not("scheduled_for", "is", null)
-    .select("id");
+    .not("scheduled_for", "is", null);
+  if (onlyOwnerId) query = query.eq("owner_id", onlyOwnerId);
+  const { data, error } = await query.select("id");
   if (error) {
     console.warn("[scheduler] stale follow-up lock release failed:", error.message);
     return 0;
@@ -1106,6 +1165,7 @@ export async function unparkBlockedAuth(
   table: "messages" | "scheduled_followups",
   now: Date = new Date(),
   clientOverride?: unknown,
+  onlyOwnerId?: string,
 ): Promise<number> {
   const client = (clientOverride ?? supabaseServer) as NonNullable<typeof supabaseServer> | null;
   if (!client) return 0;
@@ -1114,7 +1174,7 @@ export async function unparkBlockedAuth(
     // Keep the promised `scheduled_for`: rewriting it to "now" would move
     // the email out of its prime window (and, for a row parked before its
     // window, send it early). Only a row with no stored instant gets one.
-    const kept = await client
+    let keptQuery = client
       .from(table)
       .update({
         status: "scheduled",
@@ -1123,10 +1183,11 @@ export async function unparkBlockedAuth(
       } as never)
       .eq("status", "blocked_auth")
       .lt("updated_at", cutoff)
-      .not("scheduled_for", "is", null)
-      .select("id");
+      .not("scheduled_for", "is", null);
+    if (onlyOwnerId) keptQuery = keptQuery.eq("owner_id", onlyOwnerId);
+    const kept = await keptQuery.select("id");
     if (kept.error) return 0;
-    const filled = await client
+    let filledQuery = client
       .from(table)
       .update({
         status: "scheduled",
@@ -1136,8 +1197,9 @@ export async function unparkBlockedAuth(
       } as never)
       .eq("status", "blocked_auth")
       .lt("updated_at", cutoff)
-      .is("scheduled_for", null)
-      .select("id");
+      .is("scheduled_for", null);
+    if (onlyOwnerId) filledQuery = filledQuery.eq("owner_id", onlyOwnerId);
+    const filled = await filledQuery.select("id");
     if (filled.error) return ((kept.data ?? []) as Row[]).length;
     return ((kept.data ?? []) as Row[]).length + ((filled.data ?? []) as Row[]).length;
   } catch {
@@ -1833,6 +1895,7 @@ export interface WorkerSummary {
   errors: string[];
   blockedReason?: string | null;
   dailyCapReached?: boolean;
+  campaignCapReached?: boolean;
   dailyCap?: number;
   sentToday?: number;
   deferred?: number;
@@ -2566,7 +2629,7 @@ export async function processDueInitialEmails(
     return summary;
   }
 
-  const releaseLocks = options.deps?.releaseLocks ?? releaseStaleLocks;
+  const releaseLocks = options.deps?.releaseLocks ?? ((d: Date) => releaseStaleLocks(d, options.ownerId));
   const listDueOwners = options.deps?.dueOwners ?? dueOwnerIds;
   const loadCtx = options.deps?.loadContext ?? loadOwnerContext;
   const claimFn = options.deps?.claimMessages ?? claimDueMessages;
@@ -2574,7 +2637,7 @@ export async function processDueInitialEmails(
   const triggerFuFn = options.deps?.triggerFollowUp ?? triggerAutoFollowUpAfterSend;
 
   summary.released = await releaseLocks(now);
-  summary.released += await unparkBlockedAuth("messages", now);
+  summary.released += await unparkBlockedAuth("messages", now, undefined, options.ownerId);
 
   let remaining = limit;
   let dueOwners: string[];
@@ -2926,6 +2989,42 @@ export async function processDueInitialEmails(
         const campaign = message.campaign_id
           ? context.campaigns.find((row) => row.id === message.campaign_id) ?? null
           : null;
+        // Per-campaign daily cap (Settings campaign_limit / campaign
+        // send_limit): server-enforced here, not just in the browser, so
+        // cron sends cannot let one campaign consume the whole day.
+        const campaignCap = campaignCapDecision({
+          campaignId: message.campaign_id,
+          campaignName: campaign?.name,
+          campaignSendLimit: campaign?.config?.send_limit,
+          settingsCampaignLimit: context.settings.campaign_limit,
+          sentTodayByCampaign: ensureSentTodayByCampaign(context, now.getTime()),
+        });
+        if (campaignCap.capped) {
+          const snap = snapFollowupToPrimeWindow({
+            lead,
+            campaign,
+            earliestDueMs: capDeferralEarliestMs(now.getTime()),
+            now,
+          });
+          summary.campaignCapReached = true;
+          summary.deferred = (summary.deferred ?? 0) + 1;
+          summary.nextEligibleAt = summary.nextEligibleAt && summary.nextEligibleAt < snap.scheduledFor ? summary.nextEligibleAt : snap.scheduledFor;
+          summary.blockedReason = campaignCap.reason;
+          if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
+              status: "scheduled",
+              scheduled_for: fixedDeferredSlot(snap.scheduledFor, capBookedSlots),
+              schedule_timezone: snap.timeZone,
+              schedule_reason: campaignCap.reason,
+              processing_started_at: null,
+              updated_at: new Date().toISOString(),
+            })) {
+            summary.rescheduled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${message.id}: database update was not confirmed, so it was not counted as rescheduled.`);
+          }
+          continue;
+        }
         let outcome: SendOutcome;
         try {
           outcome = await sendFn({
@@ -2959,6 +3058,7 @@ export async function processDueInitialEmails(
           summary.sent += 1;
           summary.initialProcessed = (summary.initialProcessed ?? 0) + 1;
           context.sentToday += 1;
+          recordCampaignSend(context, message.campaign_id, now.getTime());
           context.messages.push({
             ...message,
             status: "sent",
@@ -3108,7 +3208,7 @@ export async function processDueFollowUps(
     return summary;
   }
 
-  const releaseLocks = options.deps?.releaseLocks ?? ((d: Date) => releaseStaleFollowUpLocks(d, client));
+  const releaseLocks = options.deps?.releaseLocks ?? ((d: Date) => releaseStaleFollowUpLocks(d, client, options.ownerId));
   const listDueOwners =
     options.deps?.dueOwners ?? ((d: Date, l: number, oid?: string) => dueFollowUpOwnerIds(d, l, oid, client));
   const loadCtx = options.deps?.loadContext ?? loadOwnerContext;
@@ -3119,7 +3219,7 @@ export async function processDueFollowUps(
   const loadTokenFn = options.deps?.loadToken ?? loadGoogleAccessToken;
 
   summary.released = await releaseLocks(now);
-  summary.released += await unparkBlockedAuth("scheduled_followups", now, client);
+  summary.released += await unparkBlockedAuth("scheduled_followups", now, client, options.ownerId);
 
   let remaining = limit;
   let dueOwners: string[];
@@ -3345,6 +3445,42 @@ export async function processDueFollowUps(
           continue;
         }
 
+        const followUpCampaign = followUp.campaign_id
+          ? context.campaigns.find((row) => row.id === followUp.campaign_id) ?? null
+          : null;
+        const followUpCampaignCap = campaignCapDecision({
+          campaignId: followUp.campaign_id,
+          campaignName: followUpCampaign?.name,
+          campaignSendLimit: followUpCampaign?.config?.send_limit,
+          settingsCampaignLimit: context.settings.campaign_limit,
+          sentTodayByCampaign: ensureSentTodayByCampaign(context, now.getTime()),
+        });
+        if (followUpCampaignCap.capped) {
+          const snap = snapFollowupToPrimeWindow({
+            lead,
+            campaign: followUpCampaign,
+            earliestDueMs: capDeferralEarliestMs(now.getTime()),
+            now,
+          });
+          summary.campaignCapReached = true;
+          summary.deferred = (summary.deferred ?? 0) + 1;
+          summary.nextEligibleAt = summary.nextEligibleAt && summary.nextEligibleAt < snap.scheduledFor ? summary.nextEligibleAt : snap.scheduledFor;
+          summary.blockedReason = followUpCampaignCap.reason;
+          if (await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
+              status: "scheduled",
+              scheduled_for: fixedDeferredSlot(snap.scheduledFor, capBookedSlots),
+              schedule_timezone: snap.timeZone,
+              schedule_reason: followUpCampaignCap.reason,
+              processing_started_at: null,
+              updated_at: new Date().toISOString(),
+            })) {
+            summary.rescheduled += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${followUp.id}: database update was not confirmed, so it was not counted as rescheduled.`);
+          }
+          continue;
+        }
         let outcome: SendOutcome;
         try {
           outcome = await sendFn({
@@ -3375,6 +3511,7 @@ export async function processDueFollowUps(
           summary.sent += 1;
           summary.followupsProcessed = (summary.followupsProcessed ?? 0) + 1;
           context.sentToday += 1;
+          recordCampaignSend(context, followUp.campaign_id, now.getTime());
           if (followUp.followup_step < maxFollowUps) {
             try {
               await triggerFuFn({ ownerId, sentFollowUpId: followUp.id });
@@ -3603,6 +3740,7 @@ export async function processScheduledBatch(
   summary.errors = [...initialSummary.errors, ...followupsSummary.errors];
   summary.blockedReason = initialSummary.blockedReason ?? followupsSummary.blockedReason ?? null;
   summary.dailyCapReached = Boolean(initialSummary.dailyCapReached || followupsSummary.dailyCapReached);
+  summary.campaignCapReached = Boolean(initialSummary.campaignCapReached || followupsSummary.campaignCapReached);
   summary.dailyCap = initialSummary.dailyCap ?? followupsSummary.dailyCap;
   summary.sentToday = Math.max(initialSummary.sentToday ?? 0, followupsSummary.sentToday ?? 0) || undefined;
   summary.deferred = (initialSummary.deferred ?? 0) + (followupsSummary.deferred ?? 0);

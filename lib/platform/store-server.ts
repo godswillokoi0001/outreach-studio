@@ -8,6 +8,7 @@ import {
   maskSecret,
 } from "../key-vault";
 import { supabaseServer } from "../supabase-server";
+import { fetchAllPages } from "../send-safety";
 import { isAdminTwoFactorEnabled } from "./admin-two-factor";
 import { listAdminAiKeys, listAiExecutionLogs } from "../llm/store";
 import { GEMINI_CURRENT_MODELS } from "../llm/types";
@@ -708,24 +709,46 @@ export async function recordAiUsageEvent(event: Omit<AiUsageEvent, "id" | "creat
   } as never);
 }
 
+/** Bounded pager: at most `wanted` rows, 1,000 at a time, never an invalid range. */
+async function fetchBoundedPages(
+  wanted: number,
+  fetchPage: (from: number, to: number) => Promise<{ data: Record<string, unknown>[] | null; error: { message: string } | null }>,
+): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  while (rows.length < wanted) {
+    const from = rows.length;
+    const to = Math.min(from + 999, wanted - 1);
+    const { data, error } = await fetchPage(from, to);
+    if (error) throw new Error(error.message);
+    const page = data ?? [];
+    rows.push(...page);
+    if (page.length < to - from + 1) break;
+  }
+  return rows.slice(0, wanted);
+}
+
 export async function listAiUsageEvents(options?: {
   ownerId?: string;
   sinceIso?: string;
   limit?: number;
 }): Promise<AiUsageEvent[]> {
   if (!supabaseServer) return [];
-  let q = supabaseServer
-    .from("audit_logs")
-    .select("*")
-    .eq("action", "ai_usage")
-    .order("created_at", { ascending: false })
-    .limit(options?.limit ?? 1500);
-
-  if (options?.ownerId) q = q.eq("owner_id", options.ownerId);
-  if (options?.sinceIso) q = q.gte("created_at", options.sinceIso);
-
-  const { data } = await q;
-  return (data ?? []).map((row) => {
+  // Page past PostgREST's 1,000-row ceiling: callers ask for 3,000 and used
+  // to silently receive at most 1,000, undercounting every admin total.
+  const wanted = Math.max(1, options?.limit ?? 1500);
+  const data = await fetchBoundedPages(wanted, (from, to) => {
+    let q = supabaseServer!
+      .from("audit_logs")
+      .select("id, owner_id, detail, created_at")
+      .eq("action", "ai_usage")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: true })
+      .range(from, to);
+    if (options?.ownerId) q = q.eq("owner_id", options.ownerId);
+    if (options?.sinceIso) q = q.gte("created_at", options.sinceIso);
+    return q as never;
+  }).catch(() => [] as Record<string, unknown>[]);
+  return data.slice(0, wanted).map((row) => {
     const r = row as Record<string, unknown>;
     const d = (r.detail && typeof r.detail === "object" ? r.detail : {}) as Record<string, unknown>;
     return {
@@ -745,6 +768,67 @@ export async function listAiUsageEvents(options?: {
       createdAt: String(r.created_at ?? ""),
     };
   });
+}
+
+/**
+ * Real AI traffic goes through the LLM gateway, which receipts to
+ * `ai_execution_logs` — not the legacy `ai_usage` audit rows above (only the
+ * unused platform router writes those). Admin telemetry that read only
+ * ai_usage therefore showed AI requests = 0 while the gateway page showed
+ * hundreds. These helpers read the gateway receipts (slim columns, paged).
+ */
+export interface AiExecutionTelemetryRow {
+  ownerId: string;
+  feature: string;
+  status: string;
+  createdAt: string;
+}
+
+export async function listAiExecutionTelemetry(options?: {
+  ownerId?: string;
+  sinceIso?: string;
+  limit?: number;
+}): Promise<AiExecutionTelemetryRow[]> {
+  if (!supabaseServer) return [];
+  const wanted = Math.max(1, options?.limit ?? 3000);
+  const rows = await fetchBoundedPages(wanted, (from, to) => {
+    let q = supabaseServer!
+      .from("ai_execution_logs")
+      .select("id, owner_id, feature, status, created_at")
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: true })
+      .range(from, to);
+    if (options?.ownerId) q = q.eq("owner_id", options.ownerId);
+    if (options?.sinceIso) q = q.gte("created_at", options.sinceIso);
+    return q as never;
+  }).catch(() => [] as Record<string, unknown>[]);
+  return rows.slice(0, wanted).map((row) => ({
+    ownerId: String(row.owner_id ?? ""),
+    feature: String(row.feature ?? ""),
+    status: String(row.status ?? ""),
+    createdAt: String(row.created_at ?? ""),
+  }));
+}
+
+/** Exact gateway request count (HEAD, no rows) for admin KPIs. */
+export async function countAiExecutionRequests(options?: {
+  ownerId?: string;
+  sinceIso?: string;
+  feature?: string;
+}): Promise<number> {
+  if (!supabaseServer) return 0;
+  try {
+    let q = supabaseServer
+      .from("ai_execution_logs")
+      .select("id", { count: "exact", head: true });
+    if (options?.ownerId) q = q.eq("owner_id", options.ownerId);
+    if (options?.sinceIso) q = q.gte("created_at", options.sinceIso);
+    if (options?.feature) q = q.eq("feature", options.feature);
+    const { count, error } = await q;
+    return error ? 0 : count ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
 export async function getUserUsageStatsSummary(
@@ -876,15 +960,40 @@ export async function listActiveAnnouncementsForUser(
 export async function listAdminUsersDirectory(): Promise<AdminUserSummary[]> {
   if (!supabaseServer) return [];
 
-  const [linksRes, metaMap, campsRes, leadsRes, byokRes, onbRes, usageEvents] = await Promise.all([
-    supabaseServer.from("account_links").select("email, legacy_owner_id, created_at").order("created_at", { ascending: false }),
+  // Every set paged past the 1,000-row PostgREST ceiling: unpaged, the
+  // directory silently dropped users and undercounted campaigns/leads
+  // once the platform passed 1,000 rows in any of these tables.
+  const sb = supabaseServer;
+  const [linkRows, metaMap, campRows, leadRows, byokRows, onbRows, usageEvents, executionRows] = await Promise.all([
+    fetchAllPages<Record<string, unknown>>(
+      (from, to) => sb.from("account_links").select("email, legacy_owner_id, created_at").order("created_at", { ascending: false }).order("email", { ascending: true }).range(from, to) as never,
+      { label: "account links" },
+    ).catch(() => []),
     listAllUserMetaRecords(),
-    supabaseServer.from("campaigns").select("owner_id"),
-    supabaseServer.from("leads").select("owner_id"),
-    supabaseServer.from("knowledge").select("owner_id, content").eq("category", "system_user_byok"),
-    supabaseServer.from("knowledge").select("owner_id, content").eq("category", "system_onboarding_state"),
+    fetchAllPages<Record<string, unknown>>(
+      (from, to) => sb.from("campaigns").select("owner_id").order("id", { ascending: true }).range(from, to) as never,
+      { label: "campaign owners" },
+    ).catch(() => []),
+    fetchAllPages<Record<string, unknown>>(
+      (from, to) => sb.from("leads").select("owner_id").order("id", { ascending: true }).range(from, to) as never,
+      { label: "lead owners" },
+    ).catch(() => []),
+    fetchAllPages<Record<string, unknown>>(
+      (from, to) => sb.from("knowledge").select("owner_id, content").eq("category", "system_user_byok").order("id", { ascending: true }).range(from, to) as never,
+      { label: "byok vaults" },
+    ).catch(() => []),
+    fetchAllPages<Record<string, unknown>>(
+      (from, to) => sb.from("knowledge").select("owner_id, content").eq("category", "system_onboarding_state").order("id", { ascending: true }).range(from, to) as never,
+      { label: "onboarding states" },
+    ).catch(() => []),
     listAiUsageEvents({ sinceIso: new Date(Date.now() - 30 * 86400_000).toISOString(), limit: 3000 }),
+    listAiExecutionTelemetry({ sinceIso: new Date(Date.now() - 30 * 86400_000).toISOString(), limit: 5000 }),
   ]);
+  const linksRes = { data: linkRows };
+  const campsRes = { data: campRows };
+  const leadsRes = { data: leadRows };
+  const byokRes = { data: byokRows };
+  const onbRes = { data: onbRows };
 
   const campCounts = new Map<string, number>();
   for (const c of campsRes.data ?? []) {
@@ -930,6 +1039,15 @@ export async function listAdminUsersDirectory(): Promise<AdminUserSummary[]> {
     cur.costUsd += ev.costUsd;
     if (ev.feature === "analytics") cur.analyses += 1;
     usageByOwner.set(ev.ownerId, cur);
+  }
+
+  // Gateway receipts are the real request count (see listAiExecutionTelemetry);
+  // legacy ai_usage rows only add tokens/cost where they exist.
+  for (const row of executionRows) {
+    const cur = usageByOwner.get(row.ownerId) ?? { requests: 0, tokens: 0, costUsd: 0, analyses: 0 };
+    cur.requests += 1;
+    if (row.feature === "analytics") cur.analyses += 1;
+    usageByOwner.set(row.ownerId, cur);
   }
 
   const seenOwners = new Set<string>();
