@@ -16,6 +16,7 @@ import { prospectDisplayName } from "./review-queue";
 import { getSupabaseSettingsServer } from "./supabase-server";
 import { evaluateLeadSendEligibility } from "./guardrails";
 import { runProtocol, receiptReasons, type ProtocolLead } from "./protocol/pipeline";
+import { repairGreetingBlockersBeforeApproval } from "./gatekeeper/server";
 import {
   dedupeIds,
   partitionApprovalCandidates,
@@ -96,7 +97,39 @@ export async function approveMessagesServer(
     throw new ApprovalError(`Approve at most ${MAX_IDS} emails at a time.`, 400);
   }
 
-  const messageRows = await loadMessages(ownerId, scope, requestedIds, campaignId);
+  let messageRows = await loadMessages(ownerId, scope, requestedIds, campaignId);
+
+  // Deterministic greeting repair BEFORE eligibility: a greeting-only held /
+  // unchecked email is repaired to "Hello team,", Gatekeeper-rechecked and
+  // hash-pinned with no research/rewrite AI, then approved below like any
+  // other pass. Emails with any other blocker are untouched and skipped
+  // with their reason — approval still requires a recorded Gatekeeper pass.
+  const greetingRepairIds = messageRows
+    .filter(
+      (r) =>
+        r.status === "pending_approval" &&
+        r.gatekeeper_status !== "passed" &&
+        r.kind !== "followup" &&
+        r.kind !== "reply",
+    )
+    .map((r) => String(r.id));
+  if (greetingRepairIds.length > 0) {
+    try {
+      const repaired = await repairGreetingBlockersBeforeApproval({
+        ownerId,
+        messageIds: greetingRepairIds,
+      });
+      if (repaired.repaired.length > 0) {
+        const fresh = await loadMessages(ownerId, "selected", repaired.repaired, null);
+        const freshById = new Map(fresh.map((r) => [String(r.id), r] as const));
+        messageRows = messageRows.map((r) => freshById.get(String(r.id)) ?? r);
+      }
+    } catch {
+      // Repair is best-effort here: already-passed emails still approve, and
+      // greeting-blocked ones are skipped below with their recorded reason
+      // instead of failing the whole bulk approval.
+    }
+  }
   const foundIds = new Set(messageRows.map((r) => String(r.id)));
   const skipped: ApprovalSkip[] = requestedIds
     .filter((id) => !foundIds.has(id))

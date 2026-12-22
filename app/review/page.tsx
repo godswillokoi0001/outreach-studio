@@ -827,11 +827,16 @@ export default function ReviewPage() {
   // Unchecked awaiting emails are the bulk-approval dead end: they can never
   // be approved until Gatekeeper has checked them, so the primary action
   // checks them (in chunks) and approves only the passes.
-  const checkCandidate = (m: MessageRow) => ({ ...m, sendable: hasSendableEmail(m.lead_email) });
+  const checkCandidate = (m: MessageRow) => ({
+    ...m,
+    sendable: hasSendableEmail(m.lead_email),
+    gatekeeper_reasons: m.gatekeeper_report?.reasons ?? [],
+  });
   const viewCheckPartition = partitionCheckAndApprove(searched.map(checkCandidate));
   const selectedCheckPartition = partitionCheckAndApprove(
     rows.filter((m) => selectedIds.includes(m.id)).map(checkCandidate),
   );
+  const campaignCheckPartition = partitionCheckAndApprove(inCampaign.map(checkCandidate));
   const viewUncheckedCount = viewCheckPartition.checkIds.length;
   const selectedUncheckedCount = selectedCheckPartition.checkIds.length;
 
@@ -1734,7 +1739,7 @@ export default function ReviewPage() {
     }
     const ok = await confirmDialog({
       title: `Approve eligible emails in ${scopeLabel}?`,
-      message: `${eligiblePreview} look eligible (Gatekeeper-passed and awaiting approval). Held, blocked, unchecked or incompletely researched emails will be skipped and explained — never approved. Nothing will be sent.`,
+      message: `${eligiblePreview} look eligible (Gatekeeper-passed and awaiting approval). Greeting-only held emails are repaired to “Hello team,” and Gatekeeper-rechecked first — only a pass is approved. Other held, blocked, unchecked or incompletely researched emails will be skipped and explained — never approved. Nothing will be sent.`,
       confirmLabel: "Approve eligible",
     });
     if (!ok) return;
@@ -2462,9 +2467,14 @@ export default function ReviewPage() {
                     label: "Whole campaign",
                     section: "Approve already passed",
                     icon: <Check size={14} aria-hidden="true" />,
-                    hint: campaign ? `${campaignApprovableCount} ready` : "pick a campaign",
+                    hint: campaign
+                      ? `${campaignApprovableCount} ready${campaignCheckPartition.checkIds.length ? ` · ${campaignCheckPartition.checkIds.length} to check` : ""}`
+                      : "pick a campaign",
                     onSelect: () => void bulkApprove("campaign"),
-                    disabled: !campaign || campaignApprovableCount === 0 || busy !== null,
+                    disabled:
+                      !campaign ||
+                      (campaignApprovableCount === 0 && campaignCheckPartition.checkIds.length === 0) ||
+                      busy !== null,
                   },
                 ]}
               />

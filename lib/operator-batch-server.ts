@@ -3,6 +3,7 @@ import type { OperatorBatchStepOutcome } from "./operator-batch";
 import { receiptReasons, runProtocol, type ProtocolLead } from "./protocol/pipeline";
 import { approvalGateRefusal } from "./gatekeeper/approval-gate";
 import { assessResearchCompleteness } from "./research-completeness";
+import { repairGreetingBlockersBeforeApproval } from "./gatekeeper/server";
 
 /**
  * Server-side mutations for the Operator's chunked bulk jobs.
@@ -69,6 +70,39 @@ export async function setOperatorMessageStatuses(input: {
       kind: String(row.kind ?? "initial"),
       gatekeeper_status: row.gatekeeper_status ? String(row.gatekeeper_status) : null,
     });
+  }
+
+  // Deterministic greeting repair before operator bulk approval, same as
+  // Email Review: greeting-only held/unchecked emails are repaired,
+  // Gatekeeper-passed and hash-pinned with no AI; other blockers untouched.
+  if (input.status === "approved") {
+    const greetingIds = Array.from(rows.values())
+      .filter((row) => row.status === "pending_approval" && row.gatekeeper_status !== "passed")
+      .map((row) => row.id);
+    if (greetingIds.length > 0) {
+      const repaired = await repairGreetingBlockersBeforeApproval({
+        ownerId: input.ownerId,
+        messageIds: greetingIds,
+      }).catch(() => null);
+      if (repaired?.repaired.length) {
+        const { data: fresh } = await supabaseServer
+          .from("messages")
+          .select("id, status, lead_id, subject, body, kind, gatekeeper_status")
+          .eq("owner_id", input.ownerId)
+          .in("id", repaired.repaired);
+        for (const row of (fresh ?? []) as Record<string, unknown>[]) {
+          rows.set(String(row.id), {
+            id: String(row.id),
+            status: String(row.status ?? ""),
+            lead_id: row.lead_id ? String(row.lead_id) : null,
+            subject: String(row.subject ?? ""),
+            body: String(row.body ?? ""),
+            kind: String(row.kind ?? "initial"),
+            gatekeeper_status: row.gatekeeper_status ? String(row.gatekeeper_status) : null,
+          });
+        }
+      }
+    }
   }
 
   // Approval requires a real contact address; suppressed contacts are blocked

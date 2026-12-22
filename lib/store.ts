@@ -2120,11 +2120,18 @@ export async function approveMessages(
   if (input.scope === "campaign" && !input.campaignId) {
     throw new BulkApproveError("Choose a campaign to approve its eligible emails.");
   }
-  const result = await authedPost<BulkApprovalResult & { ok: boolean }>("/api/emails/approve", {
-    scope: input.scope,
-    ids,
-    campaignId: input.campaignId ?? null,
-  });
+  const result = await authedPost<BulkApprovalResult & { ok: boolean }>(
+    "/api/emails/approve",
+    {
+      scope: input.scope,
+      ids,
+      campaignId: input.campaignId ?? null,
+    },
+    // Bulk approval first repairs greeting-only blockers deterministically
+    // (no AI) and hash-pins each pass; 66 of those must not hit the 20s
+    // ordinary deadline inside the route's 60s budget.
+    { timeoutMs: 55_000 },
+  );
   invalidateDataCache("messages");
   invalidateDataCache("leads");
   return result;
