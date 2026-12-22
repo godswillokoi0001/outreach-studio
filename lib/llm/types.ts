@@ -1140,6 +1140,123 @@ export function getProviderMeta(id: GatewayProviderId | string): ProviderCatalog
   return PROVIDER_BY_ID.get(provider) ?? PROVIDER_CATALOG[0];
 }
 
+const PROVIDER_LABEL_ALIASES: [GatewayProviderId, RegExp][] = [
+  ["sambanova", /\bsamba\s?nova\b|\bsambacloud\b/i],
+  ["cohere", /\bcohere\b/i],
+  ["mistral", /\bmistral\b|\bcodestral\b/i],
+  ["deepinfra", /\bdeep\s?infra\b/i],
+  ["huggingface", /\bhugging\s?face\b/i],
+  ["together", /\btogether\s?ai\b/i],
+  ["fireworks", /\bfireworks\s?ai\b/i],
+  ["openrouter", /\bopen\s?router\b/i],
+  ["groq", /\bgroq\b/i],
+  ["cerebras", /\bcerebras\b/i],
+  ["nvidia", /\bnvidia\b|\bnim\b/i],
+  ["cloudflare", /\bcloudflare\b|\bworkers\s?ai\b/i],
+  ["zai", /\bz\.ai\b|\bzhipu\b/i],
+  ["anthropic", /\banthropic\b|\bclaude\b/i],
+  ["openai", /\bopenai\b/i],
+  ["google", /\bgoogle\s?ai\s?studio\b|\bgemini\b/i],
+];
+
+function hostOf(url?: string | null): string {
+  if (!url) return "";
+  try { return new URL(url).hostname.toLowerCase(); } catch { return ""; }
+}
+
+/** Named provider implied by a key label and/or base URL, if unambiguous. */
+export function inferNamedGatewayProvider(hints: {
+  label?: string | null;
+  baseUrl?: string | null;
+}): GatewayProviderId | null {
+  const host = hostOf(hints.baseUrl);
+  if (host) {
+    const byHost = PROVIDER_CATALOG.find(
+      (meta) => meta.id !== "custom" && hostOf(meta.baseUrl) === host,
+    );
+    if (byHost) return byHost.id;
+  }
+  const label = hints.label ?? "";
+  for (const [id, pattern] of PROVIDER_LABEL_ALIASES) {
+    if (pattern.test(label)) return id;
+  }
+  return null;
+}
+
+export function isAutoOnlyModels(models?: GatewayModelConfig[] | null): boolean {
+  return !models || models.length === 0 || models.every((m) => m.id === "auto");
+}
+
+/**
+ * Repair a pooled key saved as Custom/auto by the Add Key dialog bug.
+ * Only touches the bug signature: provider=custom, a named provider implied
+ * by label/base URL, and auto-only (or no) models. A deliberate custom
+ * endpoint with real models is never rewritten.
+ */
+export function repairCustomAdminKeyRecord(rec: AdminAiKeyRecord): AdminAiKeyRecord {
+  if (rec.provider !== "custom" || !isAutoOnlyModels(rec.models)) return rec;
+  const inferred = inferNamedGatewayProvider({ label: rec.label, baseUrl: rec.baseUrl });
+  if (!inferred) return rec;
+  const meta = getProviderMeta(inferred);
+  const customMeta = getProviderMeta("custom");
+  return {
+    ...rec,
+    provider: inferred,
+    baseUrl: meta.baseUrl || rec.baseUrl || null,
+    models: meta.defaultModels,
+    rpmLimit: rec.rpmLimit === customMeta.defaultRpmLimit ? meta.defaultRpmLimit : rec.rpmLimit,
+    rpdLimit: rec.rpdLimit === customMeta.defaultRpdLimit ? meta.defaultRpdLimit : rec.rpdLimit,
+    // Health errors were recorded against the wrong endpoint/model.
+    healthStatus: "healthy",
+    cooldownUntil: null,
+    cooldownStep: 0,
+    lastError: null,
+  };
+}
+
+/**
+ * Resolve provider/defaults for an add/test/fetch request so a stale dialog
+ * can never save a named provider's key as Custom/auto (or vice versa).
+ */
+export function resolveGatewayKeyInput(input: {
+  provider?: unknown;
+  label?: string | null;
+  baseUrl?: string | null;
+  models?: GatewayModelConfig[] | null;
+  rpmLimit?: number | null;
+  rpdLimit?: number | null;
+}): {
+  provider: GatewayProviderId;
+  baseUrl: string | null;
+  models: GatewayModelConfig[];
+  rpmLimit: number;
+  rpdLimit: number;
+} {
+  let provider = normalizeGatewayProviderId(input.provider).provider;
+  if (provider === "custom") {
+    provider = inferNamedGatewayProvider(input) ?? "custom";
+  }
+  const meta = getProviderMeta(provider);
+  const customMeta = getProviderMeta("custom");
+  const named = provider !== "custom";
+  const models = isAutoOnlyModels(input.models) && named
+    ? meta.defaultModels
+    : input.models && input.models.length > 0
+      ? input.models
+      : meta.defaultModels;
+  return {
+    provider,
+    baseUrl: named ? meta.baseUrl || null : input.baseUrl?.trim() || null,
+    models,
+    rpmLimit: input.rpmLimit && !(named && input.rpmLimit === customMeta.defaultRpmLimit)
+      ? input.rpmLimit
+      : meta.defaultRpmLimit,
+    rpdLimit: input.rpdLimit && !(named && input.rpdLimit === customMeta.defaultRpdLimit)
+      ? input.rpdLimit
+      : meta.defaultRpdLimit,
+  };
+}
+
 export function guessGatewayProvider(rawKey: string): GatewayProviderId | null {
   const k = rawKey.trim();
   if (!k) return null;

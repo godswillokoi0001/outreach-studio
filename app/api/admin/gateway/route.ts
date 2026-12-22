@@ -35,7 +35,7 @@ import {
   isRestrictedKeyHealth,
   isSearchProviderId,
   normalizeSearchProviderId,
-  normalizeGatewayProviderId,
+  resolveGatewayKeyInput,
   PROVIDER_CATALOG,
   SEARCH_PROVIDER_CATALOG,
   type AdminAiKeyRecord,
@@ -418,7 +418,13 @@ export async function POST(req: NextRequest) {
         accountId = existing.accountId ?? null;
         baseUrl = existing.baseUrl ?? null;
       } else {
-        provider = normalizeGatewayProviderId(body.provider).provider;
+        const resolved = resolveGatewayKeyInput({
+          provider: body.provider,
+          label: body.label,
+          baseUrl,
+        });
+        provider = resolved.provider;
+        baseUrl = resolved.baseUrl;
       }
 
       if (!apiKey) {
@@ -508,11 +514,16 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const resolvedTest = resolveGatewayKeyInput({
+        provider: body.provider || "google",
+        label: body.label,
+        baseUrl: body.baseUrl?.trim() || null,
+      });
       const verified = await LLMGateway.verifyAndFetchModels({
-        provider: String(body.provider || "google"),
+        provider: resolvedTest.provider,
         apiKey: String(body.apiKey || ""),
         accountId: body.accountId?.trim() || null,
-        baseUrl: body.baseUrl?.trim() || null,
+        baseUrl: resolvedTest.baseUrl,
       });
       return NextResponse.json({ ok: true, ...verified });
     }
@@ -522,9 +533,17 @@ export async function POST(req: NextRequest) {
       if (!check.ok) {
         return NextResponse.json({ error: check.error }, { status: 400 });
       }
-      const provider = normalizeGatewayProviderId(body.provider).provider;
+      const resolved = resolveGatewayKeyInput({
+        provider: body.provider,
+        label: body.label,
+        baseUrl: (body.baseUrl ?? "").trim() || null,
+        models: Array.isArray(body.models) ? body.models : null,
+        rpmLimit: body.rpmLimit ? Number(body.rpmLimit) : null,
+        rpdLimit: body.rpdLimit ? Number(body.rpdLimit) : null,
+      });
+      const provider = resolved.provider;
       const meta = getProviderMeta(provider);
-      const baseUrl = (body.baseUrl ?? "").trim() || meta.baseUrl || null;
+      const baseUrl = resolved.baseUrl;
       if (baseUrl && !isSafeProviderUrl(baseUrl)) {
         return NextResponse.json({ error: "Public http(s) base URL required." }, { status: 400 });
       }
@@ -543,12 +562,9 @@ export async function POST(req: NextRequest) {
         accountId: body.accountId?.trim() || null,
         baseUrl,
         enabled: true,
-        models:
-          Array.isArray(body.models) && body.models.length > 0
-            ? body.models.slice(0, 100)
-            : meta.defaultModels,
-        rpmLimit: Math.max(1, Math.min(10000, Number(body.rpmLimit ?? meta.defaultRpmLimit))),
-        rpdLimit: Math.max(1, Math.min(1000000, Number(body.rpdLimit ?? meta.defaultRpdLimit))),
+        models: resolved.models.slice(0, 100),
+        rpmLimit: Math.max(1, Math.min(10000, resolved.rpmLimit)),
+        rpdLimit: Math.max(1, Math.min(1000000, resolved.rpdLimit)),
         healthStatus: "healthy",
         cooldownUntil: null,
         cooldownStep: 0,

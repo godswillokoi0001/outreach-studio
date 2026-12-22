@@ -7,6 +7,7 @@ import {
   isSearchProviderId,
   normalizeSearchProviderId,
   normalizeGatewayProviderId,
+  repairCustomAdminKeyRecord,
   type AdminAiKeyPublic,
   type AdminAiKeyRecord,
   type AdminAiSettings,
@@ -249,7 +250,7 @@ function mapSqlAdminKeyRow(r: Record<string, unknown>): AdminAiKeyRecord {
     ? (r.models_json as GatewayModelConfig[])
     : meta.defaultModels;
 
-  return {
+  return repairCustomAdminKeyRecord({
     id: String(r.id ?? ""),
     provider,
     label: String(r.label ?? meta.label),
@@ -278,7 +279,7 @@ function mapSqlAdminKeyRow(r: Record<string, unknown>): AdminAiKeyRecord {
     lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
     createdAt: String(r.created_at ?? new Date().toISOString()),
     updatedAt: String(r.updated_at ?? new Date().toISOString()),
-  };
+  });
 }
 
 async function readDeletedAdminKeyIds(): Promise<Set<string>> {
@@ -447,7 +448,23 @@ export async function listAdminAiKeys(): Promise<AdminAiKeyRecord[]> {
       .map((row) => mapSqlAdminKeyRow(row as Record<string, unknown>));
   } else {
     const rawDoc = (await readKnowledgeDoc<AdminAiKeyRecord[]>(PLATFORM_LLM_OWNER, DOC_ADMIN_KEYS)) ?? [];
-    list = rawDoc.filter((row) => !isSearchProviderId((row as unknown as { provider?: string }).provider));
+    list = rawDoc
+      .filter((row) => !isSearchProviderId((row as unknown as { provider?: string }).provider))
+      .map((row) => repairCustomAdminKeyRecord(row));
+  }
+
+  // Persist Custom/auto -> named-provider repairs so the stored rows match
+  // what the gateway routes on (idempotent: repaired rows read back named).
+  if (!error && Array.isArray(data)) {
+    const storedById = new Map(
+      data.map((row) => [String((row as Record<string, unknown>).id ?? ""), row as Record<string, unknown>]),
+    );
+    for (const rec of list) {
+      const stored = storedById.get(rec.id);
+      if (stored && stored.provider !== rec.provider) {
+        await upsertAdminAiKeyRaw(rec, true);
+      }
+    }
   }
 
   // Deleting an auto-generated key must stick even if an older deployment or a
