@@ -15,16 +15,19 @@ import { errorMessage } from "@/lib/client";
 import { normalizeEmail } from "@/lib/columns";
 import { isLeadMissingVerifiedContact } from "@/lib/search/contactGate";
 import { isInvalidContactLead, leadContactVerification } from "@/lib/contact-verification";
+import { BULK_DELETE_CHUNK_SIZE, summarizeLeadCleanup } from "@/lib/lead-cleanup";
 import { NarratorControl } from "@/components/NarratorControl";
 import { BulkVerifyContacts } from "@/components/BulkVerifyContacts";
 import { countEmailGate, isVerifyContactEligible } from "@/lib/email-gate";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import {
+  bulkDeleteCleanupLeads,
   createLead,
   deleteLeadCascade,
   getLeadDetail,
   listCampaigns,
   listLeads,
+  listSuppressions,
   moveLeadsToCampaign,
   updateLeadFields,
 } from "@/lib/store";
@@ -37,6 +40,7 @@ export default function LeadsPage() {
   const { user } = useAuth();
   const toast = useToast();
   const [allLeads, setAllLeads] = useState<Lead[]>([]);
+  const [suppressedEmails, setSuppressedEmails] = useState<string[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [renderNow] = useState(() => Date.now());
   const [loading, setLoading] = useState(true);
@@ -91,9 +95,14 @@ export default function LeadsPage() {
     setLoading(true);
     setError(null);
     try {
-      const [leadsRes, campRes] = await Promise.all([listLeads(user.uid), listCampaigns(user.uid)]);
+      const [leadsRes, campRes, suppressionRes] = await Promise.all([
+        listLeads(user.uid),
+        listCampaigns(user.uid),
+        listSuppressions(user.uid).catch(() => []),
+      ]);
       setAllLeads(leadsRes);
       setCampaigns(campRes);
+      setSuppressedEmails(suppressionRes.map((row) => row.email));
       setSelected((prev) => (prev ? leadsRes.find((l) => l.id === prev.id) ?? null : null));
     } catch (err) {
       setError(errorMessage(err));
@@ -104,11 +113,16 @@ export default function LeadsPage() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([listLeads(user.uid), listCampaigns(user.uid)]).then(
-      ([leadsRes, campRes]) => {
+    Promise.all([
+      listLeads(user.uid),
+      listCampaigns(user.uid),
+      listSuppressions(user.uid).catch(() => []),
+    ]).then(
+      ([leadsRes, campRes, suppressionRes]) => {
         if (!active) return;
         setAllLeads(leadsRes);
         setCampaigns(campRes);
+        setSuppressedEmails(suppressionRes.map((row) => row.email));
         setSelected((prev) => (prev ? leadsRes.find((l) => l.id === prev.id) ?? null : null));
         setLoading(false);
       },
@@ -156,6 +170,13 @@ export default function LeadsPage() {
   const invalidContactLeads = useMemo(
     () => allLeads.filter((l) => isInvalidContactLead(l)),
     [allLeads],
+  );
+  // Bulk cleanup: proven disqualified (evidence-based reason only),
+  // suppressed, or invalid-contact prospects. Thin-research and
+  // unverifiable prospects are kept — the server re-checks every id.
+  const cleanupSummary = useMemo(
+    () => summarizeLeadCleanup(allLeads, suppressedEmails),
+    [allLeads, suppressedEmails],
   );
 
   const bucketCounts = useMemo(() => countLeadBuckets(allLeads), [allLeads]);
@@ -508,42 +529,66 @@ export default function LeadsPage() {
   };
 
   const cleanUnverified = async () => {
+    const { targets, counts } = cleanupSummary;
+    if (targets.length === 0) return;
+    const breakdown = [
+      counts.disqualified ? `${counts.disqualified} proven disqualified` : "",
+      counts.suppressed ? `${counts.suppressed} suppressed` : "",
+      counts.invalid ? `${counts.invalid} invalid contact` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
     const ok = await confirmDialog({
-      title: `Delete ${invalidContactLeads.length} invalid-contact prospect${invalidContactLeads.length === 1 ? "" : "s"}?`,
+      title: `Delete ${targets.length} proven-unfit prospect${targets.length === 1 ? "" : "s"}?`,
       message:
-        "Removes only proven-invalid contacts: addresses verified dead (no mail server / mailbox rejected), no email, a placeholder/invalid address, or do-not-contact. Risky, unverifiable and merely-unchecked prospects are kept for Verify contacts, and verified prospects are not touched. This cannot be undone.",
-      confirmLabel: "Delete invalid-contact prospects",
+        `Removes only proven-unfit prospects (${breakdown}), with their emails, follow-ups, replies and history. ` +
+        "Thin-research disqualifications, risky, unverifiable and merely-unchecked prospects are kept, and verified/qualified prospects are not touched. " +
+        "The server re-checks every prospect before deleting. This cannot be undone.",
+      confirmLabel: "Delete proven-unfit prospects",
       tone: "bad",
     });
     if (!ok) return;
-    const targets = [...invalidContactLeads];
     setBusy("clean_unverified");
     setNotice(null);
     setDeleteProgress({ done: 0, total: targets.length });
     let removed = 0;
+    let skipped = 0;
     const failures: string[] = [];
     try {
-      for (const item of targets) {
+      for (let i = 0; i < targets.length; i += BULK_DELETE_CHUNK_SIZE) {
+        const chunk = targets.slice(i, i + BULK_DELETE_CHUNK_SIZE);
         try {
-          await deleteLeadCascade(user.uid, item.id);
-          removed += 1;
+          const result = await bulkDeleteCleanupLeads(chunk.map((item) => item.id));
+          removed += result.deleted;
+          skipped += result.skipped.length;
+          for (const failure of result.failures) {
+            const item = chunk.find((row) => row.id === failure.leadId);
+            failures.push(`${item?.business ?? item?.email ?? failure.leadId}: ${failure.reason}`);
+          }
         } catch (err) {
-          failures.push(`${item.business ?? item.email ?? item.id}: ${errorMessage(err)}`);
+          failures.push(errorMessage(err));
         }
-        setDeleteProgress({ done: removed + failures.length, total: targets.length });
+        setDeleteProgress({
+          done: Math.min(targets.length, i + chunk.length),
+          total: targets.length,
+        });
       }
       if (removed > 0) {
         setNeedsVerificationFilter(false);
         setInvalidFilter(false);
         setChecked((prev) => prev.filter((id) => !targets.some((t) => t.id === id)));
       }
+      const skippedNote = skipped ? ` ${skipped} kept after the server re-check.` : "";
       if (failures.length > 0) {
-        const text = `Deleted ${removed} of ${targets.length} invalid-contact prospects. ${failures.length} could not be deleted: ${failures.slice(0, 3).join("; ")}${failures.length > 3 ? "; …" : ""}`;
+        const text = `Deleted ${removed} of ${targets.length} proven-unfit prospects.${skippedNote} ${failures.length} could not be deleted: ${failures.slice(0, 3).join("; ")}${failures.length > 3 ? "; …" : ""}`;
         setNotice({ tone: "bad", text });
         toast.error("Some prospects could not be deleted", text);
       } else {
-        setNotice({ tone: "ok", text: `Deleted ${removed} invalid-contact prospect${removed === 1 ? "" : "s"}.` });
-        toast.success("Invalid-contact prospects deleted", `${removed} removed.`);
+        setNotice({
+          tone: "ok",
+          text: `Deleted ${removed} proven-unfit prospect${removed === 1 ? "" : "s"}.${skippedNote}`,
+        });
+        toast.success("Proven-unfit prospects deleted", `${removed} removed.${skippedNote}`);
       }
     } finally {
       // Always reload: partial progress must be reflected even on failure.
@@ -581,15 +626,15 @@ export default function LeadsPage() {
           </Link>
         }
         more={
-          invalidContactLeads.length > 0
+          cleanupSummary.total > 0
             ? [
                 {
                   label:
                     busy === "clean_unverified"
-                      ? `Deleting… ${deleteProgress?.done ?? 0} of ${deleteProgress?.total ?? invalidContactLeads.length}`
-                      : "Delete invalid-contact prospects",
+                      ? `Deleting… ${deleteProgress?.done ?? 0} of ${deleteProgress?.total ?? cleanupSummary.total}`
+                      : "Delete proven-unfit prospects",
                   section: "List maintenance",
-                  hint: String(invalidContactLeads.length),
+                  hint: String(cleanupSummary.total),
                   tone: "danger" as const,
                   disabled: busy !== null,
                   onSelect: () => void cleanUnverified(),

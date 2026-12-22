@@ -77,7 +77,7 @@ test("write diagnostics explain 0 drafts when qualified already drafted / duplic
 
 test("write batch scans past ineligible candidates and never toasts empty success", () => {
   const pipeline = readFileSync("lib/pipeline-client.ts", "utf8");
-  assert.match(pipeline, /for \(const queued of queue\)/);
+  assert.match(pipeline, /for \(const lead of examinedQueue\)/);
   assert.match(pipeline, /No new drafts written/);
   const research = readFileSync("app/research/page.tsx", "utf8");
   assert.match(research, /result\.processed > 0\) toast\.success\("Emails written"/);

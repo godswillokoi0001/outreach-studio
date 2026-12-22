@@ -48,6 +48,7 @@ import {
 } from "./pipeline-client";
 import { computeDashboardStats, findFollowupCandidatesFromData } from "./outreach-utils";
 import { validateContactableLead, validateOperatorAddLead } from "./search/contactGate";
+import { isOperatorCreationTool, operatorCreationDecision } from "./operator-creation-guard";
 import {
   activeProviderEntry,
   patchActiveModel,
@@ -171,6 +172,33 @@ export async function executeAgentTool(
       env.onDataMutated();
     }
   };
+
+  // Creation guard: never create leads/campaigns/imports unless the user's
+  // own latest message explicitly asked for creation. Processing existing
+  // prospects must not invent stray competitor leads or campaigns.
+  const creationKind = isOperatorCreationTool(name, args);
+  if (creationKind) {
+    const decision = operatorCreationDecision({
+      kind: creationKind,
+      userText: env.userTextCorpus ?? "",
+      args,
+    });
+    if (!decision.allowed) {
+      if (creationKind === "discovery_save") {
+        // Preview-only discovery: run the search, save nothing.
+        args.save_to_leads = false;
+      } else if (creationKind === "campaign") {
+        // Plan-only: return the plan, create nothing.
+        args.auto_create = false;
+      } else {
+        return {
+          ok: false,
+          summary: decision.reason,
+          data: { error: decision.reason, blocked_creation: creationKind },
+        };
+      }
+    }
+  }
 
   const requireWorkspace = (): ToolExecutionResult | null => {
     if (env.hasWorkspaceToken()) return null;
@@ -939,7 +967,7 @@ export async function executeAgentTool(
 
       case "run_compose_batch": {
         const campaignId = asStr(args.campaign_id) || undefined;
-        const limit = asInt(args.limit, 1, 5, 2);
+        const limit = asInt(args.limit, 1, 50, 25);
         const res = await runComposeBatch(uid, campaignId, limit);
         notifyIfMutated(res.processed > 0);
         return {

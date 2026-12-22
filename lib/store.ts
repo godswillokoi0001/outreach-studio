@@ -1435,6 +1435,38 @@ export async function deleteLeadCascade(uid: string, leadId: string): Promise<vo
   invalidateDataCache("email_opens");
 }
 
+export interface BulkDeleteCleanupResult {
+  ok: boolean;
+  requested: number;
+  deletedIds: string[];
+  deleted: number;
+  counts: { invalid: number; suppressed: number; disqualified: number };
+  skipped: { leadId: string; reason: string }[];
+  failures: { leadId: string; reason: string }[];
+}
+
+/**
+ * One chunk (max 100) of bulk cleanup delete. The server re-reads and
+ * re-classifies every id for the verified owner, so only proven
+ * disqualified / suppressed / invalid prospects are removed.
+ */
+export async function bulkDeleteCleanupLeads(
+  leadIds: string[],
+): Promise<BulkDeleteCleanupResult> {
+  const res = await authedPost<BulkDeleteCleanupResult>("/api/leads/bulk-delete", {
+    leadIds,
+  });
+  if (!res?.ok) {
+    throw new Error("Could not delete those prospects. Please refresh the list and try again.");
+  }
+  invalidateDataCache("leads");
+  invalidateDataCache("messages");
+  invalidateDataCache("replies");
+  invalidateDataCache("lead_events");
+  invalidateDataCache("email_opens");
+  return res;
+}
+
 // ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------

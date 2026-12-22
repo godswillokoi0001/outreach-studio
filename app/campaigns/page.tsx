@@ -1151,7 +1151,7 @@ function CampaignDetail({
           <div className="row" style={{ marginTop: 10 }}>
             <BatchRunner type="research" campaignId={c.id} label="Research a batch" limit={2} disabled={!campaignCanRunBatches(c.status) || busy !== null} onDone={onDone} />
             <BatchRunner type="qualify" campaignId={c.id} label="Qualify a batch" limit={3} disabled={!campaignCanRunBatches(c.status) || busy !== null} onDone={onDone} />
-            <BatchRunner type="compose" campaignId={c.id} label="Write a batch" limit={2} disabled={!campaignCanRunBatches(c.status) || busy !== null} onDone={onDone} />
+            <BatchRunner type="compose" campaignId={c.id} label="Write next 25 emails" limit={25} disabled={!campaignCanRunBatches(c.status) || busy !== null} onDone={onDone} />
             <BatchRunner
               type="send"
               campaignId={c.id}

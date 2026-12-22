@@ -391,7 +391,7 @@ export const AGENT_TOOLS: FunctionDeclaration[] = [
       type: Type.OBJECT,
       properties: {
         campaign_id: { type: Type.STRING, description: "Optional campaign ID scope." },
-        limit: { type: Type.INTEGER, description: "How many emails to draft in this batch (1-5, default 2)." },
+        limit: { type: Type.INTEGER, description: "How many emails to draft in this batch (1-50, default 25)." },
       },
     },
   },

@@ -251,7 +251,11 @@ export function isConfirmationRequired(toolName: string, args?: Record<string, u
     toolName === "delete_lead" ||
     toolName === "approve_message" ||
     toolName === "approve_all_messages" ||
-    toolName === "suppress_email"
+    toolName === "suppress_email" ||
+    toolName === "add_lead" ||
+    toolName === "import_google_sheet" ||
+    (toolName === "plan_and_create_campaign" && args?.auto_create !== false) ||
+    (toolName === "discover_prospects" && Boolean(args?.save_to_leads))
   ) {
     return true;
   }
@@ -311,6 +315,34 @@ export function getConfirmationPrompt(
         detail: `Permanently block ${String(args?.email ?? "")} from receiving any future outreach emails.`,
         confirmLabel: "Suppress address",
         tone: "bad",
+      };
+    case "add_lead":
+      return {
+        title: "Add a new prospect",
+        detail: `Create lead "${String(args?.business ?? "")}"${args?.email ? ` (${String(args.email)})` : ""}. Only confirm if you asked for this exact prospect to be added.`,
+        confirmLabel: "Add prospect",
+        tone: "warn",
+      };
+    case "plan_and_create_campaign":
+      return {
+        title: "Create a new campaign",
+        detail: `Create a campaign from: "${String(args?.instruction ?? "").slice(0, 160)}". Only confirm if you asked for a new campaign.`,
+        confirmLabel: "Create campaign",
+        tone: "warn",
+      };
+    case "import_google_sheet":
+      return {
+        title: "Import prospects from a sheet",
+        detail: `Import up to ${Number(args?.limit) || 50} prospects from the linked Google Sheet into Leads.`,
+        confirmLabel: "Import prospects",
+        tone: "warn",
+      };
+    case "discover_prospects":
+      return {
+        title: "Save discovered prospects",
+        detail: `Search for ${String(args?.industry ?? "prospects")} and save the verified results into Leads.`,
+        confirmLabel: "Find and save",
+        tone: "warn",
       };
     case "manage_campaign": {
       const action = String(args?.action ?? "");
@@ -375,7 +407,7 @@ export function describeToolCall(toolName: string, args?: Record<string, unknown
     case "run_qualify_batch":
       return `Run qualification batch (up to ${Number(a.limit) || 3})`;
     case "run_compose_batch":
-      return `Draft outreach emails (up to ${Number(a.limit) || 2})`;
+      return `Draft outreach emails (up to ${Number(a.limit) || 25})`;
     case "run_followups_batch":
       return `Prepare due follow-ups (up to ${Number(a.limit) || 2})`;
     case "list_messages":

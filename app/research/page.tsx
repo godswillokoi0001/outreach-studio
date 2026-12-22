@@ -34,6 +34,7 @@ import { qualifyQueueDiagnostics } from "@/lib/qualify-batch";
 import { EMPTY_GEO, geoSummary, rememberLocation, type GeoSelection } from "@/lib/geo";
 import { authedPost, errorMessage } from "@/lib/client";
 import { buildLiveKnowledgeDigest, runComposeBatch } from "@/lib/pipeline-client";
+import { COMPOSE_BATCH_DEFAULT, COMPOSE_BATCH_LARGE, COMPOSE_BATCH_MAX, type ComposeBatchProgress } from "@/lib/compose-batch";
 import { createLead, getSettings, listCampaigns, listLeads } from "@/lib/store";
 import { label, statusTone } from "@/lib/format";
 import {
@@ -477,6 +478,8 @@ export default function ResearchPage() {
     total: number;
   } | null>(null);
   const researchControl = useRef({ paused: false, stopped: false });
+  const [composeProgress, setComposeProgress] = useState<ComposeBatchProgress | null>(null);
+  const composeStopRef = useRef(false);
   const researchRunningRef = useRef(false);
   const resumableSeqRef = useRef(0);
   const campaignIdRef = useRef(campaignId);
@@ -885,20 +888,29 @@ export default function ResearchPage() {
     }
   };
 
-  const runComposeFromMenu = async () => {
+  const runComposeFromMenu = async (limit: number = COMPOSE_BATCH_DEFAULT) => {
     if (!campaignId || busy !== null || researchBatch) return;
+    const all = limit >= COMPOSE_BATCH_MAX;
     const proceed = await confirmDialog({
-      title: "Write next 2 emails for qualified prospects?",
-      message: "Drafts are written from your knowledge base and land in Email review. Nothing is sent without your approval.",
+      title: all
+        ? "Write emails for all qualified prospects?"
+        : `Write next ${limit} emails for qualified prospects?`,
+      message:
+        "Drafts are written in safe batches from verified research and land in Email review. Progress saves as it goes and you can stop any time. Nothing is sent without your approval.",
       confirmLabel: "Write emails",
       tone: "info",
     });
     if (!proceed) return;
+    composeStopRef.current = false;
+    setComposeProgress({ done: 0, total: 0, processed: 0, errors: 0, remaining: 0 });
     setBusy("compose");
     setError(null);
     setNotice(null);
     try {
-      const result = await runComposeBatch(user.uid, campaignId, 2);
+      const result = await runComposeBatch(user.uid, campaignId, limit, {
+        onProgress: setComposeProgress,
+        shouldStop: () => composeStopRef.current,
+      });
       await reload(true);
       if (result.processed > 0) toast.success("Emails written", result.info);
       else if (result.errors.length > 0) toast.error("No emails written", result.info ?? result.errors[0]);
@@ -908,6 +920,7 @@ export default function ResearchPage() {
       setError(message);
       toast.error("Could not write emails", message);
     } finally {
+      setComposeProgress(null);
       setBusy(null);
     }
   };
@@ -1084,10 +1097,27 @@ export default function ResearchPage() {
                 }
                 more={[
                   {
-                    label: busy === "compose" ? "4 · Writing emails…" : "4 · Write next 2 emails",
+                    label:
+                      busy === "compose"
+                        ? `4 · Writing emails… ${composeProgress?.done ?? 0} of ${composeProgress?.total ?? 0}`
+                        : `4 · Write next ${COMPOSE_BATCH_DEFAULT} emails`,
                     section: "Next steps",
                     hint: "Qualified only",
-                    onSelect: () => void runComposeFromMenu(),
+                    onSelect: () => void runComposeFromMenu(COMPOSE_BATCH_DEFAULT),
+                    disabled: busy !== null || researchBatch !== null || !campaignCanRunBatches(active?.status),
+                  },
+                  {
+                    label: `4 · Write next ${COMPOSE_BATCH_LARGE} emails`,
+                    section: "Next steps",
+                    hint: "Qualified only",
+                    onSelect: () => void runComposeFromMenu(COMPOSE_BATCH_LARGE),
+                    disabled: busy !== null || researchBatch !== null || !campaignCanRunBatches(active?.status),
+                  },
+                  {
+                    label: "4 · Write all qualified emails",
+                    section: "Next steps",
+                    hint: `Up to ${COMPOSE_BATCH_MAX}`,
+                    onSelect: () => void runComposeFromMenu(COMPOSE_BATCH_MAX),
                     disabled: busy !== null || researchBatch !== null || !campaignCanRunBatches(active?.status),
                   },
                   { label: "5 · Review and send", section: "Next steps", onSelect: () => router.push("/review") },
@@ -1172,6 +1202,48 @@ export default function ResearchPage() {
                         width: `${
                           researchBatch.total > 0
                             ? Math.round((researchBatch.done / researchBatch.total) * 100)
+                            : 0
+                        }%`,
+                        animation: "none",
+                        transform: "none",
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+              {composeProgress && (
+                <div className="stack" style={{ gap: 6, marginTop: 12 }} role="status" aria-live="polite">
+                  <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span className="tiny strong" style={{ fontVariantNumeric: "tabular-nums" }}>
+                      Writing emails · {composeProgress.done} of {composeProgress.total} ·{" "}
+                      {composeProgress.processed} drafted
+                      {composeProgress.errors ? ` · ${composeProgress.errors} failed` : ""}
+                      {composeProgress.label ? ` · ${composeProgress.label}` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => {
+                        composeStopRef.current = true;
+                      }}
+                    >
+                      Stop after current emails
+                    </button>
+                  </div>
+                  <div
+                    className="progress-track"
+                    role="progressbar"
+                    aria-label="Bulk email writing progress"
+                    aria-valuemin={0}
+                    aria-valuemax={composeProgress.total}
+                    aria-valuenow={composeProgress.done}
+                    data-determinate="true"
+                  >
+                    <span
+                      style={{
+                        width: `${
+                          composeProgress.total > 0
+                            ? Math.round((composeProgress.done / composeProgress.total) * 100)
                             : 0
                         }%`,
                         animation: "none",
