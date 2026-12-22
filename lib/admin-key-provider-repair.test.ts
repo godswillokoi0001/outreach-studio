@@ -62,8 +62,31 @@ test("deliberate custom endpoints are never rewritten", () => {
   assert.equal(repairCustomAdminKeyRecord(real).provider, "custom");
   const unknown = customKey("LiteLLM home server", "https://proxy.example.com/v1");
   assert.equal(repairCustomAdminKeyRecord(unknown).provider, "custom");
-  const named = { ...customKey("Cohere"), provider: "cohere" as const };
-  assert.equal(repairCustomAdminKeyRecord(named), named);
+});
+
+test("already-named Mistral/auto repairs to Mistral defaults, preserving pause", () => {
+  const mistral = {
+    ...customKey("Mistral godswillokoi0003@gmail.com 2026-12-22"),
+    provider: "mistral" as const,
+    enabled: false,
+    healthStatus: "billing_blocked" as const,
+    lastError: "subscription needed",
+  };
+  const repaired = repairCustomAdminKeyRecord(mistral);
+  const meta = getProviderMeta("mistral");
+  assert.equal(repaired.provider, "mistral");
+  assert.equal(repaired.baseUrl, meta.baseUrl);
+  assert.deepEqual(repaired.models, meta.defaultModels);
+  assert.deepEqual(repaired.models.map((m) => m.id), [
+    "mistral-small-latest", "mistral-large-latest", "codestral-latest",
+  ]);
+  assert.equal(repaired.rpmLimit, meta.defaultRpmLimit);
+  assert.equal(repaired.rpdLimit, meta.defaultRpdLimit);
+  assert.equal(repaired.enabled, false);
+  assert.equal(repaired.healthStatus, "billing_blocked");
+  assert.equal(repaired.lastError, "subscription needed");
+  // Idempotent once repaired.
+  assert.equal(repairCustomAdminKeyRecord(repaired), repaired);
 });
 
 test("add-key resolution can never save named keys as Custom/auto", () => {
@@ -85,6 +108,14 @@ test("add-key resolution can never save named keys as Custom/auto", () => {
   assert.deepEqual(namedStaleDefaults.models, getProviderMeta("cohere").defaultModels);
   assert.equal(namedStaleDefaults.rpdLimit, 33);
 
+  const mistralAuto = resolveGatewayKeyInput({
+    provider: "mistral", label: "Mistral godswillokoi0003",
+    baseUrl: "", models: AUTO, rpmLimit: 60, rpdLimit: 5000,
+  });
+  assert.equal(mistralAuto.provider, "mistral");
+  assert.equal(mistralAuto.baseUrl, getProviderMeta("mistral").baseUrl);
+  assert.deepEqual(mistralAuto.models, getProviderMeta("mistral").defaultModels);
+
   const genuineCustom = resolveGatewayKeyInput({
     provider: "custom", label: "LiteLLM", baseUrl: "https://proxy.example.com/v1",
     models: AUTO, rpmLimit: 60, rpdLimit: 5000,
@@ -101,10 +132,19 @@ test("dialog, route, store and migration all carry the fix", () => {
   assert.match(admin, /effectiveAddModels\(\)/);
   const route = readFileSync(new URL("../app/api/admin/gateway/route.ts", import.meta.url), "utf8");
   assert.match(route, /resolveGatewayKeyInput/);
+  assert.match(route, /resolvedUpdate/);
   const store = readFileSync(new URL("./llm/store.ts", import.meta.url), "utf8");
   assert.match(store, /repairCustomAdminKeyRecord/);
+  assert.match(store, /isAutoOnlyModels\(storedModels\)/);
+  assert.match(store, /repairCustomAdminKeyRecord\(rec\)/);
   const migration = readFileSync(
     new URL("../supabase/migrations/20270213000000_relabel_custom_ai_keys.sql", import.meta.url), "utf8");
   for (const id of ["sambanova", "cohere", "mistral", "deepinfra"]) assert.match(migration, new RegExp(id));
   assert.match(migration, /provider = 'custom'/);
+  const mistralMigration = readFileSync(
+    new URL("../supabase/migrations/20270214000000_mistral_auto_models_defaults.sql", import.meta.url), "utf8");
+  assert.match(mistralMigration, /provider = 'mistral'/);
+  assert.match(mistralMigration, /mistral-small-latest/);
+  assert.doesNotMatch(mistralMigration, /health_status\s*=/);
+  assert.doesNotMatch(mistralMigration, /enabled\s*=/);
 });

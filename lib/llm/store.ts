@@ -6,6 +6,7 @@ import {
   getSearchProviderMeta,
   isSearchProviderId,
   normalizeSearchProviderId,
+  isAutoOnlyModels,
   normalizeGatewayProviderId,
   repairCustomAdminKeyRecord,
   type AdminAiKeyPublic,
@@ -453,17 +454,26 @@ export async function listAdminAiKeys(): Promise<AdminAiKeyRecord[]> {
       .map((row) => repairCustomAdminKeyRecord(row));
   }
 
-  // Persist Custom/auto -> named-provider repairs so the stored rows match
-  // what the gateway routes on (idempotent: repaired rows read back named).
+  // Persist Custom/auto -> named-provider repairs (including an already
+  // named provider such as Mistral still carrying auto models) so stored
+  // rows match what the gateway routes on. Idempotent once repaired.
   if (!error && Array.isArray(data)) {
     const storedById = new Map(
       data.map((row) => [String((row as Record<string, unknown>).id ?? ""), row as Record<string, unknown>]),
     );
     for (const rec of list) {
       const stored = storedById.get(rec.id);
-      if (stored && stored.provider !== rec.provider) {
-        await upsertAdminAiKeyRaw(rec, true);
-      }
+      if (!stored) continue;
+      const storedModels = Array.isArray(stored.models_json)
+        ? (stored.models_json as GatewayModelConfig[])
+        : null;
+      const repaired =
+        stored.provider !== rec.provider ||
+        (isAutoOnlyModels(storedModels) && !isAutoOnlyModels(rec.models)) ||
+        (stored.base_url ?? null) !== (rec.baseUrl ?? null) ||
+        Number(stored.rpm_limit) !== rec.rpmLimit ||
+        Number(stored.rpd_limit) !== rec.rpdLimit;
+      if (repaired) await upsertAdminAiKeyRaw(rec, true);
     }
   }
 
@@ -543,7 +553,8 @@ async function upsertAdminAiKeyRaw(rec: AdminAiKeyRecord, useSql?: boolean): Pro
 }
 
 export async function saveAdminAiKey(rec: AdminAiKeyRecord): Promise<AdminAiKeyRecord> {
-  const next = { ...rec, updatedAt: new Date().toISOString() };
+  // Server-side guard: a named provider can never be saved with auto models.
+  const next = { ...repairCustomAdminKeyRecord(rec), updatedAt: new Date().toISOString() };
   await upsertAdminAiKeyRaw(next);
   invalidateAdminAiCaches();
   return next;

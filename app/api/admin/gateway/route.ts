@@ -657,13 +657,23 @@ export async function POST(req: NextRequest) {
           if (!check.ok) return NextResponse.json({ error: check.error }, { status: 400 });
           rotated = encryptGatewayKey(check.value);
         }
+        const resolvedUpdate = resolveGatewayKeyInput({
+          provider: existing.provider,
+          label: body.label?.trim() || existing.label,
+          baseUrl: existing.baseUrl,
+          models: Array.isArray(body.models) ? body.models.slice(0, 120) : existing.models,
+          rpmLimit: typeof body.rpmLimit === "number" ? Math.max(1, body.rpmLimit) : existing.rpmLimit,
+          rpdLimit: typeof body.rpdLimit === "number" ? Math.max(1, body.rpdLimit) : existing.rpdLimit,
+        });
         const updated: AdminAiKeyRecord = {
           ...existing,
+          provider: resolvedUpdate.provider,
+          baseUrl: resolvedUpdate.baseUrl,
+          models: resolvedUpdate.models,
+          rpmLimit: resolvedUpdate.rpmLimit,
+          rpdLimit: resolvedUpdate.rpdLimit,
           ...(body.label?.trim() ? { label: body.label.trim() } : {}),
           ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
-          ...(typeof body.rpmLimit === "number" ? { rpmLimit: Math.max(1, body.rpmLimit) } : {}),
-          ...(typeof body.rpdLimit === "number" ? { rpdLimit: Math.max(1, body.rpdLimit) } : {}),
-          ...(Array.isArray(body.models) ? { models: body.models.slice(0, 120) } : {}),
           ...(rotated
             ? {
                 encryptedKey: rotated.encryptedKey,
