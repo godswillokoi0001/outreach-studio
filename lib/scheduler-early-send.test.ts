@@ -307,3 +307,56 @@ test("follow-up lane refuses to send a claimed row before its instant", async ()
   assert.equal(summary.sent, 0);
   assert.equal(summary.skipped, 1);
 });
+
+test("unknown-timezone follow-up snaps to standard prime, never 4 AM", async () => {
+  const { snapFollowupToPrimeWindow, nextStandardPrimeMs } = await import("./scheduler-plan");
+  // Initial sent early Tue 04:38 Lagos (03:38Z); +1d due Wed 03:38Z.
+  const snap = snapFollowupToPrimeWindow({
+    lead: null,
+    earliestDueMs: Date.parse("2026-12-23T03:38:00.000Z"),
+    now: new Date("2026-12-22T08:00:00.000Z"),
+  });
+  assert.equal(snap.scheduledFor, "2026-12-23T14:00:00.000Z");
+  // Weekend due rolls to Monday prime.
+  assert.equal(
+    new Date(nextStandardPrimeMs(Date.parse("2026-12-26T03:00:00.000Z"))).toISOString(),
+    "2026-12-28T14:00:00.000Z",
+  );
+  // Fallback timezone from the initial email is honoured.
+  const ny = snapFollowupToPrimeWindow({
+    lead: null,
+    earliestDueMs: Date.parse("2026-12-23T03:38:00.000Z"),
+    now: new Date("2026-12-22T08:00:00.000Z"),
+    fallbackTimeZone: "America/New_York",
+  });
+  assert.equal(ny.timeZone, "America/New_York");
+  assert.ok(Date.parse(ny.scheduledFor) >= Date.parse("2026-12-23T14:00:00.000Z"));
+});
+
+test("already-scheduled mail counts against the daily cap on its day", () => {
+  const booked = Array.from({ length: 25 }, (_, i) =>
+    new Date(Date.parse(PRIME_START_Z) + i * 60_000).toISOString(),
+  );
+  const plan = planEmailSchedule({
+    candidates: [{ id: "extra", lead: { location: "New York, NY" } as never }],
+    now: TIGHTEN_AT,
+    capacity: { usedToday: 0, dailyCap: 25 },
+    bookedSlots: booked,
+  });
+  // 25 already promised Tue -> the 26th rolls to Wed prime, not Tue.
+  assert.ok(plan.entries[0].scheduledFor.startsWith("2026-12-23"), plan.entries[0].scheduledFor);
+});
+
+test("AI outcome EWMA sinks repeated failure below proven success", async () => {
+  const { recordCandidateOutcome, getCandidateOutcome, clearRouterStateForTests } =
+    await import("./llm/router");
+  clearRouterStateForTests();
+  for (let i = 0; i < 6; i += 1) recordCandidateOutcome("google-key", "gemma", i === 0);
+  for (let i = 0; i < 6; i += 1) recordCandidateOutcome("cerebras-key", "gpt-oss-120b", true);
+  const google = getCandidateOutcome("google-key", "gemma");
+  const cerebras = getCandidateOutcome("cerebras-key", "gpt-oss-120b");
+  assert.ok(google && cerebras);
+  assert.ok(cerebras.ewma > 0.9);
+  assert.ok(google.ewma < 0.35);
+  clearRouterStateForTests();
+});

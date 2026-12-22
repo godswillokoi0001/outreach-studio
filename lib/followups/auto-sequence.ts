@@ -940,6 +940,7 @@ export async function ensureNextAutoFollowUp(
     campaign: input.campaign ?? null,
     earliestDueMs,
     now,
+    fallbackTimeZone: initialMessage.schedule_timezone ?? input.parentMessage.schedule_timezone ?? null,
   });
   const scheduledFor = avoidSlotCollision(snap.scheduledFor, input.bookedSlots ?? []);
 
@@ -1489,7 +1490,7 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
     supabaseServer
       .from("messages")
       .select(
-        "id, lead_id, campaign_id, step, kind, subject, body, service, status, gmail_id, thread_id, rfc_message_id, sent_at, opened_at, open_count, to_email, created_at, updated_at",
+        "id, lead_id, campaign_id, step, kind, subject, body, service, status, gmail_id, thread_id, rfc_message_id, sent_at, opened_at, open_count, to_email, schedule_timezone, created_at, updated_at",
       )
       .eq("owner_id", ownerId)
       .eq("kind", "initial")
@@ -1582,6 +1583,7 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
         campaign: null,
         earliestDueMs: (Number.isFinite(baseMs) ? baseMs : now.getTime()) + gapDays * 86_400_000,
         now,
+        fallbackTimeZone: initial.schedule_timezone ?? null,
       });
       const scheduledFor = avoidSlotCollision(snap.scheduledFor, bookedSlots);
       const copy = buildAutoFollowUpCopy({
@@ -1625,6 +1627,52 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
         .from("scheduled_followups")
         .insert(inserts.map((f) => ({ ...f, owner_id: ownerId })) as never);
       if (!insErr) followUps.push(...inserts);
+    }
+  }
+
+  // Repair off-prime scheduled follow-ups (e.g. created at 4 AM Lagos by
+  // inheriting an early initial send). Later only, exact-row guarded, so a
+  // concurrent claim/reschedule always wins and nothing moves earlier.
+  if (autoSettings.autoFollowUpEnabled) {
+    const leadById = new Map(leads.map((l) => [l.id, l]));
+    for (const f of followUps) {
+      if (f.status !== "scheduled" || !f.scheduled_for) continue;
+      const dueMs = Date.parse(f.scheduled_for);
+      if (!Number.isFinite(dueMs) || dueMs <= now.getTime()) continue;
+      const lead = leadById.get(f.lead_id);
+      if (!lead) continue;
+      const initial = (initialsByLead.get(lead.id) ?? [])[0];
+      const snap = snapFollowupToPrimeWindow({
+        lead,
+        campaign: null,
+        earliestDueMs: dueMs,
+        now,
+        fallbackTimeZone: f.schedule_timezone ?? initial?.schedule_timezone ?? null,
+      });
+      const snapMs = Date.parse(snap.scheduledFor);
+      if (!Number.isFinite(snapMs) || snapMs <= dueMs) continue;
+      const others = bookedSlots.filter((slot) => slot !== f.scheduled_for);
+      const repairedFor = avoidSlotCollision(snap.scheduledFor, others);
+      const { data: updated, error: repairError } = await supabaseServer
+        .from("scheduled_followups")
+        .update({
+          scheduled_for: repairedFor,
+          schedule_timezone: snap.timeZone,
+          schedule_reason: snap.reason,
+          updated_at: now.toISOString(),
+        } as never)
+        .eq("owner_id", ownerId)
+        .eq("id", f.id)
+        .eq("status", "scheduled")
+        .eq("scheduled_for", f.scheduled_for)
+        .select("id");
+      if (!repairError && Array.isArray(updated) && updated.length > 0) {
+        const idx = bookedSlots.indexOf(f.scheduled_for);
+        if (idx >= 0) bookedSlots[idx] = repairedFor;
+        f.scheduled_for = repairedFor;
+        f.schedule_timezone = snap.timeZone;
+        f.schedule_reason = snap.reason;
+      }
     }
   }
 

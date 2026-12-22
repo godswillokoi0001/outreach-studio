@@ -13002,9 +13002,10 @@ test("the scheduler never claims sent without a Gmail id and never fails silentl
 test("scheduled planning steps past minutes the queue already holds", async () => {
   const { planEmailSchedule } = await import("./scheduler-plan");
   const now = new Date("2026-12-01T14:00:00.000Z");
+  // Unknown timezone -> standard prime slot 14:00Z; booked prime minutes step past.
   const booked = [
-    new Date(now.getTime() + 5 * 60_000).toISOString(),
-    new Date(now.getTime() + 6 * 60_000).toISOString(),
+    new Date(now.getTime()).toISOString(),
+    new Date(now.getTime() + 1 * 60_000).toISOString(),
   ];
 
   const plan = planEmailSchedule({
@@ -13020,7 +13021,7 @@ test("scheduled planning steps past minutes the queue already holds", async () =
   const instants = plan.entries.map((entry) => entry.scheduledFor);
   assert.equal(new Set(instants).size, instants.length);
   for (const instant of instants) assert.ok(!booked.includes(instant));
-  assert.equal(instants[0], new Date(now.getTime() + 7 * 60_000).toISOString());
+  assert.equal(instants[0], new Date(now.getTime() + 2 * 60_000).toISOString());
 });
 
 test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and the first 60s", async () => {

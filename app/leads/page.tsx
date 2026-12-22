@@ -17,7 +17,7 @@ import { isLeadMissingVerifiedContact } from "@/lib/search/contactGate";
 import { isInvalidContactLead, leadContactVerification } from "@/lib/contact-verification";
 import { NarratorControl } from "@/components/NarratorControl";
 import { BulkVerifyContacts } from "@/components/BulkVerifyContacts";
-import { countEmailGate } from "@/lib/email-gate";
+import { countEmailGate, isVerifyContactEligible } from "@/lib/email-gate";
 import { AskAiResearchModal } from "@/components/AskAiResearchModal";
 import {
   createLead,
@@ -142,8 +142,11 @@ export default function LeadsPage() {
     clearPageState("leads:query");
   }, []);
 
+  // One definition with Research + BulkVerifyContacts: only leads still
+  // eligible for verification. Counting every unverified row (340 incl.
+  // sent/disqualified/suppressed) disagreed with the 203 verify queue.
   const unverifiedLeads = useMemo(
-    () => allLeads.filter((l) => isLeadMissingVerifiedContact(l).needsVerification),
+    () => allLeads.filter((l) => isVerifyContactEligible(l)),
     [allLeads],
   );
   // Deletion is only for proven-invalid contacts: a persisted invalid
@@ -229,7 +232,7 @@ export default function LeadsPage() {
         const hasSocialInResearch = Boolean((l.research as unknown as { socials?: unknown[] })?.socials?.length);
         if (!hasSocialInNotes && !hasSocialInResearch) return false;
       }
-      if (needsVerificationFilter && !isLeadMissingVerifiedContact(l).needsVerification) {
+      if (needsVerificationFilter && !isVerifyContactEligible(l)) {
         return false;
       }
       if (invalidFilter && !isInvalidContactLead(l)) {
@@ -699,7 +702,7 @@ export default function LeadsPage() {
                   Needs verification ({unverifiedLeads.length})
                 </button>
               )}
-              {invalidContactLeads.length > 0 && (
+              {(
                 <button
                     type="button"
                     className={`btn btn-sm ${invalidFilter ? "segmented-on" : ""}`}
