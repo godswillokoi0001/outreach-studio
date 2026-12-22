@@ -105,6 +105,7 @@ export async function POST(req: NextRequest) {
         {
           ok: true,
           requires2fa: false,
+          twoFactorEnabled: false,
           admin: {
             id: account.id,
             email: account.email,

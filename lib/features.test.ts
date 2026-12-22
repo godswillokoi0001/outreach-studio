@@ -4705,10 +4705,19 @@ test("Admin 2FA session gating, challenge rejection, reauth enforcement, and bac
   const reqWithoutReauth = new NextRequest("http://localhost/api/admin/audit-logs", {
     headers: { cookie: `${ADMIN_SESSION_COOKIE}=${verified.token}` },
   });
-  await assert.rejects(
-    () => requireAdmin(reqWithoutReauth, "super_admin", { requireReauth: true }),
-    /Re-authentication required/,
-  );
+  // Flag off (testing default): password session alone satisfies reauth.
+  const testingCtx = await requireAdmin(reqWithoutReauth, "super_admin", { requireReauth: true });
+  assert.equal(testingCtx.reauthenticated, true);
+  // Flag on: reauth enforcement returns.
+  process.env.ADMIN_2FA_ENABLED = "true";
+  try {
+    await assert.rejects(
+      () => requireAdmin(reqWithoutReauth, "super_admin", { requireReauth: true }),
+      /Re-authentication required/,
+    );
+  } finally {
+    delete process.env.ADMIN_2FA_ENABLED;
+  }
 
   // Support role must be blocked from super_admin operations
   const supportVerified = signAdminCookieToken({
@@ -6099,7 +6108,7 @@ test("admin 2FA login-only policy issues a 7-day trusted session and login metho
   assert.equal(ADMIN_TRUSTED_SESSION_TTL_SECONDS, 7 * 24 * 60 * 60);
 
   const policy = await getPlatformAuthPolicy();
-  assert.equal(policy.adminTwoFactor, "login_only");
+  assert.equal(policy.adminTwoFactor, "off"); // ADMIN_2FA_ENABLED defaults off for testing
   assert.equal(policy.loginMethods, "both");
 
   assert.equal(isLoginMethodAllowed({ loginMethods: "both" }, "google"), true);

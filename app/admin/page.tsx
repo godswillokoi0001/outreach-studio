@@ -73,6 +73,7 @@ export default function AdminPage() {
     setup?: { secret: string; otpauthUri: string; qrDataUrl?: string };
   }>({ pending: false });
   const [reauthActive, setReauthActive] = useState(false);
+  const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
 
   const [section, setSection] = useState<AdminSection>("overview");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -122,6 +123,7 @@ export default function AdminPage() {
       });
       const data = (await res.json().catch(() => ({}))) as {
         authenticated?: boolean;
+        twoFactorEnabled?: boolean;
         admin?: AuthenticatedAdminSummary;
         challengePending?: boolean;
         totpEnabled?: boolean;
@@ -131,7 +133,8 @@ export default function AdminPage() {
       };
       if (data.authenticated && data.admin) {
         setAdmin(data.admin);
-        setReauthActive(Boolean(data.admin.reauthActive));
+        setTwoFactorEnabled(Boolean(data.twoFactorEnabled));
+        setReauthActive(Boolean(data.admin.reauthActive) || !data.twoFactorEnabled);
         setChallenge({ pending: false });
       } else {
         setAdmin(null);
@@ -197,6 +200,12 @@ export default function AdminPage() {
   };
 
   const handleNeedReauth = (label: string, retryFn: (freshToken: string) => Promise<void>) => {
+    // Authenticator off for testing: never show confirm-it-is-you dialog.
+    if (!twoFactorEnabled) {
+      setReauthActive(true);
+      void retryFn("cookie");
+      return;
+    }
     setReauthModal({ open: true, label, pendingFn: retryFn });
   };
 
@@ -472,7 +481,7 @@ export default function AdminPage() {
           </Badge>
           <Badge tone="info">
             <Lock size={11} style={{ marginRight: 4 }} />
-            2FA Session
+            Admin Session
           </Badge>
 
           <ThemeToggle compact />

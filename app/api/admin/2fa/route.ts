@@ -9,6 +9,7 @@ import {
   verifyTotpCode,
 } from "@/lib/key-vault";
 import { requireAdmin } from "@/lib/platform/admin-auth";
+import { isAdminTwoFactorEnabled } from "@/lib/platform/admin-two-factor";
 import {
   checkAdminLoginLockout,
   clearAdminAuthFailures,
@@ -113,6 +114,14 @@ export async function POST(req: NextRequest) {
       });
 
       if (body.action === "reauth") {
+        if (!isAdminTwoFactorEnabled()) {
+          const res = NextResponse.json(
+            { ok: true, twoFactorEnabled: false },
+            { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+          );
+          setAdminReauthCookie(res, ctx.admin);
+          return res;
+        }
         const rawCode = String(body.code ?? body.backupCode ?? "").trim();
         let valid = false;
         if (/^\d{6}$/.test(rawCode.replace(/\s+/g, "")) && ctx.admin.totpSecretEncrypted) {

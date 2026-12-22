@@ -8,6 +8,7 @@ import {
   maskSecret,
 } from "../key-vault";
 import { supabaseServer } from "../supabase-server";
+import { isAdminTwoFactorEnabled } from "./admin-two-factor";
 import { listAdminAiKeys, listAiExecutionLogs } from "../llm/store";
 import { GEMINI_CURRENT_MODELS } from "../llm/types";
 import {
@@ -49,7 +50,7 @@ export interface PlatformAuthPolicy {
 }
 
 export const DEFAULT_AUTH_POLICY: PlatformAuthPolicy = {
-  adminTwoFactor: "login_only",
+  adminTwoFactor: "off",
   loginMethods: "both",
   updatedAt: new Date(0).toISOString(),
 };
@@ -66,10 +67,12 @@ export function isLoginMethodAllowed(
 
 export async function getPlatformAuthPolicy(): Promise<PlatformAuthPolicy> {
   const stored = await readSystemJson<Partial<PlatformAuthPolicy>>(PLATFORM_OWNER, DOC_PLATFORM_AUTH_POLICY);
-  const adminTwoFactor: AdminTwoFactorPolicy =
+  const storedPolicy: AdminTwoFactorPolicy =
     stored?.adminTwoFactor === "every_visit" || stored?.adminTwoFactor === "off"
       ? stored.adminTwoFactor
       : "login_only";
+  // Testing default: authenticator off unless ADMIN_2FA_ENABLED=true.
+  const adminTwoFactor: AdminTwoFactorPolicy = isAdminTwoFactorEnabled() ? storedPolicy : "off";
   const loginMethods: LoginMethodsPolicy =
     stored?.loginMethods === "google_only" || stored?.loginMethods === "email_password_only"
       ? stored.loginMethods
