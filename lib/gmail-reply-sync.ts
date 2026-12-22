@@ -21,6 +21,7 @@ import { supabaseServer } from "./supabase-server";
 import type { DetectedBounceNoticeInput } from "./scheduler-server";
 import { fallbackSuggestedReply, generateSuggestedReplyServer, type GeneratedSuggestedReply } from "./suggested-reply";
 import { getSupabaseSettingsServer } from "./supabase-server";
+import { classifyReplyContext } from "./reply-context";
 import type { Lead, Message } from "./types";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
@@ -93,6 +94,7 @@ export interface ReplySyncDeps {
   generateSuggestedReply?: (input: {
     ownerId: string;
     replyText: string;
+    subject?: string | null;
     classification: string;
     lead: ReplySyncLead;
   }) => Promise<GeneratedSuggestedReply>;
@@ -167,7 +169,7 @@ async function gmailGetJson<T>(token: string, path: string): Promise<T | null> {
   }
 }
 
-function classifyReplyFast(text: string): {
+export function classifyReplyFast(text: string): {
   classification: string;
   isOptOut: boolean;
 } {
@@ -175,8 +177,12 @@ function classifyReplyFast(text: string): {
   if (/\b(?:unsubscribe|remove me|stop emailing|take me off|opt out|do not contact|please stop)\b/.test(lower)) {
     return { classification: "unsubscribe", isOptOut: true };
   }
-  if (/\b(?:out of office|auto[- ]?reply|automatic reply|on vacation|away from (?:the )?office)\b/.test(lower)) {
-    return { classification: "out_of_office", isOptOut: false };
+  // No-pitch contexts (out of office / auto-reply / job application) are
+  // classified as what they are, never as interest, however warm the
+  // automated wording sounds.
+  const context = classifyReplyContext({ body: text });
+  if (context) {
+    return { classification: context.kind, isOptOut: false };
   }
   if (/\b(?:not interested|no thank|no thanks|we(?:'re| are) good|not at this time|pass for now)\b/.test(lower)) {
     return { classification: "not_interested", isOptOut: false };
@@ -324,11 +330,12 @@ function defaultDeps(): ReplySyncDeps {
         force: true,
       });
     },
-    generateSuggestedReply: async ({ ownerId, replyText, classification, lead }) => {
+    generateSuggestedReply: async ({ ownerId, replyText, subject, classification, lead }) => {
       const settings = await getSupabaseSettingsServer(ownerId).catch(() => null);
       return generateSuggestedReplyServer({
         ownerId,
         replyText,
+        subject,
         classification,
         lead: {
           id: lead.id,
@@ -477,12 +484,14 @@ export async function syncGmailRepliesForOwner(
         ? await deps.generateSuggestedReply({
             ownerId,
             replyText: bodyText || snippet,
+            subject: headers.subject ?? null,
             classification: fast.classification,
             lead: matchedLead,
           })
         : {
             suggestedReply: fallbackSuggestedReply({
               classification: fast.classification,
+              subject: headers.subject ?? null,
               body: bodyText || snippet,
               business: matchedLead.business,
               contactName: matchedLead.contact_name,
@@ -496,6 +505,7 @@ export async function syncGmailRepliesForOwner(
       generated = {
         suggestedReply: fallbackSuggestedReply({
           classification: fast.classification,
+          subject: headers.subject ?? null,
           body: bodyText || snippet,
           business: matchedLead.business,
           contactName: matchedLead.contact_name,

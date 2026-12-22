@@ -1,4 +1,5 @@
 // Pure deterministic suggested-reply fallback (client-safe, no server imports).
+import { classifyReplyContext } from "./reply-context";
 
 export interface SuggestedReplyInput {
   classification?: string | null;
@@ -35,6 +36,25 @@ export function fallbackSuggestedReply(input: SuggestedReplyInput): string {
   const bye = signOff(input.senderName);
   const business = (input.business ?? "").trim();
   const forBusiness = business ? ` for ${business}` : "";
+
+  // Context wins over the stored classification: an out-of-office notice, a
+  // machine auto-reply, or a job application must never receive a pitch,
+  // even if it was misclassified as "interested" upstream.
+  const context = classifyReplyContext({
+    subject: input.subject,
+    body: input.body,
+    classification: input.classification,
+  });
+  if (context?.kind === "out_of_office") {
+    const when = context.returnDate ? ` after ${context.returnDate}` : " once they are back";
+    return `${hi}\n\n[Wait — do not send this yet. This was an out-of-office auto-reply, so nobody has read your email. Follow up${when} instead.]\n\nThank you for the update. I'll follow up${when} — no need to reply to this in the meantime. Hope you have a good break.${bye}`;
+  }
+  if (context?.kind === "auto_reply") {
+    return `${hi}\n\n[Wait — do not send this yet. This was an automated acknowledgement, not a person replying. Replying now would pitch into a machine; wait for a human response.]\n\nThank you for confirming receipt. I'll wait to hear from the team.${bye}`;
+  }
+  if (context?.kind === "job_application") {
+    return `${hi}\n\nThank you for getting in touch, and for your interest in joining the team. I'm not the right person for hiring decisions, so I can't promise anything on that front — but I appreciate you reaching out, and I wish you well with your application.${bye}`;
+  }
 
   switch (cls) {
     case "unsubscribe":

@@ -16,6 +16,7 @@ export const WORKSPACE_ROUTES = [
   "/followups",
   "/follow-ups",
   "/growth-advisor",
+  "/help",
   "/integrations",
   "/knowledge",
   "/leads",

@@ -150,7 +150,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [signingIn, setSigningIn] = useState(false);
 
   const hydrateWorkspace = useCallback(async () => {
-    const [ready, status] = await Promise.all([ensureWorkspaceToken(), workspaceStatus()]);
+    let ready: boolean;
+    let status: Awaited<ReturnType<typeof workspaceStatus>>;
+    try {
+      [ready, status] = await Promise.all([ensureWorkspaceToken(), workspaceStatus()]);
+    } catch (err) {
+      // A failed connection check must be visible, not an unhandled
+      // rejection behind a button that appears to do nothing.
+      setWorkspaceIssue(classifyWorkspaceError(err));
+      return false;
+    }
     setWorkspaceToken(ready ? readWorkspaceToken() : null);
     setWorkspaceEmail(status.email);
     setWorkspacePersistent(Boolean(status.configured && status.connected));

@@ -9,6 +9,7 @@ import { WorkspaceHeader } from "@/components/ui/WorkspaceHeader";
 import { EmailBodyEditor } from "@/components/EmailBodyEditor";
 import { confirmDialog } from "@/components/Feedback";
 import { authedPost, errorMessage } from "@/lib/client";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import {
   deleteReplies,
   deleteReplyDraftMessage,
@@ -46,6 +47,8 @@ const CLASS_LABELS: Record<string, string> = {
   not_interested: "Not interested",
   referral: "Referral",
   out_of_office: "Out of office",
+  auto_reply: "Auto-reply",
+  job_application: "Job application",
   unsubscribe: "Asked to stop",
   bounce: "Bounced",
   other: "Other",
@@ -63,7 +66,10 @@ function classTone(classification: string | null): string | undefined {
       return "info";
     case "objection":
     case "out_of_office":
+    case "auto_reply":
       return "warn";
+    case "job_application":
+      return "info";
     case "not_interested":
     case "unsubscribe":
     case "bounce":
@@ -675,14 +681,18 @@ export default function ConversationsPage() {
       setSuggestionBusy(reply.id);
       setSuggestionError((current) => ({ ...current, [reply.id]: "" }));
       try {
-        const res = await authedPost<{ suggestedReply: string; source: string }>(
+        const res = await authedPost<{ suggestedReply: string; source: string; classification?: string }>(
           "/api/conversations/suggested-reply",
           { replyId: reply.id, force },
         );
         const text = (res.suggestedReply ?? "").trim();
         if (!text) throw new Error("No suggestion was returned. Try again.");
         setReplies((current) =>
-          current.map((r) => (r.id === reply.id ? { ...r, draft_reply: text } : r)),
+          current.map((r) =>
+            r.id === reply.id
+              ? { ...r, draft_reply: text, classification: res.classification ?? r.classification }
+              : r,
+          ),
         );
         setDrafts((current) =>
           current[reply.id]?.trim() && !force
@@ -700,10 +710,9 @@ export default function ConversationsPage() {
   );
 
   const copy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyTextToClipboard(text)) {
       setNotice("Suggested reply copied.");
-    } catch {
+    } else {
       setError("Copy failed. Select the text and copy it manually.");
     }
   };
@@ -864,6 +873,15 @@ export default function ConversationsPage() {
                     </p>
                   ) : null}
 
+                  {(reply.classification === "out_of_office" ||
+                    reply.classification === "auto_reply" ||
+                    reply.classification === "job_application") && (
+                    <Banner tone="warn">
+                      {reply.classification === "job_application"
+                        ? "This is a job application, not a buying reply. Thank them courteously — do not pitch."
+                        : "This is an automated message, not a person replying. Wait for a human response — do not pitch into it."}
+                    </Banner>
+                  )}
                   <div style={{ marginBottom: 10 }}>
                     <div className="label" style={{ marginBottom: 4 }}>
                       Suggested reply

@@ -2,6 +2,8 @@
 
 import React, { useState, ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
+import { copyTextToClipboard } from "@/lib/clipboard";
+import { toast } from "./Feedback";
 
 interface FormattedChatMessageProps {
   text: string;
@@ -108,14 +110,16 @@ function ChatCodeBlock({
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard) {
-        await navigator.clipboard.writeText(code);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      }
-    } catch {
-      // ignore clipboard permission errors
+    const ok = await copyTextToClipboard(code);
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } else {
+      toast({
+        tone: "bad",
+        title: "Copy failed",
+        message: "Your browser blocked clipboard access. Select the text and copy it manually.",
+      });
     }
   };
 
