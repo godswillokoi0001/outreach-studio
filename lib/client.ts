@@ -4,7 +4,12 @@ import { getAccessToken } from "./auth";
 import { ensureWorkspaceToken, readWorkspaceToken } from "./workspace";
 import { extractErrorMessageFromJson } from "./gemini-utils";
 import { aiConfigHeader, ensureAiConfigLoaded, setActiveAiConfig } from "./ai-client";
-import { toast } from "@/components/Feedback";
+import { showAiProviderBlocked, toast } from "@/components/Feedback";
+import {
+  buildAiProviderNotice,
+  findAiProviderNoticeInPayload,
+  type AiProviderNotice,
+} from "./ai-provider-notice";
 import {
   isRequestTimeout,
   requestDeadline,
@@ -89,6 +94,34 @@ function toastOnce(title: string, message: string): void {
   toast({ tone: "bad", title, message });
 }
 
+/**
+ * AI billing/quota/cooling blocks get the unmissable popup (providers, reason,
+ * human fix, Retry, Dismiss) instead of a small toast the user can miss.
+ * Retry re-runs the exact failed step once; a still-blocked 200 payload
+ * counts as failure, and success reloads so stale counts never linger.
+ */
+const AI_RETRY_SAFE_PATH =
+  /^\/api\/(ai\/|research\/|autopilot\/|operator|agent|review|gatekeeper|qualify|compose)/;
+
+function surfaceAiBlock(
+  notice: AiProviderNotice | null,
+  retryRequest?: () => Promise<unknown>,
+): boolean {
+  if (!notice) return false;
+  showAiProviderBlocked({
+    notice,
+    retry: retryRequest
+      ? async () => {
+          const result = await retryRequest();
+          const still = findAiProviderNoticeInPayload(result, notice.sourcePath);
+          if (still) throw new Error(still.title);
+          if (typeof window !== "undefined") window.location.reload();
+        }
+      : undefined,
+  });
+  return true;
+}
+
 export async function authedPost<T>(
   path: string,
   body?: unknown,
@@ -107,6 +140,8 @@ export async function authedPost<T>(
      * work, or null only when the caller signal is the sole deadline.
      */
     timeoutMs?: number | null;
+    /** Internal: the popup Retry re-run must not popup again mid-retry. */
+    suppressAiBlockPopup?: boolean;
   },
 ): Promise<T> {
   const sessionToken = await getAccessToken();
@@ -198,6 +233,8 @@ export async function authedPost<T>(
         canFallbackToPlatform?: boolean;
         retryable?: boolean;
         providerSummary?: string;
+        errorClass?: string;
+        retryAfterMs?: number;
       };
       const isPolicyStop =
         typeof errorObj.code === "string" &&
@@ -239,6 +276,8 @@ export async function authedPost<T>(
         canFallbackToPlatform?: boolean;
         retryable?: boolean;
         providerSummary?: string;
+        errorClass?: string;
+        retryAfterMs?: number;
       };
       error.status = res.status;
       if (detail) error.detail = detail;
@@ -247,7 +286,32 @@ export async function authedPost<T>(
       error.canFallbackToPlatform = errorObj.canFallbackToPlatform;
       error.retryable = isTransientStatus ? (errorObj.retryable ?? true) : errorObj.retryable;
       error.providerSummary = errorObj.providerSummary;
-      if (!options?.silent && !path.startsWith("/api/ai/")) {
+      error.errorClass = errorObj.errorClass;
+      error.retryAfterMs = errorObj.retryAfterMs;
+      const aiNotice = options?.suppressAiBlockPopup
+        ? null
+        : buildAiProviderNotice({
+            message,
+            code: errorObj.code,
+            status: res.status,
+            providerSummary: errorObj.providerSummary,
+            errorClass: errorObj.errorClass,
+            retryable: error.retryable,
+            retryAfterMs: errorObj.retryAfterMs,
+            sourcePath: path,
+          });
+      const surfaced = surfaceAiBlock(
+        aiNotice,
+        AI_RETRY_SAFE_PATH.test(path)
+          ? () =>
+              authedPost(path, body, {
+                ...options,
+                retryTransient: false,
+                suppressAiBlockPopup: true,
+              })
+          : undefined,
+      );
+      if (!surfaced && !options?.silent && !path.startsWith("/api/ai/")) {
         toastOnce("Something went wrong", message);
       }
       throw error;
@@ -279,6 +343,21 @@ export async function authedPost<T>(
       throw badPayloadError("The server returned an empty response. Please try again.");
     }
 
+    // Batch routes return 200 with the provider wall inside errors[] /
+    // mission message. Surface it exactly like a thrown AI failure.
+    if (!options?.suppressAiBlockPopup) {
+      surfaceAiBlock(
+        findAiProviderNoticeInPayload(data, path),
+        AI_RETRY_SAFE_PATH.test(path)
+          ? () =>
+              authedPost(path, body, {
+                ...options,
+                retryTransient: false,
+                suppressAiBlockPopup: true,
+              })
+          : undefined,
+      );
+    }
     return data as T;
   }
 
@@ -324,7 +403,10 @@ export async function authedGet<T>(
     } catch {
       data = null;
     }
-    if (res.ok) return data as T;
+    if (res.ok) {
+      surfaceAiBlock(findAiProviderNoticeInPayload(data, path), () => authedGet(path, options));
+      return data as T;
+    }
     const message =
       describeError(
         data && typeof data === "object" && "error" in data ? (data as { error: unknown }).error : null,
@@ -335,6 +417,22 @@ export async function authedGet<T>(
       await sleep(1_500);
       continue;
     }
+    surfaceAiBlock(
+      buildAiProviderNotice({
+        message,
+        code:
+          data && typeof data === "object" && "code" in data
+            ? String((data as { code: unknown }).code ?? "")
+            : null,
+        status: res.status,
+        providerSummary:
+          data && typeof data === "object" && "providerSummary" in data
+            ? String((data as { providerSummary: unknown }).providerSummary ?? "")
+            : null,
+        sourcePath: path,
+      }),
+      () => authedGet(path, options),
+    );
     throw new Error(isDeployRolloutMessage(message) || isDeployRolloutMessage(text) ? DEPLOY_ROLLOUT_MESSAGE : message);
   }
   throw new Error(DEPLOY_ROLLOUT_MESSAGE);

@@ -12,7 +12,8 @@ import {
 } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, RefreshCw, Settings, X } from "lucide-react";
+import { formatRetryAfter, type AiProviderNotice } from "@/lib/ai-provider-notice";
 
 export type FeedbackTone = "ok" | "bad" | "info";
 
@@ -49,6 +50,24 @@ const ConfirmContext = createContext<{ confirm: (input: ConfirmInput) => Promise
 });
 
 const TOAST_EVENT = "os:toast";
+const AI_BLOCK_EVENT = "os:ai-provider-blocked";
+const AI_DISMISS_KEY = "os:ai-block-dismissed";
+
+export interface AiBlockPopupInput {
+  notice: AiProviderNotice;
+  /** Re-run the exact step that failed. Resolves when it succeeds. */
+  retry?: () => Promise<void>;
+}
+
+/**
+ * The one unmissable popup for AI billing/quota/cooling blocks. Any module
+ * (client fetch layer, batch loops, agent) fires this; the provider renders
+ * it once, deduped, with provider rows, the human fix, Retry and Dismiss.
+ */
+export function showAiProviderBlocked(input: AiBlockPopupInput): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<AiBlockPopupInput>(AI_BLOCK_EVENT, { detail: input }));
+}
 const TOAST_TTL = 6500;
 
 /**
@@ -94,6 +113,9 @@ export function useConfirm() {
 export function FeedbackProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [request, setRequest] = useState<ConfirmRequest | null>(null);
+  const [aiBlock, setAiBlock] = useState<AiBlockPopupInput | null>(null);
+  const [aiRetrying, setAiRetrying] = useState(false);
+  const [aiRetryError, setAiRetryError] = useState<string | null>(null);
   const seq = useRef(0);
 
   const dismiss = useCallback((id: number) => {
@@ -123,6 +145,76 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
     window.addEventListener(TOAST_EVENT, onToast);
     return () => window.removeEventListener(TOAST_EVENT, onToast);
   }, [push]);
+
+  useEffect(() => {
+    const onAiBlock = (event: Event) => {
+      const detail = (event as CustomEvent<AiBlockPopupInput>).detail;
+      if (!detail?.notice) return;
+      // A batch loop can hit the same wall 50 times: show it once. After a
+      // deliberate dismiss, stay quiet for 30 minutes for the same wall.
+      try {
+        const raw = window.sessionStorage.getItem(AI_DISMISS_KEY);
+        if (raw) {
+          const dismissed = JSON.parse(raw) as { fingerprint: string; at: number };
+          if (
+            dismissed.fingerprint === detail.notice.fingerprint &&
+            Date.now() - dismissed.at < 30 * 60_000
+          ) {
+            return;
+          }
+        }
+      } catch {
+        /* storage unavailable: still show the popup */
+      }
+      setAiBlock((current) =>
+        current?.notice.fingerprint === detail.notice.fingerprint ? current : detail,
+      );
+      setAiRetryError(null);
+    };
+    window.addEventListener(AI_BLOCK_EVENT, onAiBlock);
+    return () => window.removeEventListener(AI_BLOCK_EVENT, onAiBlock);
+  }, []);
+
+  const dismissAiBlock = useCallback(() => {
+    setAiBlock((current) => {
+      if (current) {
+        try {
+          window.sessionStorage.setItem(
+            AI_DISMISS_KEY,
+            JSON.stringify({ fingerprint: current.notice.fingerprint, at: Date.now() }),
+          );
+        } catch {
+          /* ignore */
+        }
+      }
+      return null;
+    });
+    setAiRetrying(false);
+    setAiRetryError(null);
+  }, []);
+
+  const retryAiBlock = useCallback(async () => {
+    if (!aiBlock || aiRetrying) return;
+    if (!aiBlock.retry) {
+      window.location.reload();
+      return;
+    }
+    setAiRetrying(true);
+    setAiRetryError(null);
+    try {
+      await aiBlock.retry();
+      setAiBlock(null);
+      push({ tone: "ok", title: "AI step retried", message: "It went through this time." });
+    } catch (err) {
+      setAiRetryError(
+        err instanceof Error
+          ? err.message
+          : "Still blocked. Fix the provider issue above, then retry.",
+      );
+    } finally {
+      setAiRetrying(false);
+    }
+  }, [aiBlock, aiRetrying, push]);
 
   const confirmQueue = useRef<ConfirmRequest[]>([]);
   const confirm = useCallback(
@@ -274,6 +366,91 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                     autoFocus={request.tone !== "bad"}
                   >
                     {request.confirmLabel ?? "Confirm"}
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence>
+          {aiBlock && (
+            <motion.div
+              className="modal-backdrop confirm-backdrop ai-block-backdrop"
+              role="presentation"
+              onClick={dismissAiBlock}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.15 }}
+            >
+              <motion.div
+                className="modal confirm-modal ai-block-modal"
+                role="alertdialog"
+                aria-modal="true"
+                aria-label={aiBlock.notice.title}
+                aria-describedby="ai-block-summary"
+                onClick={(event) => event.stopPropagation()}
+                initial={{ opacity: 0, y: 16, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 10, scale: 0.98 }}
+                transition={{ type: "spring", stiffness: 360, damping: 30 }}
+              >
+                <div className="confirm-head">
+                  <span className="confirm-icon" data-tone="bad" aria-hidden="true">
+                    <AlertTriangle size={18} />
+                  </span>
+                  <h2>{aiBlock.notice.title}</h2>
+                  <button
+                    type="button"
+                    className="ai-block-close"
+                    aria-label="Dismiss"
+                    onClick={dismissAiBlock}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+                <p className="confirm-message" id="ai-block-summary">
+                  {aiBlock.notice.summary}
+                </p>
+                {aiBlock.notice.providers.length > 0 && (
+                  <ul className="ai-block-providers">
+                    {aiBlock.notice.providers.map((row) => (
+                      <li key={`${row.provider}-${row.state}`}>
+                        <strong>{row.provider}</strong>
+                        <span>{row.state}</span>
+                        <small>{row.action}</small>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p className="confirm-message">
+                  <strong>What to do:</strong> {aiBlock.notice.action}
+                  {formatRetryAfter(aiBlock.notice.retryAfterMs)
+                    ? ` Soonest automatic recovery: ${formatRetryAfter(aiBlock.notice.retryAfterMs)}.`
+                    : ""}
+                </p>
+                {aiRetryError && (
+                  <p className="confirm-message ai-block-retry-error" role="alert">
+                    Still blocked: {aiRetryError}
+                  </p>
+                )}
+                <div className="confirm-actions ai-block-actions">
+                  <Link href="/admin" className="btn" onClick={dismissAiBlock}>
+                    <Settings size={14} /> Admin → Providers
+                  </Link>
+                  <button type="button" className="btn" onClick={dismissAiBlock}>
+                    Dismiss
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void retryAiBlock()}
+                    disabled={aiRetrying}
+                    autoFocus
+                  >
+                    <RefreshCw size={14} className={aiRetrying ? "spin" : undefined} />
+                    {aiRetrying ? "Retrying…" : "Retry now"}
                   </button>
                 </div>
               </motion.div>

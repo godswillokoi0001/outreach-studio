@@ -318,3 +318,19 @@ html[data-theme="dark"] .chat-textarea:focus {
     bottom: 16px;
   }
 }
+
+/* ---------- AI provider blocked popup ---------- */
+.ai-block-backdrop { z-index: 140; }
+.ai-block-modal { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); overflow-y: auto; }
+.ai-block-close { margin-left: auto; border: 0; background: transparent; color: var(--muted); cursor: pointer; padding: 6px; border-radius: 8px; display: grid; place-items: center; }
+.ai-block-close:hover { background: var(--surface-2); color: var(--ink); }
+.ai-block-providers { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.ai-block-providers li { display: flex; flex-direction: column; gap: 1px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.ai-block-providers strong { font-size: 13px; color: var(--ink); }
+.ai-block-providers span { font-size: 12.5px; font-weight: 600; color: var(--bad); }
+.ai-block-providers small { font-size: 12px; color: var(--muted); line-height: 1.45; }
+.ai-block-retry-error { color: var(--bad); }
+.ai-block-actions { flex-wrap: wrap; }
+.ai-block-actions .btn { display: inline-flex; align-items: center; gap: 6px; }
+.spin { animation: ai-block-spin 0.9s linear infinite; }
+@keyframes ai-block-spin { to { transform: rotate(360deg); } }

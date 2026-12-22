@@ -138,6 +138,10 @@ const PROVIDER_LABELS: Record<string, string> = {
   groq: "Groq",
   nvidia: "NVIDIA",
   cloudflare: "Cloudflare",
+  openrouter: "OpenRouter",
+  zhipu: "Z.ai",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
 };
 
 /**
@@ -166,7 +170,13 @@ export function summarizeProviderStates(
         if (hops.length > 0 && !attempted) return `${label}: not tried (time budget)`;
         return `${label}: ready`;
       }
-      if (row.state === "paused" || row.state === "auth error") {
+      if (
+        row.state === "paused" ||
+        row.state === "auth error" ||
+        row.state === "billing blocked" ||
+        row.state === "quota exhausted" ||
+        row.state === "billing/auth blocked"
+      ) {
         return `${label}: ${row.state}`;
       }
       const hop = hops.find((h) => h.provider === row.provider);
