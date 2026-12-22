@@ -1629,8 +1629,8 @@ export default function ReviewPage() {
       return;
     }
     const ok = await confirmDialog({
-      title: "Re-pack scheduled queue to 1-min gaps?",
-      message: `Tightens ${unsentCount} unsent scheduled email${campaign ? " across ALL campaigns (not just the selected one)" : ""} — email${unsentCount === 1 ? "" : "s"} into exact 1-minute intervals starting 1 minute from now (overflowing past ${dailyCap}/day onto the next day). Anything already sent is skipped.`,
+      title: "Tighten scheduled queue gaps?",
+      message: `Checks ${unsentCount} unsent scheduled email${campaign ? " across ALL campaigns (not just the selected one)" : ""} and separates any that share the same minute into 1-minute gaps. No email is ever moved earlier than its scheduled prime-window time. Anything already sent is skipped.`,
       confirmLabel: `Re-pack ${unsentCount} Email${unsentCount === 1 ? "" : "s"}`,
     });
     if (!ok) return;
@@ -1645,11 +1645,11 @@ export default function ReviewPage() {
       }>("/api/emails/repack-scheduled", {});
       if (res.repacked > 0) {
         toast.success(
-          `Re-packed ${res.repacked} email${res.repacked === 1 ? "" : "s"} to 1-min gaps`,
-          res.firstSendAt ? `Next send starts in ~1 minute (${res.repacked} queued).` : undefined,
+          `Tightened ${res.repacked} email${res.repacked === 1 ? "" : "s"} into 1-min gaps`,
+          "No email was moved earlier than its scheduled time.",
         );
       } else {
-        toast.info("Nothing re-packed", "There were no unsent scheduled emails left to tighten.");
+        toast.info("Already tight", "No scheduled email needed moving, and none was moved earlier.");
       }
       await reload();
     } catch (err) {
@@ -2733,7 +2733,7 @@ export default function ReviewPage() {
                     className="btn btn-sm"
                     disabled={busy !== null}
                     onClick={() => void repackScheduled()}
-                    title="Move every unsent scheduled email to one-minute gaps, starting a minute from now"
+                    title="Separate same-minute scheduled emails into one-minute gaps — never earlier than their scheduled prime-window time"
                   >
                     <CalendarClock size={12} aria-hidden="true" />
                     {busy === "repack" ? "Tightening…" : "Tighten schedule"}
