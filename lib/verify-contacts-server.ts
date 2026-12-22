@@ -96,6 +96,7 @@ async function persistUnverified(ownerId: string, lead: Record<string, unknown>,
     email_verified: false,
     email_verified_at: now,
     research,
+    research_ok: false,
     updated_at: now,
   };
   if (needsContactStatusApplies(lead as never)) patch.status = "needs_contact";

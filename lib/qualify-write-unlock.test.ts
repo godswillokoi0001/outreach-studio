@@ -25,7 +25,7 @@ test("below-threshold scored leads do not starve newly verified queue", () => {
   assert.match(d.summary,/already scored below/);
 });
 test("diagnostics distinguish research/contact blockers",()=>{
-  const leads=[lead({id:"a",status:"needs_research"}),lead({id:"b",email_verified:false}),lead({id:"c",status:"queued_research"})];
+  const leads=[lead({id:"a",status:"needs_research",research_ok:false}),lead({id:"b",email_verified:false}),lead({id:"c",status:"queued_research",research_ok:false,research_at:null})];
   const d=qualifyQueueDiagnostics({leads,campaignId:"c1",minScoreForLead:()=>75});
   assert.equal(d.verifiedNeedsResearch,1); assert.equal(d.unverifiedResearched,1); assert.equal(d.verifiedNotResearched,1);
 });

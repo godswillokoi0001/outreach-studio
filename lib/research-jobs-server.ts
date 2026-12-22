@@ -9,7 +9,9 @@ import {
 } from "./email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "./send-failure";
 import { assessEmailGate, needsContactStatusApplies } from "./email-gate";
-import { researchQueueEligibility } from "./research-batch";
+import { hasCompleteResearch, researchQueueEligibility } from "./research-batch";
+import { buildResearchLeadPatch } from "./research-persist";
+import { assessResearchCompleteness } from "./research-completeness";
 import {
   RESEARCH_JOB_CHUNK_LIMIT,
   RESEARCH_JOB_LEASE_MS,
@@ -45,6 +47,8 @@ export const RESEARCH_LEAD_COLUMNS = [
   "campaign_id",
   "business",
   "contact_name",
+  "contact_name_verified",
+  "contact_name_evidence",
   "role",
   "email",
   "email_norm",
@@ -124,6 +128,9 @@ export function mapResearchLeadRow(row: Record<string, unknown>): Lead {
     campaign_id: row.campaign_id ? String(row.campaign_id) : null,
     business: row.business ? String(row.business) : null,
     contact_name: row.contact_name ? String(row.contact_name) : null,
+    contact_name_verified:
+      typeof row.contact_name_verified === "boolean" ? row.contact_name_verified : undefined,
+    contact_name_evidence: (row.contact_name_evidence as Lead["contact_name_evidence"]) ?? null,
     role: row.role ? String(row.role) : null,
     email: row.email ? String(row.email) : null,
     email_norm: row.email_norm ? String(row.email_norm) : null,
@@ -181,6 +188,10 @@ export interface LeadResearchOutcome {
   /** Email gate: true when no verified address — lead is needs_contact. */
   needsContact?: boolean;
   needsContactReason?: string;
+  /** Pipeline status written with the research patch. */
+  leadStatus?: Lead["status"];
+  researchOk?: boolean;
+  persisted?: boolean;
 }
 
 /** Verify/recover the address, then run the same independent research pipeline. */
@@ -204,16 +215,24 @@ export async function researchLeadNow(ownerId: string, lead: Lead): Promise<Lead
     persist: true,
   });
   const research = outcome.research;
+  // The research patch already transitioned status (researched /
+  // needs_research / needs_contact) and confirmed the row saved; a save
+  // failure throws above and the job retries instead of counting verified.
+  Object.assign(lead, outcome.lead);
   // Email gate (2026-12-21): verification during research, before
   // qualification/drafting. No verified address => needs_contact with the
-  // reason recorded; existing drafted/progressed leads are not demoted.
+  // specific reason recorded; progressed leads are not demoted.
   const gate = assessEmailGate(lead);
-  if (!gate.verified && needsContactStatusApplies(lead) && supabaseServer) {
-    const { error } = await supabaseServer
+  if (!gate.verified && needsContactStatusApplies(lead)) {
+    if (!supabaseServer) {
+      throw new Error(`Research saved for ${lead.business ?? lead.id} but needs-contact state could not be saved: database not configured.`);
+    }
+    const { data: saved, error } = await supabaseServer
       .from("leads")
       .update({
         status: "needs_contact",
         email_verified: false,
+        research_ok: false,
         research: {
           ...research,
           contact_verification_status: "Needs Contact Verification",
@@ -221,8 +240,17 @@ export async function researchLeadNow(ownerId: string, lead: Lead): Promise<Lead
         },
       } as never)
       .eq("id", lead.id)
-      .eq("owner_id", ownerId);
-    if (error) console.error(`[research-jobs] needs_contact persist failed for ${lead.id}: ${error.message}`);
+      .eq("owner_id", ownerId)
+      .select("id")
+      .maybeSingle();
+    if (error || !saved) {
+      throw new Error(
+        `Research saved for ${lead.business ?? lead.id} but needs-contact state could not be saved: ${error?.message ?? "lead row not found for this owner"}`,
+      );
+    }
+    lead.status = "needs_contact";
+    lead.email_verified = false;
+    lead.research_ok = false;
   }
   return {
     researchStatus: research.research_status === "verified" ? "verified" : "limited_public_info",
@@ -230,6 +258,9 @@ export async function researchLeadNow(ownerId: string, lead: Lead): Promise<Lead
     issueCount: research.verified_site_issues?.length ?? 0,
     needsContact: !gate.verified,
     needsContactReason: gate.verified ? undefined : gate.reason,
+    leadStatus: lead.status,
+    researchOk: outcome.researchOk && gate.verified,
+    persisted: outcome.persisted,
   };
 }
 
@@ -834,6 +865,37 @@ export async function claimAndProcessResearchJob(input: {
       continue;
     }
 
+    // Repair a stranded transition before reuse/skip: older research saves
+    // wrote the blob without moving status, so a complete lead could sit in
+    // needs_research forever. Rewriting the same patch (no provider call)
+    // lands status/fields; failure retries instead of counting verified.
+    const repairStrandedResearch = async (): Promise<string | null> => {
+      if (!lead.research || !lead.research_at) return null;
+      const complete = assessResearchCompleteness({
+        research: lead.research,
+        researchAt: lead.research_at,
+      }).complete;
+      const built = buildResearchLeadPatch({
+        lead,
+        research: lead.research,
+        researchAt: lead.research_at,
+        complete,
+      });
+      if (built.status === lead.status && lead.research_ok === complete) return null;
+      const { data: saved, error } = await client
+        .from("leads")
+        .update({ ...built.patch, updated_at: new Date().toISOString() } as never)
+        .eq("owner_id", input.ownerId)
+        .eq("id", lead.id)
+        .select("id")
+        .maybeSingle();
+      if (error || !saved) {
+        return `Research was already saved but its status could not be repaired: ${error?.message ?? "lead row not found for this owner"}`;
+      }
+      Object.assign(lead, built.lead);
+      return null;
+    };
+
     // Idempotency: if a previous attempt persisted fresh research after this
     // item started, reuse it instead of calling providers/sites a second time.
     const startedMs = item.started_at ? Date.parse(item.started_at) : NaN;
@@ -844,8 +906,15 @@ export async function claimAndProcessResearchJob(input: {
       Number.isFinite(researchedMs) &&
       researchedMs >= startedMs - 1_000
     ) {
-      const status: "verified" | "limited_public_info" =
-        lead.research.research_status === "verified" ? "verified" : "limited_public_info";
+      const repairError = await repairStrandedResearch();
+      if (repairError) {
+        await completeItem(item, "retry", { error: repairError });
+        retrying.push({ id: lead.id, error: repairError, retryAfterMs: null });
+        continue;
+      }
+      const status: "verified" | "limited_public_info" = hasCompleteResearch(lead)
+        ? "verified"
+        : "limited_public_info";
       const hookCount = lead.research.appreciation_hooks?.length ?? 0;
       const issueCount = lead.research.verified_site_issues?.length ?? 0;
       const persistedReuse = await completeItem(item, "completed", {
@@ -862,6 +931,45 @@ export async function claimAndProcessResearchJob(input: {
       processed.push(lead.id);
       results.push({ leadId: lead.id, business: lead.business, researchStatus: status, hookCount, issueCount });
       if (status === "verified") verified += 1;
+      continue;
+    }
+
+    if (!eligibility.eligible && hasCompleteResearch(lead)) {
+      // Stale queued item for research that is already complete: repair the
+      // stranded status and complete honestly instead of rescanning or
+      // reporting a skip while the lead stays unqualifiable.
+      const repairError = await repairStrandedResearch();
+      if (repairError) {
+        await completeItem(item, "retry", { error: repairError });
+        retrying.push({ id: lead.id, error: repairError, retryAfterMs: null });
+        continue;
+      }
+      const hookCount = lead.research?.appreciation_hooks?.length ?? 0;
+      const issueCount = lead.research?.verified_site_issues?.length ?? 0;
+      const persistedRepair = await completeItem(item, "completed", {
+        outcome: "verified",
+        result: {
+          leadId: lead.id,
+          business: lead.business,
+          researchStatus: "verified",
+          hookCount,
+          issueCount,
+          reused: true,
+          leadStatus: lead.status,
+          researchOk: true,
+          persisted: true,
+        },
+      });
+      if (!persistedRepair) {
+        failed.push({
+          id: lead.id,
+          error: "Research finished but the result could not be saved; it will be retried.",
+        });
+        continue;
+      }
+      processed.push(lead.id);
+      results.push({ leadId: lead.id, business: lead.business, researchStatus: "verified", hookCount, issueCount });
+      verified += 1;
       continue;
     }
 

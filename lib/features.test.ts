@@ -17139,8 +17139,9 @@ test("search cache payloads are capped at 8 KB and oversized inline images are s
   assert.ok(stored);
   assert.ok(utf8ByteLength(stored) <= MAX_CACHE_PAYLOAD_BYTES);
 
-  // The research writer strips before the row reaches Postgres.
-  const researchSrc = readFileSync("lib/research.ts", "utf8");
+  // The research writer strips before the row reaches Postgres (shared
+  // research patch builder used by every research path).
+  const researchSrc = readFileSync("lib/research-persist.ts", "utf8");
   assert.ok(researchSrc.includes("stripOversizedInlineImages(research)"));
   const dataRouteSrc = readFileSync("app/api/data/route.ts", "utf8");
   assert.ok(dataRouteSrc.includes("stripOversizedInlineImages(cleaned.research)"));

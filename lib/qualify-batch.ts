@@ -1,5 +1,29 @@
 import { hasVerifiedEmail } from "./email-gate";
-import type { Lead } from "./types";
+import { hasCompleteResearch } from "./research-batch";
+import type { Lead, LeadStatus } from "./types";
+
+/**
+ * Pre-qualification statuses. Complete research stranded in one of these
+ * (the durable research job saved research without transitioning status)
+ * is ready to score: qualification re-assesses the full research blob
+ * server-side, so this never qualifies on a stale claim alone.
+ */
+export const QUALIFY_READY_STATUSES = new Set<LeadStatus>([
+  "new",
+  "queued_research",
+  "needs_research",
+  "needs_contact",
+  "researched",
+]);
+
+export function isReadyToQualify(lead: Lead): boolean {
+  return (
+    QUALIFY_READY_STATUSES.has(lead.status) &&
+    hasVerifiedEmail(lead) &&
+    hasCompleteResearch(lead) &&
+    !hasStoredQualificationScore(lead)
+  );
+}
 
 /**
  * Qualify queue rules.
@@ -39,14 +63,7 @@ export function selectQualifyQueue(input: {
   const scoped = input.campaignId
     ? input.leads.filter((lead) => lead.campaign_id === input.campaignId)
     : input.leads;
-  return scoped
-    .filter(
-      (lead) =>
-        lead.status === "researched" &&
-        hasVerifiedEmail(lead) &&
-        !hasStoredQualificationScore(lead),
-    )
-    .slice(0, Math.max(0, input.limit));
+  return scoped.filter(isReadyToQualify).slice(0, Math.max(0, input.limit));
 }
 
 export function qualifyQueueDiagnostics(input: {
@@ -66,19 +83,18 @@ export function qualifyQueueDiagnostics(input: {
 
   for (const lead of scoped) {
     const verified = hasVerifiedEmail(lead);
-    if (lead.status === "researched" && verified && !hasStoredQualificationScore(lead)) {
+    const complete = hasCompleteResearch(lead);
+    const preQualification = QUALIFY_READY_STATUSES.has(lead.status);
+    if (isReadyToQualify(lead)) {
       readyToScore += 1;
-    } else if (lead.status === "researched" && verified && hasStoredQualificationScore(lead)) {
+    } else if (preQualification && verified && complete && hasStoredQualificationScore(lead)) {
       if ((lead.score ?? 0) >= input.minScoreForLead(lead)) alreadyScoredAtOrAboveMinimum += 1;
       else alreadyScoredBelowMinimum += 1;
-    } else if (verified && lead.status === "needs_research") {
+    } else if (verified && preQualification && lead.research_at && !complete) {
       verifiedNeedsResearch += 1;
-    } else if (
-      verified &&
-      ["new", "queued_research", "needs_contact"].includes(lead.status)
-    ) {
+    } else if (verified && preQualification && !complete) {
       verifiedNotResearched += 1;
-    } else if (lead.status === "researched" && !verified) {
+    } else if (complete && !verified && preQualification) {
       unverifiedResearched += 1;
     }
   }
