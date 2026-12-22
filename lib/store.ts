@@ -689,6 +689,7 @@ export async function listCampaigns(uid: string): Promise<Campaign[]> {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
       columns: listColumns("campaigns"),
       limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     return snap.docs
       .map((d) => mapCampaign(d.id, d.data()))
@@ -854,6 +855,7 @@ export async function listLeads(uid: string, options?: { force?: boolean }): Pro
       // and the page is bounded so a large table cannot stream wholesale.
       columns: listColumns("leads"),
       limit: MAX_LIST_LIMIT,
+      paginateAll: true,
       ...(options?.force ? { force: true } : {}),
     });
     return snap.docs
@@ -911,6 +913,7 @@ export async function listLeadIndex(uid: string): Promise<Lead[]> {
         "updated_at",
       ],
       limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     return snap.docs.map((d) => mapLead(d.id, d.data()));
   } catch (err) {
@@ -1553,6 +1556,7 @@ export async function listMessages(
       columns: listColumns("messages"),
       order: "created_at.desc",
       limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     return snap.docs
       .map((d) => mapMessage(d.id, d.data()))
@@ -1598,6 +1602,9 @@ export async function listMessageIndex(uid: string): Promise<Message[]> {
         "created_at",
         "updated_at",
       ],
+      order: "created_at.desc",
+      limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     return snap.docs.map((d) => mapMessage(d.id, d.data()));
   } catch (err) {
@@ -2178,6 +2185,7 @@ export async function listReplies(uid: string): Promise<Reply[]> {
       columns: listColumns("replies"),
       order: "created_at.desc",
       limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     return snap.docs
       .map((d) => mapReply(d.id, d.data()))
@@ -2244,6 +2252,9 @@ export async function listReplyIndex(uid: string): Promise<Reply[]> {
   try {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
       columns: ["id", "lead_id", "classification", "handled", "received_at", "created_at"],
+      order: "created_at.desc",
+      limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     return snap.docs.map((d) => mapReply(d.id, d.data()));
   } catch (err) {
@@ -2313,7 +2324,10 @@ export async function updateReplyHandled(uid: string, id: string, handled: boole
 export async function listSuppressions(uid: string): Promise<Suppression[]> {
   const path = `users/${uid}/suppressions`;
   try {
-    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)));
+    const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
+      limit: MAX_LIST_LIMIT,
+      paginateAll: true,
+    });
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -2438,6 +2452,7 @@ export async function listOpenEvents(uid: string): Promise<EmailOpen[]> {
       columns: ["id", "message_id", "lead_id", "opened_at"],
       order: "opened_at.desc",
       limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     return snap.docs
       .map((d) => mapOpen(d.id, d.data()))
@@ -2457,6 +2472,8 @@ export async function clearOpenEvents(uid: string): Promise<number> {
   try {
     const snap = await getDocs(query(collection(db, path), where("ownerId", "==", uid)), {
       columns: ["id"],
+      limit: MAX_LIST_LIMIT,
+      paginateAll: true,
     });
     const docs = snap.docs;
     // One write per 100 rows: the API applies batch ops in sequence, so a

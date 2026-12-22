@@ -6,11 +6,19 @@ import { AuthError, verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
 import { EgressCache, probeSignature, probeTimestampColumn } from "@/lib/egress-cache";
 import {
+  GATEKEEPER_STATUSES,
+  LEAD_STATUSES,
+  MESSAGE_STATUSES,
+  buildOwnerAggregates,
+} from "@/lib/owner-aggregates";
+import {
   DataTableError,
   buildOwnedWriteRow,
   cleanRowValues,
   dropUnsupportedColumn,
   guardMessageWrite,
+  isProtectedClientCategory,
+  isProtectedClientRecordId,
   isStatementTimeoutError,
   logDroppedColumns,
   normalizeWritePayload,
@@ -106,16 +114,17 @@ function resolveTable(name: string | null): string {
 }
 
 function assertSafeClientRecordId(id: string): void {
-  if (
-    id.startsWith("system_user_meta_") ||
-    id.startsWith("system_user_byok_") ||
-    id.startsWith("system_user_settings_") ||
-    id.startsWith("system_llm_") ||
-    id.startsWith("system_platform") ||
-    id.startsWith("system_admin_") ||
-    id.startsWith("system_job_") ||
-    id.startsWith("adm_log_")
-  ) {
+  // Every server-owned system_* record (password hash, BYOK/LLM vault,
+  // platform/admin docs) is off-limits to the browser, even for its owner.
+  // Only the client's own onboarding / structured-KB docs are exempt.
+  if (isProtectedClientRecordId(id)) {
+    throw new AuthError("Access to protected system security records is denied.", 403);
+  }
+}
+
+function assertSafeClientValues(table: string, values: unknown): void {
+  if (table !== "knowledge" || !values || typeof values !== "object") return;
+  if (isProtectedClientCategory((values as Row).category)) {
     throw new AuthError("Access to protected system security records is denied.", 403);
   }
 }
@@ -169,6 +178,8 @@ async function fetchExisting(table: string, id: string, ownerId: string): Promis
 
 /** Apply server-side invariants a browser write may never bypass. */
 async function guardWrite(table: string, id: string, ownerId: string, cleaned: Row): Promise<Row> {
+  assertSafeClientRecordId(id);
+  assertSafeClientValues(table, cleaned);
   if (table === "messages") {
     const existing = await fetchExisting(table, id, ownerId);
     const guarded = guardMessageWrite(existing, cleaned);
@@ -262,10 +273,13 @@ export async function GET(req: NextRequest) {
           .from(table as never)
           .select("id", { count: "exact", head: true })
           .eq("owner_id", user.ownerId);
-      const [review, replies, followups, latest] = await Promise.all([
+      const [review, replies, followups, followupLane, latest] = await Promise.all([
         head("messages").eq("status", "pending_approval"),
         head("replies").eq("handled", false),
         head("messages").eq("status", "scheduled").eq("kind", "followup"),
+        // Follow-ups live in their own lane now; the badge must count both
+        // or it disagrees with the Follow-ups screen.
+        head("scheduled_followups").eq("status", "scheduled"),
         sb
           .from("replies" as never)
           .select("received_at")
@@ -279,9 +293,65 @@ export async function GET(req: NextRequest) {
         {
           review: review.count ?? 0,
           replies: replies.count ?? 0,
-          followups: followups.count ?? 0,
+          followups: (followups.count ?? 0) + (followupLane.count ?? 0),
           latestReplyAt: latestRow?.received_at ?? "",
         },
+        { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+      );
+    }
+
+    // Headline counts for Dashboard/Leads/Research/Review/Analytics from
+    // exact HEAD counts — no rows cross the wire, and every screen can agree
+    // with the sidebar badges instead of counting a page-capped list.
+    if (params.get("aggregates") === "1") {
+      const sb = supabaseServer;
+      const head = (table: string) =>
+        sb.from(table as never).select("id", { count: "exact", head: true }).eq("owner_id", user.ownerId);
+      const startOfTodayUtc = new Date();
+      startOfTodayUtc.setUTCHours(0, 0, 0, 0);
+      const verifiedSent = () =>
+        head("messages").eq("status", "sent").not("gmail_id", "is", null).neq("gmail_id", "").not("sent_at", "is", null);
+      const queries: [string, PromiseLike<{ count: number | null; error: unknown }>][] = [
+        ["leads.total", head("leads")],
+        ["leads.researched", head("leads").eq("research_ok", true)],
+        ["messages.total", head("messages")],
+        ["messages.verifiedSent", verifiedSent()],
+        ["messages.verifiedSentToday", verifiedSent().gte("sent_at", startOfTodayUtc.toISOString())],
+        ["campaigns.total", head("campaigns")],
+        ["replies.total", head("replies")],
+        ["replies.unhandled", head("replies").eq("handled", false)],
+        ["emailOpens.total", head("email_opens")],
+        ["suppressions.total", head("suppressions")],
+        ["scheduledFollowups.total", head("scheduled_followups")],
+        ["scheduledFollowups.scheduled", head("scheduled_followups").eq("status", "scheduled")],
+        ["scheduledFollowups.sent", head("scheduled_followups").eq("status", "sent").not("gmail_id", "is", null).neq("gmail_id", "")],
+        ...LEAD_STATUSES.map((status): [string, PromiseLike<{ count: number | null; error: unknown }>] => [
+          `leads.status.${status}`,
+          head("leads").eq("status", status),
+        ]),
+        ...MESSAGE_STATUSES.map((status): [string, PromiseLike<{ count: number | null; error: unknown }>] => [
+          `messages.status.${status}`,
+          head("messages").eq("status", status),
+        ]),
+        ...["initial", "followup", "reply"].map((kind): [string, PromiseLike<{ count: number | null; error: unknown }>] => [
+          `messages.kind.${kind}`,
+          head("messages").eq("kind", kind),
+        ]),
+        ...GATEKEEPER_STATUSES.map((status): [string, PromiseLike<{ count: number | null; error: unknown }>] => [
+          `messages.gatekeeper.${status}`,
+          head("messages").eq("gatekeeper_status", status),
+        ]),
+      ];
+      const results = await Promise.all(queries.map(([, query]) => query));
+      const counts: Record<string, number> = {};
+      queries.forEach(([key], index) => {
+        // A missing optional table/column (pre-migration) counts as 0 rather
+        // than failing every headline number on the dashboard.
+        counts[key] = results[index].error ? 0 : results[index].count ?? 0;
+      });
+      recordEgressSample("/api/data?aggregates=1", 512);
+      return NextResponse.json(
+        { aggregates: buildOwnerAggregates(counts) },
         { headers: { "Cache-Control": "private, no-store, max-age=0" } },
       );
     }
@@ -368,7 +438,14 @@ export async function GET(req: NextRequest) {
           .or("category.is.null,and(category.not.like.system_*,category.not.like.growth_advisor_*)");
       }
 
-      if (order) scoped = scoped.order(order.column, { ascending: order.ascending });
+      if (order) {
+        scoped = scoped.order(order.column, { ascending: order.ascending });
+        // Stable tie-break so offset pagination never repeats/skips rows
+        // that share the sort value (e.g. identical created_at).
+        if (order.column !== "id") scoped = scoped.order("id", { ascending: true });
+      } else if (!id && window.offset > 0) {
+        scoped = scoped.order("id", { ascending: true });
+      }
       // Explicit, bounded page: a list read can never stream an unbounded table.
       if (!id) scoped = scoped.range(window.from, window.to);
 
@@ -403,24 +480,43 @@ export async function GET(req: NextRequest) {
       throw new Error(`Could not read ${table}: ${lastReadError.message}`);
     }
 
-    rows = rows.filter((row) => {
-      const rowId = String(row.id ?? "");
-      return (
-        !rowId.startsWith("system_user_meta_") &&
-        !rowId.startsWith("system_user_byok_") &&
-        !rowId.startsWith("system_user_settings_") &&
-        !rowId.startsWith("system_platform") &&
-        !rowId.startsWith("system_admin_") &&
-        !rowId.startsWith("system_job_") &&
-        !rowId.startsWith("adm_log_")
-      );
-    });
+    // Protected system records never leave through a list either — not even
+    // with include_internal=1 (that flag exists so delete-all-knowledge can
+    // see the client's own internal docs, not the password/key vaults).
+    rows = rows.filter((row) => !isProtectedClientRecordId(String(row.id ?? "")));
+    // Exact total (from the probe count, no extra query in the common case)
+    // so paginating clients know whether more pages exist instead of
+    // guessing from a full page. Knowledge with include_internal overstates
+    // (protected rows are filtered above), so it reports null there.
+    let total: number | null = null;
+    if (!id && !(table === "knowledge" && includeInternal)) {
+      const probed = signature ? Number(signature.split("|")[0]) : NaN;
+      if (Number.isFinite(probed) && probed >= 0) {
+        total = probed;
+      } else {
+        let countQuery = supabaseServer
+          .from(table as never)
+          .select("id", { count: "exact", head: true })
+          .eq("owner_id", user.ownerId);
+        if (table === "knowledge" && !includeInternal) {
+          countQuery = countQuery
+            .not("id", "like", "system_%")
+            .not("id", "like", "growth_advisor_%")
+            .not("id", "like", "adm_log_%")
+            .or("category.is.null,and(category.not.like.system_*,category.not.like.growth_advisor_*)");
+        }
+        const countRes = await countQuery;
+        total = countRes.error ? null : countRes.count ?? null;
+      }
+    }
     const body = id
       ? { row: rows[0] ?? null }
       : {
           rows: rows.map((row) => slimListRow(table, row)),
           limit: window.limit,
           offset: window.offset,
+          total,
+          hasMore: total !== null ? window.offset + rows.length < total : rows.length === window.limit,
         };
     recordEgressSample(
       `/api/data?table=${table}${id ? "&id" : "&list"}`,
@@ -501,6 +597,7 @@ export async function PATCH(req: NextRequest) {
     const table = resolveTable(params.get("table"));
     const id = params.get("id");
     if (!id) throw new AuthError("An id is required.", 400);
+    assertSafeClientRecordId(id);
 
     const body = (await req.json().catch(() => ({}))) as { values?: unknown };
     let values = await guardWrite(table, id, user.ownerId, cleanRowValues(table, body.values));

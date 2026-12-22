@@ -6,7 +6,9 @@ import {
   computePlatformHealthAndAlerts,
   getInternalPlatformPolicy,
   listAdminAuditLogs,
+  countAiExecutionRequests,
   listAdminUsersDirectory,
+  listAiExecutionTelemetry,
   listAiUsageEvents,
 } from "@/lib/platform/store-server";
 import { supabaseServer } from "@/lib/supabase-server";
@@ -44,9 +46,14 @@ export async function GET(req: NextRequest) {
 
     const sinceIso = sinceDate?.toISOString();
 
-    const [users, usageEvents, policy, adminAuditLogs, campaignsRes, leadsRes, prospectsCountRes, activityRes] = await Promise.all([
+    const [users, usageEvents, executionRows, executionCount, executionAnalyticsCount, policy, adminAuditLogs, campaignsRes, leadsRes, prospectsCountRes, activityRes] = await Promise.all([
       listAdminUsersDirectory(),
       listAiUsageEvents({ sinceIso, limit: 1000 }),
+      // Real AI traffic receipts to ai_execution_logs via the LLM gateway;
+      // ai_usage alone showed AI requests = 0 (see store-server).
+      listAiExecutionTelemetry({ sinceIso, limit: 5000 }),
+      countAiExecutionRequests({ sinceIso }),
+      countAiExecutionRequests({ sinceIso, feature: "analytics" }),
       getInternalPlatformPolicy(),
       listAdminAuditLogs(100),
       // Egress: head counts + 14-day window instead of 2,000/5,000-row scans.
@@ -81,8 +88,9 @@ export async function GET(req: NextRequest) {
     const activeUsers = users.filter((u) => inRange(u.lastActiveAt)).length;
     const campaignsCreated = campaignsRes.count ?? 0;
     const prospectsFound = prospectsCountRes.count ?? 0;
-    const analysesRun = usageEvents.filter((e) => e.feature === "analytics").length;
-    const totalAiRequests = usageEvents.length;
+    const analysesRun =
+      usageEvents.filter((e) => e.feature === "analytics").length + executionAnalyticsCount;
+    const totalAiRequests = usageEvents.length + executionCount;
     const totalEstimatedCost = usageEvents.reduce((sum, e) => sum + e.costUsd, 0);
 
     // Daily chart series (last 14 days)
@@ -95,6 +103,11 @@ export async function GET(req: NextRequest) {
     }
     for (const ev of usageEvents) {
       const day = ev.createdAt.slice(0, 10);
+      const slot = dailyMap.get(day);
+      if (slot) slot.requests += 1;
+    }
+    for (const row of executionRows) {
+      const day = row.createdAt.slice(0, 10);
       const slot = dailyMap.get(day);
       if (slot) slot.requests += 1;
     }

@@ -235,37 +235,41 @@ async function loadLiveAccountMetrics(
     return { summary: fallbackSummary, untouchedNewLeads: untouched, totalLeads: total };
   }
   try {
-    const [leadsRes, campsRes, msgsRes, repliesRes] = await Promise.all([
-      supabaseServer.from("leads").select("status,score").eq("owner_id", ownerId).limit(500),
-      supabaseServer.from("campaigns").select("status").eq("owner_id", ownerId).limit(100),
-      supabaseServer.from("messages").select("status,kind").eq("owner_id", ownerId).limit(500),
-      supabaseServer.from("replies").select("classification").eq("owner_id", ownerId).limit(200),
+    // Exact HEAD counts, not row samples: limit(500) samples undercounted
+    // every metric past 500 leads/messages and disagreed with the dashboard.
+    const head = (table: string) =>
+      supabaseServer!.from(table as never).select("id", { count: "exact", head: true }).eq("owner_id", ownerId);
+    const [totalLeadsRes, newRes, queuedRes, qualifiedRes, campsRes, sentRes, repliesRes] = await Promise.all([
+      head("leads"),
+      head("leads").eq("status", "new"),
+      head("leads").eq("status", "queued_research"),
+      head("leads").eq("status", "qualified"),
+      head("campaigns"),
+      head("messages").eq("status", "sent").not("gmail_id", "is", null).neq("gmail_id", ""),
+      head("replies"),
     ]);
-    const leads = (leadsRes.data ?? []) as { status?: string; score?: number | null }[];
-    const camps = (campsRes.data ?? []) as { status?: string }[];
-    const msgs = (msgsRes.data ?? []) as { status?: string }[];
-    const replies = (repliesRes.data ?? []) as { classification?: string }[];
-
-    const untouchedNewLeads = leads.filter((l) => l.status === "new" || l.status === "queued_research").length;
-    const qualifiedLeads = leads.filter((l) => l.status === "qualified").length;
-    const sentMessages = msgs.filter((m) => m.status === "sent").length;
-    const replyRatePct = sentMessages > 0 ? Math.round((replies.length / sentMessages) * 1000) / 10 : 0;
+    const totalLeads = totalLeadsRes.count ?? 0;
+    const untouchedNewLeads = (newRes.count ?? 0) + (queuedRes.count ?? 0);
+    const qualifiedLeads = qualifiedRes.count ?? 0;
+    const sentMessages = sentRes.count ?? 0;
+    const repliesCount = repliesRes.count ?? 0;
+    const replyRatePct = sentMessages > 0 ? Math.round((repliesCount / sentMessages) * 1000) / 10 : 0;
 
     return {
       summary: {
         ...fallbackSummary,
         liveWorkspaceMetrics: {
-          totalLeads: leads.length,
+          totalLeads,
           untouchedNewLeads,
           qualifiedAwaitingDraft: qualifiedLeads,
-          campaignsTotal: camps.length,
+          campaignsTotal: campsRes.count ?? 0,
           sentMessages,
-          repliesCount: replies.length,
+          repliesCount,
           replyRatePct,
         },
       },
       untouchedNewLeads,
-      totalLeads: leads.length,
+      totalLeads,
     };
   } catch {
     return { summary: fallbackSummary, untouchedNewLeads: 0, totalLeads: 0 };
