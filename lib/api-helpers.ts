@@ -125,6 +125,9 @@ export function handleApiError(err: unknown, route?: string, ownerId?: string): 
         ...(err.retryable ? { retryable: true } : {}),
         ...(typeof err.retryAfterMs === "number" ? { retryAfterMs: err.retryAfterMs } : {}),
         ...(err.providerSummary ? { providerSummary: err.providerSummary } : {}),
+        // Structured class so the client popup names the exact wall
+        // (billing vs quota vs cooling vs auth) without guessing wording.
+        ...(err.errorClass ? { errorClass: err.errorClass } : {}),
       },
       { status: err.status },
     );
