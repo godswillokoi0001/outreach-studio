@@ -1,4 +1,5 @@
 "use client";
+import { settingsDailyCap } from "@/lib/daily-cap";
 
 import Link from "next/link";
 import { useMemo } from "react";
@@ -353,11 +354,13 @@ export function DashboardView({
             </div>
           </div>
           {data.dueScheduledCount > 0 && (
-            <button type="button" className="btn btn-sm db-due" disabled={sendingDue} onClick={onSendDue}>
+            <button type="button" className="btn btn-sm db-due" disabled={sendingDue || derived.sentToday >= settingsDailyCap(data.settings.daily_limit)} title={derived.sentToday >= settingsDailyCap(data.settings.daily_limit) ? `Daily cap reached — ${derived.sentToday} of ${settingsDailyCap(data.settings.daily_limit)} sent today (Settings limit). Deferred mail keeps its fixed next eligible time.` : undefined} onClick={onSendDue}>
               <Clock size={13} aria-hidden="true" />
               {sendingDue
                 ? "Sending…"
-                : data.dueScheduledCount > 8
+                : derived.sentToday >= settingsDailyCap(data.settings.daily_limit)
+                  ? "Daily cap reached"
+                  : data.dueScheduledCount > 8
                   ? `Send next 8 of ${data.dueScheduledCount} due`
                   : `Send ${data.dueScheduledCount} due now`}
             </button>
@@ -367,12 +370,12 @@ export function DashboardView({
             <div>
               <span className="db-meta-label">Today</span>
               <strong className="num">
-                {derived.sentToday} of {data.settings.daily_limit ?? 200} sends used today
+                {derived.sentToday} of {settingsDailyCap(data.settings.daily_limit)} sends used today
               </strong>
               <span className="db-meta-note">
-                {derived.sentToday >= (data.settings.daily_limit ?? 200)
+                {derived.sentToday >= (settingsDailyCap(data.settings.daily_limit))
                   ? "Daily limit reached. Sending resumes tomorrow."
-                  : `${Math.max(0, (data.settings.daily_limit ?? 200) - derived.sentToday)} left today. Counts every Gmail send, follow-ups included.`}
+                  : `${Math.max(0, (settingsDailyCap(data.settings.daily_limit)) - derived.sentToday)} left today. Counts every Gmail send, follow-ups included.`}
               </span>
             </div>
           </div>

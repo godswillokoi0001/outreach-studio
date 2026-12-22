@@ -28,7 +28,6 @@ import {
 import { getSupabaseSettingsServer, supabaseServer } from "./supabase-server";
 import { resolveSenderForSend } from "./gmail-sender";
 import {
-  DEFAULT_DAILY_SEND_CAP,
   isScheduledDue,
   planEmailSchedule,
   planRepackSlots,
@@ -60,6 +59,7 @@ import {
   type VerifyRecoverResult,
 } from "./email-verification/verifyAndRecover";
 import { countVerifiedSentSince, isVerifiedSent } from "./send-counts";
+import { capDeferralEarliestMs, dailyCapBlockedReason, fixedDeferredSlot, settingsDailyCap } from "./daily-cap";
 import { detectBounceMessage, isBounceOrDaemonMessage } from "./gmail-bounce";
 import { syncGmailRepliesForOwner } from "./gmail-reply-sync";
 import {
@@ -1832,6 +1832,11 @@ export interface WorkerSummary {
   skippedReason?: string;
   errors: string[];
   blockedReason?: string | null;
+  dailyCapReached?: boolean;
+  dailyCap?: number;
+  sentToday?: number;
+  deferred?: number;
+  nextEligibleAt?: string | null;
 }
 
 /**
@@ -2638,6 +2643,11 @@ export async function processDueInitialEmails(
       context.leads,
     ).catch(() => undefined);
 
+    const capBookedSlots = new Set(
+      context.messages
+        .filter((m) => (m.status === "scheduled" || m.status === "sending") && m.scheduled_for)
+        .map((m) => new Date(m.scheduled_for as string).toISOString()),
+    );
     let accessToken: string | null = null;
     let authLoadError = "";
     try {
@@ -2880,7 +2890,7 @@ export async function processDueInitialEmails(
           continue;
         }
 
-        const effectiveDailyLimit = Math.max(1, context.settings.daily_limit || DEFAULT_DAILY_SEND_CAP);
+        const effectiveDailyLimit = settingsDailyCap(context.settings.daily_limit);
         if (context.sentToday >= effectiveDailyLimit) {
           const campaign = message.campaign_id
             ? context.campaigns.find((row) => row.id === message.campaign_id) ?? null
@@ -2888,14 +2898,20 @@ export async function processDueInitialEmails(
           const snap = snapFollowupToPrimeWindow({
             lead,
             campaign,
-            earliestDueMs: now.getTime() + 20 * 60 * 60_000,
+            earliestDueMs: capDeferralEarliestMs(now.getTime()),
             now,
           });
+          summary.dailyCapReached = true;
+          summary.dailyCap = effectiveDailyLimit;
+          summary.sentToday = context.sentToday;
+          summary.deferred = (summary.deferred ?? 0) + 1;
+          summary.nextEligibleAt = summary.nextEligibleAt && summary.nextEligibleAt < snap.scheduledFor ? summary.nextEligibleAt : snap.scheduledFor;
+          summary.blockedReason = dailyCapBlockedReason({ sentToday: context.sentToday, dailyCap: effectiveDailyLimit, deferred: summary.deferred, nextEligibleAt: summary.nextEligibleAt });
           if (await updateRowConfirmed(client, "messages", ownerId, message.id, {
               status: "scheduled",
-              scheduled_for: snap.scheduledFor,
+              scheduled_for: fixedDeferredSlot(snap.scheduledFor, capBookedSlots),
               schedule_timezone: snap.timeZone,
-              schedule_reason: "Daily send cap reached — moved to the next prime window.",
+              schedule_reason: "Daily send cap reached — deferred to the next eligible prime window at a fixed time.",
               processing_started_at: null,
               updated_at: new Date().toISOString(),
             })) {
@@ -3165,6 +3181,11 @@ export async function processDueFollowUps(
     }
 
     const db = client ?? requireClient();
+    const capBookedSlots = new Set(
+      context.messages
+        .filter((m) => (m.status === "scheduled" || m.status === "sending") && m.scheduled_for)
+        .map((m) => new Date(m.scheduled_for as string).toISOString()),
+    );
 
     for (let index = 0; index < claimed.length; index += 1) {
       const followUp = claimed[index];
@@ -3291,7 +3312,7 @@ export async function processDueFollowUps(
           continue;
         }
 
-        const effectiveDailyLimit = Math.max(1, context.settings.daily_limit || DEFAULT_DAILY_SEND_CAP);
+        const effectiveDailyLimit = settingsDailyCap(context.settings.daily_limit);
         if (context.sentToday >= effectiveDailyLimit) {
           const campaign = followUp.campaign_id
             ? context.campaigns.find((row) => row.id === followUp.campaign_id) ?? null
@@ -3299,14 +3320,20 @@ export async function processDueFollowUps(
           const snap = snapFollowupToPrimeWindow({
             lead,
             campaign,
-            earliestDueMs: now.getTime() + 20 * 60 * 60_000,
+            earliestDueMs: capDeferralEarliestMs(now.getTime()),
             now,
           });
+          summary.dailyCapReached = true;
+          summary.dailyCap = effectiveDailyLimit;
+          summary.sentToday = context.sentToday;
+          summary.deferred = (summary.deferred ?? 0) + 1;
+          summary.nextEligibleAt = summary.nextEligibleAt && summary.nextEligibleAt < snap.scheduledFor ? summary.nextEligibleAt : snap.scheduledFor;
+          summary.blockedReason = dailyCapBlockedReason({ sentToday: context.sentToday, dailyCap: effectiveDailyLimit, deferred: summary.deferred, nextEligibleAt: summary.nextEligibleAt });
           if (await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
               status: "scheduled",
-              scheduled_for: snap.scheduledFor,
+              scheduled_for: fixedDeferredSlot(snap.scheduledFor, capBookedSlots),
               schedule_timezone: snap.timeZone,
-              schedule_reason: "Daily send cap reached — moved to the next prime window.",
+              schedule_reason: "Daily send cap reached — deferred to the next eligible prime window at a fixed time.",
               processing_started_at: null,
               updated_at: new Date().toISOString(),
             })) {
@@ -3575,6 +3602,19 @@ export async function processScheduledBatch(
   summary.followupsProcessed = followupsSummary.sent;
   summary.errors = [...initialSummary.errors, ...followupsSummary.errors];
   summary.blockedReason = initialSummary.blockedReason ?? followupsSummary.blockedReason ?? null;
+  summary.dailyCapReached = Boolean(initialSummary.dailyCapReached || followupsSummary.dailyCapReached);
+  summary.dailyCap = initialSummary.dailyCap ?? followupsSummary.dailyCap;
+  summary.sentToday = Math.max(initialSummary.sentToday ?? 0, followupsSummary.sentToday ?? 0) || undefined;
+  summary.deferred = (initialSummary.deferred ?? 0) + (followupsSummary.deferred ?? 0);
+  summary.nextEligibleAt = [initialSummary.nextEligibleAt, followupsSummary.nextEligibleAt].filter(Boolean).sort()[0] ?? null;
+  if (summary.dailyCapReached && summary.dailyCap) {
+    summary.blockedReason = dailyCapBlockedReason({
+      sentToday: summary.sentToday ?? summary.dailyCap,
+      dailyCap: summary.dailyCap,
+      deferred: summary.deferred ?? 0,
+      nextEligibleAt: summary.nextEligibleAt,
+    });
+  }
 
   return summary;
 }

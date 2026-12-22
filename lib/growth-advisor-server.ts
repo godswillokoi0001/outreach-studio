@@ -782,7 +782,7 @@ Regional Compliance (${compliance.frameworkName}): ${compliance.requirements.joi
         followupDays: Array.isArray(data.schedule?.followupDays)
           ? data.schedule!.followupDays.map((d) => clampNum(d, 1, 30, 3)).slice(0, 5)
           : [3, 7],
-        dailyLimit: clampNum(data.schedule?.dailyLimit, 1, 100, input.settings.daily_limit || 25),
+        dailyLimit: clampNum(data.schedule?.dailyLimit, 1, 100, input.settings.daily_limit || 200),
       },
       goal: cleanStr(data.goal, 220) || rec?.suggestedAction.goal || "Generate qualified conversations",
       complianceChecklist: [

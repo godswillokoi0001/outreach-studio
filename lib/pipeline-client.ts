@@ -1132,16 +1132,19 @@ export async function flushDueScheduledSends(
   }
 }
 
+export interface ProcessDueResult {
+  ok: boolean; processed: number; sentCount: number; skippedReason: string | null;
+  blockedReason: string | null; dailyCapReached: boolean; dailyCap?: number | null;
+  sentToday?: number | null; deferred?: number; rescheduled?: number;
+  nextEligibleAt?: string | null; nextDueAt: string | null; errors: string[];
+}
+
 export async function processDueScheduledSends(
   uid: string,
   options: { limit?: number } = {},
-): Promise<{ ok: boolean; processed: number; sentCount: number; skippedReason: string | null; blockedReason: string | null; dailyCapReached: boolean; nextDueAt: string | null; errors: string[] }> {
+): Promise<ProcessDueResult> {
   void uid;
-  const result = await authedPost<{
-    ok: boolean; processed: number; sentCount: number; skippedReason: string | null;
-    blockedReason: string | null;
-    dailyCapReached: boolean; nextDueAt: string | null; errors: string[];
-  }>("/api/emails/process-due", { limit: options.limit ?? 8 }, { attachWorkspace: true, timeoutMs: 35_000 });
+  const result = await authedPost<ProcessDueResult>("/api/emails/process-due", { limit: options.limit ?? 8 }, { attachWorkspace: true, timeoutMs: 35_000 });
   invalidateDataCache("messages");
   return result;
 }

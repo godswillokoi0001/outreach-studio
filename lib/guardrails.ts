@@ -1,4 +1,5 @@
 import type { SendingTier } from "./global-knowledge/types";
+import { settingsDailyCap } from "./daily-cap";
 import { isPlaceholderOrSyntheticEmail } from "./search/contactGate";
 import { isHardDisqualifierReason, isInfrastructureFailureReason } from "./qualification";
 import type { Campaign, Lead, LeadStatus, Message } from "./types";
@@ -211,11 +212,11 @@ export function checkSendingTierDeliverability(input: {
   sendsTodayCount?: number | null;
   isColdTouch1?: boolean;
 }): DeliverabilityCheckResult {
-  const configured = Math.max(1, Number(input.configuredDailyLimit) || 25);
+  const configured = settingsDailyCap(input.configuredDailyLimit);
   const effectiveDailyCap =
     input.tier === "free_gmail_starter"
       ? Math.min(configured, FREE_GMAIL_STARTER_DAILY_CAP)
-      : Math.min(configured, 200);
+      : configured;
 
   const combined = `${input.subject ?? ""}\n${input.body ?? ""}`;
   const urls = combined.match(URL_REGEX) ?? [];

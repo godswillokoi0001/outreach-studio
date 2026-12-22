@@ -46,10 +46,10 @@ export async function POST(req: NextRequest) {
       if (msgDue && fuDue) nextDueAt = msgDue < fuDue ? msgDue : fuDue;
       else nextDueAt = msgDue ?? fuDue;
     }
-    const dailyCapReached = summary.errors.some((error) => /daily send cap|daily send limit/i.test(error));
-    const blockedReason =
-      summary.blockedReason ??
-      (dailyCapReached ? "Daily send limit reached. Remaining emails were moved to the next prime sending window." : null);
+    const dailyCapReached =
+      Boolean(summary.dailyCapReached) ||
+      summary.errors.some((error) => /daily send cap|daily send limit/i.test(error));
+    const blockedReason = summary.blockedReason ?? null;
     return NextResponse.json(
       {
         ok: workerSummaryHealth(summary).ok,
@@ -63,6 +63,11 @@ export async function POST(req: NextRequest) {
         skippedReason: summary.errors[0] ?? null,
         blockedReason,
         dailyCapReached,
+        dailyCap: summary.dailyCap ?? null,
+        sentToday: summary.sentToday ?? null,
+        deferred: summary.deferred ?? summary.rescheduled ?? 0,
+        rescheduled: summary.rescheduled,
+        nextEligibleAt: summary.nextEligibleAt ?? nextDueAt,
         nextDueAt,
         errors: summary.errors,
       },
@@ -78,6 +83,11 @@ export async function POST(req: NextRequest) {
         skippedReason: message,
         blockedReason: message,
         dailyCapReached: false,
+        dailyCap: null,
+        sentToday: null,
+        deferred: 0,
+        rescheduled: 0,
+        nextEligibleAt: null,
         nextDueAt: null,
         errors: [message],
       },
