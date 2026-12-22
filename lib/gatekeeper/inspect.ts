@@ -6,7 +6,7 @@
  */
 
 import { splitSenderName } from "../signoff";
-import { describeGreetingProblem, evaluateGreetingName } from "../contact-name";
+import { describeGreetingProblem, evaluateGreetingName, isTeamGreetingName } from "../contact-name";
 import { auditCopy, replaceJargon } from "../copy-quality";
 import { formatEmailHtml } from "../email-format";
 import { hasRawMarkdownLink } from "../email-mime";
@@ -397,7 +397,7 @@ export function inspectEmailDeterministically(
   /* 2. Decision-maker name and title --------------------------------- */
   const greeting = greetingOf(body);
   const greetingName = greeting?.name ?? null;
-  const genericGreeting = !greetingName || /^(there|team|all|friends)$/i.test(greetingName) || /\bteam$/i.test(greetingName);
+  const genericGreeting = !greetingName || /^(there|team|all|friends)$/i.test(greetingName) || isTeamGreetingName(greetingName, { website: lead?.website, email: lead?.email });
   const evidence = lead?.contact_name_evidence ?? null;
   const evidenceUrl = evidence?.sourceUrl ?? "";
   const leadDomain = hostOf(lead?.website);
@@ -436,6 +436,8 @@ export function inspectEmailDeterministically(
     companyName: lead?.business ?? null,
     role: lead?.role ?? null,
     verified: nameVerified,
+    website: lead?.website ?? null,
+    email: lead?.email ?? null,
   });
   if (greetingName && !greetingVerdict.ok) {
     checks.push({
@@ -752,6 +754,8 @@ export function buildDeterministicFix(
     companyName: input.lead?.business ?? null,
     role: input.lead?.role ?? null,
     verified: evidenceOk,
+    website: input.lead?.website ?? null,
+    email: input.lead?.email ?? null,
   });
   if (greeting?.name && !greetingVerdict.ok) {
     body = body.replace(
@@ -759,7 +763,7 @@ export function buildDeterministicFix(
       greetingVerdict.suggested,
     );
     changes.push(`replaced the polluted greeting with “${greetingVerdict.suggested}”`);
-  } else if (greeting?.name && !/^(there|team|all|friends)$/i.test(greeting.name) && !/\bteam$/i.test(greeting.name) && !evidenceOk) {
+  } else if (greeting?.name && !/^(there|team|all|friends)$/i.test(greeting.name) && !isTeamGreetingName(greeting.name, { website: input.lead?.website, email: input.lead?.email }) && !evidenceOk) {
     body = body.replace(
       /^\s*(hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,
       greetingVerdict.suggested,

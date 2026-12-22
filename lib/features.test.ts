@@ -5056,18 +5056,18 @@ test("key analytics aggregates real receipts per key (calls, success rate, laten
 });
 
 test("placeholder stripping can never leave an empty greeting in a draft", () => {
-  assert.equal(normalizeEmailGreeting("Hi {{first_name}},\n\nBody here.", null, null, false), "Hi there,\n\nBody here.");
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, null, false).startsWith("Hi there,"), true);
-  assert.equal(normalizeEmailGreeting("Hi N/A,\n\nBody.", null, null, false).startsWith("Hi there,"), true);
-  assert.equal(normalizeEmailGreeting("Hi Church Office,\n\nBody.", null, "Church Office", false).startsWith("Hi there,"), true);
+  assert.equal(normalizeEmailGreeting("Hi {{first_name}},\n\nBody here.", null, null, false), "Hello team,\n\nBody here.");
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, null, false).startsWith("Hello team,"), true);
+  assert.equal(normalizeEmailGreeting("Hi N/A,\n\nBody.", null, null, false).startsWith("Hello team,"), true);
+  assert.equal(normalizeEmailGreeting("Hi Church Office,\n\nBody.", null, "Church Office", false).startsWith("Hello team,"), true);
   // A role title alone is a placeholder, never a greeting.
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor", false).startsWith("Hi there,"), true);
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", null, "Senior Pastor", false).startsWith("Hello team,"), true);
   assert.equal(normalizeEmailGreeting("Hi Senior Pastor,\n\nBody.", null, "Senior Pastor", false, "Grace Church").startsWith("Hello Grace Church team,"), true);
   // An unverified name must never reach the greeting, even with a pastoral role.
-  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hi there,"), true);
+  assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", false).startsWith("Hello team,"), true);
   // Verified: title + single first name is the only named greeting allowed.
   assert.equal(normalizeEmailGreeting("Hi ,\n\nBody.", "Dana Whitfield", "Pastor", true).startsWith("Hi Pastor Dana,"), true);
-  assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, false), "Hi there,\n\nBody.");
+  assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, false), "Hello team,\n\nBody.");
   assert.equal(normalizeEmailGreeting("Hi Dana,\n\nBody.", "Dana Whitfield", null, true), "Hi Dana,\n\nBody.");
 
   assert.equal(isUsableContactName("jbw2xmu5GVR"), false);

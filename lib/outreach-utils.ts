@@ -91,6 +91,7 @@ export function normalizeEmailGreeting(
   role?: string | null,
   contact_name_verified?: boolean,
   companyName?: string | null,
+  context: { website?: string | null; email?: string | null } = {},
 ): string {
   if (!body.trim()) return body;
   const lines = body.split("\n");
@@ -106,7 +107,7 @@ export function normalizeEmailGreeting(
   const trailing = commaAt >= 0 ? restTrimmed.slice(commaAt + 1).trim() : "";
 
   // "Hi there," / "Hello again," / "Hello <Church> team," are already clean.
-  if (/^(?:there|again|all)$/i.test(namePart) || isTeamGreetingName(namePart)) return body;
+  if (/^(?:there|again|all)$/i.test(namePart) || isTeamGreetingName(namePart, context)) return body;
   if (!namePart && !restTrimmed) return body;
   if (!namePart && /\.$/.test(restTrimmed)) return body;
 
@@ -119,6 +120,8 @@ export function normalizeEmailGreeting(
     companyName,
     role,
     verified: contact_name_verified,
+    website: context.website ?? null,
+    email: context.email ?? null,
   });
   // A short, clean, human name already in the greeting is left alone (the
   // Gatekeeper still checks whether it was verified). Pollution always wins.
@@ -137,6 +140,8 @@ export function normalizeEmailGreeting(
     companyName,
     role,
     verified: contact_name_verified === true,
+    website: context.website ?? null,
+    email: context.email ?? null,
   }).replace(/,$/, "");
   lines[idx] = `${indent}${trailing ? `${greeting}, ${trailing}` : `${greeting},`}`;
   return lines.join("\n");

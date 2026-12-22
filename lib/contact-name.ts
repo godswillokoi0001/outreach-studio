@@ -13,7 +13,8 @@ export type ContactNameProblem =
   | "blacklisted_token"
   | "polluted_name_mixed_with_org"
   | "role_placeholder"
-  | "unverified_name";
+  | "unverified_name"
+  | "domain_name";
 
 /** Words that are never part of a human's name: nav, UI, org or role nouns. */
 export const NAME_BLOCKLIST: ReadonlySet<string> = new Set([
@@ -50,6 +51,71 @@ function isTitleToken(token: string): boolean {
   return TITLES.has(token.replace(/\./g, ""));
 }
 
+const DOMAIN_TOKEN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|church|ministry|faith|co|io|us|uk|ca|au|nz|info|biz|me|tv|cc|site|online|life|community|family|today|world|global|digital|agency|studio|design|media|group|center|centre|school|education|health|care|legal|law|dental|clinic|services|solutions|consulting|partners|associates|foundation|charity|ngo|gov|edu|mil|int|aero|asia|eu|de|fr|es|it|nl|be|ch|at|se|no|dk|fi|ie|pt|pl|za|ng|gh|ke|in|pk|bd|lk|ph|sg|hk|jp|kr|cn|br|mx|ar|cl|pe|ve|co\.uk|org\.uk|com\.au|co\.nz|co\.za)$/i;
+
+function hostFromValue(raw: string | null | undefined): string {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (!value) return "";
+  const emailHost = value.includes("@") ? value.split("@").pop() ?? "" : "";
+  const candidate = (emailHost || value)
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .split(/[/?#\s]/)[0]
+    .replace(/[.,;:]+$/, "");
+  return DOMAIN_TOKEN_RE.test(candidate) ? candidate : "";
+}
+
+function domainStem(host: string): string {
+  const labels = host.split(".").filter(Boolean);
+  if (labels.length < 2) return "";
+  const suffix2 = labels.slice(-2).join(".");
+  const stemLabels = /^(?:co|org|com|net|ac|gov)\.[a-z]{2}$/.test(suffix2) ? labels.slice(0, -2) : labels.slice(0, -1);
+  return stemLabels.join("").replace(/[^a-z0-9]/g, "");
+}
+
+function compactName(raw: string | null | undefined): string {
+  return String(raw ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * A domain, email address or website is never a display name. This catches
+ * "calvaryccm.com", "www.thefoundrywv.com", "info@calvaryccm.com" and, when
+ * the lead's website/email is known, the bare domain stem ("calvaryccm").
+ */
+export function isDomainLikeName(
+  raw: string | null | undefined,
+  context: { website?: string | null; email?: string | null } = {},
+): boolean {
+  const value = String(raw ?? "").trim();
+  if (!value) return false;
+  if (/@|https?:\/\/|\bwww\./i.test(value)) return true;
+  const words = value.replace(/[,!]+$/, "").split(/\s+/).filter(Boolean);
+  if (words.some((word) => DOMAIN_TOKEN_RE.test(word.replace(/[.,;:]+$/, "")))) return true;
+  const hosts = [hostFromValue(context.website), hostFromValue(context.email)].filter(Boolean);
+  const compact = compactName(value.replace(/\bteam$/i, ""));
+  return hosts.some((host) => compact === compactName(host) || compact === domainStem(host));
+}
+
+const PLACEHOLDER_ORG_RE = /^(?:n\/?a|na|none|null|unknown|not provided|verified google listing|google listing|church office|the office|office|info|contact|admin|support|welcome|home|website|lead[_-]?[a-z0-9]+)$/i;
+
+/**
+ * The only organisation name a greeting may use: a real display name such as
+ * "Calvary Community Church". Domains/emails/URLs/placeholders return null,
+ * so the caller falls back to "Hello team," instead of greeting a website.
+ */
+export function cleanOrgDisplayName(
+  raw: string | null | undefined,
+  context: { website?: string | null; email?: string | null } = {},
+): string | null {
+  const org = String(raw ?? "").replace(/\s+/g, " ").trim().replace(/[,!]+$/, "");
+  if (!org || org.length > 34) return null;
+  if (PLACEHOLDER_ORG_RE.test(org) || isRoleOnlyGreetingName(org)) return null;
+  if (isDomainLikeName(org, context)) return null;
+  if (/[<>{}\[\]@/\\|]/.test(org) || /\d{3,}/.test(org)) return null;
+  if (!/[a-z]/i.test(org)) return null;
+  return org;
+}
+
 /**
  * Words that describe a job or a mailbox, never a person. A greeting made
  * only of these ("Hi Senior Pastor,", "Hi Church Office,", "Hi Pastor,") is a
@@ -72,7 +138,11 @@ export function isRoleOnlyGreetingName(raw: string | null | undefined): boolean 
 }
 
 /** "Hello <Church> team" / "Hi team": a neutral greeting, always allowed. */
-export function isTeamGreetingName(raw: string | null | undefined): boolean {
+export function isTeamGreetingName(
+  raw: string | null | undefined,
+  context: { website?: string | null; email?: string | null } = {},
+): boolean {
+  if (isDomainLikeName(raw, context)) return false;
   const tokens = nameTokens(raw);
   return tokens.length >= 1 && tokens.length <= 7 && tokens[tokens.length - 1] === "team";
 }
@@ -108,6 +178,7 @@ export function sanitizeContactName(
   raw: string | null | undefined,
   options: { companyName?: string | null } = {},
 ): ContactNameResult {
+  if (isDomainLikeName(raw)) return { name: null, problem: "domain_name", token: String(raw).trim() };
   const original = nameTokens(raw);
   if (original.length === 0) return { name: null, problem: null, token: null };
   const orgWords = new Set(orgNameWords(options.companyName));
@@ -177,6 +248,8 @@ export function evaluateGreetingName(input: {
   companyName?: string | null;
   role?: string | null;
   verified?: boolean;
+  website?: string | null;
+  email?: string | null;
 }): GreetingNameVerdict {
   const suggested = safeGreeting(input);
   const tokens = nameTokens(input.greetingName);
@@ -184,9 +257,12 @@ export function evaluateGreetingName(input: {
   if (/^(there|team|all|friends|again)$/.test(tokens.join(" "))) {
     return { ok: true, problem: null, token: null, suggested };
   }
+  if (isDomainLikeName(input.greetingName, input)) {
+    return { ok: false, problem: "domain_name", token: String(input.greetingName).trim(), suggested };
+  }
   // "Hello Fairview Presbyterian Church team," greets the organisation, not a
   // scraped person, so org words inside it are expected and allowed.
-  if (isTeamGreetingName(input.greetingName)) {
+  if (isTeamGreetingName(input.greetingName, input)) {
     return { ok: true, problem: null, token: null, suggested };
   }
   if (isRoleOnlyGreetingName(input.greetingName)) {
@@ -253,6 +329,8 @@ export function safeGreeting(input: {
   companyName?: string | null;
   role?: string | null;
   verified?: boolean;
+  website?: string | null;
+  email?: string | null;
 }): string {
   const title = titleFromRole(input.role);
   const clean = sanitizeContactName(input.contactName, { companyName: input.companyName }).name;
@@ -264,15 +342,44 @@ export function safeGreeting(input: {
   // No verified person: never greet a job title ("Hi Pastor,", "Hi Senior
   // Pastor,", "Hi Church Office,"). Greet the organisation's team instead,
   // or fall back to the neutral greeting when no clean org name is known.
-  const org = String(input.companyName ?? "").replace(/\s+/g, " ").trim().replace(/[,!]+$/, "");
-  if (org && org.length <= 34 && !isRoleOnlyGreetingName(org)) {
-    return `Hello ${org} team,`;
-  }
-  return "Hi there,";
+  const org = cleanOrgDisplayName(input.companyName, input);
+  if (org) return `Hello ${org} team,`;
+  return "Hello team,";
+}
+
+/**
+ * Repair ONLY a domain/email/website greeting in stored copy, leaving every
+ * other word untouched. Used for already-scheduled follow-ups and drafts:
+ * "Hello calvaryccm.com team," -> verified person, else church display name,
+ * else "Hello team,". Caller must Gatekeeper-recheck before sending.
+ */
+export function repairDomainGreeting(
+  body: string,
+  input: {
+    contactName?: string | null;
+    companyName?: string | null;
+    role?: string | null;
+    verified?: boolean;
+    website?: string | null;
+    email?: string | null;
+  },
+): string {
+  const lines = String(body ?? "").split("\n");
+  const idx = lines.findIndex((line) => line.trim().length > 0);
+  if (idx < 0) return body;
+  const match = lines[idx].match(/^(\s*)(?:hi|hello|hey|dear|good morning|good afternoon)\s+([^,\n!]{1,60})[,!](.*)$/i);
+  if (!match) return body;
+  const [, indent, greetingName, trailing] = match;
+  if (!isDomainLikeName(greetingName, input)) return body;
+  lines[idx] = `${indent}${safeGreeting(input)}${trailing ?? ""}`;
+  return lines.join("\n");
 }
 
 /** One human-readable reason, for the Gatekeeper report. */
 export function describeGreetingProblem(verdict: GreetingNameVerdict, greetingName: string): string {
+  if (verdict.problem === "domain_name") {
+    return `The greeting "${greetingName}" uses a website domain or email address as a name.`;
+  }
   if (verdict.problem === "too_many_words") {
     return `The greeting "${greetingName}" has more than ${MAX_GREETING_NAME_TOKENS} name words, which is scraped navigation text, not a person's name.`;
   }

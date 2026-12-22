@@ -9,6 +9,7 @@ import {
   followUpGatekeeperRefusal,
   loadGoogleAccessToken,
   loadOwnerContext,
+  repairedFollowUpBody,
   scheduledFollowUpStopReason,
   sendFollowUpWithGmail,
 } from "@/lib/scheduler-server";
@@ -68,6 +69,26 @@ export async function POST(req: NextRequest) {
         .eq("id", followUpId)
         .in("status", ["scheduled", "failed", "held", "blocked_auth"]);
       return NextResponse.json({ ok: false, error: stop.reason }, { status: 409 });
+    }
+
+    const repairedBody = repairedFollowUpBody(followUp, lead);
+    if (repairedBody !== followUp.body) {
+      const { data: repairedRow, error: repairError } = await supabaseServer
+        .from("scheduled_followups")
+        .update({ body: repairedBody, updated_at: new Date().toISOString() } as never)
+        .eq("owner_id", user.ownerId)
+        .eq("id", followUpId)
+        .eq("body", followUp.body)
+        .in("status", ["scheduled", "failed", "held", "blocked_auth"])
+        .select("id")
+        .maybeSingle();
+      if (repairError || !repairedRow) {
+        return NextResponse.json(
+          { ok: false, error: "Greeting repair could not be saved, so this follow-up was not sent." },
+          { status: 409 },
+        );
+      }
+      followUp.body = repairedBody;
     }
 
     const gateRefusal = followUpGatekeeperRefusal({

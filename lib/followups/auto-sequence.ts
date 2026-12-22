@@ -20,7 +20,7 @@
 
 import { randomId } from "../crypto";
 import { countFinishedFollowUps } from "./cadence";
-import { safeGreeting } from "../contact-name";
+import { cleanOrgDisplayName, repairDomainGreeting, safeGreeting } from "../contact-name";
 import { isBounceOrDaemonMessage } from "../gmail-bounce";
 import { enforceSingleCanonicalSignOff } from "../outreach-rules";
 import { snapFollowupToPrimeWindow, staggerGapMinutes } from "../scheduler-plan";
@@ -272,12 +272,11 @@ function isNonBounceReplyRow(
   });
 }
 
-function cleanOrgName(raw: string | null | undefined): string {
-  const cleaned = String(raw ?? "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned || /\.[a-z]{2,}$/i.test(cleaned)) return "your team";
-  return cleaned;
+function cleanOrgName(
+  raw: string | null | undefined,
+  context: { website?: string | null; email?: string | null } = {},
+): string {
+  return cleanOrgDisplayName(raw, context) ?? "your team";
 }
 
 function inferredRoleForGreeting(lead: Pick<Lead, "role" | "contact_name">): string | null {
@@ -300,7 +299,7 @@ export function buildSameThreadSubject(originalSubject: string | null | undefine
 }
 
 export function buildAutoFollowUpCopy(input: {
-  lead: Pick<Lead, "business" | "contact_name" | "role" | "contact_name_verified">;
+  lead: Pick<Lead, "business" | "contact_name" | "role" | "contact_name_verified" | "website" | "email">;
   initialMessage: Pick<Message, "subject" | "body"> | null;
   followupNumber: number;
   maxFollowUps: number;
@@ -311,8 +310,10 @@ export function buildAutoFollowUpCopy(input: {
     companyName: input.lead.business,
     role: inferredRoleForGreeting(input.lead),
     verified: input.lead.contact_name_verified === true,
+    website: input.lead.website,
+    email: input.lead.email,
   });
-  const org = cleanOrgName(input.lead.business);
+  const org = cleanOrgName(input.lead.business, { website: input.lead.website, email: input.lead.email });
   const isFinal =
     input.followupNumber >= 5 || (input.followupNumber >= input.maxFollowUps && input.followupNumber > 1);
 
@@ -1133,7 +1134,7 @@ export async function backfillAutoFollowUpsForOwner(ownerId: string): Promise<{
       supabaseServer
         .from("leads")
         .select(
-          "id, campaign_id, business, contact_name, contact_name_verified, role, email, email_norm, location, status, do_not_contact, updated_at, last_contacted_at",
+          "id, campaign_id, business, contact_name, contact_name_verified, contact_name_evidence, role, email, email_norm, website, location, status, do_not_contact, updated_at, last_contacted_at",
         )
         .eq("owner_id", ownerId)
         .limit(5000),
@@ -1483,7 +1484,7 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
     supabaseServer
       .from("leads")
       .select(
-        "id, campaign_id, business, contact_name, contact_name_verified, role, email, email_norm, location, status, do_not_contact, updated_at, last_contacted_at",
+        "id, campaign_id, business, contact_name, contact_name_verified, contact_name_evidence, role, email, email_norm, website, location, status, do_not_contact, updated_at, last_contacted_at",
       )
       .eq("owner_id", ownerId)
       .limit(5000),
@@ -1627,6 +1628,39 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
         .from("scheduled_followups")
         .insert(inserts.map((f) => ({ ...f, owner_id: ownerId })) as never);
       if (!insErr) followUps.push(...inserts);
+    }
+  }
+
+  // Repair domain-as-name greetings in already-scheduled follow-ups
+  // ("Hello calvaryccm.com team,"). Only the greeting line changes; the
+  // exact-row guard means a concurrent edit/claim always wins, and the
+  // send lane Gatekeeper-rechecks the repaired copy before dispatch.
+  {
+    const leadById = new Map(leads.map((l) => [l.id, l]));
+    for (const f of followUps) {
+      if (f.status !== "scheduled" || !f.body) continue;
+      const lead = leadById.get(f.lead_id);
+      if (!lead) continue;
+      const repairedBody = repairDomainGreeting(f.body, {
+        contactName: lead.contact_name,
+        companyName: lead.business,
+        role: lead.role,
+        verified: Boolean(lead.contact_name_verified && lead.contact_name_evidence?.quote?.trim()),
+        website: lead.website,
+        email: lead.email,
+      });
+      if (repairedBody === f.body) continue;
+      const { data: updated, error: repairError } = await supabaseServer
+        .from("scheduled_followups")
+        .update({ body: repairedBody, updated_at: now.toISOString() } as never)
+        .eq("owner_id", ownerId)
+        .eq("id", f.id)
+        .eq("status", "scheduled")
+        .eq("body", f.body)
+        .select("id");
+      if (!repairError && Array.isArray(updated) && updated.length > 0) {
+        f.body = repairedBody;
+      }
     }
   }
 

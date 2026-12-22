@@ -839,7 +839,7 @@ function sanitizeComposedDraft(
   sendingTier: "free_gmail_starter" | "authenticated_custom_domain",
   greeting?: { contactName?: string | null; role?: string | null; contact_name_verified?: boolean },
   sender?: SenderIdentity,
-  leadContext?: { companyName?: string | null; contactName?: string | null },
+  leadContext?: { companyName?: string | null; contactName?: string | null; website?: string | null; email?: string | null },
 ): ComposedEmail {
   const greeted = normalizeEmailGreeting(
     cleanEmailText(stripUnresolvedPlaceholders(raw.body)),
@@ -847,6 +847,7 @@ function sanitizeComposedDraft(
     greeting?.role,
     greeting?.contact_name_verified,
     leadContext?.companyName,
+    { website: leadContext?.website, email: leadContext?.email },
   );
   // The AI's own "Best,\nGodswill" plus the signature's "Godswill Okoi" is the
   // duplicate prospects see. Keep exactly the configured display name once.
@@ -968,6 +969,8 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
     sanitizeComposedDraft(draft, true, sendingTier, greeting, sender, {
       companyName: lead.business,
       contactName: lead.contact_name,
+      website: lead.website,
+      email: lead.email,
     }),
     receipt,
   );
@@ -1014,6 +1017,8 @@ Select the optimal Module 3 template (T1-T12) and write the Touch 1 email passin
         sanitizeComposedDraft(revised, true, sendingTier, greeting, sender, {
           companyName: lead.business,
           contactName: lead.contact_name,
+          website: lead.website,
+          email: lead.email,
         }),
         retryReceipt,
       );
@@ -1111,6 +1116,8 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
     sanitizeComposedDraft(draft, false, sendingTier, greeting, sender, {
       companyName: lead.business,
       contactName: lead.contact_name,
+      website: lead.website,
+      email: lead.email,
     }),
     receipt,
   );
@@ -1157,6 +1164,8 @@ This is Touch #${step} in the Module 3 Follow-Up Matrix. Write a shorter same-th
         sanitizeComposedDraft(revised, false, sendingTier, greeting, sender, {
           companyName: lead.business,
           contactName: lead.contact_name,
+          website: lead.website,
+          email: lead.email,
         }),
         retryReceipt,
       );
