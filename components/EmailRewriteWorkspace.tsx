@@ -24,6 +24,7 @@ import { runAutoHealingRewrite, type AutoHealingStatus } from "@/lib/resilient-r
 import { runBatchUntilDone } from "@/lib/resilience/client-runner";
 import { MAX_PROCESS_ATTEMPTS } from "@/lib/resilience/policy";
 import { runStudioQueue, studioProspectLabel } from "@/lib/studio-queue";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 import {
   countRewriteStudioItems,
   deriveStudioRowState,
@@ -64,7 +65,7 @@ interface EmailRewriteWorkspaceProps {
   onOpenHeldByGatekeeper?: () => void;
 }
 
-type StatusFilter = "all" | "ready" | "pending" | "retry" | "blocked";
+type StatusFilter = "all" | "ready" | "pending" | "retry" | "blocked" | "saved" | "skipped";
 
 interface ActionResponse {
   workspace: EmailRewriteWorkspaceState;
@@ -217,17 +218,21 @@ export function EmailRewriteWorkspace({
     setHealing(null);
   }, []);
 
+  const loadGuard = useRef(createLatestRequestGuard());
   const loadState = useCallback(async () => {
+    const token = loadGuard.current.begin();
     try {
       const res = await authedGet<{
         job: BackgroundJobRecord | null;
         workspace: EmailRewriteWorkspaceState;
       }>("/api/ai/review-rewrite");
+      if (!loadGuard.current.isCurrent(token)) return;
       setJob(res.job);
       setWorkspace(res.workspace);
       setLoadFailed(false);
       setError(null);
     } catch (err) {
+      if (!loadGuard.current.isCurrent(token)) return;
       setLoadFailed(true);
       setError(errorMessage(err));
     }
@@ -318,20 +323,22 @@ export function EmailRewriteWorkspace({
 
   // Keep /review's direct-entry badge in step with what is actually queued.
   useEffect(() => {
+    if (workspace === null) return;
     onQueueCountChange?.(rows.length);
-  }, [rows.length, onQueueCountChange]);
+  }, [rows.length, onQueueCountChange, workspace]);
 
   const counts = useMemo(
     () =>
       countRewriteStudioItems(
         rows.map((row) => ({
           status: row.effectiveStatus,
-          contactBlocker: row.blocker,
+          contactBlocker: row.contactBlocker,
           gatekeeperStatus: row.gatekeeperStatus,
           gatekeeperReason: row.gatekeeperReason,
+          promoteHold: promoteHolds[row.messageId] ?? null,
         })),
       ),
-    [rows],
+    [rows, promoteHolds],
   );
 
   const filteredRows = useMemo(() => {
@@ -340,6 +347,10 @@ export function EmailRewriteWorkspace({
     if (statusFilter === "ready") return rows.filter((r) => r.ready);
     if (statusFilter === "pending")
       return rows.filter((r) => r.effectiveStatus === "pending" && !r.blocked);
+    if (statusFilter === "saved")
+      return rows.filter((r) => r.effectiveStatus === "accepted" && !r.blocked);
+    if (statusFilter === "skipped")
+      return rows.filter((r) => r.effectiveStatus === "skipped" && !r.blocked);
     return rows.filter(
       (r) =>
         !r.blocked &&
@@ -1143,7 +1154,16 @@ export function EmailRewriteWorkspace({
         ? "Couldn't load the queue — try again."
         : rows.length === 0
           ? "Nothing queued — load a batch to start."
-        : `${counts.ready} ready · ${counts.pending} waiting${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}${counts.retry > 0 ? ` · ${counts.retry} needs retry` : ""}`;
+        : [
+            `${counts.ready} ready`,
+            `${counts.pending} waiting`,
+            counts.blocked > 0 ? `${counts.blocked} blocked` : null,
+            counts.retry > 0 ? `${counts.retry} needs retry` : null,
+            counts.saved > 0 ? `${counts.saved} saved` : null,
+            counts.skipped > 0 ? `${counts.skipped} skipped` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ");
 
   const progressPct = queueRunning
     ? Math.round(((Math.max(1, queue!.index) - 1) / Math.max(1, queue!.total)) * 100)
@@ -1153,15 +1173,20 @@ export function EmailRewriteWorkspace({
 
   // Three always-on tabs, plus a quiet Needs Retry tab only when a hard
   // failure survived every automatic attempt.
-  const filterPills: Array<[StatusFilter, string, number]> = [
-    ["all", "All", rows.length],
-    ["ready", "Ready", counts.ready],
-    ["pending", "Waiting", counts.pending],
-    ...(counts.blocked > 0
-      ? ([["blocked", "Blocked", counts.blocked]] as Array<[StatusFilter, string, number]>)
-      : []),
-    ...(counts.retry > 0 ? ([["retry", "Needs retry", counts.retry]] as Array<[StatusFilter, string, number]>) : []),
-  ];
+  const filterPills: Array<[StatusFilter, string, number]> = (
+    [
+      ["all", "All", rows.length],
+      ["ready", "Ready", counts.ready],
+      ["pending", "Waiting", counts.pending],
+      ["blocked", "Blocked", counts.blocked],
+      ["retry", "Needs retry", counts.retry],
+      ["saved", "Saved", counts.saved],
+      ["skipped", "Skipped", counts.skipped],
+    ] as Array<[StatusFilter, string, number]>
+  ).filter(
+    ([key, , count]) =>
+      key === "all" || key === "ready" || key === "pending" || count > 0 || statusFilter === key,
+  );
 
   return (
     <>
@@ -1586,7 +1611,7 @@ export function EmailRewriteWorkspace({
                           Removing…
                         </>
                       ) : (
-                        <>Remove selected ({selectedQueueIds.length})</>
+                        <>Remove selected ({validSelectedQueueIds.length})</>
                       )}
                     </button>
                     <button

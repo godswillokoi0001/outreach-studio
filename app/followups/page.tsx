@@ -22,6 +22,8 @@ import { useDialogFocus } from "@/components/ui/useDialogFocus";
 import { confirmDialog, toast } from "@/components/Feedback";
 import { authedGet, authedPost, authedPut, errorMessage } from "@/lib/client";
 import { stripTrackingPixels } from "@/lib/email-format";
+import { decodeDisplayText } from "@/lib/display-text";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 import { processDueScheduledSends } from "@/lib/pipeline-client";
 import { prospectScheduleLabel } from "@/lib/scheduler-plan";
 import { validateCadenceDays } from "@/lib/followups/cadence";
@@ -174,6 +176,9 @@ export default function FollowupsPage() {
   const [clockMs, setClockMs] = useState(() => Date.now());
   const [dueError, setDueError] = useState<string | null>(null);
   const lastDueFlushAt = useRef(0);
+  const loadGuard = useRef(createLatestRequestGuard());
+  const settingsOpenRef = useRef(false);
+  useEffect(() => { settingsOpenRef.current = settingsOpen; }, [settingsOpen]);
 
   const userTimeZone = useMemo(() => {
     try {
@@ -184,41 +189,51 @@ export default function FollowupsPage() {
   }, []);
 
   const loadView = useCallback(async (quiet = false) => {
+    const token = loadGuard.current.begin();
     if (!quiet) setLoading(true);
     setError(null);
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 15_000);
     try {
       const data = await authedGet<FollowUpsView & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal });
+      if (!loadGuard.current.isCurrent(token)) return;
       setView(data);
-      setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
+      // A background reload must never overwrite settings being edited.
+      if (!settingsOpenRef.current) {
+        setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
+      }
     } catch (err) {
-      setError(err instanceof DOMException && err.name === "AbortError" ? "Loading follow-ups timed out. Try again." : errorMessage(err));
+      if (loadGuard.current.isCurrent(token)) {
+        setError(err instanceof DOMException && err.name === "AbortError" ? "Loading follow-ups timed out. Try again." : errorMessage(err));
+      }
     } finally {
       window.clearTimeout(timeout);
-      if (!quiet) setLoading(false);
+      if (!quiet && loadGuard.current.isCurrent(token)) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!user?.uid) return;
     let active = true;
+    const token = loadGuard.current.begin();
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 15_000);
     authedGet<FollowUpsView & { ok?: boolean }>("/api/follow-ups", { signal: controller.signal })
       .then((data) => {
-        if (!active) return;
+        if (!active || !loadGuard.current.isCurrent(token)) return;
         setView(data);
-        setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
+        if (!settingsOpenRef.current) {
+          setDraftSettings(data.settings ?? DEFAULT_LOCAL_SETTINGS);
+        }
         setError(null);
       })
       .catch((err) => {
-        if (!active) return;
+        if (!active || !loadGuard.current.isCurrent(token)) return;
         setError(err instanceof DOMException && err.name === "AbortError" ? "Loading follow-ups timed out. Try again." : errorMessage(err));
       })
       .finally(() => {
         window.clearTimeout(timeout);
-        if (active) setLoading(false);
+        if (active && loadGuard.current.isCurrent(token)) setLoading(false);
       });
     return () => {
       active = false;
@@ -247,7 +262,7 @@ export default function FollowupsPage() {
 
   function openPreviewDrawer(row: AutoFollowUpActiveRow) {
     setSelectedLeadId(row.leadId);
-    setEditSubject(row.subject);
+    setEditSubject(decodeDisplayText(row.subject));
     setEditBody(stripTrackingPixels(row.body));
   }
 
@@ -721,7 +736,7 @@ export default function FollowupsPage() {
 
                         <td>
                           <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>
-                            {row.subject}
+                            {decodeDisplayText(row.subject)}
                           </div>
                           <div
                             style={{
@@ -917,7 +932,7 @@ export default function FollowupsPage() {
                         <Badge tone="bad">Step {row.followupStep} of {row.maxFollowUps}</Badge>
                       </td>
                       <td>
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>{row.subject}</div>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>{decodeDisplayText(row.subject)}</div>
                         <div style={{ fontSize: 12, color: "var(--muted)" }}>
                           {row.sendAttempts} attempt{row.sendAttempts === 1 ? "" : "s"}
                         </div>

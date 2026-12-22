@@ -2231,11 +2231,12 @@ export function DashboardChat({
         <span className="agent-mini-elapsed">{elapsed}s</span>
         <button
           type="button"
-          className="btn btn-sm"
+          className="btn btn-sm agent-mini-stop"
           onClick={stopRun}
           disabled={stopping}
+          aria-label={stopping ? "Stopping the operator" : "Stop the operator"}
         >
-          <Square size={11} />
+          <Square size={11} aria-hidden="true" />
           <span>{stopping ? "Stopping…" : "Stop"}</span>
         </button>
       </div>
@@ -2296,6 +2297,18 @@ export function DashboardChat({
           </div>
         </div>
         <div className="chat-header-tools">
+          {busy && (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger chat-stop-btn"
+              onClick={stopRun}
+              disabled={stopping}
+              aria-label={stopping ? "Stopping the operator" : "Stop the operator"}
+            >
+              <Square size={11} aria-hidden="true" />
+              <span>{stopping ? "Stopping…" : "Stop"}</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-sm btn-ghost"

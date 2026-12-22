@@ -1,5 +1,7 @@
 "use client";
 
+import { useTabListKeyboard } from "./useTabListKeyboard";
+
 /**
  * Rock-solid tab bar for phones and desktop.
  *
@@ -30,6 +32,7 @@ export function MobileSafeTabs<T extends string>({
   ariaLabel?: string;
   className?: string;
 }) {
+  const { tabProps } = useTabListKeyboard(options, value, onChange);
   return (
     <div
       className={`mobile-safe-tabs w-full max-w-full overflow-x-auto no-scrollbar flex items-center gap-1.5 py-1 snap-x${
@@ -38,10 +41,11 @@ export function MobileSafeTabs<T extends string>({
       role="tablist"
       aria-label={ariaLabel}
     >
-      {options.map((option) => {
+      {options.map((option, index) => {
         const selected = option.value === value;
         return (
           <button
+            {...tabProps(index)}
             key={option.value}
             type="button"
             role="tab"

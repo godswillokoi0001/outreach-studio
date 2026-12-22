@@ -1,6 +1,7 @@
 "use client";
 
 import { MobileSafeTabs } from "./MobileSafeTabs";
+import { useTabListKeyboard } from "./useTabListKeyboard";
 
 export interface UnderlineTab<T extends string> {
   value: T;
@@ -28,16 +29,18 @@ export function UnderlineTabs<T extends string>({
   ariaLabel?: string;
   className?: string;
 }) {
+  const { tabProps } = useTabListKeyboard(options, value, onChange);
   return (
     <div
       className={`tabs${className ? ` ${className}` : ""}`}
       role="tablist"
       aria-label={ariaLabel}
     >
-      {options.map((option) => {
+      {options.map((option, index) => {
         const selected = option.value === value;
         return (
           <button
+            {...tabProps(index)}
             key={option.value}
             type="button"
             role="tab"

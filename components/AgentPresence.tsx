@@ -141,6 +141,15 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
     enabledRef.current = next;
     writeEnabled(next);
     if (!next) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (settleRef.current) {
+        const settle = settleRef.current;
+        settleRef.current = null;
+        settle();
+      }
       setTrail([]);
       setSpot(null);
       setLabel("");
@@ -185,7 +194,10 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
         const dy = targetY - start.y;
         const distance = Math.hypot(dx, dy);
 
-        if (distance < 2) {
+        const reducedMotion =
+          typeof window !== "undefined" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (distance < 2 || reducedMotion) {
           posRef.current = { x: targetX, y: targetY };
           setPos(posRef.current);
           resolve();
@@ -278,6 +290,12 @@ export function AgentPresenceProvider({ children }: { children: ReactNode }) {
   const narrate = useCallback((text: string) => {
     if (!enabledRef.current) return;
     setLabel(text);
+    if (text) {
+      // Narration with no travel used to be invisible (cursor never
+      // placed). Show it at its real current point.
+      setPlaced(true);
+      setPos({ x: posRef.current.x, y: posRef.current.y });
+    }
   }, []);
 
   const moveTo = useCallback(

@@ -429,3 +429,168 @@
     flex: 1 1 auto; justify-content: center; min-height: 44px;
   }
 }
+
+/* ==========================================================================
+   Round 3 (2026-12-22): live-phone leftovers.
+   - The agent cursor was display:none at <=720px (globals.css), so the
+     "Show AI cursor" toggle did nothing on a phone.
+   - 761-1023px (tablet / large phone landscape) kept desktop fixed-layout
+     tables with nowrap actions, so Follow-ups actions clipped instead of
+     wrapping, and panels/tabs stayed packed.
+   - The open sidebar drawer kept desktop row heights (packed nav).
+   - Conversation subjects were single-line ellipsis; long subjects now
+     wrap to two lines instead of vanishing.
+   - The floating assistant header packed title + tools + mode switch into
+     one row with sub-44px targets.
+   ========================================================================== */
+
+@media (max-width: 1023px) {
+  /* Agent cursor: visible on phones too, label wraps inside the viewport. */
+  body .agent-layer { display: block; }
+  body .agent-cursor-label {
+    max-width: min(240px, calc(100vw - 84px));
+    padding: 6px 10px;
+  }
+  body .agent-label-text {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  /* Stop is a real 44px target wherever it appears. */
+  body .agent-mini .agent-mini-stop,
+  body .chat-header-tools .chat-stop-btn {
+    min-height: 44px; min-width: 44px; padding: 0 14px;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  body .agent-mini-text { white-space: normal; overflow-wrap: anywhere; }
+
+  /* Sticky phone header clears the notch instead of sliding under it. */
+  body .m-header {
+    height: calc(54px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
+  body .m-header-slot-start { min-width: 0; }
+  body .m-header-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Sidebar drawer: calm rows, never wider than the screen. */
+  body .sidebar {
+    width: min(320px, 88vw);
+    max-width: 88vw;
+  }
+  body .sidebar .nav-link { min-height: 44px; padding-top: 8px; padding-bottom: 8px; }
+  body .sidebar .nav-group-label { padding-top: 14px; }
+  body .sidebar-close, body .sidebar-toggle {
+    width: 44px; height: 44px; min-width: 44px; min-height: 44px;
+  }
+  body .sidebar-foot .gmail-status { min-height: 44px; overflow-wrap: anywhere; }
+
+  /* Tables on tablet: scroll the wrap, never clip actions. */
+  body .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  body .followups-table .row-actions,
+  body .review-table .row-actions,
+  body .table .row-actions {
+    flex-wrap: wrap; justify-content: flex-end; gap: 6px;
+  }
+  body .followups-table td, body .review-table td { overflow-wrap: anywhere; }
+  body .row-actions .btn { white-space: normal; min-height: 44px; }
+
+  /* Tabs/panels on tablet: one scroll strip, panels stop squeezing. */
+  body .tabs, body .segmented, body .mobile-safe-tabs {
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+    max-width: 100%;
+  }
+  body .card-head { flex-wrap: wrap; gap: 8px; }
+  body .wk-actions, body .page-actions { flex-wrap: wrap; }
+}
+
+@media (max-width: 900px) {
+  body .grid-2, body .grid-3, body .wk-split, body .rewrite-layout {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  body .db-grid, body .camp-layout, body .st-layout, body .settings-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
+@media (max-width: 760px) {
+  /* Follow-ups: actions are a wrapping grid, never clipped by the cell's
+     inline nowrap / the fixed-layout ellipsis rules. */
+  body .followups-table td {
+    white-space: normal !important;
+    overflow: visible;
+    text-overflow: clip;
+    text-align: left !important;
+  }
+  body .followups-table .row-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px; justify-content: stretch; margin-top: 8px;
+  }
+  body .followups-table .row-actions .btn {
+    width: 100%; justify-content: center; white-space: normal;
+    min-height: 44px; padding: 6px 10px; text-align: center;
+  }
+  body .followups-table .row-actions .btn-primary { grid-column: 1 / -1; }
+
+  /* Conversations: subject wraps to two readable lines; snippet likewise. */
+  body .inbox-thread-sub, body .inbox-thread-snip {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  body .inbox-thread-name { white-space: normal; overflow-wrap: anywhere; }
+  body .inbox-thread { min-height: 56px; padding: 12px 14px; }
+  body .reply-subject-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px; align-items: center;
+  }
+  body .reply-subject-row .label { grid-column: 1 / -1; }
+  body .reply-subject-row .input { grid-column: 1; min-width: 0; width: 100%; }
+  body .reply-subject-row .btn { grid-column: 2; min-height: 44px; white-space: nowrap; }
+  body .refine-tones .btn {
+    white-space: normal; overflow-wrap: anywhere; text-align: left;
+    min-height: 44px; height: auto; padding: 8px 12px;
+  }
+
+  /* Floating assistant: header wraps, tools are 44px, toolbar scrolls. */
+  body .agent-dock .chat-header {
+    flex-wrap: wrap; gap: 8px; padding: 10px 12px;
+    padding-top: calc(10px + env(safe-area-inset-top));
+  }
+  body .chat-header-title { flex: 1 1 auto; min-width: 0; }
+  body .chat-drag-grip { display: none; }
+  body .chat-live-line { min-width: 0; }
+  body .chat-live-text {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+  }
+  body .chat-header-tools { flex: 0 0 auto; gap: 6px; }
+  body .chat-header-tools .btn {
+    width: auto; min-width: 44px; height: 44px; min-height: 44px;
+    padding: 0 10px;
+  }
+  body .chat-toolbar {
+    flex: 1 1 100%; display: flex; gap: 8px; align-items: center;
+    overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+  }
+  body .agent-mode-switch { flex: 0 0 auto; }
+  body .agent-mode { min-height: 44px; padding: 0 12px; white-space: nowrap; }
+  body .chat-toolbar-actions { flex: 0 0 auto; gap: 6px; }
+  body .chat-toolbar-actions .btn,
+  body .chat-toolbar-actions .menu-trigger {
+    width: 44px; height: 44px; min-width: 44px; min-height: 44px;
+  }
+  body .chat-input-actions { flex-wrap: wrap; gap: 8px; }
+  body .chat-input-actions .btn { min-height: 44px; }
+
+  /* Packed panels: card actions and stat rows breathe. */
+  body .card-head .row, body .detail-head .row { flex-wrap: wrap; gap: 8px; }
+  body .followups-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  body .followups-summary .stat, body .followups-pulse { min-height: 0; }
+  body .selection-bar, body .bulk-bar { flex-wrap: wrap; }
+}

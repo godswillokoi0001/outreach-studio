@@ -913,6 +913,7 @@ export function countRewriteStudioItems(
     contactBlocker?: string | null;
     gatekeeperStatus?: string | null;
     gatekeeperReason?: string | null;
+    promoteHold?: string | null;
   }>,
 ): RewriteStudioCounts {
   const counts: RewriteStudioCounts = {

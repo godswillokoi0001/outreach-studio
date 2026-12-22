@@ -29,6 +29,7 @@ import {
   saveGrowthProfile,
 } from "./store";
 import { DEFAULT_SETTINGS, type Settings } from "./types";
+import { createLatestRequestGuard } from "./latest-request";
 
 export function useGrowthAdvisor(
   uid: string,
@@ -41,6 +42,10 @@ export function useGrowthAdvisor(
   const autoResearch = options?.autoResearch ?? false;
 
   const [profile, setProfile] = useState<GrowthProfile>(EMPTY_GROWTH_PROFILE);
+  // The last profile actually saved. Form edits live in `profile`; Cancel
+  // discards back to this snapshot and research only ever runs on it, so
+  // unsaved typing can never silently become the researched profile.
+  const [savedProfile, setSavedProfile] = useState<GrowthProfile>(EMPTY_GROWTH_PROFILE);
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [knowledgeDigest, setKnowledgeDigest] = useState("");
   const [metrics, setMetrics] = useState<Awaited<ReturnType<typeof loadAnalyticsBundle>> | null>(null);
@@ -56,9 +61,15 @@ export function useGrowthAdvisor(
   const [analysisCleared, setAnalysisCleared] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const runningRef = useRef(false);
   const lastInsightKeyRef = useRef<string>("");
+  const loadGuard = useRef(createLatestRequestGuard());
+  // Bumped by clearReport: a poll/research already in flight must not
+  // resurrect a report the user just deleted.
+  const reportGenerationRef = useRef(0);
+  const analysisClearedRef = useRef(false);
 
   const metricsSummary = useMemo(
     () => ({
@@ -94,12 +105,14 @@ export function useGrowthAdvisor(
       force?: boolean;
     }) => {
       if (runningRef.current) return;
+      const generation = reportGenerationRef.current;
       runningRef.current = true;
+      analysisClearedRef.current = false;
       setAnalysisCleared(false);
       setResearching(true);
       setError(null);
       try {
-        const activeProfile = opts?.profileOverride ?? profile;
+        const activeProfile = opts?.profileOverride ?? savedProfile;
         const activeInsight = opts?.insightOverride !== undefined ? opts.insightOverride : analyticsInsight;
         const activeFp = computeProfileFingerprint({
           profile: activeProfile,
@@ -128,6 +141,7 @@ export function useGrowthAdvisor(
           },
         );
 
+        if (generation !== reportGenerationRef.current) return;
         setResearchJob(res.job);
         window.dispatchEvent(new CustomEvent(BACKGROUND_JOB_EVENT));
 
@@ -147,64 +161,86 @@ export function useGrowthAdvisor(
         runningRef.current = false;
       }
     },
-    [uid, profile, knowledgeDigest, settings, metricsSummary, metrics, analyticsInsight],
+    [uid, savedProfile, knowledgeDigest, settings, metricsSummary, metrics, analyticsInsight],
   );
 
-  // Initial load of profile, onboarding answers, knowledge, settings, metrics, report, and active background job
-  useEffect(() => {
-    let active = true;
-    Promise.all([
-      getGrowthProfile(uid),
-      getOnboardingState(uid),
-      getKnowledgeBundle(uid),
-      getSettings(uid),
-      loadAnalyticsBundle(uid),
-      listLeadIndex(uid),
-      getGrowthAdvisorReport(uid),
-      authedGet<{ job: BackgroundJobRecord | null }>("/api/ai/growth-advisor/jobs"),
-    ])
-      .then(([prof, onbState, kBundle, sett, analyticsData, leads, cachedReport, jobRes]) => {
-        if (!active) return;
-        const digest = formatKnowledgeDigest(kBundle);
-        const hydratedProfile = hydrateGrowthProfileFromOnboarding(prof, onbState.answers, sett);
+  const reload = useCallback(async (options?: { initial?: boolean }) => {
+    const token = loadGuard.current.begin();
+    if (!options?.initial) {
+      setLoading(true);
+      setLoadError(null);
+    }
+    // Profile/onboarding/knowledge/settings are the page; analytics, lead
+    // index, cached report and the job lookup are enrichment. One failing
+    // enrichment call used to trap the whole page on an empty profile with
+    // only a "Retry research" button, which could never fix a load failure.
+    const [profR, onbR, kbR, settR, analyticsR, leadsR, reportR, jobR] =
+      await Promise.allSettled([
+        getGrowthProfile(uid),
+        getOnboardingState(uid),
+        getKnowledgeBundle(uid),
+        getSettings(uid),
+        loadAnalyticsBundle(uid),
+        listLeadIndex(uid),
+        getGrowthAdvisorReport(uid),
+        authedGet<{ job: BackgroundJobRecord | null }>("/api/ai/growth-advisor/jobs"),
+      ]);
+    if (!loadGuard.current.isCurrent(token)) return;
+    const critical = [profR, onbR, kbR, settR].find(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    if (critical) {
+      setLoadError(errorMessage(critical.reason));
+      setLoading(false);
+      return;
+    }
+    const prof = (profR as PromiseFulfilledResult<Awaited<ReturnType<typeof getGrowthProfile>>>).value;
+    const onbState = (onbR as PromiseFulfilledResult<Awaited<ReturnType<typeof getOnboardingState>>>).value;
+    const kBundle = (kbR as PromiseFulfilledResult<Awaited<ReturnType<typeof getKnowledgeBundle>>>).value;
+    const sett = (settR as PromiseFulfilledResult<Awaited<ReturnType<typeof getSettings>>>).value;
 
-        setProfile(hydratedProfile);
-        setKnowledgeDigest(digest);
-        setSettings(sett);
-        setMetrics(analyticsData);
-        setExistingEmails(leads.map((l) => l.email_norm || l.email || "").filter(Boolean));
-        if (onbState.status === "completed") {
-          setSyncSourceNote("Synced from Onboarding, Knowledge Base & Settings");
+    const digest = formatKnowledgeDigest(kBundle);
+    const hydratedProfile = hydrateGrowthProfileFromOnboarding(prof, onbState.answers, sett);
+    setProfile(hydratedProfile);
+    setSavedProfile(hydratedProfile);
+    setKnowledgeDigest(digest);
+    setSettings(sett);
+    if (analyticsR.status === "fulfilled") setMetrics(analyticsR.value);
+    if (leadsR.status === "fulfilled") {
+      setExistingEmails(leadsR.value.map((l) => l.email_norm || l.email || "").filter(Boolean));
+    }
+    if (onbState.status === "completed") {
+      setSyncSourceNote("Synced from Onboarding, Knowledge Base & Settings");
+    }
+
+    let effectiveReport =
+      reportR.status === "fulfilled" ? reportR.value : null;
+    const latestJob = jobR.status === "fulfilled" ? jobR.value.job : null;
+    if (latestJob && !analysisClearedRef.current) {
+      setResearchJob(latestJob);
+      if (latestJob.status === "queued" || latestJob.status === "running") {
+        setResearching(true);
+      } else if (latestJob.status === "succeeded" && latestJob.result?.report) {
+        const jobRep = latestJob.result.report as GrowthAdvisorReport;
+        if (!effectiveReport || jobRep.generatedAt > effectiveReport.generatedAt) {
+          effectiveReport = jobRep;
         }
-
-        let effectiveReport = cachedReport;
-        const latestJob = jobRes.job;
-        if (latestJob) {
-          setResearchJob(latestJob);
-          if (latestJob.status === "queued" || latestJob.status === "running") {
-            setResearching(true);
-          } else if (latestJob.status === "succeeded" && latestJob.result?.report) {
-            const jobRep = latestJob.result.report as GrowthAdvisorReport;
-            if (!effectiveReport || jobRep.generatedAt > effectiveReport.generatedAt) {
-              effectiveReport = jobRep;
-            }
-          } else if (latestJob.status === "failed" && !effectiveReport) {
-            setError(latestJob.errorMessage || "Previous research job failed.");
-          }
-        }
-
-        if (effectiveReport) setReport(effectiveReport);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(errorMessage(err));
-        setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
+      } else if (latestJob.status === "failed" && !effectiveReport) {
+        setError(latestJob.errorMessage || "Previous research job failed.");
+      }
+    }
+    if (effectiveReport && !analysisClearedRef.current) setReport(effectiveReport);
+    setLoading(false);
   }, [uid]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => void reload({ initial: true }), 0);
+    const guard = loadGuard.current;
+    return () => {
+      window.clearTimeout(timer);
+      guard.invalidate();
+    };
+  }, [reload]);
 
   // Poll active persistent Growth Advisor job until completion or failure
   const isJobActive = Boolean(
@@ -222,7 +258,7 @@ export function useGrowthAdvisor(
       void authedGet<{ job: BackgroundJobRecord | null }>("/api/ai/growth-advisor/jobs")
         .then(async (res) => {
           consecutiveFailures = 0;
-          if (cancelled || !res.job) return;
+          if (cancelled || !res.job || analysisClearedRef.current) return;
           setResearchJob(res.job);
           if (res.job.status === "succeeded") {
             setResearching(false);
@@ -261,9 +297,12 @@ export function useGrowthAdvisor(
 
   /** "New Analysis": clear the saved thesis and pause auto-refresh until asked. */
   const clearReport = useCallback(async () => {
+    reportGenerationRef.current += 1;
+    analysisClearedRef.current = true;
     await clearGrowthAdvisorReport(uid);
     setReport(null);
     setResearchJob(null);
+    setResearching(false);
     setError(null);
     setAnalysisCleared(true);
   }, [uid]);
@@ -312,6 +351,7 @@ export function useGrowthAdvisor(
       try {
         const saved = await saveGrowthProfile(uid, next);
         setProfile(saved);
+        setSavedProfile(saved);
 
         // Bidirectional lightweight sync back to Onboarding answers
         void authedGet<{ state: OnboardingState }>("/api/onboarding/state")
@@ -371,8 +411,16 @@ export function useGrowthAdvisor(
     [uid, knowledgeDigest, settings, runResearch],
   );
 
+  const discardProfileChanges = useCallback(() => {
+    setProfile(savedProfile);
+  }, [savedProfile]);
+  const profileDirty = JSON.stringify(profile) !== JSON.stringify(savedProfile);
+
   return {
     profile,
+    savedProfile,
+    profileDirty,
+    discardProfileChanges,
     setProfile,
     updateProfile,
     settings,
@@ -387,6 +435,8 @@ export function useGrowthAdvisor(
     researching,
     savingProfile,
     error,
+    loadError,
+    reload,
     runResearch,
     clearReport,
   };

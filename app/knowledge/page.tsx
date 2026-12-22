@@ -22,6 +22,7 @@ import { Badge, Banner, Card, Empty, Field, Modal } from "@/components/ui";
 import { BrandLoader } from "@/components/BrandLoader";
 import { useConfirm, useToast } from "@/components/Feedback";
 import { authedPost, authedUpload, errorMessage } from "@/lib/client";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 import {
   addKnowledgeSource,
   deleteAllUserProfileAndKnowledgeData,
@@ -99,6 +100,13 @@ export default function KnowledgePage() {
   const [removingEntryId, setRemovingEntryId] = useState<string | null>(null);
   const masterRef = useRef("");
   const savedMasterRef = useRef("");
+  const reloadGuard = useRef(createLatestRequestGuard());
+  // Latest structured KB for persists: a closure captured before a reload
+  // must not resurrect old versions/sections when it finally saves.
+  const structuredKbRef = useRef<StructuredKnowledgeBase | null>(null);
+  const editingSecIdRef = useRef<string | null>(null);
+  const entryIdRef = useRef<string | null>(null);
+  const rewriteProposalRef = useRef<typeof rewriteProposal>(null);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -108,8 +116,13 @@ export default function KnowledgePage() {
   useEffect(() => {
     savedMasterRef.current = savedMaster;
   }, [savedMaster]);
+  useEffect(() => { structuredKbRef.current = structuredKb; }, [structuredKb]);
+  useEffect(() => { editingSecIdRef.current = editingSecId; }, [editingSecId]);
+  useEffect(() => { entryIdRef.current = entryId; }, [entryId]);
+  useEffect(() => { rewriteProposalRef.current = rewriteProposal; }, [rewriteProposal]);
 
   const reload = useCallback(async (options?: { forceMaster?: boolean }) => {
+    const token = reloadGuard.current.begin();
     setLoading(true);
     setError(null);
     try {
@@ -118,18 +131,45 @@ export default function KnowledgePage() {
         getStructuredKnowledgeBase(user.uid),
         getOnboardingState(user.uid, user),
       ]);
+      if (!reloadGuard.current.isCurrent(token)) return;
       setData(bundle);
       setStructuredKb(skb);
+      structuredKbRef.current = skb;
       setOnboardingAnswers(onb.answers);
       const hasUnsavedMaster = masterRef.current !== savedMasterRef.current;
       if (options?.forceMaster || !hasUnsavedMaster) {
         setMaster(bundle.master ?? "");
       }
       setSavedMaster(bundle.master ?? "");
+      // Reconcile in-progress edits against what actually exists now, so a
+      // reload can never leave the editor pointing at a deleted section or
+      // note (saving would resurrect it), or a rewrite proposal whose
+      // "current" text no longer matches the section it would overwrite.
+      const sectionIds = new Set((skb?.sections ?? []).map((sec) => sec.id));
+      if (editingSecIdRef.current && !sectionIds.has(editingSecIdRef.current)) {
+        setEditingSecId(null);
+        setEditingSecContent("");
+      }
+      const proposal = rewriteProposalRef.current;
+      if (proposal) {
+        const section = skb?.sections.find((sec) => sec.id === proposal.sectionId);
+        if (!section || section.content !== proposal.current) {
+          setRewriteProposal(null);
+          setNote({
+            tone: "bad",
+            text: "That section changed while the rewrite was open, so the suggestion was closed instead of overwriting the newer text.",
+          });
+        }
+      }
+      if (entryIdRef.current && !bundle.entries.some((entry) => entry.id === entryIdRef.current)) {
+        setEntryId(null);
+        setEntryTitle("");
+        setEntryBody("");
+      }
     } catch (err) {
-      setError(errorMessage(err));
+      if (reloadGuard.current.isCurrent(token)) setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (reloadGuard.current.isCurrent(token)) setLoading(false);
     }
   }, [user]);
 
@@ -168,14 +208,16 @@ export default function KnowledgePage() {
     const gaps = nextSections
       .filter((s) => /not provided/i.test(s.content))
       .map((s) => `${s.title} contains incomplete details`);
+    const latestKb = structuredKbRef.current;
     const nextKb: StructuredKnowledgeBase = {
       sections: nextSections,
       missingGaps: gaps,
-      versions: structuredKb?.versions ?? [],
-      generatedAt: structuredKb?.generatedAt || nowIso,
+      versions: latestKb?.versions ?? [],
+      generatedAt: latestKb?.generatedAt || nowIso,
       updatedAt: nowIso,
     };
     const saved = await saveStructuredKnowledgeBase(user.uid, nextKb, authorNote);
+    structuredKbRef.current = saved;
     setStructuredKb(saved);
     await reload();
   };
@@ -225,6 +267,14 @@ export default function KnowledgePage() {
 
   const handleAcceptRewrite = async (sec: KnowledgeSection) => {
     if (!rewriteProposal || !structuredKb) return;
+    if (sec.content !== rewriteProposal.current) {
+      setRewriteProposal(null);
+      setNote({
+        tone: "bad",
+        text: "That section changed while the rewrite was open, so the suggestion was closed instead of overwriting the newer text.",
+      });
+      return;
+    }
     if (sec.provenance === "user_edited") {
       const ok = await confirmDialog({
         title: `Replace your edited "${sec.title}" text?`,
@@ -258,14 +308,14 @@ export default function KnowledgePage() {
     try {
       const nowIso = new Date().toISOString();
       const customSec: KnowledgeSection = {
-        id: `sec_custom_${Date.now()}`,
-        key: `custom_${Date.now()}`,
+        id: `sec_custom_${crypto.randomUUID()}`,
+        key: `custom_${crypto.randomUUID()}`,
         title: newSecTitle.trim(),
         content: newSecContent.trim(),
         provenance: "user_edited",
         updatedAt: nowIso,
       };
-      const existingSections = structuredKb?.sections ?? [];
+      const existingSections = structuredKbRef.current?.sections ?? [];
       await persistKbSections([...existingSections, customSec], `Added section "${customSec.title}"`);
       setNewSecTitle("");
       setNewSecContent("");

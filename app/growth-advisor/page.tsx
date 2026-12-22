@@ -40,6 +40,8 @@ function GrowthAdvisorContent() {
 
   const {
     profile,
+    profileDirty,
+    discardProfileChanges,
     setProfile,
     updateProfile,
     settings,
@@ -53,6 +55,8 @@ function GrowthAdvisorContent() {
     researching,
     savingProfile,
     error,
+    loadError,
+    reload,
     runResearch,
     clearReport,
   } = useGrowthAdvisor(user.uid, { autoResearch: false });
@@ -230,12 +234,18 @@ function GrowthAdvisorContent() {
             </Banner>
           )}
 
+          {profileDirty && (
+            <Banner tone="warn">
+              You have unsaved profile changes. Research uses your last saved profile until you
+              press Save profile; Cancel throws the edits away.
+            </Banner>
+          )}
           {profileExpanded && (
             <GrowthProfileForm
               profile={profile}
               onChange={setProfile}
               onSave={handleSaveProfile}
-              onCancel={() => setProfileExpanded(false)}
+              onCancel={() => { discardProfileChanges(); setProfileExpanded(false); }}
               saving={savingProfile}
               completenessScore={completeness.score}
               missingFields={completeness.missingFields}
@@ -317,6 +327,18 @@ function GrowthAdvisorContent() {
               )}
             </div>
           </Card>
+        )}
+
+        {loadError && (
+          <Banner tone="bad">
+            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+              <span>Your Growth Advisor data could not load: {loadError}</span>
+              <button type="button" className="btn btn-sm" onClick={() => void reload()}>
+                <RotateCcw size={13} />
+                Reload
+              </button>
+            </div>
+          </Banner>
         )}
 
         {error && (

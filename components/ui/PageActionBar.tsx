@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { nextNavigableIndex } from "@/lib/keyboard-navigation";
 import { ChevronDown, Loader2 } from "lucide-react";
 
 /**
@@ -60,10 +61,26 @@ function MenuItems({ items, close }: { items: ActionMenuItem[]; close: () => voi
   );
 }
 
-function useDismiss(open: boolean, close: () => void) {
+/**
+ * Menu behaviour shared by the split button and the More menu: opening
+ * moves focus to the first enabled item, arrows/Home/End walk the list
+ * (skipping disabled items), Escape closes and returns focus to the
+ * trigger, and Tab/outside-click close without trapping the user.
+ */
+function useMenuKeyboard(open: boolean, setOpen: (open: boolean) => void) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const close = useCallback(() => setOpen(false), [setOpen]);
+
   useEffect(() => {
     if (!open) return undefined;
+    const items = () =>
+      Array.from(
+        wrapRef.current?.querySelectorAll<HTMLElement>(
+          '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])',
+        ) ?? [],
+      );
+    items()[0]?.focus({ preventScroll: true });
     const onDown = (event: MouseEvent) => {
       if (!wrapRef.current?.contains(event.target as Node)) close();
     };
@@ -72,7 +89,19 @@ function useDismiss(open: boolean, close: () => void) {
         event.preventDefault();
         event.stopPropagation();
         close();
+        triggerRef.current?.focus();
+        return;
       }
+      if (event.key === "Tab") {
+        close();
+        return;
+      }
+      const list = items();
+      const index = list.indexOf(document.activeElement as HTMLElement);
+      const next = nextNavigableIndex(event.key, index, list.length, undefined, "vertical");
+      if (next === null) return;
+      event.preventDefault();
+      list[next].focus();
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey, true);
@@ -81,7 +110,15 @@ function useDismiss(open: boolean, close: () => void) {
       document.removeEventListener("keydown", onKey, true);
     };
   }, [open, close]);
-  return wrapRef;
+
+  const triggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !open) {
+      event.preventDefault();
+      setOpen(true);
+    }
+  };
+
+  return { wrapRef, triggerRef, triggerKeyDown };
 }
 
 export function ActionSplitButton({
@@ -104,7 +141,7 @@ export function ActionSplitButton({
   variant?: "primary" | "default";
 }) {
   const [open, setOpen] = useState(false);
-  const wrapRef = useDismiss(open, () => setOpen(false));
+  const { wrapRef, triggerRef, triggerKeyDown } = useMenuKeyboard(open, setOpen);
   const menuId = useId();
   const cls = variant === "primary" ? "btn btn-sm btn-primary" : "btn btn-sm";
   const usableOptions = options.filter(Boolean);
@@ -124,8 +161,10 @@ export function ActionSplitButton({
       {usableOptions.length > 0 && (
         <>
           <button
+            ref={triggerRef}
             type="button"
             className={`${cls} action-split-caret`}
+            onKeyDown={triggerKeyDown}
             aria-label={`${typeof label === "string" ? label : "Primary action"} options`}
             aria-haspopup="menu"
             aria-expanded={open}
@@ -154,14 +193,16 @@ export function MoreActionsMenu({
   label?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const wrapRef = useDismiss(open, () => setOpen(false));
+  const { wrapRef, triggerRef, triggerKeyDown } = useMenuKeyboard(open, setOpen);
   const menuId = useId();
   const usable = items.filter(Boolean);
   if (usable.length === 0) return null;
   return (
     <div className="action-more action-layer" ref={wrapRef}>
       <button
+        ref={triggerRef}
         type="button"
+        onKeyDown={triggerKeyDown}
         className={`btn btn-sm btn-ghost action-more-trigger${label === "⋯" ? " action-more-icon" : ""}`}
         aria-haspopup="menu"
         aria-expanded={open}

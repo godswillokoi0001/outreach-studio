@@ -28,6 +28,8 @@ import { isBounceOrDaemonMessage } from "@/lib/gmail-bounce";
 import { clearReplyDraft, loadReplyDrafts, saveReplyDraft } from "@/lib/reply-drafts";
 import { fmtDate } from "@/lib/format";
 import { stripTrackingPixels } from "@/lib/email-format";
+import { decodeDisplayText } from "@/lib/display-text";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 import type { Lead, Message, Reply } from "@/lib/types";
 
 interface ReplyRow extends Reply {
@@ -79,7 +81,7 @@ const PLACEHOLDER_NAMES =
   /^(verified google listing|google listing|verified listing|google business profile|business listing|unknown sender|unknown|n\/a|none|-|—)$/i;
 
 function displayNameFor(reply: ReplyRow): string {
-  const business = (reply.business ?? "").trim();
+  const business = decodeDisplayText(reply.business).trim();
   if (business && !PLACEHOLDER_NAMES.test(business)) return business;
   const email = (reply.from_email ?? "").trim();
   const domain = email.includes("@") ? email.split("@")[1] : "";
@@ -98,7 +100,7 @@ function cleanNextStep(text: string): string {
 }
 
 function suggestedSubject(reply: ReplyRow): string {
-  const base = reply.subject?.trim() ?? "";
+  const base = decodeDisplayText(reply.subject).trim();
   return /^re:/i.test(base) ? base : `Re: ${base || "your message"}`;
 }
 
@@ -133,6 +135,7 @@ export default function ConversationsPage() {
   const [suggestionBusy, setSuggestionBusy] = useState<string | null>(null);
   const [suggestionError, setSuggestionError] = useState<Record<string, string>>({});
   const suggestionAttempted = useRef<Set<string>>(new Set());
+  const reloadGuard = useRef(createLatestRequestGuard());
 
   /**
    * Pick up drafts saved from any device: a reply draft is a message row with
@@ -199,6 +202,7 @@ export default function ConversationsPage() {
   }, []);
 
   const reload = useCallback(async () => {
+    const token = reloadGuard.current.begin();
     setLoading(true);
     setError(null);
     try {
@@ -208,6 +212,7 @@ export default function ConversationsPage() {
         listMessages(user.uid),
         listSuppressions(user.uid).catch(() => null),
       ]);
+      if (!reloadGuard.current.isCurrent(token)) return;
       setReplies(r);
       setLeads(l);
       setMessages(m);
@@ -217,9 +222,9 @@ export default function ConversationsPage() {
       }
       applyStoredDrafts(r, m);
     } catch (err) {
-      setError(errorMessage(err));
+      if (reloadGuard.current.isCurrent(token)) setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (reloadGuard.current.isCurrent(token)) setLoading(false);
     }
   }, [user.uid, applyStoredDrafts]);
 
@@ -807,9 +812,9 @@ export default function ConversationsPage() {
                       <span className="inbox-thread-name">{displayNameFor(row)}</span>
                       <span className="inbox-thread-time">{fmtDate(row.received_at)}</span>
                     </span>
-                    <span className="inbox-thread-sub">{row.subject ?? "(no subject)"}</span>
+                    <span className="inbox-thread-sub">{decodeDisplayText(row.subject) || "(no subject)"}</span>
                     <span className="inbox-thread-snip">
-                      {(row.summary ?? row.snippet ?? "").slice(0, 120) || "(no readable body)"}
+                      {decodeDisplayText(row.summary ?? row.snippet).slice(0, 120) || "(no readable body)"}
                     </span>
                     <span className="inbox-thread-flags">
                       <Badge tone={stoppedReplyIds.has(row.id) ? "bad" : classTone(row.classification)}>
@@ -848,9 +853,9 @@ export default function ConversationsPage() {
               {paged.filter((reply) => reply.id === activeReply.id).map((reply) => (
                 <div key={reply.id} className="inbox-message">
 
-                  {reply.summary && <p style={{ fontSize: 13 }}>{reply.summary}</p>}
+                  {reply.summary && <p style={{ fontSize: 13 }}>{decodeDisplayText(reply.summary)}</p>}
                   <p className="quote" style={{ marginBottom: 10 }}>
-                    {stripTrackingPixels(reply.body ?? reply.snippet ?? "") || "(no readable body)"}
+                    {decodeDisplayText(stripTrackingPixels(reply.body ?? reply.snippet ?? "")) || "(no readable body)"}
                   </p>
 
                   {cleanNextStep(reply.recommended_action ?? "") ? (
@@ -917,10 +922,10 @@ export default function ConversationsPage() {
                                   ? "Your reply"
                                   : "Initial"}
                               :{" "}
-                              {message.subject}
+                              {decodeDisplayText(message.subject)}
                             </div>
                             <pre className="pre" style={{ background: "var(--surface)", fontSize: 12.4 }}>
-                              {stripTrackingPixels(message.body ?? "")}
+                              {decodeDisplayText(stripTrackingPixels(message.body ?? ""))}
                             </pre>
                           </div>
                         ))}

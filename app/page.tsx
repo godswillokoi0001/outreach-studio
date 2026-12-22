@@ -16,6 +16,7 @@ import {
 } from "@/lib/onboarding";
 import { getOnboardingState, getStructuredKnowledgeBase, loadDashboardBundle } from "@/lib/store";
 import { processDueScheduledSends } from "@/lib/pipeline-client";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 
 type DashboardData = Awaited<ReturnType<typeof loadDashboardBundle>>;
 
@@ -31,8 +32,10 @@ export default function DashboardPage() {
   const [clearActivityOpen, setClearActivityOpen] = useState(false);
   const [onboardingState, setOnboardingState] = useState<OnboardingState | null>(null);
   const [structuredKb, setStructuredKb] = useState<StructuredKnowledgeBase | null>(null);
+  const loadGuard = useRef(createLatestRequestGuard());
 
   const loadData = useCallback(async () => {
+    const token = loadGuard.current.begin();
     setReloading(true);
     setError(null);
     try {
@@ -41,13 +44,14 @@ export default function DashboardPage() {
         getOnboardingState(user.uid, user),
         getStructuredKnowledgeBase(user.uid),
       ]);
+      if (!loadGuard.current.isCurrent(token)) return;
       setData(bundle);
       setOnboardingState(onb);
       setStructuredKb(kb);
     } catch (err) {
-      setError(errorMessage(err));
+      if (loadGuard.current.isCurrent(token)) setError(errorMessage(err));
     } finally {
-      setReloading(false);
+      if (loadGuard.current.isCurrent(token)) setReloading(false);
     }
   }, [user]);
 

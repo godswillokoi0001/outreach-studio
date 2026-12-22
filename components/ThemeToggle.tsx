@@ -108,12 +108,16 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
     };
     const items = () =>
       Array.from(wrapRef.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? []);
-    items()[0]?.focus();
+    items()[0]?.focus({ preventScroll: true });
 
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setOpen(false);
         triggerRef.current?.focus();
+        return;
+      }
+      if (event.key === "Tab") {
+        setOpen(false);
         return;
       }
       if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
