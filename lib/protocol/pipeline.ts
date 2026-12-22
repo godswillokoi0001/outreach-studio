@@ -279,24 +279,27 @@ function stage1(input: ProtocolInput): { stage: ProtocolStage; body: string } {
       website: lead?.website ?? null,
       email: lead?.email ?? null,
     });
-    const safe = safeGreeting({
-      contactName: lead?.contact_name ?? null,
-      companyName: lead?.business ?? null,
-      role: lead?.role ?? null,
-      verified: lead?.contact_name_verified === true,
-      website: lead?.website ?? null,
-      email: lead?.email ?? null,
-    });
     if (!verdict.ok) {
       // Polluted scraped text is a hard Stage 1 failure, but the receipt still
       // carries the safe greeting so the 1-click fix can pass on re-check.
-      reasons.push(`${describeGreetingProblem(verdict, greetingName)} Use "${verdict.suggested}".`);
-      body = body.replace(GREETING_LINE_RE, safe);
+      const replacement = lead?.contact_name_verified === true
+        ? safeGreeting({
+            contactName: lead?.contact_name ?? null,
+            companyName: lead?.business ?? null,
+            role: lead?.role ?? null,
+            verified: true,
+            website: lead?.website ?? null,
+            email: lead?.email ?? null,
+          })
+        : "Hello team,";
+      reasons.push(`${describeGreetingProblem(verdict, greetingName)} Use "${replacement}".`);
+      body = body.replace(GREETING_LINE_RE, replacement);
       remedied = true;
-    } else if (lead?.contact_name_verified !== true || !evidenceIsOnOwnDomain(lead)) {
-      // Unverified or foreign-domain names are downgraded deterministically
-      // before the copy is ever judged; the writer never gets to use them.
-      body = body.replace(GREETING_LINE_RE, safe);
+    } else if (lead?.contact_name_verified !== true) {
+      // Unverified names are downgraded deterministically to Hello team
+      // before the copy is ever judged; no AI is needed. A verified contact
+      // greeting is left alone here (Gatekeeper evidence checks still apply).
+      body = body.replace(GREETING_LINE_RE, "Hello team,");
       remedied = true;
     }
   }

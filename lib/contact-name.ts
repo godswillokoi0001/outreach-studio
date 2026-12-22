@@ -347,6 +347,59 @@ export function safeGreeting(input: {
   return "Hello team,";
 }
 
+export interface GreetingRepairResult {
+  body: string;
+  changed: boolean;
+  greetingName: string | null;
+  problem: ContactNameProblem | null;
+}
+
+/**
+ * Deterministically repair an unverified/domain/role greeting to exactly
+ * "Hello team," without AI. A verified greeting naming the verified contact,
+ * and an already-clean team greeting, are left untouched. This is the urgent
+ * autofix path: greeting-only blockers must never depend on a provider.
+ */
+export function repairUnverifiedGreeting(
+  body: string,
+  input: {
+    contactName?: string | null;
+    companyName?: string | null;
+    role?: string | null;
+    verified?: boolean;
+    website?: string | null;
+    email?: string | null;
+  } = {},
+): GreetingRepairResult {
+  const lines = String(body ?? "").split("\n");
+  const idx = lines.findIndex((line) => line.trim().length > 0);
+  if (idx < 0) return { body, changed: false, greetingName: null, problem: null };
+  const match = lines[idx].match(/^(\s*)(?:hi|hello|hey|dear|good morning|good afternoon)\s+([^,\n!]{1,80})[,!](.*)$/i);
+  if (!match) return { body, changed: false, greetingName: null, problem: null };
+  const [, indent, rawName, trailing] = match;
+  const greetingName = rawName.trim();
+  if (/^(?:there|team|all|friends|again)$/i.test(greetingName)) {
+    return { body, changed: false, greetingName, problem: null };
+  }
+  if (isTeamGreetingName(greetingName, input)) {
+    return { body, changed: false, greetingName, problem: null };
+  }
+  const verdict = evaluateGreetingName({ greetingName, ...input });
+  if (verdict.ok && input.verified === true) {
+    return { body, changed: false, greetingName, problem: null };
+  }
+  // A polluted greeting for a genuinely verified contact repairs to that
+  // verified person; unverified/domain/role greetings go to Hello team.
+  const replacement = input.verified === true ? safeGreeting(input) : "Hello team,";
+  lines[idx] = `${indent}${replacement}${trailing ?? ""}`;
+  return {
+    body: lines.join("\n"),
+    changed: true,
+    greetingName,
+    problem: verdict.problem ?? "unverified_name",
+  };
+}
+
 /**
  * Repair ONLY a domain/email/website greeting in stored copy, leaving every
  * other word untouched. Used for already-scheduled follow-ups and drafts:

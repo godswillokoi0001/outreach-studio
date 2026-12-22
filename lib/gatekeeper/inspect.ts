@@ -6,7 +6,7 @@
  */
 
 import { splitSenderName } from "../signoff";
-import { describeGreetingProblem, evaluateGreetingName, isTeamGreetingName } from "../contact-name";
+import { describeGreetingProblem, evaluateGreetingName, isTeamGreetingName, repairUnverifiedGreeting } from "../contact-name";
 import { auditCopy, replaceJargon } from "../copy-quality";
 import { formatEmailHtml } from "../email-format";
 import { hasRawMarkdownLink } from "../email-mime";
@@ -423,10 +423,10 @@ export function inspectEmailDeterministically(
       id: "name_title_verified",
       label: "Name unverified",
       passed: false,
-      reason: `Couldn't confirm "${greetingName}" on their actual website, so the safest greeting is "Hi there,".`,
+      reason: `Couldn't confirm "${greetingName}" on their actual website, so the safest greeting is "Hello team,".`,
       layer: "deterministic",
     });
-    fixNotes.push("swapped the unverified greeting for a safe “Hi there,”");
+    fixNotes.push("swapped the unverified greeting for a safe “Hello team,”");
   }
 
   /* 2b. Greeting hygiene: scraped names never pass ------------------- */
@@ -736,8 +736,6 @@ export function buildDeterministicFix(
   let subject = originalSubject;
   const changes: string[] = [...notes];
 
-  // Unverified greeting -> safe greeting, matching the Gatekeeper's advice.
-  const greeting = greetingOf(body);
   const evidence = input.lead?.contact_name_evidence ?? null;
   const leadDomain = hostOf(input.lead?.website);
   const evidenceOk =
@@ -746,10 +744,9 @@ export function buildDeterministicFix(
     !isDirectoryOrPlaceholderUrl(evidence?.sourceUrl) &&
     (!leadDomain || hostOf(evidence?.sourceUrl) === leadDomain);
 
-  // A polluted greeting (scraped nav text, org name, 3+ words) is replaced with
-  // the verified safe greeting whether or not the name itself is verified.
-  const greetingVerdict = evaluateGreetingName({
-    greetingName: greeting?.name ?? null,
+  // A polluted/unverified/domain greeting is repaired deterministically to
+  // exactly "Hello team," — no AI call, no org/domain/name guessing.
+  const greetingRepair = repairUnverifiedGreeting(body, {
     contactName: input.lead?.contact_name ?? null,
     companyName: input.lead?.business ?? null,
     role: input.lead?.role ?? null,
@@ -757,22 +754,12 @@ export function buildDeterministicFix(
     website: input.lead?.website ?? null,
     email: input.lead?.email ?? null,
   });
-  if (greeting?.name && !greetingVerdict.ok) {
-    body = body.replace(
-      /^\s*(hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,
-      greetingVerdict.suggested,
-    );
-    changes.push(`replaced the polluted greeting with “${greetingVerdict.suggested}”`);
-  } else if (greeting?.name && !/^(there|team|all|friends)$/i.test(greeting.name) && !isTeamGreetingName(greeting.name, { website: input.lead?.website, email: input.lead?.email }) && !evidenceOk) {
-    body = body.replace(
-      /^\s*(hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,
-      greetingVerdict.suggested,
-    );
+  if (greetingRepair.changed) {
+    body = greetingRepair.body;
     if (!changes.some((note) => /greeting/i.test(note))) {
-      changes.push(`swapped the unverified greeting for a safe “${greeting.greeting} there,”`);
+      changes.push("replaced the unverified greeting with “Hello team,”");
     }
   }
-
   // A recitation of their own copy, or a mockup pitch with no sender context,
   // is not repairable by deletion: only a from-scratch rewrite fixes it.
   const initialRules = ruleViolationsOf(input);
