@@ -28,6 +28,8 @@ import {
   partitionIssuesByVerification,
 } from "./research-evidence";
 import { assessResearchCompleteness } from "./research-completeness";
+import { buildResearchLeadPatch } from "./research-persist";
+import { assessEmailGate } from "./email-gate";
 import type { Lead, ResearchResult } from "./types";
 
 export type MicroResearchStatus = "verified" | "limited_public_info";
@@ -672,7 +674,8 @@ export async function microResearchSite(input: MicroResearchInput): Promise<Micr
 export function mergeMicroResearch(
   previous: ResearchResult | null | undefined,
   outcome: MicroResearchOutcome,
-  lead: Pick<Lead, "business" | "industry" | "location">,
+  lead: Pick<Lead, "business" | "industry" | "location"> &
+    Partial<Pick<Lead, "email" | "email_norm" | "email_verified" | "do_not_contact" | "status">>,
 ): ResearchResult {
   const base: ResearchResult = previous ?? {
     business_name_confirmed: Boolean(lead.business),
@@ -787,6 +790,24 @@ export function mergeMicroResearch(
     research_status: "limited_public_info",
     notes: [base.notes, outcome.summary].filter(Boolean).join("\n").slice(0, 1_500),
     checked_at: outcome.checkedAt,
+    // Current run replaces stale gaps/flags; otherwise fixed evidence
+    // stayed incomplete because the old record said it was missing.
+    missing_data: [],
+    needs_manual_research:
+      verifiedIssues.length === 0 &&
+      (outcome.appreciationHooks.length === 0 || outcome.entityMismatch),
+    manual_research_reason:
+      verifiedIssues.length === 0 &&
+      (outcome.appreciationHooks.length === 0 || outcome.entityMismatch)
+        ? outcome.entityMismatchReason ??
+          "No verifiable public facts were found in this check; verify a hook manually before drafting."
+        : null,
+    contact_verification_status:
+      typeof lead.email_verified === "boolean"
+        ? assessEmailGate(lead).verified
+          ? "Verified"
+          : "Needs Contact Verification"
+        : base.contact_verification_status,
   };
   // "Verified" is earned by completeness + sourced evidence + entity match,
   // never by the fetch merely succeeding.
@@ -856,20 +877,27 @@ export async function ensureLeadMicroResearch(
   }
   const research = mergeMicroResearch(activeLead.research, outcome, activeLead);
   const researchOk = research.research_status === "verified";
+  const built = buildResearchLeadPatch({
+    lead: activeLead,
+    research,
+    researchAt: outcome.checkedAt,
+    complete: researchOk,
+    website: outcome.entityMismatch ? null : outcome.finalUrl,
+  });
   const client = supabaseServer;
   if (client && options?.persist !== false) {
     try {
-      const { error } = await client
+      const { data: saved, error } = await client
         .from("leads")
-        .update({
-          research,
-          research_at: outcome.checkedAt,
-          research_ok: researchOk,
-        } as never)
+        .update(built.patch as never)
         .eq("id", activeLead.id)
-        .eq("owner_id", ownerId);
-      if (error) {
-        console.error(`[micro-research] Failed to persist research for lead ${activeLead.id}: ${error.message}`);
+        .eq("owner_id", ownerId)
+        .select("id")
+        .maybeSingle();
+      if (error || !saved) {
+        console.error(
+          `[micro-research] Failed to persist research for lead ${activeLead.id}: ${error?.message ?? "lead row not found for this owner"}`,
+        );
       }
     } catch (err) {
       console.error(
@@ -877,5 +905,5 @@ export async function ensureLeadMicroResearch(
       );
     }
   }
-  return { ...activeLead, research, research_at: outcome.checkedAt, research_ok: researchOk };
+  return built.lead;
 }

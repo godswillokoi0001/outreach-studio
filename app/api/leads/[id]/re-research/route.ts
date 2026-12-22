@@ -39,31 +39,13 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       { ownerId: user.ownerId, forceFresh: true },
     );
 
-    // Persist the refreshed research (proof included) on the owner's lead
-    // row. A failed save is reported, never dressed up as success.
-    let persistenceError: string | null = null;
-    if (supabaseServer) {
-      try {
-        const { error } = await supabaseServer
-          .from("leads")
-          .update({
-            research: deep.research,
-            research_at: new Date().toISOString(),
-            research_ok: deep.research.research_status === "verified",
-            status: deep.needsManualResearch ? "needs_manual_research" : undefined,
-          } as never)
-          .eq("id", id)
-          .eq("owner_id", user.ownerId);
-        if (error) persistenceError = error.message;
-      } catch (err) {
-        persistenceError = err instanceof Error ? err.message : String(err);
-      }
-      if (persistenceError) {
-        console.error(`[re-research] Failed to persist research for lead ${id}: ${persistenceError}`);
-      }
-    } else {
-      persistenceError = "The workspace database is not configured, so the research was not saved.";
-    }
+    // runIndependentProspectResearch already persisted research + status +
+    // proved fields and confirmed the row; a save failure throws above.
+    // (The old second update here wrote the invalid status
+    // "needs_manual_research", which could fail the whole save.)
+    const persistenceError: string | null = deep.persisted
+      ? null
+      : "Research finished but was not saved.";
 
     let subject: string | null = null;
     let bodyText: string | null = null;
@@ -73,7 +55,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     if (!deep.needsManualResearch && body.messageId && body.campaign && body.settings) {
       try {
         const composed = await composeInitialServer(
-          { ...lead, research: deep.research },
+          deep.lead,
           deep.research,
           body.campaign,
           body.settings,

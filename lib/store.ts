@@ -810,6 +810,7 @@ function mapLead(id: string, data: Record<string, unknown>): Lead {
     contact_name: data.contact_name ? String(data.contact_name) : null,
     contact_name_verified:
       typeof data.contact_name_verified === "boolean" ? data.contact_name_verified : undefined,
+    contact_name_evidence: (data.contact_name_evidence as Lead["contact_name_evidence"]) ?? null,
     role: data.role ? String(data.role) : null,
     email: data.email ? String(data.email) : null,
     email_norm: data.email_norm ? String(data.email_norm) : null,
@@ -820,6 +821,8 @@ function mapLead(id: string, data: Record<string, unknown>): Lead {
     notes: data.notes ? String(data.notes) : null,
     extra: data.extra ? String(data.extra) : null,
     email_source: data.email_source ? String(data.email_source) : null,
+    email_evidence_url: data.email_evidence_url ? String(data.email_evidence_url) : null,
+    email_verified_at: data.email_verified_at ? String(data.email_verified_at) : null,
     email_verified: typeof data.email_verified === "boolean" ? data.email_verified : null,
     do_not_contact: typeof data.do_not_contact === "boolean" ? data.do_not_contact : null,
     source: data.source ? String(data.source) : null,
@@ -1331,6 +1334,10 @@ export async function updateLeadFields(
     research?: ResearchResult | null;
     research_at?: string | null;
     research_ok?: boolean;
+    website?: string | null;
+    industry?: string | null;
+    contact_name?: string | null;
+    role?: string | null;
     score?: number | null;
     priority?: Lead["priority"];
     score_reason?: QualificationResult | null;
@@ -1372,6 +1379,12 @@ export async function updateLeadFields(
         research_at: patch.research_at ?? new Date().toISOString(),
         research_ok: Boolean(patch.research_ok),
         status: patch.status ?? "researched",
+        ...(patch.website !== undefined ? { website: clampStr(patch.website, 500) } : {}),
+        ...(patch.industry !== undefined ? { industry: clampStr(patch.industry, 160) } : {}),
+        ...(patch.contact_name !== undefined
+          ? { contact_name: clampStr(patch.contact_name, 160) }
+          : {}),
+        ...(patch.role !== undefined ? { role: clampStr(patch.role, 160) } : {}),
         updatedAt: serverTimestamp(),
       });
       return;

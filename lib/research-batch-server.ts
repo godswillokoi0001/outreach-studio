@@ -106,13 +106,31 @@ async function inlineResearchStep(input: {
         persist: true,
       });
       const research = outcome.research;
+      Object.assign(lead, outcome.lead);
       const gate = assessEmailGate(lead);
       if (!gate.verified && needsContactStatusApplies(lead)) {
-        await supabaseServer
+        const { data: saved, error } = await supabaseServer
           .from("leads")
-          .update({ status: "needs_contact", email_verified: false } as never)
+          .update({
+            status: "needs_contact",
+            email_verified: false,
+            research_ok: false,
+            research: {
+              ...research,
+              contact_verification_status: "Needs Contact Verification",
+              missing_data: Array.from(new Set([...(research.missing_data ?? []), gate.reason])),
+            },
+          } as never)
           .eq("id", lead.id)
-          .eq("owner_id", input.ownerId);
+          .eq("owner_id", input.ownerId)
+          .select("id")
+          .maybeSingle();
+        if (error || !saved) {
+          throw new Error(
+            `Research saved for ${lead.business ?? lead.id} but needs-contact state could not be saved: ${error?.message ?? "lead row not found for this owner"}`,
+          );
+        }
+        lead.status = "needs_contact";
       }
       processed.push(id);
       results.push({

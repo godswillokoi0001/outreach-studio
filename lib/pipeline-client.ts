@@ -39,13 +39,19 @@ import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData, sa
 import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import type { ComposedEmail } from "./compose";
 import { composeDuplicateSkips, composeQueueDiagnostics, selectComposeQueue } from "./compose-batch";
-import { hasStoredQualificationScore, qualifyQueueDiagnostics, selectQualifyQueue } from "./qualify-batch";
+import {
+  hasStoredQualificationScore,
+  QUALIFY_READY_STATUSES,
+  qualifyQueueDiagnostics,
+  selectQualifyQueue,
+} from "./qualify-batch";
 import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
 import { hasVerifiedEmail } from "./email-gate";
 import { assessResearchCompleteness } from "./research-completeness";
-import { researchQueueDiagnostics, sortResearchQueue } from "./research-batch";
+import { hasCompleteResearch, researchQueueDiagnostics, sortResearchQueue } from "./research-batch";
+import { buildResearchLeadPatch } from "./research-persist";
 
 export interface BatchResult {
   processed: number;
@@ -235,20 +241,30 @@ export async function runResearchBatch(
         research,
         researchAt: research.checked_at ?? null,
       }).complete;
-      await updateLeadFields(uid, lead.id, {
+      const built = buildResearchLeadPatch({
+        lead,
         research,
-        research_at: research.checked_at ?? new Date().toISOString(),
+        researchAt: research.checked_at ?? new Date().toISOString(),
+        complete,
+      });
+      await updateLeadFields(uid, lead.id, {
+        research: built.lead.research,
+        research_at: built.lead.research_at,
         research_ok: complete,
         // Email gate: unverified/missing contact => needs_contact (not
-        // disqualified, not qualified, not drafted) with the reason kept
-        // in the research record.
-        status: research.kill_switch_triggered
-          ? "disqualified"
-          : !hasVerifiedEmail(lead)
-            ? "needs_contact"
-            : complete
-              ? "researched"
-              : "needs_research",
+        // disqualified, not qualified, not drafted). Proved blank fields
+        // (website/industry/decision-maker) save with the research.
+        status: research.kill_switch_triggered ? "disqualified" : built.status,
+        ...(built.patch.website !== undefined
+          ? { website: built.patch.website as string }
+          : {}),
+        ...(built.patch.industry !== undefined
+          ? { industry: built.patch.industry as string }
+          : {}),
+        ...(built.patch.contact_name !== undefined
+          ? { contact_name: built.patch.contact_name as string }
+          : {}),
+        ...(built.patch.role !== undefined ? { role: built.patch.role as string } : {}),
       });
       await writeLeadEvent(uid, lead.id, "researched", {
         confidence: research.confidence,
@@ -306,8 +322,9 @@ export async function runQualifyBatch(
   // minimum should already be qualified; no model call is needed.
   const strandedPasses = scoped.filter(
     (lead) =>
-      lead.status === "researched" &&
+      QUALIFY_READY_STATUSES.has(lead.status) &&
       hasVerifiedEmail(lead) &&
+      hasCompleteResearch(lead) &&
       hasStoredQualificationScore(lead) &&
       (lead.score ?? 0) >= minScoreForLead(lead),
   );

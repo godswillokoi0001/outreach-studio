@@ -88,12 +88,6 @@ export interface ResearchBatchPlan {
 
 const BLOCKED_CONTACT_STATUSES = new Set(["unsubscribed", "suppressed", "bounced"]);
 const CONTACTED_STATUSES = new Set(["sent", "replied", "converted", "followup_pending"]);
-const INCOMPLETE_STATUSES = new Set([
-  "new",
-  "queued_research",
-  "needs_research",
-  "needs_contact",
-]);
 const STALE_REFRESH_STATUSES = new Set([
   "new",
   "queued_research",
@@ -136,11 +130,14 @@ export function researchIsStale(lead: Pick<Lead, "research" | "research_at">, no
  * List reads strip the research blob, so there `research_ok` (derived from
  * evidence server-side) is the completeness signal. When the blob is present
  * it is assessed directly and a stale stored claim cannot override it.
- * A lead explicitly parked in an incomplete status is incomplete even if an
- * older complete record exists: that status is the pipeline's repair signal.
+ * Status alone never overrides complete evidence: the durable research job
+ * historically saved complete research without moving the lead out of
+ * needs_research, and treating that status as truth made the queue count
+ * 123 verified-incomplete forever and rescanned finished leads. Complete
+ * evidence in an incomplete status is a stranded transition Qualify can
+ * repair (it re-assesses the full blob before scoring), not new research.
  */
 export function hasCompleteResearch(lead: ResearchQueueLead): boolean {
-  if (INCOMPLETE_STATUSES.has(lead.status)) return false;
   if (lead.research) {
     return assessResearchCompleteness({
       research: lead.research,

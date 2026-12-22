@@ -26,7 +26,8 @@ import {
 } from "./research-evidence";
 import { supabaseServer } from "./supabase-server";
 import { assessResearchCompleteness } from "./research-completeness";
-import { stripOversizedInlineImages } from "./data-write";
+import { buildResearchLeadPatch, type ResearchDecisionMakerEvidence } from "./research-persist";
+import { assessEmailGate } from "./email-gate";
 import { isFetchableUrl } from "./outreach-utils";
 import { sanitizeContactName, sanitizeContactNameKeepingTitle } from "./contact-name";
 import { checkDesktopPageSpeed, inspectProspectWebsite, runForensicWebsiteAudit, WebSearchService } from "./search/webSearch";
@@ -536,12 +537,13 @@ export async function ensureFreshResearchForDraft(
   const cacheKey = `${ownerId}:${lead.id}`;
   const cached = deepRefreshCache.get(cacheKey);
   if (!options?.forceRefresh && cached && now - cached.at < DEEP_REFRESH_REUSE_MS) {
-    return {
-      ...lead,
+    const stamp = new Date(now).toISOString();
+    return buildResearchLeadPatch({
+      lead,
       research: cached.research,
-      research_at: new Date(now).toISOString(),
-      research_ok: assessResearchCompleteness({ research: cached.research }).complete,
-    };
+      researchAt: stamp,
+      complete: assessResearchCompleteness({ research: cached.research, researchAt: stamp }).complete,
+    }).lead;
   }
 
   try {
@@ -565,21 +567,27 @@ export async function ensureFreshResearchForDraft(
     deepRefreshCache.set(cacheKey, { at: now, research });
     const stamp = new Date(now).toISOString();
     const researchOk = assessResearchCompleteness({ research, researchAt: stamp }).complete;
+    // Same write contract as batch research: status + proved blank fields
+    // move with the blob, inline screenshots are stripped before storage.
+    const built = buildResearchLeadPatch({
+      lead,
+      research,
+      researchAt: stamp,
+      complete: researchOk,
+    });
 
     if (options?.persist !== false && supabaseServer) {
       try {
-        // Screenshots can arrive as inline base64 data URLs. Anything over 35 KB
-        // is dropped before the row is written so Postgres never accumulates
-        // multi-megabyte strings that every later read has to transfer.
-        const storable = stripOversizedInlineImages(research);
-        const { error: persistError } = await supabaseServer
+        const { data: saved, error: persistError } = await supabaseServer
           .from("leads")
-          .update({ research: storable, research_at: stamp, research_ok: researchOk } as never)
+          .update(built.patch as never)
           .eq("id", lead.id)
-          .eq("owner_id", ownerId);
-        if (persistError) {
+          .eq("owner_id", ownerId)
+          .select("id")
+          .maybeSingle();
+        if (persistError || !saved) {
           console.error(
-            `[research] Failed to persist refreshed research for lead ${lead.id}: ${persistError.message}`,
+            `[research] Failed to persist refreshed research for lead ${lead.id}: ${persistError?.message ?? "lead row not found for this owner"}`,
           );
         }
       } catch (err) {
@@ -589,7 +597,7 @@ export async function ensureFreshResearchForDraft(
       }
     }
 
-    return { ...lead, research, research_at: stamp, research_ok: researchOk };
+    return built.lead;
   } catch {
     // A timed-out refresh must not block the draft: fall back to stored evidence.
     return lead;
@@ -1091,7 +1099,9 @@ export async function runDeepLeadResearch(
     research_status: researchStatus,
     entity_mismatch: entityMismatch,
     entity_mismatch_reason: entityMismatch ? entity.reason : null,
-    missing_data: entityMismatch ? [entity.reason] : lead.research?.missing_data,
+    // Current run only: carrying the previous run's missing list forward
+    // made completeness self-blocking after the evidence was fixed.
+    missing_data: entityMismatch ? [entity.reason] : [],
     audit_evidence: auditEvidence,
     mobile_screenshot_url: mobileScreenshotUrl,
     desktop_screenshot_url: desktopScreenshotUrl,
@@ -1231,6 +1241,11 @@ export interface IndependentResearchOutcome {
   manualResearchReason: string | null;
   webSearchUsed: boolean;
   pagesInspected: string[];
+  /** Lead after the research patch (status/fields transitioned). */
+  lead: Lead;
+  researchOk: boolean;
+  /** True only when the patch was written and the row confirmed. */
+  persisted: boolean;
 }
 
 /**
@@ -1299,7 +1314,7 @@ export async function runIndependentProspectResearch(
       }
     }
   }
-  const decisionMakerEvidence = entityMismatch
+  let decisionMakerEvidence: ResearchDecisionMakerEvidence | null = entityMismatch
     ? null
     : extractDecisionMakerWithEvidence(pages, lead.business);
   let decisionMaker: { name: string; role: string } | null = decisionMakerEvidence
@@ -1353,6 +1368,12 @@ export async function runIndependentProspectResearch(
           const searchedName = match?.[1] ? sanitizeContactName(match[1], { companyName: lead.business }).name : null;
           if (searchedName && match?.[1] && snippet.toLowerCase().includes(match[1].toLowerCase())) {
             decisionMaker = { name: searchedName, role: match[0].replace(match[1], "").trim() };
+            decisionMakerEvidence = {
+              name: searchedName,
+              role: decisionMaker.role,
+              source_url: result.url,
+              exact_quote: snippet.slice(0, 300),
+            };
             provenance.push({
               field: "decision_maker",
               value: `${match[1]} — ${decisionMaker.role}`,
@@ -1415,9 +1436,14 @@ export async function runIndependentProspectResearch(
     unverified_site_issues: unverifiedIssues,
     research_status: "limited_public_info",
     checked_at: stamp,
-    missing_data: needsManualResearch
-      ? Array.from(new Set([...(deep.research.missing_data ?? []), "Verified personalization facts"]))
-      : deep.research.missing_data,
+    // Contact state is current, never inherited: a stale "Needs Contact
+    // Verification" kept complete research incomplete after verification,
+    // and a stale "Verified" would fake the gate the other way.
+    contact_verification_status: assessEmailGate(lead).verified
+      ? "Verified"
+      : "Needs Contact Verification",
+    // Current gaps only — never the previous run's missing list.
+    missing_data: needsManualResearch ? ["Verified personalization facts"] : [],
   };
   // Honest finalisation: verified only when summary, timestamp, website
   // check and sourced evidence are all present. A reachable site with
@@ -1427,34 +1453,46 @@ export async function runIndependentProspectResearch(
   const research: ResearchResult = {
     ...draftResearch,
     research_status: completeness.complete ? "verified" : "limited_public_info",
-    missing_data: completeness.complete
-      ? []
-      : Array.from(new Set([...(draftResearch.missing_data ?? []), ...completeness.missing])),
+    missing_data: completeness.complete ? [] : completeness.missing,
   };
 
-  if (options?.persist !== false && supabaseServer) {
-    try {
-      const { error: persistError } = await supabaseServer
-        .from("leads")
-        .update({
-          research,
-          research_at: stamp,
-          research_ok: completeness.complete,
-        } as never)
-        .eq("id", lead.id)
-        .eq("owner_id", ownerId);
-      if (persistError) {
-        console.error(`[research] Failed to persist research for lead ${lead.id}: ${persistError.message}`);
-      }
-    } catch (err) {
-      console.error(
-        `[research] Failed to persist research for lead ${lead.id}: ${err instanceof Error ? err.message : String(err)}`,
+  const built = buildResearchLeadPatch({
+    lead,
+    research,
+    researchAt: stamp,
+    complete: completeness.complete,
+    website: entityMismatch ? null : website,
+    decisionMaker,
+    decisionMakerEvidence,
+  });
+
+  let persisted = false;
+  if (options?.persist !== false) {
+    // A research result that did not save must never be counted verified:
+    // throw so the job retries/fails honestly instead of reporting success
+    // while the queue never moves.
+    if (!supabaseServer) {
+      throw new Error(
+        `Research finished for ${lead.business ?? lead.id} but the workspace database is not configured, so it was not saved.`,
       );
     }
+    const { data: saved, error: persistError } = await supabaseServer
+      .from("leads")
+      .update(built.patch as never)
+      .eq("id", lead.id)
+      .eq("owner_id", ownerId)
+      .select("id")
+      .maybeSingle();
+    if (persistError || !saved) {
+      throw new Error(
+        `Research finished for ${lead.business ?? lead.id} but could not be saved: ${persistError?.message ?? "lead row not found for this owner"}`,
+      );
+    }
+    persisted = true;
   }
 
   return {
-    research,
+    research: built.lead.research ?? research,
     issues,
     appreciationHooks,
     decisionMaker,
@@ -1462,6 +1500,9 @@ export async function runIndependentProspectResearch(
     manualResearchReason,
     webSearchUsed,
     pagesInspected: pages.map((page) => page.url),
+    lead: built.lead,
+    researchOk: completeness.complete,
+    persisted,
   };
 }
 
@@ -1651,6 +1692,8 @@ ${(inspected.textSummary || "").slice(0, 2_500)}`
           .join("\n")}`
       : "";
 
+  let result: ResearchResult;
+  try {
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "research_and_qualify",
     ownerId: options?.ownerId ?? lead.ownerId ?? null,
@@ -1673,7 +1716,7 @@ ${lead.manual_research ? `OWNER-SUPPLIED RESEARCH:\n${lead.manual_research}` : "
 
 Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
 
-  const { data: result } = await LLMGateway.completeJSON<ResearchResult>({
+  result = (await LLMGateway.completeJSON<ResearchResult>({
     ownerId,
     taskType: "balanced",
     feature: "research",
@@ -1681,7 +1724,26 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
     messages: [{ role: "user", content: user }],
     schema: RESEARCH_SCHEMA,
     maxTokens: 1800,
-  });
+  })).data;
+  } catch (err) {
+    // AI cooling/quota must not discard deterministic research that already
+    // succeeded: return the proved partial record with no invented score,
+    // tier or kill-switch. The caller saves it and transitions status;
+    // qualification retries when a provider is usable again.
+    const reason = err instanceof Error ? err.message : "AI provider unavailable";
+    result = {
+      ...deep.research,
+      score: undefined,
+      tier: undefined,
+      kill_switch_triggered: false,
+      disqualification_reason: null,
+      missing_data: [],
+      notes: [deep.research.notes, `AI research narrative unavailable (${reason.slice(0, 240)}); deterministic evidence saved.`]
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, 1_500),
+    };
+  }
 
   const killReason = result.disqualification_reason || "";
   // A model kill-switch based on infrastructure failure / no facts is not
@@ -1737,6 +1799,11 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
         : undefined,
     checked_at: new Date().toISOString(),
     technical_signals: deep.research.technical_signals,
+    // Deep spread would otherwise erase the model's current gap list.
+    missing_data: result.missing_data ?? [],
+    contact_verification_status: assessEmailGate(lead).verified
+      ? "Verified"
+      : "Needs Contact Verification",
   };
   const completeness = assessResearchCompleteness({
     research: merged,
@@ -1745,8 +1812,6 @@ Run Workflow A (research_and_qualify) and return the complete structured JSON.`;
   return {
     ...merged,
     research_status: completeness.complete ? "verified" : "limited_public_info",
-    missing_data: completeness.complete
-      ? []
-      : Array.from(new Set([...(merged.missing_data ?? []), ...completeness.missing])),
+    missing_data: completeness.complete ? [] : completeness.missing,
   };
 }
