@@ -149,7 +149,7 @@ export default function FollowupsPage() {
     const tick = () => setNowMs(Date.now());
     // First tick lands after paint, so the table never re-renders mid-hydration.
     const first = window.setTimeout(tick, 0);
-    const timer = window.setInterval(tick, 60_000);
+    const timer = window.setInterval(tick, 120_000);
     return () => {
       window.clearTimeout(first);
       window.clearInterval(timer);

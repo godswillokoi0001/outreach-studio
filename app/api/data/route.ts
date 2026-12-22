@@ -4,6 +4,7 @@ import { handleApiError } from "@/lib/api-helpers";
 import { assessResearchCompleteness } from "@/lib/research-completeness";
 import { AuthError, verifyRequest } from "@/lib/server-auth";
 import { supabaseServer } from "@/lib/supabase-server";
+import { EgressCache, probeSignature, probeTimestampColumn } from "@/lib/egress-cache";
 import {
   DataTableError,
   buildOwnedWriteRow,
@@ -37,6 +38,62 @@ export const maxDuration = 30;
  * owner id resolved from the verified Supabase session.
  */
 type Row = DataRow;
+
+/**
+ * Repeat-read cache (Supabase egress emergency): a poll re-reading 500 rows
+ * to learn "nothing changed" still pays full egress. Probe count + newest
+ * timestamp (~100 bytes); unchanged signature serves the cached body.
+ * Writes through this route invalidate their table immediately.
+ */
+const listCache = new EgressCache<{ body: unknown; etag: string }>();
+
+function invalidateTableCache(ownerId: string, table: string): void {
+  listCache.invalidate(`${ownerId}|${table}|`);
+}
+
+async function probeTableSignature(
+  table: string,
+  ownerId: string,
+  id: string | null,
+  includeInternal: boolean,
+): Promise<string | null> {
+  if (!supabaseServer) return null;
+  const tsColumn = probeTimestampColumn(table);
+  if (!tsColumn) return null;
+  try {
+    let countQuery = supabaseServer
+      .from(table as never)
+      .select("id", { count: "exact", head: true })
+      .eq("owner_id", ownerId);
+    let newestQuery = supabaseServer
+      .from(table as never)
+      .select(tsColumn)
+      .eq("owner_id", ownerId)
+      .order(tsColumn, { ascending: false })
+      .limit(1);
+    if (id) {
+      countQuery = countQuery.eq("id", id);
+      newestQuery = newestQuery.eq("id", id);
+    } else if (table === "knowledge" && !includeInternal) {
+      countQuery = countQuery
+        .not("id", "like", "system_%")
+        .not("id", "like", "growth_advisor_%")
+        .not("id", "like", "adm_log_%")
+        .or("category.is.null,and(category.not.like.system_*,category.not.like.growth_advisor_*)");
+      newestQuery = newestQuery
+        .not("id", "like", "system_%")
+        .not("id", "like", "growth_advisor_%")
+        .not("id", "like", "adm_log_%")
+        .or("category.is.null,and(category.not.like.system_*,category.not.like.growth_advisor_*)");
+    }
+    const [countRes, newestRes] = await Promise.all([countQuery, newestQuery.maybeSingle()]);
+    if (countRes.error || newestRes.error) return null;
+    const newest = (newestRes.data as Record<string, unknown> | null)?.[tsColumn];
+    return probeSignature(countRes.count ?? 0, typeof newest === "string" ? newest : null);
+  } catch {
+    return null;
+  }
+}
 
 /** Keep the route's HTTP contract: pure validation failures are 400/403. */
 function resolveTable(name: string | null): string {
@@ -271,6 +328,26 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    // Probe-cache: unchanged table → cached body, ~100 bytes of egress
+    // instead of the full list. Signature mismatch/age falls through.
+    const cacheKey = `${user.ownerId}|${table}|${id ?? "list"}|${columns}|${params.get("order") ?? ""}|${window.limit}|${window.offset}|${includeInternal ? 1 : 0}`;
+    const signature = await probeTableSignature(table, user.ownerId, id, includeInternal);
+    if (signature) {
+      const cached = listCache.get(cacheKey, signature);
+      if (cached) {
+        recordEgressSample(`/api/data?table=${table}${id ? "&id" : "&list"}&probe-cache`, 128);
+        if (req.headers.get("if-none-match") === cached.etag) {
+          return new NextResponse(null, {
+            status: 304,
+            headers: { ETag: cached.etag, "Cache-Control": "private, no-store, max-age=0" },
+          });
+        }
+        return NextResponse.json(cached.body, {
+          headers: { "Cache-Control": "private, no-store, max-age=0", ETag: cached.etag },
+        });
+      }
+    }
+
     let rows: Row[] = [];
     let activeColumns = columns;
     let lastReadError: { code?: string; message: string } | null = null;
@@ -352,6 +429,7 @@ export async function GET(req: NextRequest) {
     // Conditional read: unchanged polls answer 304 with no body, so repeat
     // list reads cost an invocation but ~zero Fast Origin Transfer.
     const etag = `W/"${createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 32)}"`;
+    if (signature) listCache.set(cacheKey, signature, { body, etag }, utf8ByteLength(body));
     if (req.headers.get("if-none-match") === etag) {
       return new NextResponse(null, {
         status: 304,
@@ -398,13 +476,15 @@ export async function POST(req: NextRequest) {
           }
         }
       }
-      const result = partialSaveResponse(droppedColumns);
+      invalidateTableCache(user.ownerId, table);
+    const result = partialSaveResponse(droppedColumns);
       return NextResponse.json(result.body, { headers: result.headers });
     }
 
     const write = normalizeWritePayload(table, body);
     await assertOwnership(write.table, write.id, user.ownerId);
     const droppedColumns = await upsertRow(write.table, write.id, user.ownerId, write.values);
+    invalidateTableCache(user.ownerId, table);
     const result = partialSaveResponse(droppedColumns);
     return NextResponse.json(result.body, { headers: result.headers });
   } catch (err) {
@@ -451,6 +531,7 @@ export async function PATCH(req: NextRequest) {
 
     if (lastPatchError) throw new Error(`Could not update ${table}: ${lastPatchError.message}`);
     logDroppedColumns(table, "update", droppedColumns);
+    invalidateTableCache(user.ownerId, table);
     const result = partialSaveResponse(droppedColumns);
     return NextResponse.json(result.body, { headers: result.headers });
   } catch (err) {
@@ -467,6 +548,7 @@ export async function DELETE(req: NextRequest) {
     if (!id) throw new AuthError("An id is required.", 400);
 
     await deleteRow(table, id, user.ownerId);
+    invalidateTableCache(user.ownerId, table);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);

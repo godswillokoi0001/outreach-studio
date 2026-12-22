@@ -251,7 +251,7 @@ export function useGrowthAdvisor(
           }
         });
     };
-    const timer = window.setInterval(() => { if (typeof document !== "undefined" && document.hidden) return; poll(); }, 5000);
+    const timer = window.setInterval(() => { if (typeof document !== "undefined" && document.hidden) return; poll(); }, 10_000); // egress emergency: was 5s
 
     return () => {
       cancelled = true;

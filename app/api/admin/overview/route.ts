@@ -44,17 +44,21 @@ export async function GET(req: NextRequest) {
 
     const sinceIso = sinceDate?.toISOString();
 
-    const [users, usageEvents, policy, adminAuditLogs, campaignsRes, leadsRes, activityRes] = await Promise.all([
+    const [users, usageEvents, policy, adminAuditLogs, campaignsRes, leadsRes, prospectsCountRes, activityRes] = await Promise.all([
       listAdminUsersDirectory(),
-      listAiUsageEvents({ sinceIso, limit: 3000 }),
+      listAiUsageEvents({ sinceIso, limit: 1000 }),
       getInternalPlatformPolicy(),
-      listAdminAuditLogs(150),
+      listAdminAuditLogs(100),
+      // Egress: head counts + 14-day window instead of 2,000/5,000-row scans.
       supabaseServer
-        ? supabaseServer.from("campaigns").select("id, owner_id, created_at").order("created_at",{ascending:false}).limit(2000)
+        ? (() => { let q = supabaseServer.from("campaigns").select("id", { count: "exact", head: true }); if (sinceIso) q = q.gte("created_at", sinceIso); return q; })()
+        : Promise.resolve({ count: 0 }),
+      supabaseServer
+        ? supabaseServer.from("leads").select("created_at").gte("created_at", new Date(Date.now() - 14 * 86400_000).toISOString()).order("created_at",{ascending:false}).limit(2000)
         : Promise.resolve({ data: [] }),
       supabaseServer
-        ? supabaseServer.from("leads").select("id, owner_id, created_at").order("created_at",{ascending:false}).limit(5000)
-        : Promise.resolve({ data: [] }),
+        ? (() => { let q = supabaseServer.from("leads").select("id", { count: "exact", head: true }); if (sinceIso) q = q.gte("created_at", sinceIso); return q; })()
+        : Promise.resolve({ count: 0 }),
       supabaseServer
         ? (() => {
             let q = supabaseServer
@@ -75,12 +79,8 @@ export async function GET(req: NextRequest) {
     const inRange = (iso: string) => (!sinceIso ? true : iso >= sinceIso);
     const newSignups = users.filter((u) => inRange(u.createdAt)).length;
     const activeUsers = users.filter((u) => inRange(u.lastActiveAt)).length;
-    const campaignsCreated = (campaignsRes.data ?? []).filter((c) =>
-      inRange(String((c as { created_at?: string }).created_at ?? "")),
-    ).length;
-    const prospectsFound = (leadsRes.data ?? []).filter((l) =>
-      inRange(String((l as { created_at?: string }).created_at ?? "")),
-    ).length;
+    const campaignsCreated = campaignsRes.count ?? 0;
+    const prospectsFound = prospectsCountRes.count ?? 0;
     const analysesRun = usageEvents.filter((e) => e.feature === "analytics").length;
     const totalAiRequests = usageEvents.length;
     const totalEstimatedCost = usageEvents.reduce((sum, e) => sum + e.costUsd, 0);

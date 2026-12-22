@@ -7,6 +7,8 @@
  * forwarded to Postgres without checking.
  */
 
+import { slimGatekeeperReport, slimScoreReason } from "./egress-cache";
+
 export class DataTableError extends Error {
   status: number;
   constructor(message: string, status = 400) {
@@ -132,7 +134,7 @@ export const LIST_OMITTED_COLUMNS: Record<string, string[]> = {
   // Omit multi-megabyte research blobs from leads list queries at the SQL SELECT level.
   // Single-row reads (?id=…) still return the full row on demand.
   leads: ["research", "manual_research"],
-  operator_conversations: ["contents"],
+  operator_conversations: ["contents", "messages"],
   email_opens: ["user_agent"],
 };
 
@@ -236,7 +238,9 @@ export function slimListRow(table: string, row: DataRow): DataRow {
   let out: DataRow | null = null;
   for (const [key, value] of Object.entries(row)) {
     let next = value;
-    if (LIST_JSON_COLUMNS.has(key) && value && typeof value === "object") next = slimValue(value, key, 0) ?? null;
+    if (key === "gatekeeper_report" && value && typeof value === "object") next = slimGatekeeperReport(value);
+    else if (key === "score_reason" && value && typeof value === "object") next = slimScoreReason(value);
+    else if (LIST_JSON_COLUMNS.has(key) && value && typeof value === "object") next = slimValue(value, key, 0) ?? null;
     else if (typeof value === "string" && LIST_TEXT_CAPS[key] && value.length > LIST_TEXT_CAPS[key]) next = `${value.slice(0, LIST_TEXT_CAPS[key])}…`;
     if (next !== value) { out ??= { ...row }; out[key] = next; }
   }

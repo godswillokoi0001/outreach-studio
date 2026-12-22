@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { Type, type Schema } from "@google/genai";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "./ai/orchestrator";
 import { slimListRow } from "./data-write";
+import { EgressCache, probeSignature } from "./egress-cache";
 import { evaluateGreetingName, safeGreeting } from "./contact-name";
 import { replaceJargon } from "./copy-quality";
 import { normalizeEmailGreeting } from "./outreach-utils";
@@ -316,7 +317,48 @@ function mapSqlLead(row: Record<string, unknown>): Lead {
   };
 }
 
+const snapshotCache = new EgressCache<RewriteOwnerSnapshot>(8);
+
+/** Tiny probe: count + newest updated_at per snapshot table (~100B/table). */
+async function probeSnapshotSignature(ownerId: string): Promise<string | null> {
+  if (!supabaseServer) return null;
+  const tables: Array<[string, string]> = [
+    ["messages", "updated_at"], ["leads", "updated_at"], ["campaigns", "updated_at"],
+    ["replies", "updated_at"], ["email_opens", "opened_at"], ["knowledge", "updated_at"],
+  ];
+  try {
+    const parts = await Promise.all(tables.map(async ([table, ts]) => {
+      const [countRes, newestRes] = await Promise.all([
+        supabaseServer!.from(table as never).select("id", { count: "exact", head: true }).eq("owner_id", ownerId),
+        supabaseServer!.from(table as never).select(ts).eq("owner_id", ownerId).order(ts, { ascending: false }).limit(1).maybeSingle(),
+      ]);
+      if (countRes.error || newestRes.error) throw new Error("probe failed");
+      const newest = (newestRes.data as Record<string, unknown> | null)?.[ts];
+      return `${table}:${probeSignature(countRes.count ?? 0, typeof newest === "string" ? newest : null)}`;
+    }));
+    return parts.join(";");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Snapshot cache (egress emergency): this snapshot downloads every lead
+ * incl. research JSON + every message body — megabytes per Studio action.
+ * Unchanged probe signature reuses the in-memory snapshot instead.
+ */
 async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOwnerSnapshot> {
+  const signature = await probeSnapshotSignature(ownerId);
+  if (signature) {
+    const cached = snapshotCache.get(ownerId, signature);
+    if (cached) return cached;
+  }
+  const snapshot = await loadOwnerSnapshotUncached(ownerId);
+  if (signature) snapshotCache.set(ownerId, signature, snapshot, 1024);
+  return snapshot;
+}
+
+async function loadOwnerSnapshotUncached(ownerId: string): Promise<RewriteOwnerSnapshot> {
   if (!supabaseServer) {
     throw new Error("Supabase server client is not configured.");
   }
@@ -330,13 +372,15 @@ async function loadOwnerSnapshotFromSupabase(ownerId: string): Promise<RewriteOw
       .eq("owner_id", ownerId)
       .neq("kind", "followup")
       .lte("step", 1)
-      .order("created_at", { ascending: false }),
+      .order("created_at", { ascending: false })
+      .limit(1000),
     supabaseServer
       .from("leads")
       .select(
         "id, owner_id, campaign_id, business, contact_name, contact_name_verified, contact_name_evidence, role, email, email_norm, website, phone, location, industry, notes, extra, email_source, email_verified, email_evidence_url, email_verified_at, do_not_contact, source, source_ref, sheet_row, status, score, priority, score_reason, research, research_at, research_ok, manual_research, last_contacted_at, created_at, updated_at",
       )
-      .eq("owner_id", ownerId),
+      .eq("owner_id", ownerId)
+      .limit(1000),
     supabaseServer
       .from("campaigns")
       .select("id, owner_id, name, instruction, config, status, sheet_source, approved_at, created_at, updated_at")
@@ -520,6 +564,7 @@ async function loadWorkspaceFromSupabase(ownerId: string): Promise<EmailRewriteW
 async function saveWorkspaceToSupabase(ownerId: string, state: EmailRewriteWorkspaceState): Promise<void> {
   const next: EmailRewriteWorkspaceState = { ...state, ownerId, updatedAt: new Date().toISOString() };
   memoryWorkspaceMirror.set(ownerId, next);
+  snapshotCache.invalidate(ownerId);
   if (!supabaseServer) return;
 
   let workspaceError: string | null = null;
@@ -622,6 +667,7 @@ async function updateMessageInSupabase(
         | undefined)
     : undefined;
   if (!row?.id) return null;
+  snapshotCache.invalidate(ownerId);
   return {
     id: String(row.id),
     status: (row.status as Message["status"]) ?? "draft",

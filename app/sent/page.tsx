@@ -160,7 +160,7 @@ export default function SentPage() {
     };
     // One read a minute, never while the tab is in the background: every tick
     // is a real table scan on Supabase.
-    const timer = window.setInterval(refresh, 60_000);
+    const timer = window.setInterval(refresh, 120_000);
     document.addEventListener("visibilitychange", refresh);
     return () => {
       active = false;

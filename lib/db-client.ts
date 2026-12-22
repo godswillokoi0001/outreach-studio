@@ -557,7 +557,7 @@ export function writeBatch(_database: unknown): WriteBatch {
  * largest source of disk IO. Polling is now once a minute, skipped while the
  * tab is in the background, and only re-reads what the caller asked for.
  */
-const POLL_INTERVAL_MS = 60_000;
+const POLL_INTERVAL_MS = 120_000; // egress emergency: was 60s
 
 export function onSnapshot(
   ref: CollectionReference,

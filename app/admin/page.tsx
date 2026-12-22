@@ -178,7 +178,7 @@ export default function AdminPage() {
       // A background admin tab does not need notification counts.
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       void loadNotificationsSummary();
-    }, 60_000);
+    }, 180_000); // egress emergency: was 60s
     return () => {
       window.clearTimeout(t);
       window.clearInterval(timer);

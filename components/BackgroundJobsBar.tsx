@@ -75,7 +75,7 @@ export function BackgroundJobsBar({ uid }: { uid: string }) {
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       void pollOnce();
-    }, 10_000);
+    }, 15_000); // egress emergency: was 10s
     return () => window.clearInterval(timer);
   }, [isActive, pollOnce]);
 

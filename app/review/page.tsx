@@ -2183,7 +2183,7 @@ export default function ReviewPage() {
       }
     };
     const first = window.setTimeout(() => void run(), 800);
-    const timer = window.setInterval(() => void run(), 8_000);
+    const timer = window.setInterval(() => void run(), 12_000);
     // Resume immediately when the tab becomes visible or the network
     // returns, instead of waiting for the next interval after a hang.
     const wake = () => { if (!document.hidden) void run(); };
