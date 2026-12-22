@@ -617,6 +617,10 @@ async function persistRecoveredEmail(input: {
     email_source: input.source,
     email_evidence_url: input.evidenceUrl,
     email_verified_at: nowIso,
+    email_verification_state: "verified",
+    email_verification_reason: "Verified address found on published evidence / live MX.",
+    email_verification_checked_at: nowIso,
+    email_verification_email: input.email.trim().toLowerCase(),
     updated_at: nowIso,
   };
   // If this lead was previously marked bounced for a dead address, recovering a
@@ -626,7 +630,7 @@ async function persistRecoveredEmail(input: {
     leadPatch.do_not_contact = false;
   }
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
     const { error } = await client
       .from("leads")
       .update(leadPatch as never)
@@ -640,6 +644,13 @@ async function persistRecoveredEmail(input: {
     }
     if (/email_verified_at/.test(error.message)) {
       delete leadPatch.email_verified_at;
+      continue;
+    }
+    // Pre-migration database: verdict columns not there yet; the verified
+    // flag/evidence still land and Leads falls back to research JSON.
+    const missingVerdict = error.message.match(/'(email_verification_[a-z_]+)'/)?.[1];
+    if (missingVerdict && missingVerdict in leadPatch) {
+      delete leadPatch[missingVerdict];
       continue;
     }
     console.warn("[email-recovery] lead update failed:", error.message);

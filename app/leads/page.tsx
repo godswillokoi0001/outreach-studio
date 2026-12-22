@@ -14,6 +14,7 @@ import { confirmDialog, useToast } from "@/components/Feedback";
 import { errorMessage } from "@/lib/client";
 import { normalizeEmail } from "@/lib/columns";
 import { isLeadMissingVerifiedContact } from "@/lib/search/contactGate";
+import { isInvalidContactLead, leadContactVerification } from "@/lib/contact-verification";
 import { NarratorControl } from "@/components/NarratorControl";
 import { BulkVerifyContacts } from "@/components/BulkVerifyContacts";
 import { countEmailGate } from "@/lib/email-gate";
@@ -27,7 +28,7 @@ import {
   moveLeadsToCampaign,
   updateLeadFields,
 } from "@/lib/store";
-import { fmtDay, label, priorityTone, scoreClass, statusTone } from "@/lib/format";
+import { fmtDate, fmtDay, label, priorityTone, scoreClass, statusTone } from "@/lib/format";
 import type { Campaign, Lead, LeadStatus } from "@/lib/types";
 
 const PAGE_SIZE = 20;
@@ -52,6 +53,10 @@ export default function LeadsPage() {
   const [hasSocialFilter, setHasSocialFilter] = useState(false);
   const [needsVerificationFilter, setNeedsVerificationFilter] = usePersistedPageState<boolean>(
     "leads:needs_verification",
+    false,
+  );
+  const [invalidFilter, setInvalidFilter] = usePersistedPageState<boolean>(
+    "leads:invalid_contact",
     false,
   );
   const [dateAddedFilter, setDateAddedFilter] = useState<"all" | "today" | "7d" | "30d">("all");
@@ -141,16 +146,12 @@ export default function LeadsPage() {
     () => allLeads.filter((l) => isLeadMissingVerifiedContact(l).needsVerification),
     [allLeads],
   );
-  // Deletion is only for contacts that cannot be fixed by verification:
-  // no email, placeholder, invalid format, or do-not-contact. Merely
-  // unverified prospects are kept for Verify contacts.
+  // Deletion is only for proven-invalid contacts: a persisted invalid
+  // verdict (no MX / SMTP rejection), no email, placeholder, invalid
+  // format, or do-not-contact. Risky, unverifiable and merely-unchecked
+  // prospects are kept for Verify contacts — never deleted as invalid.
   const invalidContactLeads = useMemo(
-    () =>
-      allLeads.filter((l) =>
-        isLeadMissingVerifiedContact(l).reasons.some((r) =>
-          /No email|Placeholder|Invalid email|do-not-contact/.test(r),
-        ),
-      ),
+    () => allLeads.filter((l) => isInvalidContactLead(l)),
     [allLeads],
   );
 
@@ -231,6 +232,9 @@ export default function LeadsPage() {
       if (needsVerificationFilter && !isLeadMissingVerifiedContact(l).needsVerification) {
         return false;
       }
+      if (invalidFilter && !isInvalidContactLead(l)) {
+        return false;
+      }
 
       // 7. Date added filter
       if (dateAddedFilter === "today") {
@@ -293,6 +297,7 @@ export default function LeadsPage() {
     hasPhoneFilter,
     hasSocialFilter,
     needsVerificationFilter,
+    invalidFilter,
     dateAddedFilter,
     scoreFilter,
     query,
@@ -310,6 +315,7 @@ export default function LeadsPage() {
     setHasPhoneFilter(false);
     setHasSocialFilter(false);
     setNeedsVerificationFilter(false);
+    setInvalidFilter(false);
     setDateAddedFilter("all");
     setScoreFilter("all");
     setSearch("");
@@ -332,6 +338,7 @@ export default function LeadsPage() {
     hasPhoneFilter ||
     hasSocialFilter ||
     needsVerificationFilter ||
+    invalidFilter ||
     dateAddedFilter !== "all" ||
     scoreFilter !== "all" ||
     query,
@@ -501,7 +508,7 @@ export default function LeadsPage() {
     const ok = await confirmDialog({
       title: `Delete ${invalidContactLeads.length} invalid-contact prospect${invalidContactLeads.length === 1 ? "" : "s"}?`,
       message:
-        "Removes only prospects with no email, a placeholder/invalid address, or do-not-contact status. Merely unverified prospects are kept for Verify contacts, and verified prospects are not touched. This cannot be undone.",
+        "Removes only proven-invalid contacts: addresses verified dead (no mail server / mailbox rejected), no email, a placeholder/invalid address, or do-not-contact. Risky, unverifiable and merely-unchecked prospects are kept for Verify contacts, and verified prospects are not touched. This cannot be undone.",
       confirmLabel: "Delete invalid-contact prospects",
       tone: "bad",
     });
@@ -524,15 +531,16 @@ export default function LeadsPage() {
       }
       if (removed > 0) {
         setNeedsVerificationFilter(false);
+        setInvalidFilter(false);
         setChecked((prev) => prev.filter((id) => !targets.some((t) => t.id === id)));
       }
       if (failures.length > 0) {
-        const text = `Deleted ${removed} of ${targets.length} unverified prospects. ${failures.length} could not be deleted: ${failures.slice(0, 3).join("; ")}${failures.length > 3 ? "; …" : ""}`;
+        const text = `Deleted ${removed} of ${targets.length} invalid-contact prospects. ${failures.length} could not be deleted: ${failures.slice(0, 3).join("; ")}${failures.length > 3 ? "; …" : ""}`;
         setNotice({ tone: "bad", text });
         toast.error("Some prospects could not be deleted", text);
       } else {
-        setNotice({ tone: "ok", text: `Deleted ${removed} unverified prospect${removed === 1 ? "" : "s"}.` });
-        toast.success("Unverified prospects deleted", `${removed} removed.`);
+        setNotice({ tone: "ok", text: `Deleted ${removed} invalid-contact prospect${removed === 1 ? "" : "s"}.` });
+        toast.success("Invalid-contact prospects deleted", `${removed} removed.`);
       }
     } finally {
       // Always reload: partial progress must be reflected even on failure.
@@ -689,6 +697,20 @@ export default function LeadsPage() {
                     title="Show only leads missing a verified contact"
                   >
                   Needs verification ({unverifiedLeads.length})
+                </button>
+              )}
+              {invalidContactLeads.length > 0 && (
+                <button
+                    type="button"
+                    className={`btn btn-sm ${invalidFilter ? "segmented-on" : ""}`}
+                    onClick={() => {
+                      setInvalidFilter((prev) => !prev);
+                      setPage(1);
+                    }}
+                    aria-pressed={invalidFilter}
+                    title="Show only proven-invalid contacts (dead mailbox, no mail server, placeholder, or do-not-contact)"
+                  >
+                  Invalid contact ({invalidContactLeads.length})
                 </button>
               )}
               <BulkVerifyContacts
@@ -882,6 +904,10 @@ export default function LeadsPage() {
                       label: "Needs verification",
                       clear: () => setNeedsVerificationFilter(false),
                     },
+                    invalidFilter && {
+                      label: "Invalid contact",
+                      clear: () => setInvalidFilter(false),
+                    },
                     dateAddedFilter !== "all" && {
                       label: `Added: ${dateAddedFilter === "today" ? "today" : dateAddedFilter === "7d" ? "last 7 days" : "last 30 days"}`,
                       clear: () => setDateAddedFilter("all"),
@@ -939,7 +965,7 @@ export default function LeadsPage() {
           {deleteProgress && (
             <div style={{ padding: "0 16px 12px" }} role="status" aria-live="polite">
               <Banner tone="info">
-                Deleting unverified prospects… {deleteProgress.done} of {deleteProgress.total}
+                Deleting invalid-contact prospects… {deleteProgress.done} of {deleteProgress.total}
               </Banner>
             </div>
           )}
@@ -1189,7 +1215,16 @@ export default function LeadsPage() {
                         {isLeadMissingVerifiedContact(lead).needsVerification ? (
                           <>
                             <div className="truncate" style={{ fontSize: 12.8 }} title={lead.email ?? undefined}>{lead.email ?? lead.contact_name ?? "No email found"}</div>
-                            <div style={{ marginTop: 3 }}><Badge tone="warn">Verify contact</Badge></div>
+                            <div style={{ marginTop: 3 }}>
+                              {(() => {
+                                const verdict = leadContactVerification(lead);
+                                return (
+                                  <span title={verdict.reason ?? undefined}>
+                                    <Badge tone={verdict.invalid ? "bad" : "warn"}>{verdict.label}</Badge>
+                                  </span>
+                                );
+                              })()}
+                            </div>
                           </>
                         ) : (
                           <>
@@ -1509,6 +1544,24 @@ function LeadDetail({
           {isLeadMissingVerifiedContact(activeLead).needsVerification && (
             <BulkVerifyContacts compact needsContact={1} leadIds={[activeLead.id]} onDone={onVerified} />
           )}
+        </dd>
+        <dt>Contact check</dt>
+        <dd>
+          {(() => {
+            const verdict = leadContactVerification(activeLead);
+            return (
+              <span className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <Badge tone={verdict.state === "verified" ? "ok" : verdict.invalid ? "bad" : "warn"}>
+                  {verdict.label}
+                </Badge>
+                {verdict.reason && <span className="tiny">{verdict.reason}</span>}
+                {verdict.checkedAt && (
+                  <span className="tiny muted">Checked {fmtDate(verdict.checkedAt)}</span>
+                )}
+                {!verdict.state && <span className="tiny muted">Not checked yet — run Verify contact.</span>}
+              </span>
+            );
+          })()}
         </dd>
         <dt>Phone</dt>
         <dd>{activeLead.phone ? <a href={`tel:${activeLead.phone}`}>{activeLead.phone}</a> : "—"}</dd>

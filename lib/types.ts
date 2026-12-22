@@ -128,7 +128,11 @@ export interface ResearchResult {
   email_type?: "direct" | "role_inbox" | "invalid";
   mx_verified?: boolean;
   first_line?: string;
-  contact_verification_status?: "Verified" | "Needs Contact Verification";
+  contact_verification_status?: "Verified" | "Needs Contact Verification" | "Invalid Contact";
+  contact_verification_state?: "verified" | "risky" | "unverifiable" | "invalid";
+  contact_verification_reason?: string;
+  contact_checked_at?: string;
+  contact_verified_at?: string;
   /** Real founder/owner/pastor name verified from the live site or web search. */
   decision_maker?: { name: string; role: string } | null;
   /** True when independent research found no verifiable personalization facts. */
@@ -199,6 +203,11 @@ export interface Lead {
   email_verified?: boolean | null;
   /** Set when a bounce proves this address must never be contacted again. */
   do_not_contact?: boolean | null;
+  /** Persisted verification verdict (slim columns; list reads carry these). */
+  email_verification_state?: "verified" | "risky" | "unverifiable" | "invalid" | null;
+  email_verification_reason?: string | null;
+  email_verification_checked_at?: string | null;
+  email_verification_email?: string | null;
   source: string | null;
   source_ref: string | null;
   sheet_row: number | null;

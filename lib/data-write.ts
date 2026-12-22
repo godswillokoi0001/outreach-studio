@@ -25,6 +25,7 @@ export const DATA_COLUMNS: Record<string, string[]> = {
     "id", "owner_id", "campaign_id", "business", "contact_name", "role", "email",
     "email_norm", "website", "phone", "location", "industry", "notes", "extra",
     "email_source", "email_verified", "email_evidence_url", "email_verified_at", "do_not_contact",
+    "email_verification_state", "email_verification_reason", "email_verification_checked_at", "email_verification_email",
     "source", "source_ref", "sheet_row", "status", "score", "priority", "contact_name_verified", "contact_name_evidence",
     "score_reason", "research", "research_at", "research_ok", "manual_research",
     "last_contacted_at", "created_at", "updated_at",
@@ -75,12 +76,12 @@ export const READ_ONLY_COLUMNS: Record<string, string[]> = {
     "gatekeeper_status", "gatekeeper_score", "gatekeeper_report",
     "gatekeeper_checked_at", "gatekeeper_verified_hash",
   ],
-  leads: ["contact_name_verified", "contact_name_evidence"],
+  leads: ["contact_name_verified", "contact_name_evidence", "email_verification_state", "email_verification_reason", "email_verification_checked_at", "email_verification_email"],
 };
 
 const TIMESTAMP_COLUMNS = new Set([
   "created_at", "updated_at", "approved_at", "scheduled_for", "processing_started_at", "sent_at", "research_at",
-  "last_contacted_at", "received_at", "opened_at", "at", "started_at", "ended_at", "gatekeeper_checked_at",
+  "last_contacted_at", "received_at", "opened_at", "at", "started_at", "ended_at", "gatekeeper_checked_at", "email_verification_checked_at",
 ]);
 
 /** Global intelligence and system security tables are never browser data. */

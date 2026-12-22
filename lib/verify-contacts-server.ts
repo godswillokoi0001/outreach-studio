@@ -46,15 +46,39 @@ export interface VerifyContactsChunk {
 const LEAD_COLUMNS =
   "id, owner_id, business, website, location, email, email_norm, email_verified, email_source, email_verified_at, email_evidence_url, status, do_not_contact, contact_name, role, contact_name_verified, research, notes, extra, campaign_id";
 
+/**
+ * Save a lead patch, tolerating a database that has not run the
+ * email_verification_* migration yet: drop those columns and retry (the
+ * verdict still lands in research JSON, the legacy fallback Leads reads
+ * in detail). Any other error throws — never report a saved verdict that
+ * was not saved.
+ */
+async function updateLead(ownerId: string, leadId: string, patch: Record<string, unknown>) {
+  const attempt = async (values: Record<string, unknown>) =>
+    db().from("leads").update(values as never).eq("id", leadId).eq("owner_id", ownerId);
+  let { error } = await attempt(patch);
+  if (error && /email_verification_/.test(error.message)) {
+    const slim = { ...patch };
+    for (const key of Object.keys(slim)) {
+      if (key.startsWith("email_verification_")) delete slim[key];
+    }
+    ({ error } = await attempt(slim));
+  }
+  return error;
+}
+
 function db() {
   if (!supabaseServer) throw new Error("Database is not configured on the server.");
   return supabaseServer;
 }
 
-async function persistVerified(ownerId: string, lead: Record<string, unknown>, email: string, source: string, evidenceUrl: string | null) {
+async function persistVerified(ownerId: string, lead: Record<string, unknown>, email: string, source: string, evidenceUrl: string | null, reason = "Mailbox verified.") {
   const now = new Date().toISOString();
   const research = (lead.research && typeof lead.research === "object" ? { ...(lead.research as Record<string, unknown>) } : {}) as Record<string, unknown>;
   research.contact_verification_status = "Verified";
+  research.contact_verification_state = "verified";
+  research.contact_verification_reason = reason;
+  research.contact_checked_at = now;
   research.contact_verified_at = now;
   if (Array.isArray(research.missing_data)) {
     research.missing_data = research.missing_data.filter(
@@ -68,6 +92,10 @@ async function persistVerified(ownerId: string, lead: Record<string, unknown>, e
     email_source: source,
     email_evidence_url: evidenceUrl,
     email_verified_at: now,
+    email_verification_state: "verified",
+    email_verification_reason: reason,
+    email_verification_checked_at: now,
+    email_verification_email: email.trim().toLowerCase(),
     research,
     updated_at: now,
   };
@@ -81,7 +109,7 @@ async function persistVerified(ownerId: string, lead: Record<string, unknown>, e
     patch.status = complete ? "researched" : hasResearch ? "needs_research" : "queued_research";
     patch.research_ok = complete;
   }
-  const { error } = await db().from("leads").update(patch as never).eq("id", String(lead.id)).eq("owner_id", ownerId);
+  const error = await updateLead(ownerId, String(lead.id), patch);
   if (error) throw new Error(`Could not save verification for ${String(lead.business ?? lead.id)}: ${error.message}`);
 }
 
@@ -92,15 +120,20 @@ async function persistUnverified(ownerId: string, lead: Record<string, unknown>,
   research.contact_verification_state = state;
   research.contact_verification_reason = reason;
   research.contact_checked_at = now;
+  const checkedEmail = String(lead.email_norm ?? lead.email ?? "").trim().toLowerCase() || null;
   const patch: Record<string, unknown> = {
     email_verified: false,
     email_verified_at: now,
+    email_verification_state: state,
+    email_verification_reason: reason,
+    email_verification_checked_at: now,
+    email_verification_email: checkedEmail,
     research,
     research_ok: false,
     updated_at: now,
   };
   if (needsContactStatusApplies(lead as never)) patch.status = "needs_contact";
-  const { error } = await db().from("leads").update(patch as never).eq("id", String(lead.id)).eq("owner_id", ownerId);
+  const error = await updateLead(ownerId, String(lead.id), patch);
   if (error) throw new Error(`Could not save verification result for ${String(lead.business ?? lead.id)}: ${error.message}`);
 }
 
@@ -124,7 +157,7 @@ async function verifyOne(ownerId: string, lead: Record<string, unknown>): Promis
       smtpState = smtp.state;
       smtpReason = smtp.reason;
       if (smtp.state === "verified") {
-        await persistVerified(ownerId, lead, gate.email, "smtp_verified", null);
+        await persistVerified(ownerId, lead, gate.email, "smtp_verified", null, smtp.reason || "Mailbox verified by SMTP/MX check.");
         return { leadId, business, state: "verified", email: gate.email, reason: smtp.reason || "Mailbox verified by SMTP/MX check." };
       }
       if (smtp.state === "invalid") {
@@ -143,7 +176,7 @@ async function verifyOne(ownerId: string, lead: Record<string, unknown>): Promis
     timeoutMs: 15_000,
   }).catch(() => null);
   if (hunt?.ok && hunt.email) {
-    await persistVerified(ownerId, lead, hunt.email, hunt.source ?? "deep_hunt", hunt.evidenceUrl ?? null);
+    await persistVerified(ownerId, lead, hunt.email, hunt.source ?? "deep_hunt", hunt.evidenceUrl ?? null, hunt.recovered ? "Found and verified a published address for this prospect." : "Current address verified against published evidence / live MX.");
     return {
       leadId,
       business,
