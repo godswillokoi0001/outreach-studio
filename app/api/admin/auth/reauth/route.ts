@@ -5,12 +5,21 @@ import { requireAdmin } from "@/lib/platform/admin-auth";
 import { consumeAdminBackupCode, verifyAdminPassword } from "@/lib/platform/admin-credentials";
 import { setAdminReauthCookie } from "@/lib/platform/admin-session";
 import { appendAdminAuditLog } from "@/lib/platform/store-server";
+import { isAdminTwoFactorEnabled } from "@/lib/platform/admin-two-factor";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireAdmin(req, "support");
+    if (!isAdminTwoFactorEnabled()) {
+      const res = NextResponse.json(
+        { ok: true, twoFactorEnabled: false },
+        { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+      );
+      setAdminReauthCookie(res, ctx.admin);
+      return res;
+    }
     const body = (await req.json().catch(() => ({}))) as {
       code?: string;
       password?: string;

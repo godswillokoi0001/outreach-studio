@@ -128,7 +128,7 @@ export function AdminLoginScreen({
 
         <Card
           title="Admin sign in"
-          sub="Use your admin email and password, then confirm with your authenticator code."
+          sub="Use your admin email and password."
         >
           {error && (
             <div style={{ marginBottom: 14 }}>

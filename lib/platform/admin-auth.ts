@@ -7,6 +7,7 @@ import {
   type AdminAccountRecord,
 } from "./admin-credentials";
 import { readAdminReauthFromRequest, readAdminSessionFromRequest } from "./admin-session";
+import { isAdminTwoFactorEnabled } from "./admin-two-factor";
 import { ROLE_RANK, type AdminRole } from "./types";
 
 export interface AdminContext {
@@ -57,7 +58,7 @@ export async function requireAdmin(
     throw new AuthError("Insufficient administrator privileges.", 403, "ADMIN_FORBIDDEN");
   }
 
-  let reauthenticated = readAdminReauthFromRequest(req, account.id);
+  let reauthenticated = !isAdminTwoFactorEnabled() || readAdminReauthFromRequest(req, account.id);
   if (!reauthenticated && options?.inlineTotpCode) {
     const code = options.inlineTotpCode.replace(/\s+/g, "").trim();
     if (/^\d{6}$/.test(code) && account.totpSecretEncrypted) {

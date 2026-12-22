@@ -11,6 +11,7 @@ import {
   setAdminSessionCookies,
 } from "@/lib/platform/admin-session";
 import { getPlatformAuthPolicy } from "@/lib/platform/store-server";
+import { isAdminTwoFactorEnabled } from "@/lib/platform/admin-two-factor";
 
 export const dynamic = "force-dynamic";
 
@@ -19,10 +20,11 @@ export async function GET(req: NextRequest) {
   if (session) {
     const account = await findAdminAccountById(session.adminId);
     if (account && account.status === "active") {
-      const reauthActive = readAdminReauthFromRequest(req, account.id);
+      const reauthActive = !isAdminTwoFactorEnabled() || readAdminReauthFromRequest(req, account.id);
       const res = NextResponse.json(
         {
           authenticated: true,
+          twoFactorEnabled: isAdminTwoFactorEnabled(),
           admin: {
             id: account.id,
             email: account.email,
@@ -51,6 +53,32 @@ export async function GET(req: NextRequest) {
   if (challenge) {
     const account = await findAdminAccountById(challenge.adminId);
     if (account && account.status === "active") {
+      // Challenge cookie is only issued after password verification. With the
+      // authenticator flag off (testing default), promote it to a full session
+      // instead of leaving the admin stuck on a code prompt.
+      if (challenge && !isAdminTwoFactorEnabled()) {
+        const res = NextResponse.json(
+          {
+            authenticated: true,
+            twoFactorEnabled: false,
+            admin: {
+              id: account.id,
+              email: account.email,
+              name: account.name,
+              role: account.role,
+              reauthActive: true,
+            },
+          },
+          { headers: { "Cache-Control": "private, no-store, max-age=0" } },
+        );
+        clearAdminCookies(res);
+        setAdminSessionCookies(res, account, {
+          totpVerified: true,
+          includeReauth: true,
+          ttlSeconds: ADMIN_TRUSTED_SESSION_TTL_SECONDS,
+        });
+        return res;
+      }
       let setup: { secret: string; otpauthUri: string; qrDataUrl?: string } | undefined;
       if (!account.totpEnabled && account.totpSecretEncrypted) {
         try {
