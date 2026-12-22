@@ -19,6 +19,7 @@ import { cappedRate, engagementLabels } from "@/lib/dashboard-metrics";
 import { formatInTimeZone } from "@/lib/send-timing";
 import type { computeOnboardingCompleteness } from "@/lib/onboarding";
 import type { loadDashboardBundle } from "@/lib/store";
+import { buildGettingStartedChecklist } from "@/lib/getting-started";
 
 export type DashboardData = Awaited<ReturnType<typeof loadDashboardBundle>>;
 
@@ -90,6 +91,8 @@ function relativeTime(iso: string): string {
 export interface DashboardViewProps {
   data: DashboardData;
   workspaceToken: string | null;
+  /** Verified Gmail send permission; null = unverified. A token alone is not proof. */
+  googleCanSend?: boolean | null;
   profile: ReturnType<typeof computeOnboardingCompleteness>;
   greeting: string;
   firstName: string;
@@ -104,6 +107,7 @@ export interface DashboardViewProps {
 export function DashboardView({
   data,
   workspaceToken,
+  googleCanSend = null,
   profile,
   greeting,
   firstName,
@@ -250,14 +254,20 @@ export function DashboardView({
     ];
     const funnelMax = Math.max(1, ...funnel.map((stage) => stage.value));
 
-    // ---- Setup ----------------------------------------------------------------
-    const setup = [
-      { href: "/knowledge", title: "Business knowledge", hint: data.knowledgeEmpty ? "Add your business details" : "Added", done: !data.knowledgeEmpty },
-      { href: "/sheets", title: "Leads", hint: data.leads.total ? `${data.leads.total} imported` : "Import a sheet", done: data.leads.total > 0 },
-      { href: "/campaigns", title: "First campaign", hint: totalCampaigns ? `${totalCampaigns} created` : "Create your first campaign", done: totalCampaigns > 0 },
-      { href: "/integrations", title: "Google connection", hint: workspaceToken ? "Gmail connected" : "Connect Gmail to send", done: Boolean(workspaceToken) },
-    ];
-    const setupDone = setup.filter((step) => step.done).length;
+    // ---- Setup: truthful checklist from real state only -------------------
+    const checklist = buildGettingStartedChecklist({
+      knowledgeReady: !data.knowledgeEmpty && profile.isEssentialsComplete,
+      missingProfileDetails: profile.missingEssentials,
+      googleConnected: Boolean(workspaceToken),
+      googleCanSend,
+      leadsTotal: data.leads.total,
+      campaignsTotal: totalCampaigns,
+      draftsTotal: data.emails.generated,
+      sentTotal: data.emails.sent,
+    });
+    const setup = checklist.steps;
+    const setupDone = checklist.doneCount;
+    const setupTotal = checklist.total;
 
     const summary = freshAccount
       ? "Add your business details, then import your first leads."
@@ -293,9 +303,10 @@ export function DashboardView({
       funnelMax,
       setup,
       setupDone,
+      setupTotal,
       summary,
     };
-  }, [data, workspaceToken]);
+  }, [data, workspaceToken, googleCanSend, profile]);
 
   const primaryAction = derived.pending
     ? { href: "/review", label: `Review ${derived.pending} draft${derived.pending === 1 ? "" : "s"}` }
@@ -433,20 +444,20 @@ export function DashboardView({
                   Get set up
                 </h2>
                 <p className="db-panel-sub">
-                  Four steps, done once. After that, leads move through research, review and sending in order.
+                  Done once, in order. After that, leads move through research, review and sending. Stuck on a step? Open Help in the sidebar.
                 </p>
               </div>
               <span className="db-setup-count num">
                 {derived.setupDone}
-                <span>/4</span>
+                <span>/{derived.setupTotal}</span>
               </span>
             </div>
             <div className="db-progress" aria-hidden="true">
-              <span style={{ width: `${(derived.setupDone / 4) * 100}%` }} />
+              <span style={{ width: `${(derived.setupDone / derived.setupTotal) * 100}%` }} />
             </div>
             <ol className="db-setup-list">
               {derived.setup.map((step, index) => (
-                <li key={step.href}>
+                <li key={step.id}>
                   <Link className="db-setup-step" href={step.href} data-done={step.done}>
                     <span className="db-setup-index" aria-hidden="true">
                       {step.done ? <Check size={12} /> : index + 1}
@@ -734,26 +745,26 @@ export function DashboardView({
               </Link>
             </section>
 
-            {derived.setupDone < 4 && (
+            {derived.setupDone < derived.setupTotal && (
               <section className="db-panel" aria-labelledby="db-setup-title">
                 <div className="db-panel-head">
                   <div>
                     <h2 id="db-setup-title" className="db-panel-title">
                       Finish setup
                     </h2>
-                    <p className="db-panel-sub">{derived.setupDone} of 4 complete</p>
+                    <p className="db-panel-sub">{derived.setupDone} of {derived.setupTotal} complete</p>
                   </div>
                   <span className="db-setup-count num">
                     {derived.setupDone}
-                    <span>/4</span>
+                    <span>/{derived.setupTotal}</span>
                   </span>
                 </div>
                 <div className="db-progress" aria-hidden="true">
-                  <span style={{ width: `${(derived.setupDone / 4) * 100}%` }} />
+                  <span style={{ width: `${(derived.setupDone / derived.setupTotal) * 100}%` }} />
                 </div>
                 <ol className="db-setup-list">
                   {derived.setup.map((step, index) => (
-                    <li key={step.href}>
+                    <li key={step.id}>
                       <Link className="db-setup-step" href={step.href} data-done={step.done}>
                         <span className="db-setup-index" aria-hidden="true">
                           {step.done ? <Check size={12} /> : index + 1}

@@ -5,6 +5,7 @@
  */
 import { DEFAULT_SETTINGS, type Lead, type Message, type Settings } from "./types";
 import { fallbackSuggestedReply } from "./suggested-reply-fallback";
+import { classifyReplyContext } from "./reply-context";
 
 export { fallbackSuggestedReply } from "./suggested-reply-fallback";
 export type { SuggestedReplyInput } from "./suggested-reply-fallback";
@@ -25,6 +26,7 @@ export interface GeneratedSuggestedReply {
 export async function generateSuggestedReplyServer(input: {
   ownerId: string;
   replyText: string;
+  subject?: string | null;
   classification?: string | null;
   lead: Partial<Lead> & { id: string };
   settings?: Settings | null;
@@ -35,6 +37,7 @@ export async function generateSuggestedReplyServer(input: {
   const fallback = (): GeneratedSuggestedReply => ({
     suggestedReply: fallbackSuggestedReply({
       classification: input.classification,
+      subject: input.subject,
       body: input.replyText,
       business: input.lead.business,
       contactName: input.lead.contact_name,
@@ -45,6 +48,31 @@ export async function generateSuggestedReplyServer(input: {
     recommendedAction: null,
     source: "fallback",
   });
+
+  // No-pitch contexts never reach the AI: an out-of-office notice, a machine
+  // auto-reply, or a job application gets the wait/thank suggestion, with the
+  // context classification and next step recorded honestly.
+  const context = classifyReplyContext({
+    subject: input.subject,
+    body: input.replyText,
+    classification: input.classification,
+  });
+  if (context) {
+    return {
+      suggestedReply: fallbackSuggestedReply({
+        classification: context.kind,
+        subject: input.subject,
+        body: input.replyText,
+        business: input.lead.business,
+        contactName: input.lead.contact_name,
+        senderName: settings.sender_name,
+      }),
+      classification: context.kind,
+      summary: context.summary,
+      recommendedAction: context.recommendedAction,
+      source: "fallback",
+    };
+  }
 
   try {
     const { analyseReplyServer } = await import("./intelligence");

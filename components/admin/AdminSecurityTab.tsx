@@ -22,6 +22,7 @@ import type { AdminRole } from "@/lib/platform/types";
 import type { AuthenticatedAdminSummary } from "./AdminLoginScreen";
 import { AdminClientError, adminFetch } from "./admin-client";
 import { AdminAuthPolicyCard } from "./AdminAuthPolicyCard";
+import { copyTextToClipboard } from "@/lib/clipboard";
 
 interface AdminAccountPublic {
   id: string;
@@ -393,9 +394,14 @@ export function AdminSecurityTab({
                     type="button"
                     className="btn btn-sm"
                     onClick={() => {
-                      void navigator.clipboard?.writeText(freshBackupCodes.join("\n"));
-                      setCopiedCodes(true);
-                      setTimeout(() => setCopiedCodes(false), 2000);
+                      void copyTextToClipboard(freshBackupCodes.join("\n")).then((ok) => {
+                        if (ok) {
+                          setCopiedCodes(true);
+                          setTimeout(() => setCopiedCodes(false), 2000);
+                        } else {
+                          toast.error("Copy failed", "Your browser blocked clipboard access. Download the .txt file or copy the codes manually.");
+                        }
+                      });
                     }}
                   >
                     {copiedCodes ? <Check size={12} /> : <Copy size={12} />}

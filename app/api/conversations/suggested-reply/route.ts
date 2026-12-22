@@ -3,6 +3,7 @@ import { handleApiError } from "@/lib/api-helpers";
 import { verifyRequest } from "@/lib/server-auth";
 import { supabaseServer, getSupabaseSettingsServer } from "@/lib/supabase-server";
 import { generateSuggestedReplyServer } from "@/lib/suggested-reply";
+import { classifyReplyContext } from "@/lib/reply-context";
 import type { Lead, Message } from "@/lib/types";
 
 export const maxDuration = 60;
@@ -40,7 +41,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Reply not found." }, { status: 404 });
     }
     const existing = typeof reply.draft_reply === "string" ? reply.draft_reply.trim() : "";
-    if (existing && !body.force) {
+    // A stored pitch for an out-of-office / auto-reply / job application is
+    // stale and wrong: regenerate it as a wait/thank suggestion instead of
+    // serving it back.
+    const context = classifyReplyContext({
+      subject: typeof reply.subject === "string" ? reply.subject : null,
+      body: String(reply.body ?? reply.snippet ?? ""),
+      classification: typeof reply.classification === "string" ? reply.classification : null,
+    });
+    if (existing && !body.force && !context) {
       return NextResponse.json({ suggestedReply: existing, source: "existing" });
     }
 
@@ -70,6 +79,7 @@ export async function POST(req: NextRequest) {
     const generated = await generateSuggestedReplyServer({
       ownerId: user.ownerId,
       replyText: String(reply.body ?? reply.snippet ?? ""),
+      subject: typeof reply.subject === "string" ? reply.subject : null,
       classification: typeof reply.classification === "string" ? reply.classification : null,
       lead: { ...lead, id: String(lead.id ?? leadId ?? replyId) },
       settings,

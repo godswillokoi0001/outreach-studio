@@ -20,6 +20,7 @@ import {
   Eye,
   FileSpreadsheet,
   Flag,
+  LifeBuoy,
   LayoutGrid,
   LogOut,
   Menu as MenuIcon,
@@ -107,6 +108,7 @@ const NAV = [
       { href: "/sheets", label: "Google Sheets", icon: FileSpreadsheet },
       { href: "/integrations", label: "Integrations", icon: Plug },
       { href: "/settings", label: "Settings", icon: Settings },
+      { href: "/help", label: "Help", icon: LifeBuoy },
     ],
   },
 ];
@@ -437,6 +439,7 @@ function ShellInner({ children }: { children: ReactNode }) {
 
   const markAlertRead = useCallback(
     async (alert: UserAlertItem) => {
+      const previous = alertsFeed;
       setAlertsFeed((prev) =>
         prev
           ? {
@@ -448,14 +451,17 @@ function ShellInner({ children }: { children: ReactNode }) {
       );
       try {
         await authedPost("/api/notifications/alerts", { action: "mark_read", alertId: alert.id }, { silent: true });
-      } catch {
-        /* optimistic UI */
+      } catch (err) {
+        // Never fake it: restore the unread state and say so.
+        setAlertsFeed(previous);
+        toast.error("Could not mark that alert as read", errorMessage(err));
       }
     },
-    [],
+    [alertsFeed, toast],
   );
 
   const markAllAlertsRead = useCallback(async () => {
+    const previous = alertsFeed;
     setAlertsFeed((prev) =>
       prev
         ? {
@@ -468,10 +474,19 @@ function ShellInner({ children }: { children: ReactNode }) {
     );
     try {
       await authedPost("/api/notifications/alerts", { action: "mark_all_read" }, { silent: true });
-    } catch {
-      /* optimistic UI */
+    } catch (err) {
+      setAlertsFeed(previous);
+      toast.error("Could not mark alerts as read", errorMessage(err));
     }
-  }, []);
+  }, [alertsFeed, toast]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOut();
+    } catch (err) {
+      toast.error("Sign out failed", `${errorMessage(err)} You are still signed in.`);
+    }
+  }, [signOut, toast]);
 
   // Re-read collapsed nav preference on mount.
   useEffect(() => {
@@ -610,6 +625,7 @@ function ShellInner({ children }: { children: ReactNode }) {
     "/integrations": "Integrations",
     "/settings": "Settings",
     "/sheets": "Sheets",
+    "/help": "Help",
   };
   const mobileTitle =
     Object.entries(MOBILE_TITLES).find(([href]) =>
@@ -655,7 +671,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 16 }}>
           <button type="button" className="btn btn-primary" onClick={() => { setOnboardingError(false); setOnboardingChecked(false); setOnboardingRetry((n) => n + 1); }}>Try again</button>
           <button type="button" className="btn" onClick={() => router.replace("/onboarding")}>Open setup</button>
-          <button type="button" className="btn btn-ghost" onClick={() => void signOut()}>Sign out</button>
+          <button type="button" className="btn btn-ghost" onClick={() => void handleSignOut()}>Sign out</button>
         </div>
       </main>
     );
@@ -1033,7 +1049,7 @@ function ShellInner({ children }: { children: ReactNode }) {
                       tone="danger"
                       onClick={() => {
                         close();
-                        void signOut();
+                        void handleSignOut();
                       }}
                     >
                       <LogOut size={14} aria-hidden="true" /> Sign out
@@ -1115,7 +1131,7 @@ function ShellInner({ children }: { children: ReactNode }) {
         senderWarning={Boolean(senderSummary?.warning)}
         syncing={syncing}
         onSync={() => void runSync()}
-        onSignOut={() => void signOut()}
+        onSignOut={() => void handleSignOut()}
         counts={counts}
       />
 

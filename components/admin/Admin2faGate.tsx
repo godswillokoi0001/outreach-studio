@@ -13,6 +13,7 @@ import {
 import type { AdminRole } from "@/lib/platform/types";
 import { Badge, Banner, Card, Field, Modal } from "../ui";
 import { adminFetch } from "./admin-client";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import type { AuthenticatedAdminSummary } from "./AdminLoginScreen";
 
 export interface TwoFaStatusPayload {
@@ -161,9 +162,14 @@ export function Admin2faGate({
                   type="button"
                   className="btn btn-sm"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(generatedBackupCodes.join("\n"));
-                    setCopiedBackup(true);
-                    setTimeout(() => setCopiedBackup(false), 2000);
+                    void copyTextToClipboard(generatedBackupCodes.join("\n")).then((ok) => {
+                      if (ok) {
+                        setCopiedBackup(true);
+                        setTimeout(() => setCopiedBackup(false), 2000);
+                      } else {
+                        setError("Copy failed — your browser blocked clipboard access. Download the .txt file or copy the codes manually before continuing.");
+                      }
+                    });
                   }}
                 >
                   {copiedBackup ? <Check size={13} /> : <Copy size={13} />}
@@ -274,9 +280,14 @@ export function Admin2faGate({
                     type="button"
                     className="btn btn-sm btn-ghost"
                     onClick={() => {
-                      void navigator.clipboard?.writeText(status.setup!.secret);
-                      setCopiedSecret(true);
-                      setTimeout(() => setCopiedSecret(false), 2000);
+                      void copyTextToClipboard(status.setup!.secret).then((ok) => {
+                        if (ok) {
+                          setCopiedSecret(true);
+                          setTimeout(() => setCopiedSecret(false), 2000);
+                        } else {
+                          setError("Copy failed — your browser blocked clipboard access. Copy the secret manually.");
+                        }
+                      });
                     }}
                   >
                     {copiedSecret ? <Check size={12} /> : <Copy size={12} />}

@@ -20,7 +20,7 @@ import { processDueScheduledSends } from "@/lib/pipeline-client";
 type DashboardData = Awaited<ReturnType<typeof loadDashboardBundle>>;
 
 export default function DashboardPage() {
-  const { user, workspaceToken, reconnectWorkspace } = useAuth();
+  const { user, workspaceToken, workspaceCanSend, reconnectWorkspace } = useAuth();
   const toast = useToast();
   const [sendingDue, setSendingDue] = useState(false);
   const [reloading, setReloading] = useState(false);
@@ -214,6 +214,7 @@ export default function DashboardPage() {
           <DashboardView
             data={data}
             workspaceToken={workspaceToken}
+            googleCanSend={workspaceCanSend}
             profile={profile}
             greeting={greeting}
             firstName={firstName}
