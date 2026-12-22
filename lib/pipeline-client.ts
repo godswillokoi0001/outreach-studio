@@ -470,6 +470,35 @@ export async function runComposeBatch(
   const errors: string[] = [];
   let processed = 0;
 
+  // Reconcile stranded progressed leads: "Email drafted"/approved with no
+  // live initial draft (draft deleted held/failed) goes back to Qualified
+  // so every screen tells the truth and Write regenerates the missing
+  // email. Shared-inbox leads whose sibling holds the live draft are not
+  // in the queue and are untouched. Deterministic draft ids make the
+  // regeneration an upsert, never a duplicate.
+  const stranded = queue.filter((lead) => lead.status !== "qualified");
+  if (stranded.length > 0) {
+    let repaired = 0;
+    for (let i = 0; i < stranded.length; i += 10) {
+      await Promise.all(
+        stranded.slice(i, i + 10).map(async (lead) => {
+          try {
+            await updateLeadFields(uid, lead.id, { status: "qualified" });
+            lead.status = "qualified";
+            repaired += 1;
+          } catch {
+            /* queue eligibility no longer depends on the stale status */
+          }
+        }),
+      );
+    }
+    if (repaired > 0) {
+      details.push(
+        `Repaired ${repaired} prospect${repaired === 1 ? "" : "s"} marked "Email drafted" with no draft — back to Qualified for regeneration.`,
+      );
+    }
+  }
+
   for (const skip of composeDuplicateSkips({ leads: allLeads, messages, campaignId })) {
     details.push(skip.reason);
   }

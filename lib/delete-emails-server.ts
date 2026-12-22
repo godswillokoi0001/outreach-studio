@@ -9,6 +9,7 @@ export interface DeleteEmailsDeps {
   deleteMessagesRows: (ownerId: string, messageIds: string[]) => Promise<string[]>;
   pruneStudioItems: (ownerId: string, deletedIds: string[]) => Promise<void>;
   cleanupUncontactableLeads: (ownerId: string, leadIds: string[]) => Promise<number>;
+  revertStrandedLeads: (ownerId: string, leadIds: string[]) => Promise<number>;
   writeAudit: (ownerId: string, deletedIds: string[]) => Promise<void>;
 }
 
@@ -17,6 +18,7 @@ export interface PermanentlyDeleteResult {
   deletedIds: string[];
   deletedCount: number;
   deletedLeadCount: number;
+  revertedLeadCount: number;
 }
 
 let testDeps: Partial<DeleteEmailsDeps> | null = null;
@@ -137,6 +139,42 @@ function defaultDeps(): DeleteEmailsDeps {
       }
       return removedLeads;
     },
+    revertStrandedLeads: async (ownerId, leadIds) => {
+      if (!supabaseServer || leadIds.length === 0) return 0;
+      let reverted = 0;
+      for (const leadId of leadIds) {
+        const [{ data: remainingMsgs }, { data: leadRow }] = await Promise.all([
+          supabaseServer
+            .from("messages")
+            .select("id, kind, status")
+            .eq("owner_id", ownerId)
+            .eq("lead_id", leadId)
+            .eq("kind", "initial")
+            .limit(50),
+          supabaseServer
+            .from("leads")
+            .select("id, status")
+            .eq("owner_id", ownerId)
+            .eq("id", leadId)
+            .maybeSingle(),
+        ]);
+        const hasLiveInitial = ((remainingMsgs ?? []) as Array<{ status?: unknown }>).some(
+          (row) => !["cancelled", "failed"].includes(String(row.status ?? "")),
+        );
+        const status = String((leadRow as { status?: unknown } | null)?.status ?? "");
+        // Deleting the only draft must not leave "Email drafted" behind:
+        // the prospect is qualified and needs a (re)written email.
+        if (hasLiveInitial || !["email_generated", "approved"].includes(status)) continue;
+        const { error } = await supabaseServer
+          .from("leads")
+          .update({ status: "qualified" } as never)
+          .eq("owner_id", ownerId)
+          .eq("id", leadId)
+          .in("status", ["email_generated", "approved"]);
+        if (!error) reverted += 1;
+      }
+      return reverted;
+    },
     writeAudit: async (ownerId, deletedIds) => {
       if (!supabaseServer || deletedIds.length === 0) return;
       try {
@@ -172,19 +210,19 @@ export async function permanentlyDeleteMessages(input: {
     new Set((input.messageIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean)),
   );
   if (uniqueIds.length === 0) {
-    return { ok: true, deletedIds: [], deletedCount: 0, deletedLeadCount: 0 };
+    return { ok: true, deletedIds: [], deletedCount: 0, deletedLeadCount: 0, revertedLeadCount: 0 };
   }
 
   const deps = depsForRun();
-  const leadIds = input.deleteUncontactableLead
-    ? Array.from(
-        new Set(
-          (await deps.loadMessageLeadIds(input.ownerId, uniqueIds))
-            .map((row) => row.lead_id)
-            .filter((v): v is string => Boolean(v)),
-        ),
-      )
-    : [];
+  // Always resolve affected leads: deletion must reconcile lead status
+  // even when the lead itself is kept.
+  const leadIds = Array.from(
+    new Set(
+      (await deps.loadMessageLeadIds(input.ownerId, uniqueIds))
+        .map((row) => row.lead_id)
+        .filter((v): v is string => Boolean(v)),
+    ),
+  );
 
   // Delete child/queue references first so foreign keys never block row removal.
   for (let i = 0; i < uniqueIds.length; i += 100) {
@@ -205,6 +243,8 @@ export async function permanentlyDeleteMessages(input: {
     input.deleteUncontactableLead && leadIds.length > 0
       ? await deps.cleanupUncontactableLeads(input.ownerId, leadIds)
       : 0;
+  const revertedLeadCount =
+    leadIds.length > 0 ? await deps.revertStrandedLeads(input.ownerId, leadIds) : 0;
   await deps.writeAudit(input.ownerId, deletedIds);
 
   return {
@@ -212,5 +252,6 @@ export async function permanentlyDeleteMessages(input: {
     deletedIds,
     deletedCount: deletedIds.length,
     deletedLeadCount,
+    revertedLeadCount,
   };
 }
