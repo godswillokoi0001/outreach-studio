@@ -320,6 +320,210 @@ function sanitizeSuggested(
   };
 }
 
+interface DeterministicGreetingCandidate {
+  candidate: { subject: string; body: string };
+  verdict: ReturnType<typeof verifyGatekeeperCopy>;
+}
+
+/**
+ * The greeting-only candidate: repairUnverifiedGreeting + deterministic
+ * sanitize/verify, no research refresh and no AI. Returns null when the
+ * greeting was already clean (nothing deterministic to repair). A passing
+ * verdict here means the greeting was the only blocker — research
+ * completeness, Layer 1 and the protocol are all inside verifyGatekeeperCopy.
+ */
+function deterministicGreetingCandidate(input: {
+  message: GatekeeperMessageInput;
+  lead: GatekeeperLead;
+  senderName: string;
+  senderCompany: string;
+  senderRole: string;
+}): DeterministicGreetingCandidate | null {
+  const { message, lead, senderName, senderCompany, senderRole } = input;
+  const evidenceOk =
+    Boolean(lead.contact_name_verified) && Boolean(lead.contact_name_evidence?.quote?.trim());
+  const repair = repairUnverifiedGreeting(message.body ?? "", {
+    contactName: lead.contact_name ?? null,
+    companyName: lead.business ?? null,
+    role: lead.role ?? null,
+    verified: evidenceOk,
+    website: lead.website ?? null,
+    email: lead.email ?? null,
+  });
+  if (!repair.changed) return null;
+  let candidate = sanitizeGatekeeperCopy({
+    subject: message.subject ?? "",
+    body: repair.body,
+    lead,
+    senderName,
+    senderCompany,
+    senderRole,
+  });
+  if (!candidate) return null;
+  let verdict = verifyGatekeeperCopy({
+    message: { ...message, subject: candidate.subject, body: candidate.body },
+    lead,
+    senderName,
+    senderCompany,
+    senderRole,
+    allowCallAsk: false,
+  });
+  if (
+    !verdict.passed &&
+    (verdict.normalizedSubject !== candidate.subject || verdict.normalizedBody !== candidate.body)
+  ) {
+    candidate = { subject: verdict.normalizedSubject, body: verdict.normalizedBody };
+    verdict = verifyGatekeeperCopy({
+      message: { ...message, subject: candidate.subject, body: candidate.body },
+      lead,
+      senderName,
+      senderCompany,
+      senderRole,
+      allowCallAsk: false,
+    });
+  }
+  return { candidate, verdict };
+}
+
+export interface GreetingBlockerRepairResult {
+  /** Greeting was the only blocker: repaired, Gatekeeper-passed, hash-pinned. */
+  ready: string[];
+  verifiedHashes: Record<string, string>;
+  /** Copy persisted with the repaired greeting (ready + recipient-held). */
+  repaired: string[];
+  held: { id: string; reasons: string[] }[];
+}
+
+/**
+ * Repair greeting-blocked emails BEFORE approval / bulk approval / an
+ * autopilot mission, without research or rewrite AI.
+ *
+ * Only a greeting-only blocker is released: the repaired copy must pass the
+ * full deterministic Gatekeeper verdict (Layer 1 + protocol + research
+ * completeness) and recipient verification, then the exact copy is persisted
+ * first and its pass + verifiedContentHash recorded, so approval and
+ * scheduling hash-check the same text. Anything with another blocker is
+ * left untouched for the normal check / fix / mission paths — never
+ * approved, never AI-rewritten here.
+ */
+export async function repairGreetingBlockersBeforeApproval(input: {
+  ownerId: string;
+  messageIds: string[];
+}): Promise<GreetingBlockerRepairResult> {
+  const result: GreetingBlockerRepairResult = { ready: [], verifiedHashes: {}, repaired: [], held: [] };
+  if (!storeOverride && !supabaseServer) return result;
+  const ids = Array.from(new Set(input.messageIds.map((id) => String(id ?? "").trim()).filter(Boolean)));
+  if (ids.length === 0) return result;
+  const store = gatekeeperStore();
+  const [rows, settings] = await Promise.all([
+    store.loadMessages(input.ownerId, ids),
+    store.loadSettings(input.ownerId),
+  ]);
+  const rowsById = new Map(rows.map((row) => [String(row.id ?? ""), row] as const));
+  const leadIds = Array.from(new Set(rows.map((row) => String(row.lead_id ?? "")).filter(Boolean)));
+  const leadRows = leadIds.length > 0 ? await store.loadLeads(input.ownerId, leadIds) : [];
+  const leads = new Map(leadRows.map((row) => [String(row.id ?? ""), mapLeadRow(row)] as const));
+  const senderName = settings.sender_name || "";
+  const senderCompany = settings.sender_company || "";
+  const senderRole = settings.sender_role || "";
+
+  const attempt = async (id: string): Promise<void> => {
+    const row = rowsById.get(id);
+    if (!row) return;
+    const message = mapMessageRow(row);
+    if (message.kind !== "initial") return;
+    if (!["draft", "pending_approval", "approved"].includes(message.status)) return;
+    const lead = leads.get(message.lead_id) ?? null;
+    if (!lead) return;
+    if (message.priorReport?.failureCategory === "spam_blocked") return;
+    const criticalBlocks = criticalGatekeeperBlocks({
+      recipientEmail: lead.email,
+      contactStatus: lead.status,
+      subject: message.subject,
+      body: message.body,
+    });
+    if (gatekeeperVerdict({ blocks: criticalBlocks, checksPassed: false }) === "block") return;
+    const greeting = deterministicGreetingCandidate({ message, lead, senderName, senderCompany, senderRole });
+    if (!greeting || !greeting.verdict.passed) return;
+    const { candidate, verdict } = greeting;
+    const recipient = await verifyRecipient({
+      ownerId: input.ownerId,
+      lead,
+      currentEmail: message.to_email ?? lead.email,
+    });
+    // Persist the exact repaired copy first; the verdict/hash below must
+    // describe what the database actually holds.
+    const saved = await store.updateMessage(input.ownerId, id, {
+      subject: candidate.subject,
+      body: candidate.body,
+      ...(recipient.ok && recipient.email && recipient.email !== (message.to_email ?? lead.email)
+        ? { to_email: recipient.email }
+        : {}),
+      updated_at: new Date().toISOString(),
+    });
+    if (!saved || String(saved.subject ?? "") !== candidate.subject || String(saved.body ?? "") !== candidate.body) {
+      result.held.push({ id, reasons: ["The greeting repair could not be saved, so this email was not approved."] });
+      return;
+    }
+    result.repaired.push(id);
+    const priorAttempts = autoFixAttemptsOf(message.priorReport);
+    if (!recipient.ok) {
+      const reason = recipient.reason ?? "Recipient email could not be verified.";
+      await persistReport(input.ownerId, id, "held", {
+        checkedAt: new Date().toISOString(),
+        passed: false,
+        outcome: "review",
+        score: 0,
+        checks: [
+          ...verdict.checks,
+          { id: "contact_safety", label: "Recipient unverified", passed: false, reason, layer: "deterministic" },
+        ],
+        reasons: [reason],
+        fixable: "human_only_blocker",
+        cantBeFixed: true,
+        cantBeFixedReason: reason,
+        failureCategory: "unverifiable_recipient",
+        failureReason: reason,
+        autoFixAttempts: priorAttempts,
+      });
+      result.held.push({ id, reasons: [reason] });
+      return;
+    }
+    const hash = contentHash(candidate.subject, candidate.body);
+    const persisted = await persistReport(input.ownerId, id, "passed", {
+      checkedAt: new Date().toISOString(),
+      passed: true,
+      outcome: "pass",
+      score: 100,
+      checks: verdict.checks,
+      reasons: [],
+      fixable: "auto_fixable",
+      suggestedSubject: candidate.subject,
+      suggestedBody: candidate.body,
+      fixSummary: "Replaced the unverified greeting with “Hello team,” and rechecked Gatekeeper — no AI needed",
+      verifiedContentHash: hash,
+      verifiedAt: new Date().toISOString(),
+      autoFixAttempts: priorAttempts,
+    });
+    if (!persisted) {
+      result.held.push({ id, reasons: ["The greeting repair was saved but its Gatekeeper pass could not be recorded, so it was not approved."] });
+      return;
+    }
+    result.verifiedHashes[id] = hash;
+    result.ready.push(id);
+  };
+
+  // Bounded parallelism: a 66-email greeting-only bulk approval must finish
+  // inside the approve route budget without 66 sequential round-trips.
+  const CONCURRENCY = 8;
+  for (let i = 0; i < ids.length; i += CONCURRENCY) {
+    await Promise.all(ids.slice(i, i + CONCURRENCY).map((id) => attempt(id).catch(() => undefined)));
+  }
+  result.ready = ids.filter((id) => result.ready.includes(id));
+  result.repaired = ids.filter((id) => result.repaired.includes(id));
+  return result;
+}
+
 async function checkOne(input: {
   ownerId: string;
   message: GatekeeperMessageInput;
@@ -329,7 +533,7 @@ async function checkOne(input: {
   senderRole?: string;
   allowCallAsk: boolean;
   knowledge: { masterKnowledge: string; samples: string };
-}): Promise<GatekeeperInspection & { autoFixedSubject?: string }> {
+}): Promise<GatekeeperInspection & { autoFixedCopy?: { subject: string; body: string; to_email?: string } }> {
   const { ownerId, senderName, senderCompany } = input;
   const senderRole = input.senderRole ?? "";
   let message = input.message;
@@ -420,6 +624,80 @@ async function checkOne(input: {
     return { messageId: message.id, report, status: "held" };
   }
 
+  // Deterministic greeting repair BEFORE live name confirmation, research
+  // refresh and any AI audit/rewrite. If the greeting was the only blocker,
+  // the repaired copy passes the full deterministic verdict here and no
+  // research/rewrite AI runs at all. Otherwise the repaired copy carries
+  // into the normal check below, so AI never re-litigates the greeting.
+  let autoFixedCopy: { subject: string; body: string; to_email?: string } | undefined;
+  const greetingCandidate = deterministicGreetingCandidate({
+    message,
+    lead,
+    senderName,
+    senderCompany,
+    senderRole,
+  });
+  if (greetingCandidate) {
+    const { candidate, verdict } = greetingCandidate;
+    message = { ...message, subject: candidate.subject, body: candidate.body };
+    autoFixedCopy = { subject: candidate.subject, body: candidate.body };
+    if (verdict.passed) {
+      const recipient = await verifyRecipient({
+        ownerId,
+        lead,
+        currentEmail: message.to_email ?? lead.email,
+      });
+      if (!recipient.ok) {
+        const reason = recipient.reason ?? "Recipient email could not be verified.";
+        return {
+          messageId: message.id,
+          status: "held",
+          autoFixedCopy,
+          report: {
+            checkedAt: new Date().toISOString(),
+            passed: false,
+            outcome: "review",
+            score: 0,
+            checks: [
+              ...verdict.checks,
+              { id: "contact_safety", label: "Recipient unverified", passed: false, reason, layer: "deterministic" },
+            ],
+            reasons: [reason],
+            fixable: "human_only_blocker",
+            cantBeFixed: true,
+            cantBeFixedReason: reason,
+            failureCategory: "unverifiable_recipient",
+            failureReason: reason,
+            autoFixAttempts: priorAttempts,
+          },
+        };
+      }
+      if (recipient.email && recipient.email !== (message.to_email ?? lead.email)) {
+        autoFixedCopy = { ...autoFixedCopy, to_email: recipient.email };
+      }
+      return {
+        messageId: message.id,
+        status: "passed",
+        autoFixedCopy,
+        report: {
+          checkedAt: new Date().toISOString(),
+          passed: true,
+          outcome: "pass",
+          score: 100,
+          checks: verdict.checks,
+          reasons: [],
+          fixable: "auto_fixable",
+          suggestedSubject: candidate.subject,
+          suggestedBody: candidate.body,
+          fixSummary: "Replaced the unverified greeting with “Hello team,” and rechecked Gatekeeper — no AI needed",
+          verifiedContentHash: contentHash(candidate.subject, candidate.body),
+          verifiedAt: new Date().toISOString(),
+          autoFixAttempts: priorAttempts,
+        },
+      };
+    }
+  }
+
   // Live name confirmation when the stored evidence isn't enough on its own.
   const greeting = (message.body ?? "").match(/^\s*(hi|hello|hey|dear)\s+([^,\n!]{1,40})[,!]/i);
   const greetingName = greeting?.[2]?.trim() ?? "";
@@ -458,15 +736,18 @@ async function checkOne(input: {
     }
   }
 
-  let autoFixedSubject: string | undefined;
   const subjectVerdict = validateAndNormalizeSubject(message.subject ?? "", {
     companyName: lead.business,
     contactName: lead.contact_name,
     kind: message.kind,
   });
   if (subjectVerdict.onlyCaseFixed && subjectVerdict.normalizedSubject) {
-    autoFixedSubject = subjectVerdict.normalizedSubject;
-    message = { ...message, subject: autoFixedSubject };
+    message = { ...message, subject: subjectVerdict.normalizedSubject };
+    autoFixedCopy = {
+      subject: subjectVerdict.normalizedSubject,
+      body: message.body ?? "",
+      ...(autoFixedCopy?.to_email ? { to_email: autoFixedCopy.to_email } : {}),
+    };
   }
 
   const deterministic = inspectEmailDeterministically({
@@ -709,8 +990,10 @@ async function checkOne(input: {
     messageId: message.id,
     report,
     status: passed ? "passed" : "held",
-    ...(autoFixedSubject ? { autoFixedSubject } : {}),
-  } as GatekeeperInspection & { autoFixedSubject?: string };
+    ...(autoFixedCopy ? { autoFixedCopy } : {}),
+  } as GatekeeperInspection & {
+    autoFixedCopy?: { subject: string; body: string; to_email?: string };
+  };
 }
 
 /** Inspect up to a handful of emails (the API route chunks larger batches). */
@@ -801,16 +1084,40 @@ export async function inspectGatekeeperBatch(input: {
       allowCallAsk,
       knowledge,
     });
-    if (inspection.autoFixedSubject) {
-      await store
+    let copySaved = true;
+    if (inspection.autoFixedCopy) {
+      const saved = await store
         .updateMessage(input.ownerId, id, {
-          subject: inspection.autoFixedSubject,
+          subject: inspection.autoFixedCopy.subject,
+          body: inspection.autoFixedCopy.body,
+          ...(inspection.autoFixedCopy.to_email ? { to_email: inspection.autoFixedCopy.to_email } : {}),
           updated_at: new Date().toISOString(),
         })
-        .catch(() => undefined);
+        .catch(() => null);
+      copySaved = Boolean(
+        saved &&
+          String(saved.subject ?? "") === inspection.autoFixedCopy.subject &&
+          String(saved.body ?? "") === inspection.autoFixedCopy.body,
+      );
     }
-    const { autoFixedSubject: _omit, ...cleanInspection } = inspection;
+    const { autoFixedCopy: _omit, ...cleanInspection } = inspection;
     void _omit;
+    if (!copySaved) {
+      const heldInspection: GatekeeperInspection = {
+        ...cleanInspection,
+        status: "held",
+        report: {
+          ...cleanInspection.report,
+          passed: false,
+          outcome: "review",
+          reasons: ["The repaired greeting could not be saved, so this email is held until it can be re-checked."],
+          verifiedContentHash: undefined,
+        },
+      };
+      await persistReport(input.ownerId, id, "held", heldInspection.report);
+      held.push(heldInspection);
+      continue;
+    }
     const persisted = await persistReport(input.ownerId, id, cleanInspection.status, cleanInspection.report);
     if (!persisted && cleanInspection.status === "passed") {
       // The database never recorded the pass: report held, never passed.
@@ -863,10 +1170,9 @@ export async function verifyTrustedCopy(input: {
   if (ids.length === 0) return { passed, mismatched, held };
 
   const store = gatekeeperStore();
-  const [rows, settings, knowledge] = await Promise.all([
+  const [rows, settings] = await Promise.all([
     store.loadMessages(input.ownerId, ids),
     store.loadSettings(input.ownerId),
-    loadKnowledgeDigest(input.ownerId),
   ]);
   const leadIds = Array.from(new Set(rows.map((row) => String(row.lead_id ?? "")).filter(Boolean)));
   const leadRows = leadIds.length > 0 ? await store.loadLeads(input.ownerId, leadIds) : [];

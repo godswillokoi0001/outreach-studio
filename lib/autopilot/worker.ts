@@ -18,7 +18,9 @@ import { scheduleEmailsForBestWindows } from "../scheduler-server";
 import {
   applyGatekeeperFixes,
   inspectGatekeeperBatch,
+  repairGreetingBlockersBeforeApproval,
   type ApplyGatekeeperFixesResult,
+  type GatekeeperBatchResult,
 } from "../gatekeeper/server";
 import {
   AUTOPILOT_MAX_ATTEMPTS,
@@ -165,136 +167,180 @@ async function runRewriteMission(
   const deadline = Date.now() + budgetMs;
   const remaining = () => Math.max(1_000, deadline - Date.now());
 
-  // 1) Research is its own tick stage. Deep research alone can take ~25s;
-  //    forcing it inside the rewrite stage blew the tick budget on every
-  //    attempt, so the same lead hiccuped forever and nothing progressed.
-  if (lead && item.current_step !== "research_done" && researchNeedsDeepRefresh(lead)) {
-    await updateMissionItem(ctx.ownerId, item.id, { step: "research" });
-    const enriched = await withTimeout(
-      ensureFreshResearchForDraft(ctx.ownerId, lead, { forceRefresh: true }),
-      remaining(),
-      "Research",
-    );
-    ctx.leads.set(lead.id, enriched);
-    // Even if the refresh came back thin, move on: the Gatekeeper decides
-    // held vs passed on the evidence that exists. Re-researching the same
-    // lead every tick is the loop we are fixing.
-    return {
-      kind: "deferred",
-      summary: `Research checked for ${name} — rewriting next.`,
-    };
-  }
-
-  // 2) Rewrite from the research already on file (no second forced refresh).
-  await updateMissionItem(ctx.ownerId, item.id, { step: "rewrite" });
-  const rewrite = await withTimeout(
-    rewriteEmailsForOperator({
-      ownerId: ctx.ownerId,
-      messageIds: [item.message_id],
-      skipResearchRefresh: true,
-      deadlineMs: deadline,
-    }),
-    remaining(),
-    "Rewrite",
-  );
-  const rewritten = rewrite.items[0];
-  if (!rewritten || !rewritten.ok) {
-    const error = rewritten?.error ?? "The rewrite engine could not draft this email.";
-    const failure = classifyAutopilotFailure(error);
-    if (failure.kind === "billing_auth") return { kind: "billing_auth", error };
-    if (failure.kind === "rate_limited") return { kind: "rate_limited", error };
-    if (failure.kind === "human_blocker") {
-      return { kind: "held", summary: `Held — ${name}: ${error.toLowerCase()}.`, error };
-    }
-    return { kind: "transient", error };
-  }
-
-  // 2) Save the verified draft onto the message before inspecting it.
-  await withTimeout(
-    applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id }),
-    remaining(),
-    "Saving the draft",
-  );
-
-  // 3) Gatekeeper audit.
+  // 0) Deterministic greeting repair BEFORE research/rewrite AI: a
+  //    greeting-only blocker is repaired to "Hello team,", Gatekeeper-passed
+  //    and hash-pinned here, then promoted/scheduled below with no research
+  //    refresh and no rewrite call. Anything else falls through to the
+  //    normal mission stages untouched.
   await updateMissionItem(ctx.ownerId, item.id, { step: "gatekeeper" });
-  let inspection = await withTimeout(
-    inspectGatekeeperBatch({ ownerId: ctx.ownerId, messageIds: [item.message_id], intent }),
+  const greetingRepair = await withTimeout(
+    repairGreetingBlockersBeforeApproval({ ownerId: ctx.ownerId, messageIds: [item.message_id] }),
     remaining(),
-    "Gatekeeper",
-  );
-  let repaired = false;
-  const blockedInspection = inspection.blocked ?? [];
-  const failingEntries = [...inspection.held, ...blockedInspection];
-  let heldReasons: string[] =
-    (failingEntries[0]?.report.reasons?.length
-      ? failingEntries[0].report.reasons
-      : failingEntries[0]?.report.checks
-          .filter((check) => !check.passed)
-          .map((check) => check.reason)
-          .filter((reason): reason is string => Boolean(reason))) ?? [];
-
-  // 4) Autonomous self-repair loop (deterministic fix, then a fresh rewrite
-  //    that quotes the Gatekeeper's own feedback).
-  const maxRepairs = Math.max(
-    0,
-    Math.min(mission.config?.autoRepairAttempts ?? AUTOPILOT_MAX_REPAIRS, AUTOPILOT_MAX_REPAIRS),
-  );
-  for (let attempt = 1; attempt <= maxRepairs && (inspection.held.length > 0 || (inspection.blocked ?? []).length > 0); attempt += 1) {
-    await updateMissionItem(ctx.ownerId, item.id, { step: "auto_repair", repairAttempts: attempt });
-    if (attempt === 1) {
-      const fix: ApplyGatekeeperFixesResult = await withTimeout(
-        applyGatekeeperFixes({ ownerId: ctx.ownerId, messageIds: [item.message_id], intent }),
-        remaining(),
-        "Auto-repair",
-      );
-      if (fix.ready.includes(item.message_id)) {
-        repaired = true;
-        inspection = { passed: inspection.held, held: [], blocked: [] };
-        break;
+    "Greeting repair",
+  ).catch(() => null);
+  if (greetingRepair?.held.length && !greetingRepair.ready.includes(item.message_id)) {
+    const reason = greetingRepair.held[0].reasons[0] ?? "Recipient email could not be verified.";
+    return { kind: "held", summary: `Held — ${name}: ${reason}`, error: reason };
+  }
+  const greetingPassed = Boolean(greetingRepair?.ready.includes(item.message_id));
+  let inspection: GatekeeperBatchResult | null = greetingPassed
+    ? {
+        passed: [
+          {
+            messageId: item.message_id,
+            status: "passed",
+            report: {
+              checkedAt: new Date().toISOString(),
+              passed: true,
+              outcome: "pass",
+              score: 100,
+              checks: [],
+              reasons: [],
+              fixable: "auto_fixable",
+              verifiedContentHash: greetingRepair?.verifiedHashes[item.message_id],
+              verifiedAt: new Date().toISOString(),
+            },
+          },
+        ],
+        held: [],
+        blocked: [],
       }
-      heldReasons = fix.held[0]?.reasons?.length ? fix.held[0].reasons : heldReasons;
-      continue;
+    : null;
+  let repaired = greetingPassed;
+  let heldReasons: string[] = [];
+  if (!inspection) {
+    // 1) Research is its own tick stage. Deep research alone can take ~25s;
+    //    forcing it inside the rewrite stage blew the tick budget on every
+    //    attempt, so the same lead hiccuped forever and nothing progressed.
+    if (lead && item.current_step !== "research_done" && researchNeedsDeepRefresh(lead)) {
+      await updateMissionItem(ctx.ownerId, item.id, { step: "research" });
+      const enriched = await withTimeout(
+        ensureFreshResearchForDraft(ctx.ownerId, lead, { forceRefresh: true }),
+        remaining(),
+        "Research",
+      );
+      ctx.leads.set(lead.id, enriched);
+      // Even if the refresh came back thin, move on: the Gatekeeper decides
+      // held vs passed on the evidence that exists. Re-researching the same
+      // lead every tick is the loop we are fixing.
+      return {
+        kind: "deferred",
+        summary: `Research checked for ${name} — rewriting next.`,
+      };
     }
-    const feedback = heldReasons.slice(0, 4).join("; ");
-    const retry = await withTimeout(
+
+    // 2) Rewrite from the research already on file (no second forced refresh).
+    await updateMissionItem(ctx.ownerId, item.id, { step: "rewrite" });
+    const rewrite = await withTimeout(
       rewriteEmailsForOperator({
         ownerId: ctx.ownerId,
         messageIds: [item.message_id],
-        instruction: `Gatekeeper feedback to fix exactly, without inventing anything: ${feedback}`,
         skipResearchRefresh: true,
         deadlineMs: deadline,
       }),
       remaining(),
       "Rewrite",
     );
-    if (!retry.items[0]?.ok) {
-      heldReasons = [retry.items[0]?.error ?? "The rewrite engine could not repair this email."];
-      continue;
+    const rewritten = rewrite.items[0];
+    if (!rewritten || !rewritten.ok) {
+      const error = rewritten?.error ?? "The rewrite engine could not draft this email.";
+      const failure = classifyAutopilotFailure(error);
+      if (failure.kind === "billing_auth") return { kind: "billing_auth", error };
+      if (failure.kind === "rate_limited") return { kind: "rate_limited", error };
+      if (failure.kind === "human_blocker") {
+        return { kind: "held", summary: `Held — ${name}: ${error.toLowerCase()}.`, error };
+      }
+      return { kind: "transient", error };
     }
+
+    // 2) Save the verified draft onto the message before inspecting it.
     await withTimeout(
-    applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id }),
-    remaining(),
-    "Saving the draft",
-  );
-    inspection = await withTimeout(
+      applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id }),
+      remaining(),
+      "Saving the draft",
+    );
+
+    // 3) Gatekeeper audit.
+    await updateMissionItem(ctx.ownerId, item.id, { step: "gatekeeper" });
+      inspection = await withTimeout(
       inspectGatekeeperBatch({ ownerId: ctx.ownerId, messageIds: [item.message_id], intent }),
       remaining(),
       "Gatekeeper",
     );
-    if (inspection.passed.length > 0) {
-      repaired = true;
-      break;
+      repaired = false;
+    const blockedInspection = inspection.blocked ?? [];
+    const failingEntries = [...inspection.held, ...blockedInspection];
+      heldReasons =
+      (failingEntries[0]?.report.reasons?.length
+        ? failingEntries[0].report.reasons
+        : failingEntries[0]?.report.checks
+            .filter((check) => !check.passed)
+            .map((check) => check.reason)
+            .filter((reason): reason is string => Boolean(reason))) ?? [];
+
+    // 4) Autonomous self-repair loop (deterministic fix, then a fresh rewrite
+    //    that quotes the Gatekeeper's own feedback).
+    const maxRepairs = Math.max(
+      0,
+      Math.min(mission.config?.autoRepairAttempts ?? AUTOPILOT_MAX_REPAIRS, AUTOPILOT_MAX_REPAIRS),
+    );
+    for (let attempt = 1; attempt <= maxRepairs && (inspection.held.length > 0 || (inspection.blocked ?? []).length > 0); attempt += 1) {
+      await updateMissionItem(ctx.ownerId, item.id, { step: "auto_repair", repairAttempts: attempt });
+      if (attempt === 1) {
+        const fix: ApplyGatekeeperFixesResult = await withTimeout(
+          applyGatekeeperFixes({ ownerId: ctx.ownerId, messageIds: [item.message_id], intent }),
+          remaining(),
+          "Auto-repair",
+        );
+        if (fix.ready.includes(item.message_id)) {
+          repaired = true;
+          inspection = { passed: inspection.held, held: [], blocked: [] };
+          break;
+        }
+        heldReasons = fix.held[0]?.reasons?.length ? fix.held[0].reasons : heldReasons;
+        continue;
+      }
+      const feedback = heldReasons.slice(0, 4).join("; ");
+      const retry = await withTimeout(
+        rewriteEmailsForOperator({
+          ownerId: ctx.ownerId,
+          messageIds: [item.message_id],
+          instruction: `Gatekeeper feedback to fix exactly, without inventing anything: ${feedback}`,
+          skipResearchRefresh: true,
+          deadlineMs: deadline,
+        }),
+        remaining(),
+        "Rewrite",
+      );
+      if (!retry.items[0]?.ok) {
+        heldReasons = [retry.items[0]?.error ?? "The rewrite engine could not repair this email."];
+        continue;
+      }
+      await withTimeout(
+      applyRewriteItemAction({ ownerId: ctx.ownerId, action: "accept", messageId: item.message_id }),
+      remaining(),
+      "Saving the draft",
+    );
+      inspection = await withTimeout(
+        inspectGatekeeperBatch({ ownerId: ctx.ownerId, messageIds: [item.message_id], intent }),
+        remaining(),
+        "Gatekeeper",
+      );
+      if (inspection.passed.length > 0) {
+        repaired = true;
+        break;
+      }
+      heldReasons =
+        inspection.held[0]?.report.checks
+          .filter((check) => !check.passed)
+          .map((check) => check.reason)
+          .filter((reason): reason is string => Boolean(reason)) ?? heldReasons;
     }
-    heldReasons =
-      inspection.held[0]?.report.checks
-        .filter((check) => !check.passed)
-        .map((check) => check.reason)
-        .filter((reason): reason is string => Boolean(reason)) ?? heldReasons;
+
   }
 
   // 5) Strict zero-bypass: never promote, send or schedule a failing email.
-  if (inspection.held.length > 0 || (inspection.blocked ?? []).length > 0 || inspection.passed.length === 0) {
+  if (!inspection || inspection.held.length > 0 || (inspection.blocked ?? []).length > 0 || inspection.passed.length === 0) {
     const reason = firstReason(heldReasons);
     return {
       kind: "held",

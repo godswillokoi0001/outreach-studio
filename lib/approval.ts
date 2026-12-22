@@ -300,6 +300,8 @@ export function isGatekeeperUnchecked(status: string | null | undefined): boolea
 export interface CheckAndApproveCandidate extends ApprovalCandidate {
   /** False when the recipient address is missing/invalid. Defaults to true. */
   sendable?: boolean;
+  /** Stored Gatekeeper reasons, so greeting-only held rows can be rechecked. */
+  gatekeeper_reasons?: string[] | null;
 }
 
 export interface CheckAndApprovePartition {
@@ -313,8 +315,10 @@ export interface CheckAndApprovePartition {
 
 /**
  * Partition a bulk scope for the "Check & approve" flow. Only
- * awaiting-approval initial emails enter the flow; held/blocked keep their
- * verdict and are skipped with a reason, exactly like bulk approval.
+ * awaiting-approval initial emails enter the flow; held rows whose stored
+ * reasons are greeting-only are rechecked (the server repairs the greeting
+ * deterministically, no AI, and only a pass is approved), while other
+ * held/blocked rows keep their verdict and are skipped with a reason.
  */
 export function partitionCheckAndApprove(
   rows: CheckAndApproveCandidate[],
@@ -346,7 +350,15 @@ export function partitionCheckAndApprove(
       continue;
     }
     if (row.gatekeeper_status === "passed") passedIds.push(id);
-    else if (row.gatekeeper_status === "held") {
+    else if (
+      row.gatekeeper_status === "held" &&
+      (row.gatekeeper_reasons ?? []).length > 0 &&
+      (row.gatekeeper_reasons ?? []).every((reason) => /greeting/i.test(reason))
+    ) {
+      // Greeting-only held: deterministic repair + recheck, no AI. If any
+      // other blocker surfaces the server holds it again with that reason.
+      checkIds.push(id);
+    } else if (row.gatekeeper_status === "held") {
       skip("held", "Held by the Gatekeeper — fix it in the Held tab, then approve.");
     } else if (row.gatekeeper_status === "blocked") {
       skip("blocked", "Blocked by the Gatekeeper — it cannot be approved.");
