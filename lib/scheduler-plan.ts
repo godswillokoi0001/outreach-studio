@@ -103,7 +103,12 @@ function slotInsideWindow(
   const atMs = baseMs + staggerOffsetMinutes(sequence) * MINUTE_MS;
   const parts = zonedParts(new Date(atMs), timeZone);
   const window = windowFor(profile, parts.weekday);
-  const fitsWindow = Boolean(window) && localMinutes(parts) < window!.endMin;
+  // Both bounds: a slot that staggers past midnight into 00:xx of the next
+  // prime day is BEFORE that day's window opens, not inside it.
+  const fitsWindow =
+    Boolean(window) &&
+    localMinutes(parts) >= window!.startMin &&
+    localMinutes(parts) < window!.endMin;
   return { atMs, fitsWindow };
 }
 
@@ -242,8 +247,13 @@ export function planEmailSchedule(input: {
     }
 
     // A window that could not be found in two weeks still must not vanish —
-    // but it also must not collide with an instant already booked.
-    let atMs = chosen ?? nowMs + 2 * 60 * MINUTE_MS;
+    // but it also must not land outside a prime window ("now + 2h" sent
+    // mail at 4 AM recipient time). Take the next prime window after the
+    // lookahead instead, stepping past any minute already booked.
+    let atMs =
+      chosen ??
+      nextWindowAfter(profile, timeZone, nowMs + MAX_LOOKAHEAD_DAYS * 24 * 60 * MINUTE_MS) ??
+      nowMs + 2 * 60 * MINUTE_MS;
     if (chosen === null) {
       for (
         let guard = 0;
@@ -496,6 +506,62 @@ export function claimScheduledRows<T extends ClaimableRow>(
     claimed.push(row);
   }
   return claimed;
+}
+
+/**
+ * The one due rule every lane shares: a scheduled email may leave only at
+ * or after its stored `scheduled_for` instant. Missing/unparseable times
+ * are never due — a corrupt row waits for a human instead of sending early.
+ */
+export function isScheduledDue(
+  scheduledFor: string | null | undefined,
+  nowMs: number,
+): boolean {
+  if (!scheduledFor) return false;
+  const ms = Date.parse(scheduledFor);
+  return Number.isFinite(ms) && ms <= nowMs;
+}
+
+export interface RepackSlotEntry {
+  id: string;
+  /** The instant already promised on the row, exactly as stored. */
+  originalFor: string;
+  /** The instant after tightening — never earlier than `originalFor`. */
+  scheduledFor: string;
+  changed: boolean;
+}
+
+/**
+ * Tighten a scheduled queue WITHOUT ever moving an email earlier.
+ *
+ * `scheduled_for` is the prime-window promise made when the email was
+ * approved (e.g. Tue 9:00 AM recipient time = 3:00 PM Lagos). The old
+ * repack re-anchored the whole queue at "now + 1 minute", so tightening
+ * at 4:37 AM Lagos sent 22 emails at 4:38–5:04 AM, hours before their
+ * window. Tightening may only remove same-minute collisions by pushing
+ * a row later in 1-minute steps; sparse future slots stay exactly where
+ * the planner put them, and overdue rows stay due.
+ */
+export function planRepackSlots(
+  rows: { id: string; scheduledFor: string | null | undefined }[],
+): RepackSlotEntry[] {
+  const usable = rows
+    .map((row) => ({ id: row.id, originalFor: row.scheduledFor ?? "", ms: Date.parse(row.scheduledFor ?? "") }))
+    .filter((row) => row.id && Number.isFinite(row.ms))
+    .sort((a, b) => a.ms - b.ms);
+  const entries: RepackSlotEntry[] = [];
+  let previousMs = Number.NEGATIVE_INFINITY;
+  for (const row of usable) {
+    const atMs = Math.max(row.ms, previousMs + MINUTE_MS);
+    previousMs = atMs;
+    entries.push({
+      id: row.id,
+      originalFor: row.originalFor,
+      scheduledFor: new Date(atMs).toISOString(),
+      changed: atMs !== row.ms,
+    });
+  }
+  return entries;
 }
 
 /* ------------------------------------------------------------------ */

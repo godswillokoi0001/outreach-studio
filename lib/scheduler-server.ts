@@ -29,7 +29,9 @@ import { getSupabaseSettingsServer, supabaseServer } from "./supabase-server";
 import { resolveSenderForSend } from "./gmail-sender";
 import {
   DEFAULT_DAILY_SEND_CAP,
+  isScheduledDue,
   planEmailSchedule,
+  planRepackSlots,
   snapFollowupToPrimeWindow,
   type ScheduleCandidate,
 } from "./scheduler-plan";
@@ -89,7 +91,6 @@ import {
 } from "./send-failure";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
-const MINUTE_MS = 60_000;
 const STALE_LOCK_MS = 5 * 60_000;
 const WORKER_BATCH_SIZE = 5;
 const SEND_PAUSE_MS = 400;
@@ -662,6 +663,7 @@ export async function scheduleEmailsForBestWindows(
         updated_at: new Date().toISOString(),
       } as never)
       .eq("owner_id", ownerId)
+      .in("status", [...statuses])
       .in("id", blockedByGatekeeper.map((message) => message.id));
   }
   const schedulableTargets = targets.filter((message) => message.gatekeeper_status === "passed");
@@ -698,7 +700,7 @@ export async function scheduleEmailsForBestWindows(
       error: "Duplicate scheduled email cancelled: an earlier recipient/campaign step already exists.",
       last_send_error: "Duplicate scheduled email cancelled.",
       updated_at: new Date().toISOString(),
-    } as never).eq("owner_id", ownerId).in("id", duplicateIds);
+    } as never).eq("owner_id", ownerId).in("status", [...statuses]).in("id", duplicateIds);
   }
 
   if (effectiveTargets.length === 0) {
@@ -857,6 +859,7 @@ export async function scheduleEmailsForBestWindows(
         updated_at: nowIso,
       } as never)
       .eq("owner_id", ownerId)
+      .in("status", [...statuses])
       .eq("id", held.id);
   }
 
@@ -910,6 +913,9 @@ export async function scheduleEmailsForBestWindows(
       } as never)
       .eq("owner_id", ownerId)
       .eq("id", entry.id)
+      // Never re-plan a row that already left the approved state: a
+      // concurrent schedule/send must keep its promised instant.
+      .in("status", [...statuses])
       .eq("gatekeeper_status", "passed")
       .select("id, status, scheduled_for")
       .single();
@@ -931,6 +937,7 @@ export async function scheduleEmailsForBestWindows(
         } as never)
         .eq("owner_id", ownerId)
         .eq("id", entry.id)
+        .in("status", [...statuses])
         .select("id, status, scheduled_for")
         .single();
       const minimalResult = minimal as unknown as {
@@ -958,6 +965,7 @@ export async function scheduleEmailsForBestWindows(
             updated_at: nowIso,
           } as never)
           .eq("owner_id", ownerId)
+          .in("status", [...statuses])
           .eq("id", entry.id);
       }
     } else if (saved && (saved as Row).status === "scheduled" && Boolean((saved as Row).scheduled_for)) {
@@ -1103,7 +1111,22 @@ export async function unparkBlockedAuth(
   if (!client) return 0;
   const cutoff = new Date(now.getTime() - BLOCKED_AUTH_RETRY_MS).toISOString();
   try {
-    const { data, error } = await client
+    // Keep the promised `scheduled_for`: rewriting it to "now" would move
+    // the email out of its prime window (and, for a row parked before its
+    // window, send it early). Only a row with no stored instant gets one.
+    const kept = await client
+      .from(table)
+      .update({
+        status: "scheduled",
+        processing_started_at: null,
+        updated_at: now.toISOString(),
+      } as never)
+      .eq("status", "blocked_auth")
+      .lt("updated_at", cutoff)
+      .not("scheduled_for", "is", null)
+      .select("id");
+    if (kept.error) return 0;
+    const filled = await client
       .from(table)
       .update({
         status: "scheduled",
@@ -1113,9 +1136,10 @@ export async function unparkBlockedAuth(
       } as never)
       .eq("status", "blocked_auth")
       .lt("updated_at", cutoff)
+      .is("scheduled_for", null)
       .select("id");
-    if (error) return 0;
-    return ((data ?? []) as Row[]).length;
+    if (filled.error) return ((kept.data ?? []) as Row[]).length;
+    return ((kept.data ?? []) as Row[]).length + ((filled.data ?? []) as Row[]).length;
   } catch {
     return 0;
   }
@@ -1138,12 +1162,29 @@ export async function claimDueMessages(
     const mapped = rpcRows.map(messageFromRow);
     const initials: Message[] = [];
     const legacyFollowUpIds: string[] = [];
+    const earlyIds: string[] = [];
     for (const row of mapped) {
-      if (isInitialOutreachMessage(row)) {
+      // Defense in depth: whatever the claim returned, a row whose
+      // promised instant has not arrived goes straight back to the queue.
+      if (!isScheduledDue(row.scheduled_for, now.getTime())) {
+        earlyIds.push(row.id);
+      } else if (isInitialOutreachMessage(row)) {
         initials.push(row);
       } else {
         legacyFollowUpIds.push(row.id);
       }
+    }
+    if (earlyIds.length > 0) {
+      console.warn("[scheduler] claim returned not-yet-due rows; restored to queue", earlyIds);
+      await client
+        .from("messages")
+        .update({
+          status: "scheduled",
+          processing_started_at: null,
+          updated_at: nowIso,
+        } as never)
+        .eq("owner_id", ownerId)
+        .in("id", earlyIds);
     }
     if (legacyFollowUpIds.length > 0) {
       await client
@@ -1184,6 +1225,9 @@ export async function claimDueMessages(
       .eq("id", str(row.id))
       .eq("status", "scheduled")
       .eq("kind", "initial")
+      // Re-assert due-ness in the claiming UPDATE itself: a concurrent
+      // reschedule to a later prime window must win over this claim.
+      .lte("scheduled_for", nowIso)
       .select("id, lead_id, campaign_id, step, kind, subject, body, angle, rationale, service, status, gmail_id, thread_id, rfc_message_id, sent_at, error, approved_at, scheduled_for, schedule_timezone, schedule_reason, processing_started_at, send_attempts, last_send_error, to_email, tracking_id, opened_at, last_opened_at, open_count, gatekeeper_status, gatekeeper_score, gatekeeper_report, gatekeeper_checked_at, gatekeeper_verified_hash, created_at, updated_at");
     if (updateError) continue;
     const claimedRow = ((updated ?? []) as Row[])[0];
@@ -1209,7 +1253,22 @@ export async function claimDueFollowUps(
     } as never);
     const rpcRows = data as unknown as Row[] | null;
     if (!error && Array.isArray(rpcRows)) {
-      return rpcRows.map(scheduledFollowUpFromRow);
+      const mapped = rpcRows.map(scheduledFollowUpFromRow);
+      const due = mapped.filter((row) => isScheduledDue(row.scheduled_for, now.getTime()));
+      const earlyIds = mapped.filter((row) => !due.includes(row)).map((row) => row.id);
+      if (earlyIds.length > 0) {
+        console.warn("[scheduler] follow-up claim returned not-yet-due rows; restored", earlyIds);
+        await client
+          .from("scheduled_followups")
+          .update({
+            status: "scheduled",
+            processing_started_at: null,
+            updated_at: nowIso,
+          } as never)
+          .eq("owner_id", ownerId)
+          .in("id", earlyIds);
+      }
+      return due;
     }
     if (error && !/claim_scheduled_followups|schema cache|function/i.test(error.message)) {
       console.warn("[scheduler] claim_scheduled_followups rpc failed:", error.message);
@@ -1235,6 +1294,7 @@ export async function claimDueFollowUps(
       .eq("owner_id", ownerId)
       .eq("id", str(row.id))
       .eq("status", "scheduled")
+      .lte("scheduled_for", nowIso)
       .select(SCHEDULED_FOLLOWUP_COLUMNS);
     if (updateError) continue;
     const claimedRow = ((updated ?? []) as Row[])[0];
@@ -2474,6 +2534,7 @@ export async function processDueInitialEmails(
       dueOwners?: (now: Date, limit: number, ownerId?: string) => Promise<string[]>;
       loadContext?: (ownerId: string) => Promise<OwnerContext>;
       claimMessages?: (ownerId: string, limit: number, now: Date) => Promise<Message[]>;
+      clientOverride?: unknown;
       sendGmail?: typeof sendWithGmail;
       triggerFollowUp?: typeof triggerAutoFollowUpAfterSend;
     };
@@ -2543,6 +2604,33 @@ export async function processDueInitialEmails(
     if (claimed.length === 0) continue;
     summary.claimed += claimed.length;
     remaining -= claimed.length;
+
+    // Last line of defense: never send before the promised instant,
+    // whatever path claimed the row. Not-yet-due rows go straight back
+    // to the queue with their prime-window instant intact.
+    const earlyClaimed = claimed.filter((m) => !isScheduledDue(m.scheduled_for, now.getTime()));
+    if (earlyClaimed.length > 0) {
+      claimed = claimed.filter((m) => isScheduledDue(m.scheduled_for, now.getTime()));
+      const restoreClient = (options.deps?.clientOverride ?? requireClient()) as NonNullable<
+        typeof supabaseServer
+      >;
+      for (const message of earlyClaimed) {
+        console.warn(
+          `[scheduler] refused early send for ${message.id}: scheduled_for=${message.scheduled_for} now=${now.toISOString()}`,
+        );
+        if (await updateRowConfirmed(restoreClient, "messages", ownerId, message.id, {
+            status: "scheduled",
+            processing_started_at: null,
+            updated_at: new Date().toISOString(),
+          })) {
+          summary.skipped += 1;
+        } else {
+          summary.failed += 1;
+          summary.errors.push(`${message.id}: early-send guard could not restore the row to the queue.`);
+        }
+      }
+      if (claimed.length === 0) continue;
+    }
 
     await hydrateLeadResearchByIds(
       ownerId,
@@ -3081,6 +3169,23 @@ export async function processDueFollowUps(
     for (let index = 0; index < claimed.length; index += 1) {
       const followUp = claimed[index];
       try {
+        if (!isScheduledDue(followUp.scheduled_for, now.getTime())) {
+          console.warn(
+            `[scheduler] refused early follow-up send for ${followUp.id}: scheduled_for=${followUp.scheduled_for} now=${now.toISOString()}`,
+          );
+          if (await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
+              status: "scheduled",
+              processing_started_at: null,
+              updated_at: new Date().toISOString(),
+            })) {
+            summary.skipped += 1;
+          } else {
+            summary.failed += 1;
+            summary.errors.push(`${followUp.id}: early-send guard could not restore the row to the queue.`);
+          }
+          continue;
+        }
+
         if (followUp.gmail_id && String(followUp.gmail_id).trim()) {
           const repaired = await persistFollowUpSentStatus({
             client: db,
@@ -4114,9 +4219,18 @@ export interface RepackScheduledResult {
 }
 
 /**
- * Re-pack genuinely unsent `status = 'scheduled'` rows (strictly `gmail_id IS NULL`)
- * into clean 1-minute intervals starting from `now + 1 minute`, rolling any overflow past
- * today's remaining `dailyCap` (default 200/day) onto subsequent UTC days at 1-minute gaps.
+ * Tighten genuinely unsent `status = 'scheduled'` rows (strictly
+ * `gmail_id IS NULL`) WITHOUT ever moving an email earlier than its
+ * stored `scheduled_for`.
+ *
+ * The old repack re-anchored the queue at "now + 1 minute": tightening
+ * at 04:37 Lagos moved 22 emails promised for Tue 15:00 Lagos (09:00
+ * recipient time) to 04:38-05:04 Lagos, outside every prime window.
+ * `scheduled_for` is the prime-window promise; tightening may only push
+ * same-minute collisions later in 1-minute steps (`planRepackSlots`).
+ * The daily cap was already applied by the planner at schedule time, so
+ * repack never re-decides days. `dailyCap`/`loadSettings` are accepted
+ * for caller compatibility and intentionally unused.
  */
 export async function repackScheduledMessagesForOwner(input: {
   ownerId: string;
@@ -4125,25 +4239,20 @@ export async function repackScheduledMessagesForOwner(input: {
   clientOverride?: unknown;
   loadSettings?: (ownerId: string) => Promise<Settings | null>;
 }): Promise<RepackScheduledResult> {
+  void input.dailyCap;
+  void input.loadSettings;
   const client = (input.clientOverride ?? requireClient()) as NonNullable<typeof supabaseServer>;
   const now = input.now ?? new Date();
-  const nowMs = now.getTime();
 
-  const [rowsRes, settings, sentTodayExact] = await Promise.all([
-    client
-      .from("messages")
-      .select("id, kind, step, status, gmail_id, scheduled_for, sent_at")
-      .eq("owner_id", input.ownerId)
-      .eq("status", "scheduled")
-      .eq("kind", "initial")
-      .is("gmail_id", null)
-      .order("scheduled_for", { ascending: true })
-      .limit(1000),
-    input.dailyCap
-      ? Promise.resolve(null)
-      : (input.loadSettings ?? getSupabaseSettingsServer)(input.ownerId).catch(() => null),
-    countSentTodayExact(input.ownerId, client, now, { includeFollowUps: !input.clientOverride }),
-  ]);
+  const rowsRes = await client
+    .from("messages")
+    .select("id, kind, step, status, gmail_id, scheduled_for, sent_at")
+    .eq("owner_id", input.ownerId)
+    .eq("status", "scheduled")
+    .eq("kind", "initial")
+    .is("gmail_id", null)
+    .order("scheduled_for", { ascending: true })
+    .limit(1000);
 
   if (rowsRes.error) {
     throw new Error(`Could not load scheduled emails to repack: ${rowsRes.error.message}`);
@@ -4155,39 +4264,21 @@ export async function repackScheduledMessagesForOwner(input: {
       !str(row.gmail_id) &&
       !row.sent_at &&
       (!row.kind || row.kind === "initial") &&
-      (!row.step || num(row.step, 1) <= 1),
+      (!row.step || num(row.step, 1) <= 1) &&
+      Number.isFinite(Date.parse(str(row.scheduled_for))),
   );
   if (eligible.length === 0) {
     return { ok: true, repacked: 0, firstSendAt: null, lastSendAt: null };
   }
 
-  const dailyCap = Math.max(
-    1,
-    Math.round(input.dailyCap ?? settings?.daily_limit ?? DEFAULT_DAILY_SEND_CAP),
+  const plan = planRepackSlots(
+    eligible.map((row) => ({ id: str(row.id), scheduledFor: str(row.scheduled_for) })),
   );
-  const usedToday = sentTodayExact ?? 0;
-
-  let slotMs = Math.ceil((nowMs + MINUTE_MS) / MINUTE_MS) * MINUTE_MS;
-  const usedByDay = new Map<string, number>();
-  const todayKey = new Date(nowMs).toISOString().slice(0, 10);
-  if (usedToday > 0) usedByDay.set(todayKey, usedToday);
-
-  const plan: Array<{ id: string; scheduledFor: string }> = [];
-  for (const row of eligible) {
-    let dayKey = new Date(slotMs).toISOString().slice(0, 10);
-    while ((usedByDay.get(dayKey) ?? 0) >= dailyCap) {
-      const d = new Date(slotMs);
-      slotMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 9, 0, 0);
-      dayKey = new Date(slotMs).toISOString().slice(0, 10);
-    }
-    usedByDay.set(dayKey, (usedByDay.get(dayKey) ?? 0) + 1);
-    plan.push({ id: str(row.id), scheduledFor: new Date(slotMs).toISOString() });
-    slotMs += MINUTE_MS;
-  }
 
   const nowIso = now.toISOString();
   let updatedCount = 0;
   for (const item of plan) {
+    if (!item.changed) continue;
     const { error: updErr } = await client
       .from("messages")
       .update({
@@ -4197,6 +4288,9 @@ export async function repackScheduledMessagesForOwner(input: {
       .eq("owner_id", input.ownerId)
       .eq("id", item.id)
       .eq("status", "scheduled")
+      // Only move the exact instant we planned from: a concurrent
+      // reschedule wins and this row keeps its newer promise.
+      .eq("scheduled_for", item.originalFor)
       .is("gmail_id", null);
     if (!updErr) updatedCount += 1;
   }

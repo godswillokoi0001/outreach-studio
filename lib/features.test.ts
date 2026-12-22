@@ -16439,14 +16439,14 @@ test("persistGmailSentStatus falls back to minimal sent update with 500ms retry 
   assert.equal(isDup, true);
 });
 
-test("repackScheduledMessagesForOwner repacks only status=scheduled with gmail_id=null into 1-min gaps", async () => {
+test("repackScheduledMessagesForOwner never moves scheduled mail earlier than its prime window", async () => {
   const { repackScheduledMessagesForOwner } = await import("./scheduler-server");
 
   const dbRows = [
     { id: "m1", owner_id: "owner_r", status: "scheduled", gmail_id: null, scheduled_for: "2026-12-04T15:00:00.000Z", sent_at: null },
     { id: "m2", owner_id: "owner_r", status: "scheduled", gmail_id: "gm_existing", scheduled_for: "2026-12-04T15:10:00.000Z", sent_at: null },
     { id: "m3", owner_id: "owner_r", status: "sent", gmail_id: "gm_sent", scheduled_for: "2026-12-04T15:20:00.000Z", sent_at: "2026-12-04T00:01:00.000Z" },
-    { id: "m4", owner_id: "owner_r", status: "scheduled", gmail_id: null, scheduled_for: "2026-12-04T15:30:00.000Z", sent_at: null },
+    { id: "m4", owner_id: "owner_r", status: "scheduled", gmail_id: null, scheduled_for: "2026-12-04T15:00:00.000Z", sent_at: null },
   ];
   const updatedRows = new Map<string, string>();
   let sawIsGmailNull = false;
@@ -16506,11 +16506,17 @@ test("repackScheduledMessagesForOwner repacks only status=scheduled with gmail_i
 
   assert.equal(sawIsGmailNull, true);
   assert.equal(res.ok, true);
-  assert.equal(res.repacked, 2); // Only m1 and m4; m2 (has gmail_id) & m3 (sent) skipped
+  // Tightening at 01:00 must NOT pull the 15:00 prime-window queue to
+  // 01:01 (the Dec 22 early-send bug). Only the same-minute collision
+  // (m4) moves, and only later: 15:00 -> 15:01. m2 (gmail_id) and m3
+  // (sent) are untouched.
+  assert.equal(res.repacked, 1);
+  assert.equal(updatedRows.has("m1"), false);
   assert.equal(updatedRows.has("m2"), false);
   assert.equal(updatedRows.has("m3"), false);
-  assert.equal(updatedRows.get("m1"), "2026-12-04T01:01:00.000Z");
-  assert.equal(updatedRows.get("m4"), "2026-12-04T01:02:00.000Z");
+  assert.equal(updatedRows.get("m4"), "2026-12-04T15:01:00.000Z");
+  assert.equal(res.firstSendAt, "2026-12-04T15:00:00.000Z");
+  assert.equal(res.lastSendAt, "2026-12-04T15:01:00.000Z");
 });
 
 test("Strict initial vs follow-up isolation across DATA_COLUMNS, Review Studio, and claimDueFollowUps", async () => {
