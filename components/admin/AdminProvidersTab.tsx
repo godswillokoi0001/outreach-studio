@@ -18,6 +18,9 @@ import {
 } from "lucide-react";
 import {
   getProviderMeta,
+  inferNamedGatewayProvider,
+  isAutoOnlyModels,
+  PROVIDER_CATALOG,
   getSearchProviderMeta,
   PROVIDER_CATEGORY_LABELS,
   PROVIDER_CATEGORY_ORDER,
@@ -356,20 +359,30 @@ export function AdminProvidersTab({
     }
   };
 
-  const openAddModalForProvider = (providerId: GatewayProviderId) => {
+  // Single source of truth for dialog defaults: opening a named card and
+  // switching the Provider select both run this, so base URL / models /
+  // limits can never stay on Custom/auto for a named provider.
+  const applyProviderDefaults = useCallback((providerId: GatewayProviderId) => {
     const meta = getProviderMeta(providerId);
-    setNewProvider(providerId);
-    setNewLabel("");
-    setNewApiKey("");
-    setNewAccountId("");
+    setNewProvider(meta.id);
     setNewBaseUrl(meta.baseUrl || "");
     setNewRpmLimit(meta.defaultRpmLimit);
     setNewRpdLimit(meta.defaultRpdLimit);
     setNewFreeOnly(meta.freeTierDefault);
     setFetchedAddModels(meta.defaultModels);
     setAddProbeNote(null);
-    setAddModalOpen(true);
-  };
+  }, []);
+
+  const openAddModalForProvider = useCallback(
+    (providerId: GatewayProviderId) => {
+      setNewLabel("");
+      setNewApiKey("");
+      setNewAccountId("");
+      applyProviderDefaults(providerId);
+      setAddModalOpen(true);
+    },
+    [applyProviderDefaults],
+  );
 
   const openSearchModal = useCallback(
     (category: Exclude<ProviderCategory, "ai_llm">, provider?: SearchProviderId) => {
@@ -403,7 +416,22 @@ export function AdminProvidersTab({
     };
     window.addEventListener("admin:add-llm-key", onAddLlm);
     return () => window.removeEventListener("admin:add-llm-key", onAddLlm);
-  });
+  }, [openAddModalForProvider]);
+
+  const effectiveAddProvider = (): GatewayProviderId =>
+    newProvider === "custom"
+      ? inferNamedGatewayProvider({ label: newLabel, baseUrl: newBaseUrl }) ?? "custom"
+      : newProvider;
+  const effectiveAddBaseUrl = () => {
+    const pid = effectiveAddProvider();
+    return pid === "custom" ? newBaseUrl.trim() || undefined : getProviderMeta(pid).baseUrl || undefined;
+  };
+  const effectiveAddModels = () => {
+    const pid = effectiveAddProvider();
+    return pid !== "custom" && isAutoOnlyModels(fetchedAddModels)
+      ? getProviderMeta(pid).defaultModels
+      : fetchedAddModels;
+  };
 
   const handleTestNewKey = async () => {
     if (!newApiKey.trim()) return;
@@ -420,10 +448,11 @@ export function AdminProvidersTab({
         sessionToken,
         body: {
           action: "test_key",
-          provider: newProvider,
+          provider: effectiveAddProvider(),
+          label: newLabel.trim() || undefined,
           apiKey: newApiKey.trim(),
           accountId: newAccountId.trim() || undefined,
-          baseUrl: newBaseUrl.trim() || undefined,
+          baseUrl: effectiveAddBaseUrl(),
         },
       });
       setAddProbeNote(
@@ -451,16 +480,17 @@ export function AdminProvidersTab({
         sessionToken,
         body: {
           action: "fetch_models",
-          provider: newProvider,
+          provider: effectiveAddProvider(),
+          label: newLabel.trim() || undefined,
           apiKey: newApiKey.trim(),
           accountId: newAccountId.trim() || undefined,
-          baseUrl: newBaseUrl.trim() || undefined,
+          baseUrl: effectiveAddBaseUrl(),
           freeTierOnly: newFreeOnly,
         },
       });
       if (Array.isArray(res.models) && res.models.length > 0) {
         setFetchedAddModels(res.models);
-        setAddProbeNote(`Fetched ${res.models.length} models from ${getProviderMeta(newProvider).label}.`);
+        setAddProbeNote(`Fetched ${res.models.length} models from ${getProviderMeta(effectiveAddProvider()).label}.`);
       } else {
         setAddProbeNote("Endpoint responded but returned 0 filtered models; default models kept.");
       }
@@ -476,18 +506,19 @@ export function AdminProvidersTab({
   const handleAddKeySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newApiKey.trim()) return;
+    const pid = effectiveAddProvider();
     const ok = await mutateGateway(
-      `Add ${getProviderMeta(newProvider).label} key`,
+      `Add ${getProviderMeta(pid).label} key`,
       {
         action: "add_key",
-        provider: newProvider,
+        provider: pid,
         label: newLabel.trim() || undefined,
         apiKey: newApiKey.trim(),
         accountId: newAccountId.trim() || undefined,
-        baseUrl: newBaseUrl.trim() || undefined,
-        rpmLimit: Number(newRpmLimit) || 15,
-        rpdLimit: Number(newRpdLimit) || 1500,
-        models: fetchedAddModels,
+        baseUrl: effectiveAddBaseUrl(),
+        rpmLimit: Number(newRpmLimit) || getProviderMeta(pid).defaultRpmLimit,
+        rpdLimit: Number(newRpdLimit) || getProviderMeta(pid).defaultRpdLimit,
+        models: effectiveAddModels(),
       },
       "add_key",
     );
@@ -518,7 +549,13 @@ export function AdminProvidersTab({
 
   const states = useMemo(() => data?.searchProviderStates ?? [], [data?.searchProviderStates]);
   const keys = useMemo(() => data?.keys ?? [], [data?.keys]);
-  const catalog = useMemo(() => data?.catalog ?? [], [data?.catalog]);
+  // Merge server catalog over the bundled one so newly added providers are
+  // always selectable even if a stale payload predates them.
+  const catalog = useMemo(() => {
+    const byId = new Map(PROVIDER_CATALOG.map((c) => [c.id, c]));
+    for (const c of data?.catalog ?? []) byId.set(c.id, c);
+    return [...byId.values()];
+  }, [data?.catalog]);
   const executionLogs = useMemo(() => data?.executionLogs ?? [], [data?.executionLogs]);
 
   const summary = useMemo(() => {
@@ -956,17 +993,7 @@ export function AdminProvidersTab({
               <select
                 className="select"
                 value={newProvider}
-                onChange={(e) => {
-                  const pid = e.target.value as GatewayProviderId;
-                  const meta = getProviderMeta(pid);
-                  setNewProvider(pid);
-                  setNewBaseUrl(meta.baseUrl || "");
-                  setNewRpmLimit(meta.defaultRpmLimit);
-                  setNewRpdLimit(meta.defaultRpdLimit);
-                  setNewFreeOnly(meta.freeTierDefault);
-                  setFetchedAddModels(meta.defaultModels);
-                  setAddProbeNote(null);
-                }}
+                onChange={(e) => applyProviderDefaults(e.target.value as GatewayProviderId)}
               >
                 {catalog.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -981,7 +1008,14 @@ export function AdminProvidersTab({
                 className="input"
                 type="text"
                 value={newLabel}
-                onChange={(e) => setNewLabel(e.target.value)}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setNewLabel(value);
+                  if (newProvider === "custom") {
+                    const inferred = inferNamedGatewayProvider({ label: value });
+                    if (inferred) applyProviderDefaults(inferred);
+                  }
+                }}
                 placeholder={`${selectedProviderMeta.label} Pool Key`}
               />
             </Field>
@@ -1012,17 +1046,23 @@ export function AdminProvidersTab({
             </Field>
           )}
 
-          {(selectedProviderMeta.requiresBaseUrl || newProvider === "custom") && (
+          {newProvider === "custom" ? (
             <Field label="API Base URL" hint="Public https:// endpoint URL.">
               <input
                 className="input"
                 type="url"
-                required={Boolean(selectedProviderMeta.requiresBaseUrl)}
+                required
                 value={newBaseUrl}
                 onChange={(e) => setNewBaseUrl(e.target.value)}
                 placeholder="https://api.example.com/v1"
               />
             </Field>
+          ) : (
+            selectedProviderMeta.baseUrl && (
+              <Field label="API Base URL" hint={`${selectedProviderMeta.label} endpoint (set automatically).`}>
+                <input className="input" type="url" readOnly value={selectedProviderMeta.baseUrl} />
+              </Field>
+            )
           )}
 
           <div className="grid grid-2" style={{ gap: 10 }}>
@@ -1064,8 +1104,8 @@ export function AdminProvidersTab({
           )}
 
           <div className="tiny muted">
-            Models to attach: <strong>{fetchedAddModels.length}</strong> ({fetchedAddModels.slice(0, 4).map((m) => m.id).join(", ")}
-            {fetchedAddModels.length > 4 ? ` +${fetchedAddModels.length - 4} more` : ""})
+            Models to attach: <strong>{effectiveAddModels().length}</strong> ({effectiveAddModels().slice(0, 4).map((m) => m.id).join(", ")}
+            {effectiveAddModels().length > 4 ? ` +${effectiveAddModels().length - 4} more` : ""})
           </div>
 
           <div className="row" style={{ gap: 8, justifyContent: "space-between", flexWrap: "wrap", marginTop: 4 }}>
