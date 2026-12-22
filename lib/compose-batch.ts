@@ -61,6 +61,21 @@ export function leadsWithInitialDraft(
  * live draft exists, and retryable (failed/cancelled) or research-less leads
  * stay eligible so the run is resumable and repair-friendly.
  */
+/**
+ * Statuses that may (re)enter Write. `email_generated`/`approved` are
+ * progressed claims, not proof a draft exists: held/failed drafts were
+ * deleted in bulk while the lead kept "Email drafted", stranding 150
+ * qualified prospects with no message and Write returning 0. Draft
+ * existence (below, per-lead AND shared-inbox) is the source of truth —
+ * a progressed lead with no live initial draft is missing its email and
+ * must be regenerable; one with a live draft is still skipped.
+ */
+export const COMPOSE_ELIGIBLE_STATUSES = new Set(["qualified", "email_generated", "approved"]);
+
+export function isComposeEligibleStatus(status: string | null | undefined): boolean {
+  return COMPOSE_ELIGIBLE_STATUSES.has(String(status ?? ""));
+}
+
 export function selectComposeQueue(input: ComposeQueueInput): Lead[] {
   const existing = leadsWithInitialDraft(input.messages);
   const scoped = input.campaignId
@@ -68,7 +83,7 @@ export function selectComposeQueue(input: ComposeQueueInput): Lead[] {
     : input.leads;
   // Email gate: only verified addresses are drafted (2026-12-21).
   const eligible = scoped.filter(
-    (lead) => lead.status === "qualified" && hasVerifiedEmail(lead) && !existing.has(lead.id),
+    (lead) => isComposeEligibleStatus(lead.status) && hasVerifiedEmail(lead) && !existing.has(lead.id),
   );
   // One inbox, one draft: sibling lead rows for the same email (one per
   // role) collapse to the best record, and any inbox that already has a
@@ -89,6 +104,8 @@ export interface ComposeQueueDiagnostics {
   qualifiedStatus: number;
   verifiedQualified: number;
   alreadyDraftedOrDuplicateInbox: number;
+  /** Progressed ("Email drafted"/approved) leads with no live draft — regenerable. */
+  missingDrafts: number;
   queue: number;
   summary: string;
 }
@@ -103,13 +120,17 @@ export function composeQueueDiagnostics(input: ComposeQueueInput): ComposeQueueD
   const scoped = input.campaignId
     ? input.leads.filter((lead) => lead.campaign_id === input.campaignId)
     : input.leads;
-  const qualified = scoped.filter((lead) => lead.status === "qualified");
+  const qualified = scoped.filter((lead) => isComposeEligibleStatus(lead.status));
   const verifiedQualified = qualified.filter((lead) => hasVerifiedEmail(lead));
   const queue = selectComposeQueue({ ...input, limit: Number.MAX_SAFE_INTEGER });
   const alreadyDraftedOrDuplicateInbox = Math.max(0, verifiedQualified.length - queue.length);
+  const queueIds = new Set(queue.map((lead) => lead.id));
+  const missingDrafts = scoped.filter(
+    (lead) => lead.status !== "qualified" && queueIds.has(lead.id),
+  ).length;
   const summary =
     queue.length > 0
-      ? `${queue.length} qualified prospect${queue.length === 1 ? "" : "s"} still need${queue.length === 1 ? "s" : ""} a first email.`
+      ? `${queue.length} qualified prospect${queue.length === 1 ? "" : "s"} still need${queue.length === 1 ? "s" : ""} a first email${missingDrafts ? ` (${missingDrafts} marked "Email drafted" but the draft is missing and will be regenerated)` : ""}.`
       : verifiedQualified.length === 0
         ? qualified.length === 0
           ? "No prospects are in Qualified status without an email yet — the Qualified count includes prospects who already progressed to drafting/sending."
@@ -119,6 +140,7 @@ export function composeQueueDiagnostics(input: ComposeQueueInput): ComposeQueueD
     qualifiedStatus: qualified.length,
     verifiedQualified: verifiedQualified.length,
     alreadyDraftedOrDuplicateInbox,
+    missingDrafts,
     queue: queue.length,
     summary,
   };
@@ -135,7 +157,7 @@ export function composeDuplicateSkips(input: {
     ? input.leads.filter((lead) => lead.campaign_id === input.campaignId)
     : input.leads;
   const eligible = scoped.filter(
-    (lead) => lead.status === "qualified" && hasVerifiedEmail(lead) && !existing.has(lead.id),
+    (lead) => isComposeEligibleStatus(lead.status) && hasVerifiedEmail(lead) && !existing.has(lead.id),
   );
   const collapsedIds = new Set(collapseSharedInboxCandidates(eligible).map((lead) => lead.id));
   const collapsedOut = eligible

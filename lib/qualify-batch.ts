@@ -51,6 +51,8 @@ export interface QualifyQueueDiagnostics {
   verifiedNeedsResearch: number;
   verifiedNotResearched: number;
   unverifiedResearched: number;
+  /** Unverified AND research incomplete — its own partition, never double-counted. */
+  unverifiedNeedsResearch: number;
   summary: string;
 }
 
@@ -66,6 +68,12 @@ export function selectQualifyQueue(input: {
   return scoped.filter(isReadyToQualify).slice(0, Math.max(0, input.limit));
 }
 
+/**
+ * Blocker diagnostics are a partition: every pre-qualification lead lands
+ * in exactly one category (else-if chain), so the counts sum to the
+ * pre-qualification total and never overlap each other. Progressed leads
+ * (qualified/email_generated/sent/…) are excluded entirely.
+ */
 export function qualifyQueueDiagnostics(input: {
   leads: Lead[];
   campaignId?: string | null;
@@ -80,6 +88,7 @@ export function qualifyQueueDiagnostics(input: {
   let verifiedNeedsResearch = 0;
   let verifiedNotResearched = 0;
   let unverifiedResearched = 0;
+  let unverifiedNeedsResearch = 0;
 
   for (const lead of scoped) {
     const verified = hasVerifiedEmail(lead);
@@ -96,6 +105,8 @@ export function qualifyQueueDiagnostics(input: {
       verifiedNotResearched += 1;
     } else if (complete && !verified && preQualification) {
       unverifiedResearched += 1;
+    } else if (!complete && !verified && preQualification) {
+      unverifiedNeedsResearch += 1;
     }
   }
 
@@ -111,6 +122,8 @@ export function qualifyQueueDiagnostics(input: {
     parts.push(`${verifiedNotResearched} verified but not researched yet`);
   if (unverifiedResearched)
     parts.push(`${unverifiedResearched} researched but email is not verified`);
+  if (unverifiedNeedsResearch)
+    parts.push(`${unverifiedNeedsResearch} email not verified and research incomplete`);
 
   return {
     readyToScore,
@@ -119,6 +132,7 @@ export function qualifyQueueDiagnostics(input: {
     verifiedNeedsResearch,
     verifiedNotResearched,
     unverifiedResearched,
+    unverifiedNeedsResearch,
     summary: parts.length
       ? `Qualify queue: ${parts.join(" · ")}.`
       : "Qualify queue: no verified researched prospects are waiting to be scored.",
