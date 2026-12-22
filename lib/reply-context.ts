@@ -22,7 +22,11 @@ export interface ReplyContext {
 }
 
 const OOO_PATTERNS: RegExp[] = [
-  /\bout of (?:the )?office\b/i,
+  /\bout[- ]of[- ](?:the )?office\b/i,
+  /\bnot in (?:the )?office\b/i,
+  /\baway from (?:my|the) desk\b/i,
+  /\bcurrently (?:out|away)\b.*\b(?:office|return|back|leave)\b/i,
+  /\bwill (?:respond|reply) when i (?:return|am back|get back)\b/i,
   /\baway from (?:the )?office\b/i,
   /\bon (?:annual )?(?:leave|vacation|holiday|a break|sabbatical|maternity leave|paternity leave|parental leave)\b/i,
   /\b(?:i am|i'm|we are|we're) (?:currently )?(?:away|on leave)\b/i,
@@ -135,4 +139,27 @@ export function classifyReplyContext(input: {
   }
 
   return null;
+}
+
+/**
+ * A stored suggestion is stale when the no-pitch context disagrees with the
+ * stored classification (e.g. an automatic reply saved as "objection" with a
+ * sales pitch). Opening such a reply must regenerate, not just display it.
+ */
+export function replySuggestionNeedsContextRegeneration(input: {
+  subject?: string | null;
+  body?: string | null;
+  classification?: string | null;
+  draftReply?: string | null;
+}): boolean {
+  const context = classifyReplyContext(input);
+  if (!context) return false;
+  const stored = (input.classification ?? "").trim().toLowerCase();
+  if (stored !== context.kind) return true;
+  const draft = (input.draftReply ?? "").trim();
+  if (!draft) return true;
+  if (context.kind === "job_application") {
+    return !/not the right person for hiring|wish you well with your application/i.test(draft);
+  }
+  return !/wait — do not send this yet/i.test(draft);
 }

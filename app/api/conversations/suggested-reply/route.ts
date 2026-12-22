@@ -110,6 +110,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       suggestedReply: generated.suggestedReply,
       classification: generated.classification,
+      summary: generated.summary,
+      recommendedAction: generated.recommendedAction,
       source: generated.source,
     });
   } catch (err) {

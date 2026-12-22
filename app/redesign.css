@@ -1076,3 +1076,26 @@ body .db-camp-stats { white-space: normal; overflow-wrap: anywhere; }
   body .db-camp-progress { grid-area: progress; }
   body .db-camp-stats { grid-area: stats; }
 }
+
+
+/* Follow-ups actions (live fix): three nowrap buttons in a 25% fixed column
+   with overflow:hidden clipped Stop on desktop. Actions get a wider column,
+   wrap instead of clipping, and the cell never hides them. */
+body .followups-table th:nth-child(1), body .followups-table td:nth-child(1) { width: 18%; }
+body .followups-table th:nth-child(2), body .followups-table td:nth-child(2) { width: 11%; }
+body .followups-table th:nth-child(3), body .followups-table td:nth-child(3) { width: 17%; }
+body .followups-table th:nth-child(4), body .followups-table td:nth-child(4) { width: 22%; }
+body .followups-table th:nth-child(5), body .followups-table td:nth-child(5) { width: 32%; }
+body .followups-table td.followups-actions-cell {
+  overflow: visible; text-overflow: clip; white-space: normal; text-align: right;
+}
+body .followups-table .row-actions {
+  flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%;
+}
+body .followups-table .row-actions .btn {
+  flex: 1 1 auto; justify-content: center; white-space: nowrap;
+}
+@media (max-width: 1100px) {
+  body .followups-table th:nth-child(4), body .followups-table td:nth-child(4) { width: 18%; }
+  body .followups-table th:nth-child(5), body .followups-table td:nth-child(5) { width: 36%; }
+}
