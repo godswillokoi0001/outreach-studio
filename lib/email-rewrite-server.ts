@@ -3,7 +3,7 @@ import { Type, type Schema } from "@google/genai";
 import { buildOrchestratedSystemPrompt, stripUnresolvedPlaceholders } from "./ai/orchestrator";
 import { slimListRow } from "./data-write";
 import { EgressCache, probeSignature } from "./egress-cache";
-import { evaluateGreetingName, safeGreeting } from "./contact-name";
+import { evaluateGreetingName, isTeamGreetingName, safeGreeting } from "./contact-name";
 import { replaceJargon } from "./copy-quality";
 import { normalizeEmailGreeting } from "./outreach-utils";
 import {
@@ -1335,10 +1335,11 @@ function applyDeterministicRewriteRepairs(input: {
     lead.role,
     lead.contact_name_verified,
     lead.business,
+    { website: lead.website, email: lead.email },
   );
   const greetingMatch = body.match(/^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\s+([^,\n!]{1,40})[,!]/i);
   const greetingName = greetingMatch?.[1]?.trim() ?? "";
-  const isGenericGreeting = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName) || /\bteam$/i.test(greetingName);
+  const isGenericGreeting = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName) || isTeamGreetingName(greetingName, { website: lead.website, email: lead.email });
   const ownDomainVerified =
     lead.contact_name_verified === true &&
     evidenceIsOnOwnDomain(lead as unknown as ProtocolLead);
@@ -1349,6 +1350,8 @@ function applyDeterministicRewriteRepairs(input: {
       companyName: lead.business,
       role: lead.role,
       verified: ownDomainVerified,
+      website: lead.website,
+      email: lead.email,
     });
     if (!greetingVerdict.ok || !ownDomainVerified) {
       const replacementGreeting = safeGreeting({
@@ -1356,6 +1359,8 @@ function applyDeterministicRewriteRepairs(input: {
         companyName: lead.business,
         role: lead.role,
         verified: ownDomainVerified,
+        website: lead.website,
+        email: lead.email,
       });
       body = body.replace(
         /^\s*(?:hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i,

@@ -1,5 +1,5 @@
 import { assessEmailGate } from "./email-gate";
-import { evaluateGreetingName } from "./contact-name";
+import { evaluateGreetingName, isTeamGreetingName } from "./contact-name";
 import { greetingOf } from "./gatekeeper/inspect";
 import type { GatekeeperLead } from "./gatekeeper/types";
 
@@ -51,7 +51,7 @@ export function runDraftPreflight(input: {
   const nameEvidenceOk = Boolean(lead?.contact_name_verified) && Boolean(lead?.contact_name_evidence?.quote?.trim());
   if (!greeting) {
     add("confirmed_name", "Confirmed name or team greeting", false, "Missing greeting. Use the verified contact name, or a team greeting when no name is confirmed.");
-  } else if (!greeting.name || /^(there|team)$/i.test(greeting.name) || /team$/i.test(greeting.name)) {
+  } else if (!greeting.name || /^(there|team)$/i.test(greeting.name) || isTeamGreetingName(greeting.name, { website: lead?.website, email: lead?.email })) {
     add("confirmed_name", "Confirmed name or team greeting", true);
   } else {
     const verdict = evaluateGreetingName({
@@ -60,6 +60,8 @@ export function runDraftPreflight(input: {
       companyName: lead?.business ?? null,
       role: lead?.role ?? null,
       verified: nameEvidenceOk,
+      website: lead?.website ?? null,
+      email: lead?.email ?? null,
     });
     add("confirmed_name", "Confirmed name or team greeting", verdict.ok,
       verdict.ok ? undefined : `Greeting name is not confirmed by a verified source; use ${verdict.suggested} instead.`);

@@ -195,6 +195,8 @@ export function sanitizeGatekeeperCopy(input: {
       companyName: input.lead?.business ?? null,
       role: input.lead?.role ?? null,
       verified: evidenceOk,
+      website: input.lead?.website ?? null,
+      email: input.lead?.email ?? null,
     });
     if (!verdict.ok) body = body.replace(GREETING_PATTERN, verdict.suggested);
   }

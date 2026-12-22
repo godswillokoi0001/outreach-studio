@@ -124,7 +124,7 @@ test("greeting: role placeholders are never produced or accepted", () => {
     safeGreeting({ contactName: "Dana Whitfield", companyName: "Grace Church", role: "Pastor", verified: true }),
     "Hi Pastor Dana,",
   );
-  assert.equal(safeGreeting({ contactName: null, role: "Pastor", verified: false }), "Hi there,");
+  assert.equal(safeGreeting({ contactName: null, role: "Pastor", verified: false }), "Hello team,");
   assert.equal(
     resolveAppropriateGreeting({
       contactName: null,

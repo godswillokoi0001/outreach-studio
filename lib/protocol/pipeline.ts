@@ -13,6 +13,7 @@
 import {
   describeGreetingProblem,
   evaluateGreetingName,
+  isTeamGreetingName,
   safeGreeting,
 } from "../contact-name";
 import { formatOutboundEmailMime, hasRawMarkdownLink } from "../email-mime";
@@ -266,7 +267,7 @@ function stage1(input: ProtocolInput): { stage: ProtocolStage; body: string } {
   }
 
   const greetingName = greetingNameOf(body);
-  const generic = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName) || /\bteam$/i.test(greetingName);
+  const generic = !greetingName || /^(?:there|team|all|friends|again)$/i.test(greetingName) || isTeamGreetingName(greetingName, { website: lead?.website, email: lead?.email });
 
   if (greetingName && !generic) {
     const verdict = evaluateGreetingName({
@@ -275,12 +276,16 @@ function stage1(input: ProtocolInput): { stage: ProtocolStage; body: string } {
       companyName: lead?.business ?? null,
       role: lead?.role ?? null,
       verified: lead?.contact_name_verified === true,
+      website: lead?.website ?? null,
+      email: lead?.email ?? null,
     });
     const safe = safeGreeting({
       contactName: lead?.contact_name ?? null,
       companyName: lead?.business ?? null,
       role: lead?.role ?? null,
       verified: lead?.contact_name_verified === true,
+      website: lead?.website ?? null,
+      email: lead?.email ?? null,
     });
     if (!verdict.ok) {
       // Polluted scraped text is a hard Stage 1 failure, but the receipt still

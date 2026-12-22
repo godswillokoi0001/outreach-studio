@@ -83,6 +83,7 @@ import {
   type GmailFailureKind,
 } from "./send-safety";
 import { inspectEmailDeterministically } from "./gatekeeper/inspect";
+import { repairDomainGreeting } from "./contact-name";
 import {
   appendLeadBouncedEmailToResearch,
   classifySendFailure,
@@ -2342,6 +2343,26 @@ export const FOLLOWUP_GATEKEEPER_ENFORCED_CHECKS = new Set([
   "subject_quality_and_case",
 ]);
 
+/**
+ * Repair a domain-as-name greeting ("Hello calvaryccm.com team,") in stored
+ * follow-up copy. Only the greeting line changes. Callers persist the
+ * repaired body (exact-row guarded) and Gatekeeper-recheck before sending;
+ * unrepaired copy is never dispatched.
+ */
+export function repairedFollowUpBody(
+  followUp: Pick<ScheduledFollowUp, "body">,
+  lead: Lead,
+): string {
+  return repairDomainGreeting(followUp.body ?? "", {
+    contactName: lead.contact_name,
+    companyName: lead.business,
+    role: lead.role,
+    verified: Boolean(lead.contact_name_verified && lead.contact_name_evidence?.quote?.trim()),
+    website: lead.website,
+    email: lead.email,
+  });
+}
+
 export function followUpGatekeeperRefusal(input: {
   followUp: Pick<ScheduledFollowUp, "id" | "lead_id" | "subject" | "body">;
   lead: Lead;
@@ -3377,6 +3398,18 @@ export async function processDueFollowUps(
           continue;
         }
 
+        const repairedBody = repairedFollowUpBody(followUp, lead);
+        if (repairedBody !== followUp.body) {
+          if (!(await updateRowConfirmed(db, "scheduled_followups", ownerId, followUp.id, {
+              body: repairedBody,
+              updated_at: new Date().toISOString(),
+            }))) {
+            summary.failed += 1;
+            summary.errors.push(`${followUp.id}: greeting repair could not be saved, so the follow-up was not sent.`);
+            continue;
+          }
+          followUp.body = repairedBody;
+        }
         const gateRefusal = followUpGatekeeperRefusal({
           followUp,
           lead,
