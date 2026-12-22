@@ -760,7 +760,7 @@ export default function FollowupsPage() {
                           </button>
                         </td>
 
-                        <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                        <td className="followups-actions-cell">
                           <div className="row-actions">
                             <button
                               type="button"
@@ -943,7 +943,7 @@ export default function FollowupsPage() {
                           <span>{row.lastSendError}</span>
                         </div>
                       </td>
-                      <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                      <td className="followups-actions-cell">
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"

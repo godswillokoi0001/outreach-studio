@@ -594,3 +594,13 @@
   body .followups-summary .stat, body .followups-pulse { min-height: 0; }
   body .selection-bar, body .bulk-bar { flex-wrap: wrap; }
 }
+
+/* Follow-ups actions cell: never clipped on mobile either. */
+@media (max-width: 760px) {
+  body .followups-table td.followups-actions-cell {
+    overflow: visible !important; white-space: normal !important;
+    text-align: left !important; max-width: 100%;
+  }
+  body .followups-table .row-actions { max-width: 100%; }
+  body .followups-table .row-actions .btn { min-width: 0; }
+}

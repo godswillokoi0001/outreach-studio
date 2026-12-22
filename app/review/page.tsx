@@ -59,7 +59,8 @@ import {
   deleteConfirmationMessage,
   drawerActionGate,
   hasSendableEmail,
-  isHeldReviewRow,
+  reviewTabCounts,
+  reviewTabForRow,
   MAX_REWRITE_BATCH,
   prospectDisplayName,
   researchBlocksSend,
@@ -185,8 +186,14 @@ function plainStatus(message: MessageRow): { text: string; tone: "ok" | "warn" |
       return { text: "Scheduled", tone: "info" };
     case "sending":
       return { text: "Sending…", tone: "info" };
+    case "blocked_auth":
+      return { text: "Waiting for Gmail reconnect", tone: "warn" };
+    case "send_unknown":
+      return { text: "Send unconfirmed — check Gmail", tone: "bad" };
     case "sent":
-      return { text: "Sent", tone: "ok" };
+      return isVerifiedSent(message)
+        ? { text: "Sent", tone: "ok" }
+        : { text: "Send unconfirmed — check Gmail", tone: "bad" };
     case "failed":
     case "bounced":
       return { text: "Failed", tone: "bad" };
@@ -646,7 +653,7 @@ export default function ReviewPage() {
   );
 
   const leadMap = useMemo(() => new Map(leads.map((l) => [l.id, l] as const)), [leads]);
-  const heldRows = inCampaign.filter(isHeldReviewRow);
+  const heldRows = inCampaign.filter((m) => reviewTabForRow(m) === "held");
   // Why each held/blocked email is stuck and what happens next, shown in the
   // list itself — auto-fix scope, banner counts and row actions all read from
   // this one diagnosis so they can never disagree.
@@ -679,27 +686,15 @@ export default function ReviewPage() {
     .filter((m) => heldDiagnosisById.get(m.id)?.autoFixable)
     .map((m) => m.id);
 
-  const counts = useMemo(() => {
-    const sendable = inCampaign.filter((m) => hasSendableEmail(m.lead_email));
-    return {
-      pending: sendable.filter((m) => m.status === "pending_approval").length,
-      approved: sendable.filter((m) => m.status === "approved").length,
-      scheduled: sendable.filter((m) => m.status === "scheduled").length,
-      sent: inCampaign.filter((m) => isVerifiedSent(m)).length,
-      rejected: inCampaign.filter(
-        (m) => m.status === "cancelled" || m.status === "failed",
-      ).length,
-      missingEmail: inCampaign.filter(
-        (m) => !hasSendableEmail(m.lead_email) && m.status !== "sent",
-      ).length,
-      all: inCampaign.length,
-    };
-  }, [inCampaign]);
+  // One partition for counts AND filtering: every row is in exactly one
+  // tab, so the tab counts always sum to All (draft/sending/send_unknown/
+  // blocked_auth/bounced/skipped rows used to be hidden between tabs).
+  const counts = useMemo(() => reviewTabCounts(inCampaign), [inCampaign]);
 
   const tabCount = (value: string): number => {
     if (value === "pending_approval") return counts.pending;
     if (value === "approved") return counts.approved;
-    if (value === "held") return heldRows.length;
+    if (value === "held") return counts.held;
     if (value === "scheduled") return counts.scheduled;
     if (value === "sent") return counts.sent;
     if (value === "cancelled,failed,bounced") return counts.rejected;
@@ -708,21 +703,9 @@ export default function ReviewPage() {
   };
 
   const filtered = useMemo(() => {
-    if (tab === "missing_email") {
-      return inCampaign.filter((m) => !hasSendableEmail(m.lead_email) && m.status !== "sent");
-    }
-    if (tab === "held") {
-      return inCampaign.filter(isHeldReviewRow);
-    }
-    const allowed = tab === "all" ? null : new Set(tab.split(","));
-    const result = inCampaign.filter((m) => {
-      // An email without an address can never be sent: keep it out of the
-      // approval queue so review time is never spent on it.
-      if (!hasSendableEmail(m.lead_email) && m.status === "pending_approval") return false;
-      if (tab === "sent") return isVerifiedSent(m);
-      if (allowed && !allowed.has(m.status)) return false;
-      return true;
-    });
+    const result = inCampaign.filter(
+      (m) => tab === "all" || reviewTabForRow(m) === tab,
+    );
     if (tab === "scheduled") {
       result.sort((a, b) => {
         const aTime = a.scheduled_for ? new Date(a.scheduled_for).getTime() : Number.POSITIVE_INFINITY;

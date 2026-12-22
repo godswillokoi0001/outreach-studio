@@ -205,3 +205,75 @@ export function deleteConfirmationMessage(input: {
 export function countToastTone(changed: number): "success" | "info" {
   return changed > 0 ? "success" : "info";
 }
+
+
+export type ReviewTabBucket =
+  | "pending_approval"
+  | "approved"
+  | "held"
+  | "scheduled"
+  | "sent"
+  | "cancelled,failed,bounced"
+  | "missing_email";
+
+/**
+ * Every Email Review row belongs to exactly one tab. Previously draft,
+ * sending, send_unknown, blocked_auth, bounced (count only), skipped and
+ * unverified-sent rows fell between tabs, so tab counts summed to less
+ * than All and those emails were hidden. Held wins over the raw status
+ * (an approved-but-held email is not schedulable), missing-email wins over
+ * the approval queue, and anything unrecognised lands in Failed where it
+ * is visible and actionable instead of disappearing.
+ */
+export function reviewTabForRow(row: {
+  status: string;
+  gatekeeper_status?: string | null;
+  lead_email?: string | null;
+  gmail_id?: string | null;
+  sent_at?: string | null;
+}): ReviewTabBucket {
+  const status = String(row.status ?? "").trim().toLowerCase();
+  if (status === "sent" && String(row.gmail_id ?? "").trim() && row.sent_at) return "sent";
+  if (isHeldReviewRow(row)) return "held";
+  if (!hasSendableEmail(row.lead_email) && status !== "sent") return "missing_email";
+  switch (status) {
+    case "draft":
+    case "pending_approval":
+      return "pending_approval";
+    case "approved":
+      return "approved";
+    case "scheduled":
+    case "sending":
+    case "blocked_auth":
+      return "scheduled";
+    default:
+      // sent-without-Gmail-proof, failed, bounced, cancelled, skipped,
+      // send_unknown and any unknown legacy status.
+      return "cancelled,failed,bounced";
+  }
+}
+
+export function reviewTabCounts<T extends Parameters<typeof reviewTabForRow>[0]>(rows: T[]) {
+  const counts = {
+    pending: 0,
+    approved: 0,
+    held: 0,
+    scheduled: 0,
+    sent: 0,
+    rejected: 0,
+    missingEmail: 0,
+    all: rows.length,
+  };
+  for (const row of rows) {
+    switch (reviewTabForRow(row)) {
+      case "pending_approval": counts.pending += 1; break;
+      case "approved": counts.approved += 1; break;
+      case "held": counts.held += 1; break;
+      case "scheduled": counts.scheduled += 1; break;
+      case "sent": counts.sent += 1; break;
+      case "missing_email": counts.missingEmail += 1; break;
+      default: counts.rejected += 1; break;
+    }
+  }
+  return counts;
+}

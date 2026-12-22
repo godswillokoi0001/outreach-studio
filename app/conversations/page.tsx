@@ -26,6 +26,7 @@ import {
 } from "@/lib/store";
 import { createRfcMessageId } from "@/lib/outreach-utils";
 import { isBounceOrDaemonMessage } from "@/lib/gmail-bounce";
+import { classifyReplyContext, replySuggestionNeedsContextRegeneration } from "@/lib/reply-context";
 import { clearReplyDraft, loadReplyDrafts, saveReplyDraft } from "@/lib/reply-drafts";
 import { fmtDate } from "@/lib/format";
 import { stripTrackingPixels } from "@/lib/email-format";
@@ -34,6 +35,8 @@ import { createLatestRequestGuard } from "@/lib/latest-request";
 import type { Lead, Message, Reply } from "@/lib/types";
 
 interface ReplyRow extends Reply {
+  stored_classification: string | null;
+  context_kind: string | null;
   business: string | null;
   industry: string | null;
   campaign_id: string | null;
@@ -292,8 +295,21 @@ export default function ConversationsPage() {
       })
       .map((r) => {
         const lead = r.lead_id ? leadMap.get(r.lead_id) : undefined;
+        // Context wins over a stale stored classification immediately, so an
+        // automatic reply saved as "objection" never displays as one while
+        // its suggestion regenerates below.
+        const context = classifyReplyContext({
+          subject: r.subject,
+          body: r.body ?? r.snippet,
+          classification: r.classification,
+        });
         return {
           ...r,
+          stored_classification: r.classification ?? null,
+          context_kind: context?.kind ?? null,
+          classification: context?.kind ?? r.classification,
+          summary: context?.summary ?? r.summary,
+          recommended_action: context?.recommendedAction ?? r.recommended_action,
           business: lead?.business ?? null,
           industry: lead?.industry ?? null,
           campaign_id: lead?.campaign_id ?? null,
@@ -681,7 +697,7 @@ export default function ConversationsPage() {
       setSuggestionBusy(reply.id);
       setSuggestionError((current) => ({ ...current, [reply.id]: "" }));
       try {
-        const res = await authedPost<{ suggestedReply: string; source: string; classification?: string }>(
+        const res = await authedPost<{ suggestedReply: string; source: string; classification?: string; summary?: string | null; recommendedAction?: string | null }>(
           "/api/conversations/suggested-reply",
           { replyId: reply.id, force },
         );
@@ -690,7 +706,13 @@ export default function ConversationsPage() {
         setReplies((current) =>
           current.map((r) =>
             r.id === reply.id
-              ? { ...r, draft_reply: text, classification: res.classification ?? r.classification }
+              ? {
+                  ...r,
+                  draft_reply: text,
+                  classification: res.classification ?? r.classification,
+                  summary: res.summary ?? r.summary,
+                  recommended_action: res.recommendedAction ?? r.recommended_action,
+                }
               : r,
           ),
         );
@@ -717,13 +739,22 @@ export default function ConversationsPage() {
     }
   };
 
-  // Auto-generate a missing suggestion when a reply is opened.
+  // Auto-generate a missing suggestion when a reply is opened — and
+  // regenerate a stale pitch when the reply is really an out-of-office /
+  // auto-reply / job application stored under another classification.
   useEffect(() => {
     const reply = activeReply;
-    if (!reply || reply.draft_reply?.trim()) return;
+    if (!reply) return;
+    const staleContextPitch = replySuggestionNeedsContextRegeneration({
+      subject: reply.subject,
+      body: reply.body ?? reply.snippet,
+      classification: reply.stored_classification,
+      draftReply: reply.draft_reply,
+    });
+    if (reply.draft_reply?.trim() && !staleContextPitch) return;
     if (suggestionAttempted.current.has(reply.id)) return;
     suggestionAttempted.current.add(reply.id);
-    void generateSuggestion(reply);
+    void generateSuggestion(reply, staleContextPitch);
   }, [activeReply, generateSuggestion]);
 
   return (
