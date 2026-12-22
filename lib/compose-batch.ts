@@ -14,6 +14,29 @@ import {
 import type { Lead, Message } from "./types";
 import { hasVerifiedEmail } from "./email-gate";
 
+/** Safe bulk-write sizing: one click writes a real batch, not 2. */
+export const COMPOSE_BATCH_DEFAULT = 25;
+export const COMPOSE_BATCH_LARGE = 50;
+export const COMPOSE_BATCH_MAX = 200;
+export const COMPOSE_CONCURRENCY = 2;
+
+export function normalizeComposeLimit(limit: unknown): number {
+  const n = Math.floor(Number(limit));
+  if (!Number.isFinite(n) || n <= 0) return COMPOSE_BATCH_DEFAULT;
+  return Math.min(COMPOSE_BATCH_MAX, n);
+}
+
+export interface ComposeBatchProgress {
+  /** Prospects attempted so far in this run. */
+  done: number;
+  /** Prospects this run will attempt (queue capped by the requested limit). */
+  total: number;
+  processed: number;
+  errors: number;
+  remaining: number;
+  label?: string;
+}
+
 export interface ComposeQueueInput {
   leads: Lead[];
   messages: (Pick<Message, "lead_id" | "kind" | "status"> &

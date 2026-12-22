@@ -38,7 +38,15 @@ import {
 import { checkSendWindow, createRfcMessageId, findFollowupCandidatesFromData, sanitizeId } from "./outreach-utils";
 import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import type { ComposedEmail } from "./compose";
-import { composeDuplicateSkips, composeQueueDiagnostics, selectComposeQueue } from "./compose-batch";
+import {
+  COMPOSE_BATCH_DEFAULT,
+  COMPOSE_CONCURRENCY,
+  composeDuplicateSkips,
+  composeQueueDiagnostics,
+  normalizeComposeLimit,
+  selectComposeQueue,
+  type ComposeBatchProgress,
+} from "./compose-batch";
 import {
   hasStoredQualificationScore,
   QUALIFY_READY_STATUSES,
@@ -426,11 +434,24 @@ export async function runQualifyBatch(
   };
 }
 
+export interface ComposeBatchOptions {
+  onProgress?: (progress: ComposeBatchProgress) => void;
+  shouldStop?: () => boolean;
+}
+
+/**
+ * Bulk write: one run drafts a safe large batch (default 25, up to 200)
+ * with capped concurrency, live progress and a stop check between chunks.
+ * Drafts save as they finish, so stopping/reloading loses nothing and a
+ * re-run skips prospects who already have a live first email.
+ */
 export async function runComposeBatch(
   uid: string,
   campaignId?: string,
-  limit = 2,
+  limit: number = COMPOSE_BATCH_DEFAULT,
+  options: ComposeBatchOptions = {},
 ): Promise<BatchResult> {
+  const batchLimit = normalizeComposeLimit(limit);
   const [allLeads, campaigns, messages, suppressions, settings, knowledge] = await Promise.all([
     listLeads(uid),
     listCampaigns(uid),
@@ -442,7 +463,7 @@ export async function runComposeBatch(
   const campaignMap = new Map<string, Campaign>(campaigns.map((c) => [c.id, c]));
   const suppressedSet = new Set(suppressions.map((s) => s.email.toLowerCase()));
   const queue = selectComposeQueue({ leads: allLeads, messages, campaignId, limit: Number.MAX_SAFE_INTEGER });
-  const diagnostics = composeQueueDiagnostics({ leads: allLeads, messages, campaignId, limit });
+  const diagnostics = composeQueueDiagnostics({ leads: allLeads, messages, campaignId, limit: batchLimit });
   const details: string[] = [];
   const errors: string[] = [];
   let processed = 0;
@@ -460,15 +481,28 @@ export async function runComposeBatch(
 
   const runnable: { lead: Lead; campaign: Campaign }[] = [];
   let examined = 0;
-  for (const queued of queue) {
-    if (runnable.length >= limit) break;
+  // Examine in small parallel windows: loading 25-200 full lead rows one at
+  // a time made large batches crawl before drafting even started.
+  const examinedQueue: Lead[] = [];
+  for (let i = 0; i < queue.length && examinedQueue.length < batchLimit + 50; i += 5) {
+    if (options.shouldStop?.()) break;
+    const window = queue.slice(i, i + 5);
+    const loaded = await Promise.all(
+      window.map(async (queued) =>
+        queued.research ? queued : ((await getLeadDetail(uid, queued.id).catch(() => null)) ?? queued),
+      ),
+    );
+    examinedQueue.push(...loaded);
+    if (examinedQueue.length >= batchLimit) {
+      // Enough candidates for this batch unless gates reject some; the gate
+      // loop below stops at batchLimit runnable and reports the rest queued.
+      // Keep a small buffer window already loaded, then stop loading.
+      if (examinedQueue.length >= batchLimit + 25) break;
+    }
+  }
+  for (const lead of examinedQueue) {
+    if (runnable.length >= batchLimit) break;
     examined += 1;
-    // List reads intentionally omit the heavy research payload. Load the full
-    // lead row on demand so drafting sees verified research (or lets the compose
-    // route run micro-research when none is stored) instead of a false dead end.
-    const lead = queued.research
-      ? queued
-      : (await getLeadDetail(uid, queued.id).catch(() => null)) ?? queued;
     if (lead.email_norm && suppressedSet.has(lead.email_norm.toLowerCase())) {
       await updateLeadFields(uid, lead.id, { status: "suppressed" });
       details.push(`${lead.email_norm} skipped (suppressed)`);
@@ -497,10 +531,29 @@ export async function runComposeBatch(
     runnable.push({ lead, campaign });
   }
 
-  // Concurrency-capped (2 max, 300ms stagger) so 5 drafts finish in <25s without flooding rate limits.
-  // Each lead is independent: one provider or save failure never stops the batch.
-  for (let i = 0; i < runnable.length; i += 2) {
-    const chunk = runnable.slice(i, i + 2);
+  const targetTotal = runnable.length;
+  let attempted = 0;
+  let stopped = false;
+  const reportProgress = (label?: string) => {
+    options.onProgress?.({
+      done: attempted,
+      total: targetTotal,
+      processed,
+      errors: errors.length,
+      remaining: Math.max(0, queue.length - examined) + Math.max(0, targetTotal - attempted),
+      label,
+    });
+  };
+  reportProgress(targetTotal ? `Writing 0 of ${targetTotal} emails…` : undefined);
+  // Concurrency-capped (2 max, 300ms stagger) so large batches stay inside
+  // provider rate limits. Each lead is independent: one provider or save
+  // failure never stops the batch; Stop is honoured between chunks.
+  for (let i = 0; i < runnable.length; i += COMPOSE_CONCURRENCY) {
+    if (options.shouldStop?.()) {
+      stopped = true;
+      break;
+    }
+    const chunk = runnable.slice(i, i + COMPOSE_CONCURRENCY);
     await Promise.all(
       chunk.map(async ({ lead, campaign }, idx) => {
         if (idx > 0) await sleep(300);
@@ -519,6 +572,8 @@ export async function runComposeBatch(
           composed = res.composed;
         } catch (err) {
           errors.push(`${label}: ${errorMessage(err)}`);
+          attempted += 1;
+          reportProgress(label);
           return;
         }
         // The model call succeeded. From here on a failure is a SAVE failure:
@@ -554,10 +609,14 @@ export async function runComposeBatch(
           errors.push(
             `${label}: email was generated but could not be saved (${errorMessage(saveErr)}). Draft preserved and will be saved on the next run.`,
           );
+          attempted += 1;
+          reportProgress(label);
           return;
         }
         processed += 1;
+        attempted += 1;
         details.push(`Drafted email for ${label}`);
+        reportProgress(label);
         // The draft is saved. Bookkeeping failures must not hide that success.
         try {
           await updateLeadFields(uid, lead.id, { status: "email_generated" });
@@ -567,16 +626,18 @@ export async function runComposeBatch(
         }
       }),
     );
-    if (i + 2 < runnable.length) await sleep(300);
+    if (i + COMPOSE_CONCURRENCY < runnable.length) await sleep(300);
   }
 
   if (processed > 0) {
     await writeAuditLog(uid, "compose_batch", "campaign", campaignId ?? "all", { processed });
   }
 
-  const remaining = Math.max(0, queue.length - examined);
-  const info =
-    processed > 0
+  const remaining =
+    Math.max(0, queue.length - examined) + Math.max(0, targetTotal - attempted);
+  const info = stopped
+    ? `Stopped after writing ${processed} draft${processed === 1 ? "" : "s"} · ${remaining} still queued. Progress is saved.`
+    : processed > 0
       ? `Wrote ${processed} new draft${processed === 1 ? "" : "s"}${remaining ? ` · ${remaining} still queued` : ""}.`
       : errors.length > 0
         ? `No new drafts written. ${errors[0]}`

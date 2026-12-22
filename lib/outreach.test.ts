@@ -278,7 +278,7 @@ test("isConfirmationRequired gates destructive & external actions while allowing
   assert.equal(isConfirmationRequired("manage_campaign", { action: "assign" }), false);
   assert.equal(isConfirmationRequired("manage_campaign", { action: "resume" }), false);
   assert.equal(isConfirmationRequired("navigate_to_page", { route: "/leads" }), false);
-  assert.equal(isConfirmationRequired("add_lead", { business: "Acme" }), false);
+  assert.equal(isConfirmationRequired("add_lead", { business: "Acme" }), true);
   assert.equal(isConfirmationRequired("run_research_batch", { limit: 2 }), false);
   assert.equal(isConfirmationRequired("run_compose_batch", { limit: 2 }), false);
 });

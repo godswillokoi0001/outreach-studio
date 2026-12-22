@@ -134,14 +134,19 @@ export function BatchRunner({
     setError(null);
   }
 
-  const executeBatch = async (): Promise<BatchResult> => {
+  const executeBatch = async (
+    onComposeProgress?: (done: number, total: number, processed: number) => void,
+  ): Promise<BatchResult> => {
     switch (type) {
       case "research":
         return runResearchBatch(user.uid, campaignId, limit);
       case "qualify":
         return runQualifyBatch(user.uid, campaignId, limit);
       case "compose":
-        return runComposeBatch(user.uid, campaignId, limit);
+        return runComposeBatch(user.uid, campaignId, limit, {
+          onProgress: (progress) => onComposeProgress?.(progress.done, progress.total, progress.processed),
+          shouldStop: () => stopRef.current,
+        });
       case "followup":
         return runFollowupsBatch(user.uid, campaignId, limit);
       case "send":
@@ -219,7 +224,12 @@ export function BatchRunner({
           break;
         }
 
-        const result = await executeBatch();
+        const result = await executeBatch((done, totalCount, processedCount) => {
+          handle.update({
+            detail: `Writing emails · ${done} of ${totalCount} · ${processedCount} drafted`,
+            count: total + processedCount,
+          });
+        });
         total += result.processed;
         if (result.errors.length) setError(result.errors.slice(0, 3).join(" · "));
 
