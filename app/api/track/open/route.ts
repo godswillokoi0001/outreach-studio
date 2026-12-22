@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   findTrackedMessage,
+  loadActiveOwnerFingerprints,
   loadActiveSenderIpHashes,
   recordTrackedOpen,
 } from "@/lib/open-tracking";
@@ -9,6 +10,7 @@ import {
   clientIpFromHeaders,
   decideOpen,
   hashSenderIp,
+  hashUserAgent,
   hasSenderSessionCookie,
   isMailImageProxyUserAgent,
   openPixelBytes,
@@ -20,7 +22,7 @@ import {
  *
  * Pixels already sitting in inboxes use this query form. It applies the exact
  * same guard as the path route and returns the same 43-byte GIF: nothing is
- * recorded inside the 60-second grace window, for the sender's own session,
+ * recorded inside the 5-minute grace window, for the sender's own session,
  * app Referer/Origin, active sender IP, or a security scanner.
  */
 
@@ -54,6 +56,10 @@ export async function GET(req: NextRequest) {
           !isMailImageProxyUserAgent(userAgent) && requestIpHash
             ? await loadActiveSenderIpHashes(message.owner_id)
             : [];
+        const ownerFingerprints =
+          !isMailImageProxyUserAgent(userAgent) && requestIpHash
+            ? await loadActiveOwnerFingerprints(message.owner_id)
+            : [];
         const decision = decideOpen({
           cookieNames,
           cookieOwnerId,
@@ -63,7 +69,9 @@ export async function GET(req: NextRequest) {
           sentAt: message.sent_at,
           senderIpHash: message.sender_ip_hash,
           senderIpHashes,
+          ownerFingerprints,
           requestIpHash,
+          requestUaHash: hashUserAgent(userAgent),
         });
         if (decision.record) await recordTrackedOpen(message, userAgent);
       }

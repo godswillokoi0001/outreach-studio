@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   findTrackedMessage,
+  loadActiveOwnerFingerprints,
   loadActiveSenderIpHashes,
   recordTrackedOpen,
 } from "@/lib/open-tracking";
@@ -9,6 +10,7 @@ import {
   clientIpFromHeaders,
   decideOpen,
   hashSenderIp,
+  hashUserAgent,
   hasSenderSessionCookie,
   isMailImageProxyUserAgent,
   openPixelBytes,
@@ -24,8 +26,8 @@ import {
  * The pixel always returns a 43-byte GIF. Nothing is written when the hit is
  * the sender's own authenticated browser session, comes from an app Referer/Origin,
  * matches any active hashed IP of the sender, hits a prefetch/scanner, or arrives
- * inside the 60-second post-send grace window — while Gmail's GoogleImageProxy
- * opens after 60s are recorded reliably.
+ * inside the 5-minute post-send grace window — while Gmail's GoogleImageProxy
+ * opens after 5 minutes are recorded reliably.
  */
 
 function safeId(value: string | null): string | null {
@@ -55,6 +57,10 @@ export async function GET(
           !isMailImageProxyUserAgent(userAgent) && requestIpHash
             ? await loadActiveSenderIpHashes(message.owner_id)
             : [];
+        const ownerFingerprints =
+          !isMailImageProxyUserAgent(userAgent) && requestIpHash
+            ? await loadActiveOwnerFingerprints(message.owner_id)
+            : [];
         const decision = decideOpen({
           cookieNames,
           cookieOwnerId,
@@ -64,7 +70,9 @@ export async function GET(
           sentAt: message.sent_at,
           senderIpHash: message.sender_ip_hash,
           senderIpHashes,
+          ownerFingerprints,
           requestIpHash,
+          requestUaHash: hashUserAgent(userAgent),
         });
         if (decision.record) await recordTrackedOpen(message, userAgent);
       }

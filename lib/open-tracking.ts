@@ -12,9 +12,13 @@
 
 import { supabaseServer } from "./supabase-server";
 import {
+  getActiveOwnerFingerprints,
   getActiveSenderIpHashes,
+  isDuplicateOpen,
+  recordActiveOwnerFingerprint,
   recordActiveSenderIpHash,
   SENDER_IP_TTL_MS,
+  type OwnerFingerprint,
 } from "./tracking-guard";
 
 export interface TrackedMessage {
@@ -40,6 +44,7 @@ export interface OpenTrackingDeps {
   recordOpen: (message: TrackedMessage, userAgent: string | null) => Promise<boolean>;
   resolveCookieOwnerId?: (cookies: { name: string; value: string }[]) => Promise<string | null>;
   loadSenderIpHashes?: (ownerId: string) => Promise<string[]>;
+  loadOwnerFingerprints?: (ownerId: string) => Promise<OwnerFingerprint[]>;
 }
 
 let testDeps: Partial<OpenTrackingDeps> | null = null;
@@ -61,12 +66,14 @@ function senderIpDocId(ownerId: string): string {
 export async function persistActiveSenderIpHash(
   ownerId: string,
   ipHash: string | null | undefined,
+  uaHash?: string | null,
 ): Promise<void> {
   if (!ownerId || !ipHash) return;
   const nowMs = Date.now();
   recordActiveSenderIpHash(ownerId, ipHash, nowMs);
+  recordActiveOwnerFingerprint(ownerId, ipHash, uaHash ?? null, nowMs);
 
-  const throttleKey = `${ownerId}:${ipHash}`;
+  const throttleKey = `${ownerId}:${ipHash}:${uaHash ?? ""}`;
   const lastWritten = persistedIpWrittenAt.get(throttleKey) ?? 0;
   if (nowMs - lastWritten < 60 * 60 * 1000) return;
   persistedIpWrittenAt.set(throttleKey, nowMs);
@@ -80,7 +87,7 @@ export async function persistActiveSenderIpHash(
       .eq("owner_id", ownerId)
       .maybeSingle();
 
-    const parsed: { hash: string; expiresAt: number }[] = [];
+    const parsed: { hash: string; uaHash?: string | null; expiresAt: number }[] = [];
     const raw = (data as { content?: string } | null)?.content;
     if (raw) {
       const list = JSON.parse(raw) as unknown;
@@ -95,6 +102,10 @@ export async function persistActiveSenderIpHash(
           ) {
             parsed.push({
               hash: (item as { hash: string }).hash,
+              uaHash:
+                typeof (item as { uaHash?: unknown }).uaHash === "string"
+                  ? (item as { uaHash: string }).uaHash
+                  : null,
               expiresAt: (item as { expiresAt: number }).expiresAt,
             });
           }
@@ -102,8 +113,8 @@ export async function persistActiveSenderIpHash(
       }
     }
 
-    const filtered = parsed.filter((e) => e.hash !== ipHash);
-    filtered.push({ hash: ipHash, expiresAt: nowMs + SENDER_IP_TTL_MS });
+    const filtered = parsed.filter((e) => !(e.hash === ipHash && (e.uaHash ?? null) === (uaHash ?? null)));
+    filtered.push({ hash: ipHash, uaHash: uaHash ?? null, expiresAt: nowMs + SENDER_IP_TTL_MS });
     const bounded = filtered.slice(-10);
 
     await supabaseServer.from("knowledge").upsert(
@@ -154,6 +165,14 @@ export async function loadActiveSenderIpHashes(ownerId: string): Promise<string[
           const h = (item as { hash: string }).hash;
           hashes.add(h);
           recordActiveSenderIpHash(ownerId, h, nowMs);
+          recordActiveOwnerFingerprint(
+            ownerId,
+            h,
+            typeof (item as { uaHash?: unknown }).uaHash === "string"
+              ? (item as { uaHash: string }).uaHash
+              : null,
+            nowMs,
+          );
         }
       }
     }
@@ -161,6 +180,48 @@ export async function loadActiveSenderIpHashes(ownerId: string): Promise<string[
     /* non-blocking */
   }
   return Array.from(hashes);
+}
+
+export async function loadActiveOwnerFingerprints(ownerId: string): Promise<OwnerFingerprint[]> {
+  if (testDeps?.loadOwnerFingerprints) return testDeps.loadOwnerFingerprints(ownerId);
+  const nowMs = Date.now();
+  const byKey = new Map<string, OwnerFingerprint>();
+  for (const fp of getActiveOwnerFingerprints(ownerId, nowMs)) {
+    byKey.set(`${fp.ipHash}:${fp.uaHash ?? ""}`, fp);
+  }
+  // Reuse the persisted sender-IP document (now carrying uaHash per entry).
+  await loadActiveSenderIpHashes(ownerId).catch(() => []);
+  for (const fp of getActiveOwnerFingerprints(ownerId, nowMs)) {
+    byKey.set(`${fp.ipHash}:${fp.uaHash ?? ""}`, fp);
+  }
+  if (!supabaseServer || !ownerId) return Array.from(byKey.values());
+  try {
+    const { data } = await supabaseServer
+      .from("knowledge")
+      .select("content")
+      .eq("id", senderIpDocId(ownerId))
+      .eq("owner_id", ownerId)
+      .maybeSingle();
+    const raw = (data as { content?: string } | null)?.content;
+    const list = raw ? (JSON.parse(raw) as unknown) : null;
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as { hash?: unknown; uaHash?: unknown; expiresAt?: unknown };
+        if (typeof rec.hash !== "string" || typeof rec.expiresAt !== "number" || rec.expiresAt <= nowMs) continue;
+        const fp: OwnerFingerprint = {
+          ipHash: rec.hash,
+          uaHash: typeof rec.uaHash === "string" ? rec.uaHash : null,
+          expiresAt: rec.expiresAt,
+        };
+        byKey.set(`${fp.ipHash}:${fp.uaHash ?? ""}`, fp);
+        recordActiveOwnerFingerprint(ownerId, fp.ipHash, fp.uaHash, nowMs);
+      }
+    }
+  } catch {
+    /* non-blocking */
+  }
+  return Array.from(byKey.values());
 }
 
 export function getOpenTrackingTestCookieResolver(): OpenTrackingDeps["resolveCookieOwnerId"] | undefined {
@@ -297,10 +358,40 @@ export async function recordTrackedOpen(
     /* keep caller snapshot */
   }
 
+  // Dedupe: the same mail client / image proxy re-rendering inside 30
+  // minutes is one open. Without this, proxy retries and the owner
+  // re-opening a sent email inflated open_count repeatedly.
+  try {
+    const { data: lastOpen } = await supabaseServer
+      .from("email_opens")
+      .select("opened_at, user_agent")
+      .eq("owner_id", message.owner_id)
+      .eq("message_id", message.id)
+      .order("opened_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    const lo = lastOpen as Row | null;
+    if (
+      lo &&
+      isDuplicateOpen({
+        lastOpenedAt: lo.opened_at ? str(lo.opened_at) : null,
+        lastUserAgent: lo.user_agent ? str(lo.user_agent) : null,
+        userAgent,
+      })
+    ) {
+      return false;
+    }
+  } catch {
+    /* dedupe is best-effort; counters below are conditional */
+  }
+
   const nextCount = latestCount + 1;
   const firstOpenedAt = latestOpenedAt ?? nowIso;
 
-  const { error } = await supabaseServer
+  // Conditional on the counter we read: a concurrent proxy hit that already
+  // recorded this open wins, and this hit writes nothing (no double count,
+  // no duplicate event/alert).
+  const { data: updatedRows, error } = await supabaseServer
     .from("messages")
     .update({
       opened_at: firstOpenedAt,
@@ -308,11 +399,14 @@ export async function recordTrackedOpen(
       open_count: nextCount,
       updated_at: nowIso,
     } as never)
-    .eq("id", message.id);
+    .eq("id", message.id)
+    .eq("open_count", latestCount)
+    .select("id");
   if (error) {
     console.warn("[track/open] could not record open:", error.message);
     return false;
   }
+  if (!updatedRows || updatedRows.length === 0) return false;
 
   const bytes = crypto.getRandomValues(new Uint8Array(12));
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");

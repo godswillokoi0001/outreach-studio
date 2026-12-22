@@ -69,6 +69,12 @@ export function isScannerUserAgent(userAgent: string | null | undefined): boolea
   return BOT_PATTERN.test(ua);
 }
 
+export function hashUserAgent(userAgent: string | null | undefined, salt = process.env.TRACKING_IP_SALT ?? "knowrevo-open"): string | null {
+  const clean = (userAgent ?? "").trim().slice(0, 400);
+  if (!clean) return null;
+  return createHash("sha256").update(`${salt}:ua:${clean}`).digest("hex").slice(0, 40);
+}
+
 export function hashSenderIp(ip: string | null | undefined, salt = process.env.TRACKING_IP_SALT ?? "knowrevo-open"): string | null {
   const clean = (ip ?? "").split(",")[0].trim();
   if (!clean) return null;
@@ -86,17 +92,76 @@ export function clientIpFromHeaders(headers: { get(name: string): string | null 
 }
 
 /**
- * Nothing counts as an open in the first 60 seconds after send.
+ * Nothing counts as an open in the first 5 minutes after send.
  *
- * The sender's own Sent-folder render and immediate send-time security
- * pre-fetchers hit within seconds of delivery. A real prospect opening an
- * email arrives after this grace window.
+ * The sender's own Sent-folder render / self-check and immediate send-time
+ * security pre-fetchers hit soon after delivery; 60s proved too short when
+ * the owner opened the sent email to check it. A prospect open after this
+ * window still records normally.
  */
-export const IMMEDIATE_OPEN_GRACE_MS = 60_000;
+export const IMMEDIATE_OPEN_GRACE_MS = 5 * 60_000;
+
+/** Repeated hits from the same mail client inside this window are one open. */
+export const OPEN_DEDUPE_WINDOW_MS = 30 * 60_000;
+
+export function isDuplicateOpen(input: {
+  lastOpenedAt?: string | null;
+  lastUserAgent?: string | null;
+  userAgent?: string | null;
+  now?: number;
+}): boolean {
+  if (!input.lastOpenedAt) return false;
+  const lastMs = Date.parse(input.lastOpenedAt);
+  if (!Number.isFinite(lastMs)) return false;
+  if ((input.now ?? Date.now()) - lastMs >= OPEN_DEDUPE_WINDOW_MS) return false;
+  const lastUa = (input.lastUserAgent ?? "").trim();
+  const ua = (input.userAgent ?? "").trim();
+  // Same client re-rendering / proxy retrying: one open, not many. When we
+  // have no UA evidence either way, still dedupe inside the window so a
+  // burst of proxy hits cannot inflate the count.
+  return !lastUa || !ua || lastUa === ua;
+}
 
 export const SENDER_IP_TTL_MS = 24 * 60 * 60 * 1000;
 
 const activeSenderIpStore = new Map<string, Map<string, number>>();
+
+export interface OwnerFingerprint {
+  ipHash: string;
+  uaHash?: string | null;
+  expiresAt: number;
+}
+
+const activeOwnerFingerprintStore = new Map<string, OwnerFingerprint[]>();
+
+export function recordActiveOwnerFingerprint(
+  ownerId: string | null | undefined,
+  ipHash: string | null | undefined,
+  uaHash: string | null | undefined,
+  nowMs = Date.now(),
+): void {
+  const owner = (ownerId ?? "").trim();
+  const ip = (ipHash ?? "").trim();
+  if (!owner || !ip) return;
+  recordActiveSenderIpHash(owner, ip, nowMs);
+  const existing = (activeOwnerFingerprintStore.get(owner) ?? []).filter(
+    (f) => f.expiresAt > nowMs && !(f.ipHash === ip && (f.uaHash ?? null) === (uaHash ?? null)),
+  );
+  existing.push({ ipHash: ip, uaHash: uaHash ?? null, expiresAt: nowMs + SENDER_IP_TTL_MS });
+  activeOwnerFingerprintStore.set(owner, existing.slice(-10));
+}
+
+export function getActiveOwnerFingerprints(
+  ownerId: string | null | undefined,
+  nowMs = Date.now(),
+): OwnerFingerprint[] {
+  const owner = (ownerId ?? "").trim();
+  if (!owner) return [];
+  const valid = (activeOwnerFingerprintStore.get(owner) ?? []).filter((f) => f.expiresAt > nowMs);
+  if (valid.length) activeOwnerFingerprintStore.set(owner, valid);
+  else activeOwnerFingerprintStore.delete(owner);
+  return valid;
+}
 
 /** Record the owner's active hashed IP in memory for 24h anti-self-open checks. */
 export function recordActiveSenderIpHash(
@@ -173,13 +238,15 @@ export interface OpenDecisionInput {
   senderIpHash?: string | null;
   /** Recent active hashed IPs recorded for the sender in the last 24 hours. */
   senderIpHashes?: string[];
+  ownerFingerprints?: OwnerFingerprint[];
   requestIpHash?: string | null;
+  requestUaHash?: string | null;
   now?: number;
 }
 
 export interface OpenDecision {
   record: boolean;
-  reason?: "sender_session" | "app_referer" | "prefetch" | "scanner" | "too_soon" | "same_ip";
+  reason?: "sender_session" | "app_referer" | "prefetch" | "scanner" | "too_soon" | "same_ip" | "owner_fingerprint";
 }
 
 /** Single source of truth for "is this a real open?". */
@@ -205,6 +272,17 @@ export function decideOpen(input: OpenDecisionInput): OpenDecision {
     const sentMs = Date.parse(input.sentAt);
     if (Number.isFinite(sentMs) && (input.now ?? Date.now()) - sentMs < IMMEDIATE_OPEN_GRACE_MS) {
       return { record: false, reason: "too_soon" };
+    }
+  }
+  // Owner's own browser fingerprint (IP + user-agent recorded on
+  // authenticated Knowrevo requests): a direct pixel hit from that exact
+  // browser is the sender checking their sent email, never the prospect.
+  if (!isMailImageProxyUserAgent(input.userAgent) && input.requestIpHash) {
+    for (const fp of input.ownerFingerprints ?? []) {
+      if (fp.ipHash !== input.requestIpHash) continue;
+      if (!fp.uaHash || !input.requestUaHash || fp.uaHash === input.requestUaHash) {
+        return { record: false, reason: "owner_fingerprint" };
+      }
     }
   }
   const knownSenderIps = new Set<string>(input.senderIpHashes ?? []);
