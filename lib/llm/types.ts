@@ -1188,29 +1188,34 @@ export function isAutoOnlyModels(models?: GatewayModelConfig[] | null): boolean 
 }
 
 /**
- * Repair a pooled key saved as Custom/auto by the Add Key dialog bug.
- * Only touches the bug signature: provider=custom, a named provider implied
- * by label/base URL, and auto-only (or no) models. A deliberate custom
- * endpoint with real models is never rewritten.
+ * Repair a pooled key saved with Custom/auto models by the Add Key dialog bug.
+ * Covers both stages seen live: provider=custom with a named provider implied
+ * by label/base URL, and an already-relabeled named provider (e.g. Mistral)
+ * whose models are still auto-only. A deliberate custom endpoint with real
+ * models is never rewritten. Named-provider repairs preserve enabled/health
+ * state, so a paused billing/subscription key is not silently reactivated.
  */
 export function repairCustomAdminKeyRecord(rec: AdminAiKeyRecord): AdminAiKeyRecord {
-  if (rec.provider !== "custom" || !isAutoOnlyModels(rec.models)) return rec;
-  const inferred = inferNamedGatewayProvider({ label: rec.label, baseUrl: rec.baseUrl });
-  if (!inferred) return rec;
-  const meta = getProviderMeta(inferred);
+  if (!isAutoOnlyModels(rec.models)) return rec;
+  const provider = rec.provider === "custom"
+    ? inferNamedGatewayProvider({ label: rec.label, baseUrl: rec.baseUrl })
+    : rec.provider;
+  if (!provider) return rec;
+  const meta = getProviderMeta(provider);
   const customMeta = getProviderMeta("custom");
+  const relabeling = rec.provider === "custom";
   return {
     ...rec,
-    provider: inferred,
+    provider,
     baseUrl: meta.baseUrl || rec.baseUrl || null,
     models: meta.defaultModels,
     rpmLimit: rec.rpmLimit === customMeta.defaultRpmLimit ? meta.defaultRpmLimit : rec.rpmLimit,
     rpdLimit: rec.rpdLimit === customMeta.defaultRpdLimit ? meta.defaultRpdLimit : rec.rpdLimit,
-    // Health errors were recorded against the wrong endpoint/model.
-    healthStatus: "healthy",
-    cooldownUntil: null,
-    cooldownStep: 0,
-    lastError: null,
+    // Health errors on a Custom row were recorded against the wrong
+    // endpoint/model; an already-named row keeps its real health state.
+    ...(relabeling
+      ? { healthStatus: "healthy" as const, cooldownUntil: null, cooldownStep: 0, lastError: null }
+      : {}),
   };
 }
 
