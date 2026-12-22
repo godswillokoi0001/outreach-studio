@@ -29,6 +29,7 @@ import {
   type VerifyLeadLike,
 } from "../email-verification/verifyAndRecover";
 import { getLeadBouncedEmails } from "../send-failure";
+import { repairUnverifiedGreeting } from "../contact-name";
 import type {
   GatekeeperCheck,
   GatekeeperFix,
@@ -1026,8 +1027,68 @@ export async function applyGatekeeperFixes(input: {
       });
       continue;
     }
-    // Bounded auto-fix: exhausted items stay needs-a-person.
-    if (priorAttempts >= MAX_AUTO_FIX_ATTEMPTS) {
+    // Deterministic greeting repair FIRST, with no AI: an unverified/domain
+    // greeting becomes exactly "Hello team," and the repaired copy is
+    // Gatekeeper-rechecked. If that alone passes, it is ready for approval
+    // even when earlier AI auto-fix attempts are exhausted, and it does not
+    // spend another AI attempt.
+    const edit = input.customEdits?.[id];
+    const greetingEvidenceOk =
+      Boolean(lead?.contact_name_verified) && Boolean(lead?.contact_name_evidence?.quote?.trim());
+    const greetingRepair = repairUnverifiedGreeting(String(edit?.body ?? message.body ?? ""), {
+      contactName: lead?.contact_name ?? null,
+      companyName: lead?.business ?? null,
+      role: lead?.role ?? null,
+      verified: greetingEvidenceOk,
+      website: lead?.website ?? null,
+      email: lead?.email ?? null,
+    });
+    let deterministicCandidate = greetingRepair.changed
+      ? sanitizeGatekeeperCopy({
+          subject: String(edit?.subject ?? message.subject ?? ""),
+          body: greetingRepair.body,
+          lead,
+          senderName,
+          senderCompany,
+          senderRole,
+        })
+      : null;
+    let deterministicVerdict = deterministicCandidate
+      ? verifyGatekeeperCopy({
+          message: { ...message, subject: deterministicCandidate.subject, body: deterministicCandidate.body },
+          lead,
+          senderName,
+          senderCompany,
+          senderRole,
+          allowCallAsk: false,
+        })
+      : null;
+    if (
+      deterministicCandidate &&
+      deterministicVerdict &&
+      !deterministicVerdict.passed &&
+      (deterministicVerdict.normalizedSubject !== deterministicCandidate.subject ||
+        deterministicVerdict.normalizedBody !== deterministicCandidate.body)
+    ) {
+      deterministicCandidate = {
+        subject: deterministicVerdict.normalizedSubject,
+        body: deterministicVerdict.normalizedBody,
+      };
+      deterministicVerdict = verifyGatekeeperCopy({
+        message: { ...message, subject: deterministicCandidate.subject, body: deterministicCandidate.body },
+        lead,
+        senderName,
+        senderCompany,
+        senderRole,
+        allowCallAsk: false,
+      });
+    }
+    const deterministicOnly = Boolean(deterministicCandidate && deterministicVerdict?.passed);
+    const effectiveAttempts = deterministicOnly ? priorAttempts : priorAttempts + 1;
+
+    // Bounded AI auto-fix: exhausted items stay needs-a-person unless the
+    // provider-free greeting repair above already passes every check.
+    if (priorAttempts >= MAX_AUTO_FIX_ATTEMPTS && !deterministicOnly) {
       held.push({
         id,
         reasons: [
@@ -1039,29 +1100,29 @@ export async function applyGatekeeperFixes(input: {
       continue;
     }
 
-    // Record the attempt BEFORE the expensive repair work. If this request
-    // is killed mid-fix (function timeout, provider hang), the attempt still
-    // counts — otherwise every retry started from zero and looped forever.
-    await persistReport(input.ownerId, id, "held", {
-      ...(report ?? {}),
-      checkedAt: new Date().toISOString(),
-      passed: false,
-      score: report?.score ?? 0,
-      checks: report?.checks ?? [],
-      reasons: report?.reasons?.length
-        ? report.reasons
-        : [`Auto-fix attempt ${priorAttempts + 1} of ${MAX_AUTO_FIX_ATTEMPTS} in progress.`],
-      fixable: report?.fixable ?? "auto_fixable",
-      autoFixAttempts: priorAttempts + 1,
-    });
+    // Record the attempt BEFORE expensive AI repair work. Deterministic
+    // greeting-only success spends no AI attempt.
+    if (!deterministicOnly) {
+      await persistReport(input.ownerId, id, "held", {
+        ...(report ?? {}),
+        checkedAt: new Date().toISOString(),
+        passed: false,
+        score: report?.score ?? 0,
+        checks: report?.checks ?? [],
+        reasons: report?.reasons?.length
+          ? report.reasons
+          : [`Auto-fix attempt ${priorAttempts + 1} of ${MAX_AUTO_FIX_ATTEMPTS} in progress.`],
+        fixable: report?.fixable ?? "auto_fixable",
+        autoFixAttempts: effectiveAttempts,
+      });
+    }
 
     try {
     // 1. Candidate copy: the user's edit, the stored verified suggestion, or a
     //    freshly generated rewrite. The rejected text is never re-submitted.
-    const edit = input.customEdits?.[id];
     const seedSubject = String(edit?.subject ?? report?.suggestedSubject ?? "").trim();
     const seedBody = String(edit?.body ?? report?.suggestedBody ?? "").trim();
-    let candidate = seedBody
+    let candidate = deterministicCandidate ?? (seedBody
       ? sanitizeGatekeeperCopy({
           subject: seedSubject || message.subject || "",
           body: seedBody,
@@ -1070,10 +1131,12 @@ export async function applyGatekeeperFixes(input: {
           senderCompany,
           senderRole,
         })
-      : null;
-    let fixSummary = report?.fixSummary ?? "Applied the Gatekeeper's verified fix";
+      : null);
+    let fixSummary = deterministicOnly
+      ? "Replaced the unverified greeting with “Hello team,” and rechecked Gatekeeper — no AI needed"
+      : report?.fixSummary ?? "Applied the Gatekeeper's verified fix";
 
-    let verdict = candidate
+    let verdict = deterministicVerdict ?? (candidate
       ? verifyGatekeeperCopy({
           message: { ...message, subject: candidate.subject, body: candidate.body },
           lead,
@@ -1082,12 +1145,12 @@ export async function applyGatekeeperFixes(input: {
           senderRole,
           allowCallAsk: false,
         })
-      : null;
+      : null);
 
     if (!verdict || !verdict.passed) {
       const generated = await generateVerifiedGatekeeperFix({
         ownerId: input.ownerId,
-        message,
+        message: candidate ? { ...message, subject: candidate.subject, body: candidate.body } : message,
         lead,
         senderName,
         senderCompany,
@@ -1095,7 +1158,7 @@ export async function applyGatekeeperFixes(input: {
         allowCallAsk: false,
         knowledge,
         failedReasons: verdict?.reasons ?? report?.reasons ?? ["The copy needs a full rewrite."],
-        previousBody: message.body ?? "",
+        previousBody: candidate?.body ?? message.body ?? "",
         attempts: 3,
         audit: runAudit,
       });
@@ -1123,12 +1186,12 @@ export async function applyGatekeeperFixes(input: {
             ? "This one needs a valid recipient and live site research before it can pass. Add those in Leads, then check again."
             : reason ?? "We couldn't build a version that passes every check. Edit the copy by hand and try again.",
         ],
-        attempts: priorAttempts + 1,
+        attempts: effectiveAttempts,
         maxAttempts: MAX_AUTO_FIX_ATTEMPTS,
       });
       // Persist the LATEST reasons + attempt count on every failed fix run,
       // so held rows never show stale reasons or stay auto-fixable forever.
-      const attempts = priorAttempts + 1;
+      const attempts = effectiveAttempts;
       const exhausted = attempts >= MAX_AUTO_FIX_ATTEMPTS;
       await persistReport(input.ownerId, id, "held", {
         checkedAt: new Date().toISOString(),
@@ -1171,7 +1234,7 @@ export async function applyGatekeeperFixes(input: {
         held.push({
           id,
           reasons: verdict.reasons.slice(0, 4),
-          attempts: priorAttempts + 1,
+          attempts: effectiveAttempts,
           maxAttempts: MAX_AUTO_FIX_ATTEMPTS,
         });
         continue;
@@ -1206,7 +1269,7 @@ export async function applyGatekeeperFixes(input: {
       allowCallAsk: false,
     });
     if (!finalVerdict.passed) {
-      held.push({ id, reasons: finalVerdict.reasons.slice(0, 4), attempts: priorAttempts + 1, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });
+      held.push({ id, reasons: finalVerdict.reasons.slice(0, 4), attempts: effectiveAttempts, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });
       await persistReport(input.ownerId, id, "held", {
         checkedAt: new Date().toISOString(),
         passed: false,
@@ -1214,14 +1277,14 @@ export async function applyGatekeeperFixes(input: {
         checks: finalVerdict.checks,
         reasons: finalVerdict.reasons,
         fixable:
-          priorAttempts + 1 >= MAX_AUTO_FIX_ATTEMPTS
+          effectiveAttempts >= MAX_AUTO_FIX_ATTEMPTS
             ? "human_only_blocker"
             : report?.fixable ?? "auto_fixable",
-        autoFixAttempts: priorAttempts + 1,
-        ...(priorAttempts + 1 >= MAX_AUTO_FIX_ATTEMPTS
+        autoFixAttempts: effectiveAttempts,
+        ...(effectiveAttempts >= MAX_AUTO_FIX_ATTEMPTS
           ? {
               cantBeFixed: true,
-              cantBeFixedReason: `Auto-fix ran ${priorAttempts + 1} times and this email still cannot pass: ${finalVerdict.reasons[0] ?? "see Gatekeeper reasons"}`,
+              cantBeFixedReason: `Auto-fix ran ${effectiveAttempts} times and this email still cannot pass: ${finalVerdict.reasons[0] ?? "see Gatekeeper reasons"}`,
             }
           : {}),
         ...(report?.suggestedSubject && report?.suggestedBody
@@ -1246,7 +1309,7 @@ export async function applyGatekeeperFixes(input: {
       });
       if (!recipient.ok) {
         const reason = recipient.reason ?? "Recipient email could not be verified.";
-        held.push({ id, reasons: [reason], attempts: priorAttempts + 1, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });
+        held.push({ id, reasons: [reason], attempts: effectiveAttempts, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });
         await persistReport(input.ownerId, id, "held", {
           checkedAt: new Date().toISOString(),
           passed: false,
@@ -1267,7 +1330,7 @@ export async function applyGatekeeperFixes(input: {
           cantBeFixedReason: reason,
           failureCategory: "unverifiable_recipient",
           failureReason: reason,
-          autoFixAttempts: priorAttempts + 1,
+          autoFixAttempts: effectiveAttempts,
         });
         continue;
       }
@@ -1291,7 +1354,7 @@ export async function applyGatekeeperFixes(input: {
       fixSummary,
       verifiedContentHash: hash,
       verifiedAt: new Date().toISOString(),
-      autoFixAttempts: priorAttempts + 1,
+      autoFixAttempts: effectiveAttempts,
     });
     if (!persisted) {
       failed.push({ id, error: "The repaired copy was saved but its Gatekeeper pass could not be recorded, so it is not ready. Re-run the Gatekeeper." });
@@ -1303,7 +1366,7 @@ export async function applyGatekeeperFixes(input: {
       // A thrown repair (provider/DB failure) still spends the attempt and
       // lands as a bounded held outcome — never a 500 the client retries
       // from zero, and never a whole-batch failure for one bad email.
-      const attempts = priorAttempts + 1;
+      const attempts = effectiveAttempts;
       const exhausted = attempts >= MAX_AUTO_FIX_ATTEMPTS;
       const reason = err instanceof Error ? err.message : "Auto-fix could not finish for this email.";
       held.push({ id, reasons: [reason], attempts, maxAttempts: MAX_AUTO_FIX_ATTEMPTS });

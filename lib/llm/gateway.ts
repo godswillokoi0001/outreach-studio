@@ -95,7 +95,7 @@ const NVIDIA_HOP_TIMEOUT_MS = 20_000;
 
 /** Upstream wording for a model that no longer exists. */
 const RETIRED_MODEL_RE =
-  /no longer available|deprecated|shut down|decommissioned|has been retired|model.*not found|not found.*model|does not exist/i;
+  /no longer available|deprecated|shut down|decommissioned|has been retired|model (?:was |has been )?retired/i;
 
 /**
  * Never hand a raw upstream error to a chat bubble. The full technical detail
@@ -674,10 +674,11 @@ async function runPooledAutoFailover<T>(input: {
       if (isGoogleGrounding && (gErr.status === 400 || gErr.status === 403 || /search|grounding|billing|permission/i.test(gErr.message))) {
         markGoogleGroundingBlocked(candidate.key.id);
       }
-      // A retired/decommissioned model (404/410 or explicit wording) is dead
-      // for good: quarantine it in memory AND in admin_ai_keys so it is never
-      // picked again, then fail over inside this same request.
-      if (gErr.status === 404 || gErr.status === 410 || RETIRED_MODEL_RE.test(gErr.message)) {
+      // Only explicit retired/decommissioned wording (or 410 Gone) permanently
+      // quarantines a model. Generic 404/not-found can be a transient catalog
+      // or free-tier availability blip — especially NVIDIA/OpenRouter — so it
+      // gets a short per-model cooldown and failover, never permanent disable.
+      if (gErr.status === 410 || RETIRED_MODEL_RE.test(gErr.message)) {
         quarantineCandidateModel(candidate.key.id, candidate.model.id);
         void quarantineAdminKeyModel(candidate.key.id, candidate.model.id).catch((quarantineErr) => {
           console.warn("[llm-gateway] retired-model quarantine write failed", quarantineErr instanceof Error ? quarantineErr.message : quarantineErr);

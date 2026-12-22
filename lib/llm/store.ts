@@ -470,6 +470,10 @@ export async function listAdminAiKeys(): Promise<AdminAiKeyRecord[]> {
       const repaired =
         stored.provider !== rec.provider ||
         (isAutoOnlyModels(storedModels) && !isAutoOnlyModels(rec.models)) ||
+        JSON.stringify(storedModels ?? []) !== JSON.stringify(rec.models) ||
+        String(stored.health_status ?? "") !== rec.healthStatus ||
+        (stored.cooldown_until ?? null) !== (rec.cooldownUntil ?? null) ||
+        Number(stored.cooldown_step ?? 0) !== rec.cooldownStep ||
         (stored.base_url ?? null) !== (rec.baseUrl ?? null) ||
         Number(stored.rpm_limit) !== rec.rpmLimit ||
         Number(stored.rpd_limit) !== rec.rpdLimit;

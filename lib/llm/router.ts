@@ -3,6 +3,7 @@ import { resolveInputTokenCap } from "./budget";
 import { persistAdminKeyHealth } from "./store";
 import {
   getModelContextWindow,
+  getProviderMeta,
   isDeprecatedModelId,
   isSlowMegaModel,
   isTinyModelId,
@@ -330,6 +331,22 @@ export function recoverExpiredCooldowns(keys: AdminAiKeyRecord[], now = Date.now
       continue;
     }
     const until = Date.parse(key.cooldownUntil);
+    // Cap stale transient key cooldowns: burst/model errors must not bench a
+    // key for hours. Explicit daily quota is quota_exhausted (handled above),
+    // billing/invalid never reach here. Shorten + persist so a new process
+    // does not restart the long wait.
+    if (Number.isFinite(until) && until > now + 15 * 60_000) {
+      const cappedUntil = new Date(now + 2 * 60_000).toISOString();
+      key.cooldownUntil = cappedUntil;
+      recovered += 1;
+      void persistAdminKeyHealth(key.id, {
+        healthStatus: key.healthStatus,
+        cooldownUntil: cappedUntil,
+        cooldownStep: key.cooldownStep,
+        lastError: key.lastError ?? null,
+      }).catch(() => {});
+      continue;
+    }
     if (Number.isFinite(until) && until <= now) {
       key.healthStatus = "healthy";
       key.cooldownUntil = null;
@@ -457,7 +474,7 @@ export function recordCandidateFailure(
   // HTTP 400 / 413 / 422 / missing / unsupported request shapes (context overflow, tools refused):
   // strictly per-(key, model) temporary skip — NEVER bench the entire API key in DB!
   if (err.modelNotFound || err.modelUnsupported || err.status === 400 || err.status === 413 || err.status === 422) {
-    const ms = err.modelNotFound ? 60 * 60_000 : 10 * 60_000;
+    const ms = err.modelNotFound ? 5 * 60_000 : 10 * 60_000;
     keyModelCooldowns.set(`${key.id}:${modelId}`, {
       untilMs: now + ms,
       step: 1,
@@ -779,7 +796,14 @@ export function rankPoolCandidates(input: {
       continue;
     }
 
-    for (const rawModel of key.models) {
+    const routableModels =
+      key.enabled &&
+      (key.provider === "nvidia" || key.provider === "openrouter") &&
+      key.models.length > 0 &&
+      !key.models.some((model) => model.enabled)
+        ? getProviderMeta(key.provider).defaultModels
+        : key.models;
+    for (const rawModel of routableModels) {
       if (!rawModel.enabled) {
         skip(key, rawModel.id, "model disabled");
         continue;

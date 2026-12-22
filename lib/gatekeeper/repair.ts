@@ -18,7 +18,7 @@
  * in the other.
  */
 
-import { evaluateGreetingName } from "../contact-name";
+import { repairUnverifiedGreeting } from "../contact-name";
 import {
   buildHumanFallbackSubject,
   enforceSingleCanonicalSignOff,
@@ -27,7 +27,7 @@ import {
 import { receiptReasons, runProtocol, type ProtocolLead } from "../protocol/pipeline";
 import { splitSenderName } from "../signoff";
 import { assessResearchCompleteness } from "../research-completeness";
-import { greetingOf, inspectEmailDeterministically } from "./inspect";
+import { inspectEmailDeterministically } from "./inspect";
 import { auditEmailSemantics, type GatekeeperSemanticInput } from "./semantic";
 import type {
   GatekeeperCheck,
@@ -156,8 +156,6 @@ const PLACEHOLDER_BODY = [
   /\b(undefined|null|n\/a)\b/gi,
 ];
 
-const GREETING_PATTERN = /^\s*(hi|hello|hey|dear|good morning|good afternoon)\s+[^,\n!]{1,40}[,!]/i;
-
 /**
  * The $0 half of a repair. Always applied to model output, user edits and stored
  * suggestions so nothing reaches Layer 1 with a fault we can fix for free.
@@ -183,23 +181,19 @@ export function sanitizeGatekeeperCopy(input: {
     subject = subject.replace(pattern, "");
   }
 
-  // Polluted / unverified greeting -> the verified first name, or "Hi there,".
-  const greeting = greetingOf(body);
-  if (greeting?.name) {
-    const evidence = input.lead?.contact_name_evidence ?? null;
-    const evidenceOk =
-      Boolean(input.lead?.contact_name_verified) && Boolean(evidence?.quote?.trim());
-    const verdict = evaluateGreetingName({
-      greetingName: greeting.name,
-      contactName: input.lead?.contact_name ?? null,
-      companyName: input.lead?.business ?? null,
-      role: input.lead?.role ?? null,
-      verified: evidenceOk,
-      website: input.lead?.website ?? null,
-      email: input.lead?.email ?? null,
-    });
-    if (!verdict.ok) body = body.replace(GREETING_PATTERN, verdict.suggested);
-  }
+  // Polluted / unverified / domain greeting -> exactly "Hello team,".
+  // Deterministic and provider-free: this blocker must never wait on AI.
+  const evidence = input.lead?.contact_name_evidence ?? null;
+  const evidenceOk =
+    Boolean(input.lead?.contact_name_verified) && Boolean(evidence?.quote?.trim());
+  body = repairUnverifiedGreeting(body, {
+    contactName: input.lead?.contact_name ?? null,
+    companyName: input.lead?.business ?? null,
+    role: input.lead?.role ?? null,
+    verified: evidenceOk,
+    website: input.lead?.website ?? null,
+    email: input.lead?.email ?? null,
+  }).body;
 
   // Exactly one canonical sign-off, whatever closings arrived.
   const sender = splitSenderName(input.senderName || "");

@@ -9872,7 +9872,7 @@ ${GK_SENDER}`,
   const nameReasons = nameResult.checks.filter((check) => !check.passed).map((check) => check.reason ?? "");
   assert.ok(nameReasons.some((reason) => /Couldn't confirm "Shane"/.test(reason)));
   assert.ok(nameResult.fix?.body, "a ready-to-apply greeting fix is generated");
-  assert.match(nameResult.fix!.body, /^Hello Grace Community Church team,/);
+  assert.match(nameResult.fix!.body, /^Hello team,/);
 
   const copyResult = results[4]!;
   const copyReasons = copyResult.checks.filter((check) => !check.passed).map((check) => check.reason ?? "");

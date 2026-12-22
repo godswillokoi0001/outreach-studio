@@ -1196,6 +1196,31 @@ export function isAutoOnlyModels(models?: GatewayModelConfig[] | null): boolean 
  * state, so a paused billing/subscription key is not silently reactivated.
  */
 export function repairCustomAdminKeyRecord(rec: AdminAiKeyRecord): AdminAiKeyRecord {
+  // Self-heal NVIDIA/OpenRouter keys whose every model was disabled by the
+  // old over-broad retired-model quarantine (generic 404/not-found). An
+  // enabled key with no enabled model can never route; restore catalog
+  // defaults and clear only model-disabled/transient-cooldown state.
+  // Billing/invalid health and paused keys are preserved.
+  if (
+    rec.enabled &&
+    (rec.provider === "nvidia" || rec.provider === "openrouter") &&
+    rec.models.length > 0 &&
+    !rec.models.some((model) => model.enabled)
+  ) {
+    const meta = getProviderMeta(rec.provider);
+    const transientCooldown =
+      rec.healthStatus === "cooldown" || rec.healthStatus === "rate_limited";
+    return {
+      ...rec,
+      models: meta.defaultModels,
+      ...(transientCooldown
+        ? { healthStatus: "healthy" as const, cooldownUntil: null, cooldownStep: 0 }
+        : {}),
+      lastError: /retired|disabled automatically|model.*not found|not found.*model/i.test(rec.lastError ?? "")
+        ? null
+        : rec.lastError,
+    };
+  }
   if (!isAutoOnlyModels(rec.models)) return rec;
   const provider = rec.provider === "custom"
     ? inferNamedGatewayProvider({ label: rec.label, baseUrl: rec.baseUrl })
