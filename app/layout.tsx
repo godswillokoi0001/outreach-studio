@@ -15,6 +15,10 @@ import "./mobile.css";
 import "./design.css";
 // Professional redesign layer (2026-12-21) owns the final visual language.
 import "./redesign.css";
+// Mobile final layer loads after redesign: mobile.css/responsive.css load
+// earlier, so desktop sizes used to win on phones. This sheet re-owns
+// every <=1023px surface; desktop is untouched.
+import "./mobile-final.css";
 import { THEME_SCRIPT } from "@/lib/theme";
 import { AuthProvider } from "@/components/AuthProvider";
 import { FeedbackProvider } from "@/components/Feedback";

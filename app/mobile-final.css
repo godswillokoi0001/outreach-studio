@@ -1,0 +1,341 @@
+/* ==========================================================================
+   Mobile final layer — loaded LAST (after design.css + redesign.css).
+
+   Root cause of the packed / too-big phone UI: mobile.css and
+   responsive.css load BEFORE design.css and redesign.css, so desktop
+   control sizes (36px buttons, 32px tabs, 20px cards, 28px stats,
+   700px tables) silently won on phones. This sheet re-owns every
+   phone surface at <=1023px, with the strict phone layout at <=760px.
+   Desktop (>1023px) is untouched.
+   ========================================================================== */
+
+@media (max-width: 1023px) {
+  html, body { overflow-x: clip; max-width: 100%; }
+  .app, .main, .page { min-width: 0; max-width: 100%; }
+  .main { padding-bottom: calc(56px + env(safe-area-inset-bottom)); }
+
+  /* Header / tab bar: real 44px targets */
+  .m-header { height: 54px; padding: 0 8px; gap: 4px; }
+  .m-header-title { font-size: 16px; }
+  .m-icon-btn, .m-icon-btn-round, .m-back {
+    width: 44px; height: 44px; min-width: 44px; min-height: 44px;
+  }
+  .m-tab { min-height: 52px; font-size: 10.5px; padding: 5px 2px 4px; }
+  .operator-fab {
+    width: 48px; height: 48px;
+    right: 12px !important;
+    bottom: calc(68px + env(safe-area-inset-bottom)) !important;
+  }
+  .signal-stack {
+    left: 12px; right: 12px;
+    bottom: calc(124px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 760px) {
+  body { font-size: 14px; line-height: 1.5; }
+
+  /* ---- Page frame: one calm column, nothing flush, nothing huge ---- */
+  body .page {
+    width: 100%; max-width: 100%;
+    padding: 14px 14px calc(132px + env(safe-area-inset-bottom));
+  }
+  .wk-head, .page-head { gap: 10px; margin-bottom: 14px; }
+  .wk-head-main, .page-head > div:first-child { flex: 1 1 100%; min-width: 0; }
+  .page-eyebrow { font-size: 10.5px; margin-bottom: 3px; }
+  body .wk-title, body .page-title { font-size: 21px; line-height: 1.18; }
+  .wk-summary, .page-sub { font-size: 13.5px; line-height: 1.5; margin-top: 4px; }
+  .wk-date { text-align: left; align-items: flex-start; font-size: 12.5px; }
+
+  /* Actions: two per row, primary first — never a wall of full-width bars */
+  .wk-actions, .page-head .row-end, .page-actions {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px; width: 100%; margin-top: 4px;
+  }
+  .wk-actions > *, .page-head .row-end > *, .page-actions > * { min-width: 0; }
+  .wk-actions > .btn-primary:first-child,
+  .page-head .row-end > .btn-primary:first-child { grid-column: 1 / -1; }
+  /* Exactly two actions share one row instead of primary + orphan half */
+  .wk-actions:has(> :nth-child(2)):not(:has(> :nth-child(3))) > .btn-primary:first-child,
+  .page-head .row-end:has(> :nth-child(2)):not(:has(> :nth-child(3))) > .btn-primary:first-child {
+    grid-column: auto;
+  }
+  .wk-actions .btn, .page-head .row-end .btn { width: 100%; justify-content: center; }
+
+  /* ---- Controls: 44px everywhere, 16px inputs (no iOS zoom) ---- */
+  body .btn, body .btn-sm, body .tab, body .tabs .tab, body .segmented .btn,
+  body .mobile-safe-tab, body .mobile-safe-tabs .mobile-safe-tab,
+  body .menu-item, body .action-menu-item,
+  body .settings-nav a, body .st-nav a, body .nav-link,
+  body .row-actions .btn, body .mobile-row-actions .btn,
+  body .pager .btn, body .filter-strip .btn, body .bulk-bar .btn,
+  body .selection-bar .btn, body .review-drawer-actions .btn,
+  body .slide-over-foot .btn, body .reply-actions .btn,
+  body .inbox-pane-head .btn, body .inbox-list-foot .pager .btn {
+    min-height: 44px; height: auto;
+  }
+  body .btn { padding: 0 14px; font-size: 13.5px; border-radius: 10px; }
+  body .btn-sm { padding: 0 12px; font-size: 13px; }
+  body .btn-icon, body .btn.btn-icon, body .btn:not(.btn-sm).btn-icon,
+  body .row .btn-icon, body .row-actions .btn-icon,
+  body .mobile-row-actions .btn-icon, body .icon-only,
+  body .modal-head .icon-only {
+    width: 44px; height: 44px; min-width: 44px; min-height: 44px; flex: 0 0 44px;
+  }
+  body .input, body .select, body .textarea,
+  body .filter-strip .select, body .filter-strip .input,
+  body input:not([type="checkbox"]):not([type="radio"]),
+  body select, body textarea {
+    min-height: 44px; height: auto; font-size: 16px; padding: 10px 12px;
+  }
+  body select.select, body .filter-strip select.select {
+    height: 44px; padding-left: 12px; line-height: 1.35;
+  }
+  body .select { padding-right: 34px; }
+  body .textarea { min-height: 96px; }
+  input[type="checkbox"], input[type="radio"] { width: 22px; height: 22px; }
+  .check, label:has(> input[type="checkbox"]) { min-height: 44px; }
+
+  /* ---- Tabs: full-width scroll strip, readable counts ---- */
+  body .tabs, body .segmented, body .mobile-safe-tabs {
+    display: flex; width: 100%; margin-bottom: 12px;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  }
+  body .tabs .tab, body .segmented .btn, body .mobile-safe-tab {
+    flex: 0 0 auto; padding: 0 12px; font-size: 13px;
+  }
+  .review-drawer .segmented .btn, .followups-workspace-head .segmented [role="tab"] {
+    flex: 1 1 0; min-width: 0; justify-content: center; padding: 0 6px;
+  }
+
+  /* ---- Cards, stats, grids: compact, two-up stats ---- */
+  body .card, body .db-panel, body .settings-panel { padding: 14px; border-radius: 12px; }
+  body .card.tight { padding: 0; }
+  .card .card { padding: 12px 0; }
+  .stack { gap: 12px; }
+  .grid, .grid-2, .grid-3, .wk-split, .wk-setup {
+    grid-template-columns: minmax(0, 1fr) !important; gap: 12px;
+  }
+  body .grid-auto, body .grid.analytics-stats, body .analytics-stats,
+  .wk-kpis, .wk-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 10px;
+  }
+  body .analytics-stats > :last-child:nth-child(odd),
+  body .grid-auto > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  body .stat { padding: 12px; gap: 2px; min-height: 0; }
+  body .stat-label { min-height: 0; font-size: 10.5px; }
+  body .stat-value { min-height: 0; font-size: 22px; }
+  body .stat-note { font-size: 12px; }
+  .card-head { flex-wrap: wrap; gap: 8px; }
+  .card-title { font-size: 15px; }
+  .empty-state, .empty { padding: 32px 16px; }
+  .banner { padding: 11px 12px; font-size: 13px; }
+
+  /* ---- Filters / search / selection: search first, selects two-up ---- */
+  body .filter-strip {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px; align-items: stretch;
+  }
+  body .filter-strip .search-field {
+    grid-column: 1 / -1; order: -1;
+    flex: none !important; width: 100%; max-width: none; min-width: 0;
+  }
+  body .filter-strip .search-field .input { width: 100%; min-width: 0; padding-left: 34px; }
+  body .filter-strip .select, body .filter-strip > .btn {
+    width: 100% !important; max-width: none !important; min-width: 0; flex: none !important;
+  }
+  body .filter-note { grid-column: 1 / -1; margin-left: 0; white-space: normal; font-size: 12.5px; }
+  .row > .input, .row > .select, .row > .textarea, .row > .field {
+    flex: 1 1 100%; width: 100% !important; max-width: 100% !important; min-width: 0;
+  }
+  .search-field .input { min-width: 0; }
+  body .selection-bar, body .bulk-bar, body .review-selection-bar {
+    gap: 8px; padding: 10px 12px; align-items: center;
+  }
+  .selection-bar .btn, .bulk-bar .btn { flex: 1 1 auto; justify-content: center; }
+  .selection-bar > strong, .bulk-bar .bulk-count { flex: 1 1 100%; }
+
+  /* ---- Feed rows (leads / review / sent / conversations) ---- */
+  .m-row, .dl-row { padding: 12px; gap: 10px; min-height: 60px; }
+  .m-row-title, .dl-row-title { font-size: 14.5px; }
+  .m-row-sub, .dl-row-sub { font-size: 13px; }
+  .m-row-meta, .dl-row-meta { flex-wrap: wrap; white-space: normal; }
+  .mobile-row-actions { padding: 4px 12px 12px; gap: 8px; flex-wrap: wrap; }
+  .mobile-row-actions .btn { flex: 1 1 auto; justify-content: center; }
+  .badge, .pill { max-width: 100%; white-space: normal; line-height: 1.3; }
+
+  /* ---- Tables become stacked rows; no 700px sideways crush ---- */
+  .table-wrap { overflow-x: visible; border-radius: 12px; }
+  body .table-wrap > table, body table.table, body .leads-table,
+  body .review-table, body .followups-table, body .dl-table {
+    min-width: 0 !important; width: 100%; table-layout: auto;
+  }
+  .table-wrap > table:not(.kv-table) thead { display: none; }
+  .table-wrap > table:not(.kv-table) tbody tr {
+    display: block; padding: 10px 12px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .table-wrap > table:not(.kv-table) tbody tr:last-child { border-bottom: 0; }
+  .table-wrap > table:not(.kv-table) td {
+    display: block; width: auto !important; min-width: 0 !important;
+    padding: 2px 0; border-bottom: 0; overflow-wrap: anywhere;
+    white-space: normal; text-overflow: clip;
+  }
+  .table-wrap > table:not(.kv-table) td:first-child {
+    font-weight: 650; color: var(--ink); font-size: 14.5px;
+  }
+  .table-wrap > table:not(.kv-table) .row-actions {
+    flex-wrap: wrap; justify-content: flex-start; margin-top: 6px;
+  }
+  .kv { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .kv dd { overflow-wrap: anywhere; margin-bottom: 8px; }
+  .pager { flex-wrap: wrap; justify-content: space-between; gap: 8px; padding-right: 0; }
+
+  /* ---- Dashboard ---- */
+  body .db-grid, body .db-fresh { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  body .db-main > .db-panel, body .db-rail > .db-panel { padding: 14px; }
+  .db-hero { padding: 16px 14px; }
+  .db-title { font-size: 22px; }
+  .db-hero-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .db-hero-actions .btn { width: 100%; justify-content: center; }
+  .db-attn-list { grid-template-columns: minmax(0, 1fr); }
+  .db-attn-list > li + li { border-left: 0; border-top: 1px solid var(--line-soft); }
+  .db-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .db-camp { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; }
+  .wk-bar-row { grid-template-columns: 84px minmax(0, 1fr) 36px; }
+  .wk-feed-time { min-width: 0; }
+
+  /* ---- Campaigns: stack list over detail, pipeline two-up ---- */
+  body .camp-layout { grid-template-columns: minmax(0, 1fr) !important; gap: 12px; }
+  .camp-list { display: grid; gap: 10px; max-height: none; overflow: visible; }
+  .camp-row { width: 100%; }
+  .detail-head { flex-direction: column; align-items: stretch; gap: 10px; padding: 14px; }
+  .detail-head .row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .detail-head .btn { width: 100%; justify-content: center; }
+  .detail-title { font-size: 18px; overflow-wrap: anywhere; }
+  .detail-instruction, .detail-links, .add-prospects { margin-left: 14px; margin-right: 14px; }
+  body .pipeline {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px; overflow: visible; padding: 0 14px 14px;
+  }
+  .pipeline > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .pipe-value { font-size: 19px; }
+  .next-card { margin: 0 14px 14px; flex-direction: column; align-items: stretch; gap: 8px; }
+  .discover-inputs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .pick-row, .mini-rows > * { min-height: 52px; }
+
+  /* ---- Research prospect cards ---- */
+  .prospect { padding: 14px; }
+  .prospect-head { flex-wrap: wrap; gap: 8px; }
+  .prospect-title { font-size: 16px; overflow-wrap: anywhere; }
+  .prospect-contacts { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .prospect-contact-row { flex-wrap: wrap; }
+  .prospect-contact-value { overflow-wrap: anywhere; min-width: 0; }
+
+  /* ---- Conversations ---- */
+  .inbox { display: block; min-height: 0; max-height: none; }
+  .inbox-pane { margin-top: 12px; }
+  .inbox-pane-head { flex-wrap: wrap; gap: 8px; padding: 12px 14px; }
+  .inbox-pane-body { padding: 12px 14px; }
+  .inbox-message { padding: 12px; overflow-wrap: anywhere; }
+  .reply-subject-row { flex-wrap: wrap; }
+  .reply-subject-row .input { flex: 1 1 100%; }
+  .reply-actions { flex-wrap: wrap; gap: 8px; }
+  .reply-actions .btn { flex: 1 1 auto; justify-content: center; }
+  .refine-tones { flex-wrap: wrap; gap: 8px; }
+  .refine-tones .btn { flex: 1 1 auto; }
+
+  /* ---- Settings / integrations / sheets / knowledge / growth ---- */
+  body .st-layout, body .settings-grid, body .settings-top {
+    grid-template-columns: minmax(0, 1fr) !important; gap: 12px;
+  }
+  body .st-nav, body .settings-nav {
+    display: flex; flex-direction: row; gap: 6px;
+    overflow-x: auto; scrollbar-width: none; padding-bottom: 2px;
+  }
+  body .st-nav a, body .settings-nav a {
+    flex: 0 0 auto; display: inline-flex; align-items: center;
+    min-height: 44px; padding: 0 14px; white-space: nowrap;
+    border: 1px solid var(--line); border-radius: 999px;
+  }
+  .st-savebar {
+    position: sticky; bottom: calc(64px + env(safe-area-inset-bottom)); z-index: 20;
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 12px; border-radius: 12px; margin-top: 12px;
+    background: var(--surface); border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-menu);
+  }
+  .st-savebar .btn { flex: 1 1 auto; justify-content: center; }
+  .card .row { flex-wrap: wrap; }
+  .upload-zone { flex-direction: column; align-items: stretch; text-align: left; gap: 10px; }
+  .upload-zone .btn { width: 100%; justify-content: center; }
+
+  /* ---- Onboarding ---- */
+  .onb-chip { min-height: 44px; flex: 0 0 auto; }
+  .grid:has(> .onb-choice) { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  .onb-choice { min-height: 64px; padding: 14px 12px; text-align: left; }
+
+  /* ---- Drawers, modals, menus, sheets: full-screen, sticky decisions ---- */
+  .modal-backdrop, .slide-over-backdrop { padding: 0 !important; align-items: stretch !important; }
+  body .modal, body .dialog, body .slide-over, body .drawer, body .review-drawer {
+    width: 100% !important; max-width: 100% !important;
+    height: 100dvh; max-height: 100dvh; margin: 0;
+    border: 0; border-radius: 0; overflow-y: auto;
+    padding: 14px 14px calc(20px + env(safe-area-inset-bottom));
+  }
+  .modal-body, .slide-over-body { padding: 12px 0; }
+  .modal .card, .slide-over .card, .review-drawer .card { padding: 12px 0; border: 0; box-shadow: none; }
+  body .review-drawer-actions, body .slide-over-foot {
+    position: sticky; bottom: 0; z-index: 5;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+    margin: 14px -14px calc(-20px - env(safe-area-inset-bottom));
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+    background: var(--surface); border-top: 1px solid var(--line);
+  }
+  .review-drawer-actions .btn-primary, .slide-over-foot .btn-primary { grid-column: 1 / -1; }
+  .review-drawer-actions .btn, .slide-over-foot .btn { width: 100%; justify-content: center; }
+  body .action-menu, body .menu-panel {
+    width: min(360px, calc(100vw - 24px));
+    min-width: min(300px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+    max-height: min(72dvh, calc(100dvh - 96px));
+  }
+  body .menu-item, body .action-menu-item { padding: 10px 12px; font-size: 14px; }
+  .m-sheet-body { padding: 12px 14px calc(24px + env(safe-area-inset-bottom)); }
+  .m-menu-item { min-height: 52px; }
+  .agent-dock, .agent-dock[data-dock="docked"] {
+    inset: 0; width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh;
+    border: 0; border-radius: 0;
+  }
+  .chat-messages { padding: 12px 14px; }
+  .chat-composer, .chat-input-row {
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+  }
+  .toast, .feedback-toast { max-width: calc(100vw - 24px); }
+
+  /* Inline desktop widths never force a phone sideways */
+  .page [style*="min-width"], .modal [style*="min-width"],
+  .slide-over [style*="min-width"], .review-drawer [style*="min-width"] {
+    min-width: 0 !important;
+  }
+  .page img, .modal img, .review-drawer img { max-width: 100%; height: auto; }
+  .pre, pre, code { overflow-x: auto; max-width: 100%; }
+  .sent-email { max-width: 100%; }
+}
+
+@media (max-width: 430px) {
+  body .page { padding-left: 12px; padding-right: 12px; }
+  body .wk-title, body .page-title { font-size: 20px; }
+  .m-row-leading, .dl-row-leading { width: 34px; height: 34px; flex-basis: 34px; }
+  .stat-value { font-size: 21px; }
+}
+
+@media (max-width: 380px) {
+  body .page { padding-left: 10px; padding-right: 10px; }
+  body .wk-title, body .page-title { font-size: 19px; }
+  .wk-actions .btn, .page-head .row-end .btn { padding: 0 8px; font-size: 12.5px; }
+  .filter-strip { grid-template-columns: minmax(0, 1fr); }
+  .filter-strip .search-field, .filter-note { grid-column: auto; }
+  .stat-value { font-size: 20px; }
+  .btn { font-size: 13px; }
+}
