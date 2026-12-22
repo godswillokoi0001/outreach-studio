@@ -621,6 +621,13 @@ const CURATED_AUTO_TIERS: Record<string, { tier1: RegExp[]; tier2: RegExp[] }> =
       /^meta-llama\/llama-3\.2-(?:11b|90b)-vision-instruct(?::free)?$/i,
     ],
   },
+  sambanova: { tier1: [/^gpt-oss-120b$/i,/^gpt-oss-20b$/i], tier2: [/^gemma-4-31b-it$/i,/^meta-llama-3\.3-70b-instruct$/i,/^deepseek-v3\.[12]$/i] },
+  mistral: { tier1: [/^mistral-small-latest$/i], tier2: [/^mistral-large-latest$/i,/^codestral-latest$/i,/^mistral-medium-latest$/i] },
+  cohere: { tier1: [], tier2: [/^command-a-03-2025$/i,/^command-r-plus-08-2024$/i,/^command-r7b-12-2024$/i,/^command-a-plus-05-2026$/i] },
+  huggingface: { tier1: [], tier2: [/^(?:openai\/)?gpt-oss-120b$/i,/^meta-llama\/llama-3\.3-70b-instruct$/i,/^qwen\/qwen3-32b$/i] },
+  together: { tier1: [], tier2: [/^meta-llama\/llama-3\.3-70b-instruct-turbo$/i,/^openai\/gpt-oss-120b$/i,/^qwen\/qwen2\.5-72b-instruct-turbo$/i] },
+  fireworks: { tier1: [], tier2: [/^accounts\/fireworks\/models\/llama-v3p3-70b-instruct$/i,/^accounts\/fireworks\/models\/gpt-oss-120b$/i,/^accounts\/fireworks\/models\/qwen3-32b$/i] },
+  deepinfra: { tier1: [], tier2: [/^meta-llama\/llama-3\.3-70b-instruct-turbo$/i,/^openai\/gpt-oss-120b$/i,/^qwen\/qwen3-32b$/i] },
   anthropic: {
     tier1: [/^claude-haiku-4-5(?:-|$)/i],
     tier2: [/^claude-sonnet-4-5(?:-|$)/i, /^claude-haiku-3-5(?:-|$)/i],
@@ -686,10 +693,10 @@ export function clearQuarantinedModelsForTests(): void {
  */
 const TOOL_UNSAFE_PROVIDERS = new Set(["cloudflare"]);
 
-const FAST_PROVIDERS = new Set(["groq", "cerebras", "cloudflare", "google", "zai"]);
-const SMART_PROVIDERS = new Set(["google", "nvidia", "anthropic", "openai", "openrouter", "zai"]);
+const FAST_PROVIDERS = new Set(["groq", "cerebras", "cloudflare", "google", "zai", "sambanova", "mistral", "fireworks"]);
+const SMART_PROVIDERS = new Set(["google", "nvidia", "anthropic", "openai", "openrouter", "zai", "sambanova", "mistral", "cohere", "together", "deepinfra"]);
 const FAST_RESPONSIVE_MODEL_RE =
-  /(flash\b|gpt-oss-(?:20b|120b)|qwen3?|llama-3\.3-70b|llama-3\.1-8b|llama3\.1-8b|gpt-4o|claude-haiku|claude-sonnet|glm-4(?:\.5)?-flash|deepseek-chat|deepseek-v3|qwen-?2\.5-72b)/i;
+  /(flash\b|gpt-oss-(?:20b|120b)|qwen3?|llama-3\.3-70b|llama-3\.1-8b|llama3\.1-8b|gpt-4o|claude-haiku|claude-sonnet|glm-4(?:\.5)?-flash|deepseek-chat|deepseek-v3|qwen-?2\.5-72b|mistral-small|command-r7b|gemma-4-31b)/i;
 
 /** "5.2k" / "800" for human-readable skip reasons. */
 function kTokens(n: number): string {
@@ -876,7 +883,7 @@ export function rankPoolCandidates(input: {
       // Short snappy turns (< 2K estimated tokens) prefer Groq's low latency.
       const heavyPayload = (input.estimatedTokens ?? 0) > 2_000;
       if (key.provider === "groq") score += heavyPayload ? -140 : 60;
-      if (heavyPayload && (key.provider === "google" || key.provider === "cerebras")) {
+      if (heavyPayload && ["google", "cerebras", "sambanova", "mistral", "cohere"].includes(key.provider)) {
         score += 110;
       }
       if (key.provider === "groq" || key.provider === "google") {

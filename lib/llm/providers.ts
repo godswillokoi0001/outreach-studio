@@ -975,7 +975,7 @@ async function callGoogleAdapter(input: AdapterCallInput): Promise<AdapterCallOu
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI-Compatible Adapter (NVIDIA NIM, Z.ai, Cloudflare, OpenRouter, Groq, Cerebras, OpenAI, Custom)
+// OpenAI-Compatible Adapter (NVIDIA, Z.ai, Cloudflare, OpenRouter, Groq, Cerebras, SambaNova, Mistral, Cohere, HF, Together, Fireworks, DeepInfra, OpenAI, Custom)
 // ---------------------------------------------------------------------------
 
 async function callOpenAICompatAdapter(
@@ -1434,8 +1434,9 @@ export async function fetchProviderCatalogModels(cfg: {
     baseUrl: cfg.baseUrl,
   });
 
+  const modelsBaseUrl = cfg.provider === "deepinfra" ? "https://api.deepinfra.com/v1" : resolved.baseUrl;
   let { res, raw, parsed } = await fetchWithDeadline(
-    `${resolved.baseUrl}/models`,
+    `${modelsBaseUrl}/models`,
     { headers: { Authorization: `Bearer ${resolved.bearer}`, Accept: "application/json" } },
     12_000,
   );
@@ -1464,7 +1465,11 @@ export async function fetchProviderCatalogModels(cfg: {
 
   const nonChat =
     /(embed|embedding|whisper|tts|dall-e|moderation|rerank|transcribe|audio|sora|image|flux|babbage|davinci|curie|ada\b|guard|safety)/i;
-  const rows = Array.isArray(parsed?.data) ? (parsed.data as Record<string, unknown>[]) : [];
+  const rows = Array.isArray(parsed?.data)
+    ? (parsed.data as Record<string, unknown>[])
+    : Array.isArray(parsed)
+      ? (parsed as unknown as Record<string, unknown>[])
+      : [];
   let models: GatewayModelConfig[] = rows
     .map((r) => {
       const id = String(r.id ?? r.name ?? "").trim();

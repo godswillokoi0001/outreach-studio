@@ -141,6 +141,13 @@ const PROVIDER_LABELS: Record<string, string> = {
   openrouter: "OpenRouter",
   zhipu: "Z.ai",
   openai: "OpenAI",
+  sambanova: "SambaNova",
+  mistral: "Mistral",
+  cohere: "Cohere",
+  huggingface: "Hugging Face",
+  together: "Together AI",
+  fireworks: "Fireworks AI",
+  deepinfra: "DeepInfra",
   anthropic: "Anthropic",
 };
 

@@ -78,7 +78,7 @@ export const AI_PROVIDERS: AiProviderMeta[] = [
     label: "Mistral AI",
     blurb: "Mistral and Codestral models from the Mistral La Plateforme console.",
     style: "openai",
-    baseUrl: "https://api.mistral.ai/v1",
+    baseUrl: "https://api.mistral.ai/openai/v1",
     modelsPath: "/models",
     keyPrefixes: [],
     docsUrl: "https://console.mistral.ai/api-keys",
@@ -121,6 +121,11 @@ export const AI_PROVIDERS: AiProviderMeta[] = [
     docsLabel: "Fireworks account",
     defaultModel: "accounts/fireworks/models/llama-v3p3-70b-instruct",
   },
+
+  { id:"sambanova", label:"SambaNova Cloud", blurb:"Free GPT-OSS and Gemma inference on SambaCloud.", style:"openai", baseUrl:"https://api.sambanova.ai/v1", modelsPath:"/models", keyPrefixes:[], docsUrl:"https://cloud.sambanova.ai/apis", docsLabel:"SambaCloud API keys", defaultModel:"gpt-oss-120b" },
+  { id:"cohere", label:"Cohere", blurb:"Command models through Cohere Compatibility API; free trial key.", style:"openai", baseUrl:"https://api.cohere.ai/compatibility/v1", modelsPath:"/models", keyPrefixes:[], docsUrl:"https://dashboard.cohere.com/api-keys", docsLabel:"Cohere API keys", defaultModel:"command-a-03-2025" },
+  { id:"huggingface", label:"Hugging Face", blurb:"Inference Providers router for open models.", style:"openai", baseUrl:"https://router.huggingface.co/v1", modelsPath:"/models", keyPrefixes:["hf_"], docsUrl:"https://huggingface.co/settings/tokens", docsLabel:"Hugging Face tokens", defaultModel:"openai/gpt-oss-120b" },
+  { id:"deepinfra", label:"DeepInfra", blurb:"Open-model inference with an OpenAI-compatible API.", style:"openai", baseUrl:"https://api.deepinfra.com/v1/openai", modelsPath:"/models", keyPrefixes:[], docsUrl:"https://deepinfra.com/dash/api_keys", docsLabel:"DeepInfra API keys", defaultModel:"meta-llama/Llama-3.3-70B-Instruct-Turbo" },
   {
     id: "perplexity",
     label: "Perplexity",
@@ -198,6 +203,7 @@ export function guessProviderId(rawKey: string): AiProviderId | null {
   if (key.startsWith("xai-")) return "xai";
   if (key.startsWith("pplx-")) return "perplexity";
   if (key.startsWith("fw_")) return "fireworks";
+  if (key.startsWith("hf_")) return "huggingface";
   if (key.startsWith("sk-proj-")) return "openai";
   if (key.startsWith("sk-")) return "openai";
   return null;
@@ -222,6 +228,10 @@ export function pickRecommendedModel(meta: AiProviderMeta, models: AiModelOption
     xai: ["grok-4", "grok-3", "grok"],
     together: ["llama-3.3-70b", "llama"],
     fireworks: ["llama-v3p3-70b", "llama"],
+    sambanova: ["gpt-oss-120b", "gpt-oss-20b", "gemma-4"],
+    cohere: ["command-a-03-2025", "command-r-plus", "command"],
+    huggingface: ["gpt-oss-120b", "llama-3.3-70b", "qwen3-32b"],
+    deepinfra: ["llama-3.3-70b", "gpt-oss-120b", "qwen3-32b"],
     perplexity: ["sonar-pro", "sonar"],
     numes: ["gpt-4o-mini", "gpt-4.1-mini", "claude", "gemini", "llama", "qwen", "deepseek", "chat"],
     custom: [],

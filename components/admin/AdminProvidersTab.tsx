@@ -832,7 +832,7 @@ export function AdminProvidersTab({
                   <ProviderCard
                     key={`missing_${meta.id}`}
                     title={meta.label}
-                    badges={[meta.freeTierDefault ? "Free tier" : "Paid / BYOK"]}
+                    badges={[meta.freeTierNote ?? (meta.freeTierDefault ? "Free tier" : "Paid / BYOK")]}
                     status="not_configured"
                     sub={meta.blurb}
                     onClick={() => setDrawer({ kind: "llm", providerLabel: meta.id, key: null })}

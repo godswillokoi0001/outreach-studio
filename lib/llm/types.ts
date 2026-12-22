@@ -9,6 +9,13 @@ export type GatewayProviderId =
   | "openrouter"
   | "groq"
   | "cerebras"
+  | "sambanova"
+  | "mistral"
+  | "cohere"
+  | "huggingface"
+  | "together"
+  | "fireworks"
+  | "deepinfra"
   | "anthropic"
   | "openai"
   | "custom";
@@ -545,9 +552,9 @@ export function getModelContextWindow(provider: GatewayProviderId, modelId: stri
     if (clean.includes("8b")) return 32_000;
     return 128_000;
   }
-  if (provider === "groq" || provider === "nvidia" || provider === "zai" || provider === "openai" || provider === "openrouter") {
-    return 128_000;
-  }
+  if (provider === "cohere") return 256_000;
+  if (provider === "mistral") return clean.includes("large") ? 256_000 : 128_000;
+  if (["groq","nvidia","zai","openai","openrouter","sambanova","huggingface","together","fireworks","deepinfra"].includes(provider)) return 128_000;
   return 64_000;
 }
 
@@ -601,6 +608,8 @@ export interface ProviderCatalogMeta {
   docsUrl: string;
   docsLabel: string;
   freeTierDefault: boolean;
+  freeTierNote?: string;
+  requiresCard?: boolean;
   requiresAccountId?: boolean;
   requiresBaseUrl?: boolean;
   defaultRpmLimit: number;
@@ -925,6 +934,91 @@ export const PROVIDER_CATALOG: ProviderCatalogMeta[] = [
       },
     ],
   },
+
+  {
+    id: "sambanova", freeTierNote: "Free tier · no card", requiresCard: false, label: "SambaNova Cloud",
+    blurb: "Free no-card tier for GPT-OSS and Gemma on SambaCloud; tight daily model limits, excellent failover seat.",
+    style: "openai_compat", baseUrl: "https://api.sambanova.ai/v1", modelsPath: "/models", keyPrefixes: [],
+    docsUrl: "https://cloud.sambanova.ai/apis", docsLabel: "SambaCloud API keys", freeTierDefault: true,
+    defaultRpmLimit: 20, defaultRpdLimit: 60,
+    defaultModels: [
+      { id: "gpt-oss-120b", displayName: "GPT-OSS 120B (SambaNova)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:true,vision:false,reasoning:true}, isFreeTier:true },
+      { id: "gpt-oss-20b", displayName: "GPT-OSS 20B (SambaNova)", enabled: true, seats: ["fast","balanced"], capabilities: {json:true,tools:true,vision:false,reasoning:false}, isFreeTier:true },
+      { id: "gemma-4-31B-it", displayName: "Gemma 4 31B IT (SambaNova)", enabled: true, seats: ["balanced","fast"], capabilities: {json:true,tools:true,vision:true,reasoning:false}, isFreeTier:true },
+    ],
+  },
+  {
+    id: "mistral", freeTierNote: "Free Experiment tier · no card", requiresCard: false, label: "Mistral AI",
+    blurb: "Mistral Small/Large and Codestral via OpenAI-compatible endpoint; free Experiment tier where available, no card to start.",
+    style: "openai_compat", baseUrl: "https://api.mistral.ai/openai/v1", modelsPath: "/models", keyPrefixes: [],
+    docsUrl: "https://console.mistral.ai/api-keys", docsLabel: "Mistral Studio API keys", freeTierDefault: true,
+    defaultRpmLimit: 30, defaultRpdLimit: 1000,
+    defaultModels: [
+      { id: "mistral-small-latest", displayName: "Mistral Small (Latest)", enabled: true, seats: ["balanced","fast","smart"], capabilities: {json:true,tools:true,vision:true,reasoning:false}, isFreeTier:true },
+      { id: "mistral-large-latest", displayName: "Mistral Large (Latest)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:true,vision:true,reasoning:true}, isFreeTier:true },
+      { id: "codestral-latest", displayName: "Codestral (Latest)", enabled: true, seats: ["balanced","smart"], capabilities: {json:true,tools:true,vision:false,reasoning:false}, isFreeTier:true },
+    ],
+  },
+  {
+    id: "cohere", freeTierNote: "Free trial · 1,000 calls/month · no card", requiresCard: false, label: "Cohere",
+    blurb: "Free trial Command models through Cohere Compatibility API; 1,000 calls/month, preserved as a backup seat.",
+    style: "openai_compat", baseUrl: "https://api.cohere.ai/compatibility/v1", modelsPath: "/models", keyPrefixes: [],
+    docsUrl: "https://dashboard.cohere.com/api-keys", docsLabel: "Cohere API keys", freeTierDefault: true,
+    defaultRpmLimit: 20, defaultRpdLimit: 33,
+    defaultModels: [
+      { id: "command-a-03-2025", displayName: "Command A (Cohere)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:false,vision:false,reasoning:false}, isFreeTier:true },
+      { id: "command-r-plus-08-2024", displayName: "Command R+ (Cohere)", enabled: true, seats: ["balanced","smart"], capabilities: {json:true,tools:true,vision:false,reasoning:false}, isFreeTier:true },
+      { id: "command-r7b-12-2024", displayName: "Command R7B (Cohere)", enabled: true, seats: ["fast","balanced"], capabilities: {json:true,tools:false,vision:false,reasoning:false}, isFreeTier:true },
+    ],
+  },
+  {
+    id: "huggingface", freeTierNote: "Small credits where available", requiresCard: false, label: "Hugging Face",
+    blurb: "Inference Providers router for open models; small included credits where available, then pay-as-you-go.",
+    style: "openai_compat", baseUrl: "https://router.huggingface.co/v1", modelsPath: "/models", keyPrefixes: ["hf_"],
+    docsUrl: "https://huggingface.co/settings/tokens", docsLabel: "Hugging Face tokens", freeTierDefault: false,
+    defaultRpmLimit: 10, defaultRpdLimit: 100,
+    defaultModels: [
+      { id: "openai/gpt-oss-120b", displayName: "GPT-OSS 120B (HF Router)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:true,vision:false,reasoning:true} },
+      { id: "meta-llama/Llama-3.3-70B-Instruct", displayName: "Llama 3.3 70B (HF Router)", enabled: true, seats: ["balanced","smart"], capabilities: {json:true,tools:true,vision:false,reasoning:false} },
+      { id: "Qwen/Qwen3-32B", displayName: "Qwen 3 32B (HF Router)", enabled: true, seats: ["balanced","fast"], capabilities: {json:true,tools:true,vision:false,reasoning:true} },
+    ],
+  },
+  {
+    id: "together", freeTierNote: "Trial credits where available", requiresCard: false, label: "Together AI",
+    blurb: "Open-weight Llama, GPT-OSS and Qwen inference; starter/trial credits where available, no card to explore.",
+    style: "openai_compat", baseUrl: "https://api.together.xyz/v1", modelsPath: "/models", keyPrefixes: [],
+    docsUrl: "https://api.together.ai/settings/api-keys", docsLabel: "Together AI keys", freeTierDefault: false,
+    defaultRpmLimit: 20, defaultRpdLimit: 500,
+    defaultModels: [
+      { id: "meta-llama/Llama-3.3-70B-Instruct-Turbo", displayName: "Llama 3.3 70B Turbo (Together)", enabled: true, seats: ["balanced","smart"], capabilities: {json:true,tools:true,vision:false,reasoning:false} },
+      { id: "openai/gpt-oss-120b", displayName: "GPT-OSS 120B (Together)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:true,vision:false,reasoning:true} },
+      { id: "Qwen/Qwen2.5-72B-Instruct-Turbo", displayName: "Qwen 2.5 72B Turbo (Together)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:true,vision:false,reasoning:false} },
+    ],
+  },
+  {
+    id: "fireworks", freeTierNote: "Starter credits where available", requiresCard: false, label: "Fireworks AI",
+    blurb: "Fast open-weight inference with starter credits where available; OpenAI-compatible pooled keys.",
+    style: "openai_compat", baseUrl: "https://api.fireworks.ai/inference/v1", modelsPath: "/models", keyPrefixes: ["fw_"],
+    docsUrl: "https://fireworks.ai/account/api-keys", docsLabel: "Fireworks API keys", freeTierDefault: false,
+    defaultRpmLimit: 20, defaultRpdLimit: 500,
+    defaultModels: [
+      { id: "accounts/fireworks/models/llama-v3p3-70b-instruct", displayName: "Llama 3.3 70B (Fireworks)", enabled: true, seats: ["balanced","smart"], capabilities: {json:true,tools:true,vision:false,reasoning:false} },
+      { id: "accounts/fireworks/models/gpt-oss-120b", displayName: "GPT-OSS 120B (Fireworks)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:true,vision:false,reasoning:true} },
+      { id: "accounts/fireworks/models/qwen3-32b", displayName: "Qwen 3 32B (Fireworks)", enabled: true, seats: ["balanced","fast"], capabilities: {json:true,tools:true,vision:false,reasoning:true} },
+    ],
+  },
+  {
+    id: "deepinfra", freeTierNote: "Signup credits where available", requiresCard: false, label: "DeepInfra",
+    blurb: "Low-cost open-model inference with signup credits where available; OpenAI-compatible pooled keys.",
+    style: "openai_compat", baseUrl: "https://api.deepinfra.com/v1/openai", modelsPath: "/models", keyPrefixes: [],
+    docsUrl: "https://deepinfra.com/dash/api_keys", docsLabel: "DeepInfra API keys", freeTierDefault: false,
+    defaultRpmLimit: 20, defaultRpdLimit: 500,
+    defaultModels: [
+      { id: "meta-llama/Llama-3.3-70B-Instruct-Turbo", displayName: "Llama 3.3 70B Turbo (DeepInfra)", enabled: true, seats: ["balanced","smart"], capabilities: {json:true,tools:true,vision:false,reasoning:false} },
+      { id: "openai/gpt-oss-120b", displayName: "GPT-OSS 120B (DeepInfra)", enabled: true, seats: ["smart","balanced"], capabilities: {json:true,tools:true,vision:false,reasoning:true} },
+      { id: "Qwen/Qwen3-32B", displayName: "Qwen 3 32B (DeepInfra)", enabled: true, seats: ["balanced","fast"], capabilities: {json:true,tools:true,vision:false,reasoning:true} },
+    ],
+  },
   {
     id: "anthropic",
     label: "Anthropic Claude",
@@ -988,7 +1082,7 @@ export const PROVIDER_CATALOG: ProviderCatalogMeta[] = [
   {
     id: "custom",
     label: "Custom OpenAI Endpoint",
-    blurb: "Any OpenAI-compatible URL (FreeLLMAPI instance, Ollama, vLLM, LiteLLM, DeepSeek, Mistral).",
+    blurb: "Any OpenAI-compatible URL (FreeLLMAPI instance, Ollama, vLLM, LiteLLM, DeepSeek).",
     style: "openai_compat",
     baseUrl: "",
     modelsPath: "/models",
@@ -1017,10 +1111,7 @@ const PROVIDER_BY_ID = new Map<GatewayProviderId, ProviderCatalogMeta>(
 
 const LEGACY_BASE_URLS: Record<string, string> = {
   deepseek: "https://api.deepseek.com/v1",
-  mistral: "https://api.mistral.ai/v1",
   xai: "https://api.x.ai/v1",
-  together: "https://api.together.xyz/v1",
-  fireworks: "https://api.fireworks.ai/inference/v1",
   perplexity: "https://api.perplexity.ai",
   numes: "https://api.numes.ai/api/v1",
 };
@@ -1032,6 +1123,9 @@ export function normalizeGatewayProviderId(raw: unknown): {
   const clean = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (clean === "gemini") return { provider: "google" };
   if (clean === "zhipu" || clean === "z.ai" || clean === "z-ai") return { provider: "zai" };
+  if (["sambanova_cloud","samba_nova","samba"].includes(clean)) return { provider: "sambanova" };
+  if (["hf","hugging_face","hugging-face"].includes(clean)) return { provider: "huggingface" };
+  if (["deep_infra","deep-infra"].includes(clean)) return { provider: "deepinfra" };
   if (PROVIDER_BY_ID.has(clean as GatewayProviderId)) {
     return { provider: clean as GatewayProviderId };
   }
@@ -1054,6 +1148,8 @@ export function guessGatewayProvider(rawKey: string): GatewayProviderId | null {
   if (k.startsWith("gsk_")) return "groq";
   if (k.startsWith("csk-")) return "cerebras";
   if (k.startsWith("sk-or-")) return "openrouter";
+  if (k.startsWith("hf_")) return "huggingface";
+  if (k.startsWith("fw_")) return "fireworks";
   if (k.startsWith("sk-ant-")) return "anthropic";
   if (k.startsWith("sk-proj-") || k.startsWith("sk-")) return "openai";
   return null;
