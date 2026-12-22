@@ -57,6 +57,7 @@ import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
 import { hasVerifiedEmail } from "./email-gate";
+import { fallbackSuggestedReply } from "./suggested-reply-fallback";
 import { assessResearchCompleteness } from "./research-completeness";
 import { hasCompleteResearch, researchQueueDiagnostics, sortResearchQueue } from "./research-batch";
 import { buildResearchLeadPatch } from "./research-persist";
@@ -1435,7 +1436,15 @@ export async function runSyncBatch(uid: string, limit = 15): Promise<BatchResult
         classification: analysis.classification,
         summary: analysis.summary,
         recommended_action: `${actionTag} ${analysis.recommended_action}`.trim(),
-        draft_reply: analysis.suggested_reply ?? analysis.draft_reply,
+        draft_reply:
+          (analysis.suggested_reply || analysis.draft_reply || "").trim() ||
+          fallbackSuggestedReply({
+            classification: analysis.classification,
+            body: full.body || full.snippet,
+            business: matchedLead.business,
+            contactName: matchedLead.contact_name,
+            senderName: settings.sender_name,
+          }),
       });
 
       // Halt or snooze unsent active follow-ups for this prospect immediately

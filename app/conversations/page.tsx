@@ -130,6 +130,9 @@ export default function ConversationsPage() {
   const [draftBusy, setDraftBusy] = useState<string | null>(null);
   const [savedDraftAt, setSavedDraftAt] = useState<Record<string, string>>({});
   const [savedDraftBody, setSavedDraftBody] = useState<Record<string, string>>({});
+  const [suggestionBusy, setSuggestionBusy] = useState<string | null>(null);
+  const [suggestionError, setSuggestionError] = useState<Record<string, string>>({});
+  const suggestionAttempted = useRef<Set<string>>(new Set());
 
   /**
    * Pick up drafts saved from any device: a reply draft is a message row with
@@ -655,6 +658,42 @@ export default function ConversationsPage() {
     }
   };
 
+  /**
+   * Backfill / regenerate the suggested reply. Replies synced before
+   * suggestions were generated on sync have draft_reply = null; opening one
+   * generates it automatically (AI with provider failover, deterministic
+   * fallback server-side) and persists it on the reply row.
+   */
+  const generateSuggestion = useCallback(
+    async (reply: ReplyRow, force = false) => {
+      if (suggestionBusy) return;
+      setSuggestionBusy(reply.id);
+      setSuggestionError((current) => ({ ...current, [reply.id]: "" }));
+      try {
+        const res = await authedPost<{ suggestedReply: string; source: string }>(
+          "/api/conversations/suggested-reply",
+          { replyId: reply.id, force },
+        );
+        const text = (res.suggestedReply ?? "").trim();
+        if (!text) throw new Error("No suggestion was returned. Try again.");
+        setReplies((current) =>
+          current.map((r) => (r.id === reply.id ? { ...r, draft_reply: text } : r)),
+        );
+        setDrafts((current) =>
+          current[reply.id]?.trim() && !force
+            ? current
+            : { ...current, [reply.id]: text },
+        );
+        if (force) setNotice("Suggested reply regenerated — edit it before sending.");
+      } catch (err) {
+        setSuggestionError((current) => ({ ...current, [reply.id]: errorMessage(err) }));
+      } finally {
+        setSuggestionBusy(null);
+      }
+    },
+    [suggestionBusy],
+  );
+
   const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -663,6 +702,15 @@ export default function ConversationsPage() {
       setError("Copy failed. Select the text and copy it manually.");
     }
   };
+
+  // Auto-generate a missing suggestion when a reply is opened.
+  useEffect(() => {
+    const reply = activeReply;
+    if (!reply || reply.draft_reply?.trim()) return;
+    if (suggestionAttempted.current.has(reply.id)) return;
+    suggestionAttempted.current.add(reply.id);
+    void generateSuggestion(reply);
+  }, [activeReply, generateSuggestion]);
 
   return (
     <main className="page">
@@ -811,15 +859,25 @@ export default function ConversationsPage() {
                     </p>
                   ) : null}
 
-                  {reply.draft_reply && (
-                    <div style={{ marginBottom: 10 }}>
-                      <div className="label" style={{ marginBottom: 4 }}>
-                        Suggested reply
-                      </div>
+                  <div style={{ marginBottom: 10 }}>
+                    <div className="label" style={{ marginBottom: 4 }}>
+                      Suggested reply
+                    </div>
+                    {reply.draft_reply ? (
                       <pre className="pre" style={{ background: "var(--surface)" }}>
                         {reply.draft_reply}
                       </pre>
-                      <div className="row" style={{ marginTop: 6 }}>
+                    ) : (
+                      <p className="tiny" style={{ margin: 0 }}>
+                        {suggestionBusy === reply.id
+                          ? "Generating a suggested reply…"
+                          : suggestionError[reply.id]
+                            ? `Could not generate a suggestion: ${suggestionError[reply.id]}`
+                            : "No suggestion yet for this reply."}
+                      </p>
+                    )}
+                    <div className="row" style={{ marginTop: 6, gap: 6, flexWrap: "wrap" }}>
+                      {reply.draft_reply && (
                         <button
                           className="btn btn-sm"
                           onClick={() => void copy(reply.draft_reply ?? "")}
@@ -827,9 +885,21 @@ export default function ConversationsPage() {
                         >
                           Copy reply
                         </button>
-                      </div>
+                      )}
+                      <button
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => void generateSuggestion(reply, Boolean(reply.draft_reply))}
+                        disabled={suggestionBusy === reply.id}
+                        type="button"
+                      >
+                        {suggestionBusy === reply.id
+                          ? "Generating…"
+                          : reply.draft_reply
+                            ? "Regenerate suggestion"
+                            : "Generate suggested reply"}
+                      </button>
                     </div>
-                  )}
+                  </div>
 
                   {reply.lead_id && (threads[reply.lead_id]?.length ?? 0) > 0 && (
                     <details style={{ marginBottom: 8 }}>

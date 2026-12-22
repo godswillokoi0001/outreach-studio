@@ -19,6 +19,9 @@ import { isBounceOrDaemonMessage } from "./gmail-bounce";
 import { sanitizeId, clampReqStr, clampStr } from "./outreach-utils";
 import { supabaseServer } from "./supabase-server";
 import type { DetectedBounceNoticeInput } from "./scheduler-server";
+import { fallbackSuggestedReply, generateSuggestedReplyServer, type GeneratedSuggestedReply } from "./suggested-reply";
+import { getSupabaseSettingsServer } from "./supabase-server";
+import type { Lead, Message } from "./types";
 
 const GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me";
 const GMAIL_TIMEOUT_MS = 18_000;
@@ -87,6 +90,12 @@ export interface ReplySyncDeps {
   updateLeadStatus: (ownerId: string, leadId: string, status: string, nowIso: string) => Promise<void>;
   insertAuditLog: (ownerId: string, row: Record<string, unknown>) => Promise<void>;
   reconcileBounces: (ownerId: string, token: string, bounces: DetectedBounceNoticeInput[]) => Promise<void>;
+  generateSuggestedReply?: (input: {
+    ownerId: string;
+    replyText: string;
+    classification: string;
+    lead: ReplySyncLead;
+  }) => Promise<GeneratedSuggestedReply>;
   nowMs?: () => number;
 }
 
@@ -315,6 +324,24 @@ function defaultDeps(): ReplySyncDeps {
         force: true,
       });
     },
+    generateSuggestedReply: async ({ ownerId, replyText, classification, lead }) => {
+      const settings = await getSupabaseSettingsServer(ownerId).catch(() => null);
+      return generateSuggestedReplyServer({
+        ownerId,
+        replyText,
+        classification,
+        lead: {
+          id: lead.id,
+          business: lead.business,
+          contact_name: lead.contact_name,
+          email: lead.email,
+          email_norm: lead.email_norm,
+          status: lead.status,
+        } as Partial<Lead> & { id: string },
+        settings,
+        threadMessages: [] as Message[],
+      });
+    },
     nowMs: () => Date.now(),
   };
 }
@@ -437,7 +464,49 @@ export async function syncGmailRepliesForOwner(
     const receivedAt = new Date(Number(full.internalDate) || nowMs).toISOString();
     const replyId = sanitizeId(full.id, "rep");
     const snippet = (full.snippet ?? bodyText ?? "").replace(/\s+/g, " ").trim().slice(0, 1000);
-    const { classification, isOptOut } = classifyReplyFast(`${headers.subject ?? ""}\n${bodyText || snippet}`);
+    const fast = classifyReplyFast(`${headers.subject ?? ""}\n${bodyText || snippet}`);
+    const isOptOut = fast.isOptOut;
+    // Suggested reply is generated NOW (AI with provider failover, then a
+    // deterministic fallback). Previously draft_reply was inserted null and,
+    // because the row then counted as already-synced, no suggestion ever
+    // appeared in Conversations. In tests without an injected generator we
+    // use the pure fallback so no provider is called.
+    let generated: GeneratedSuggestedReply;
+    try {
+      generated = deps.generateSuggestedReply && !(testReplySyncDeps && !testReplySyncDeps.generateSuggestedReply)
+        ? await deps.generateSuggestedReply({
+            ownerId,
+            replyText: bodyText || snippet,
+            classification: fast.classification,
+            lead: matchedLead,
+          })
+        : {
+            suggestedReply: fallbackSuggestedReply({
+              classification: fast.classification,
+              body: bodyText || snippet,
+              business: matchedLead.business,
+              contactName: matchedLead.contact_name,
+            }),
+            classification: fast.classification,
+            summary: null,
+            recommendedAction: null,
+            source: "fallback" as const,
+          };
+    } catch {
+      generated = {
+        suggestedReply: fallbackSuggestedReply({
+          classification: fast.classification,
+          body: bodyText || snippet,
+          business: matchedLead.business,
+          contactName: matchedLead.contact_name,
+        }),
+        classification: fast.classification,
+        summary: null,
+        recommendedAction: null,
+        source: "fallback",
+      };
+    }
+    const classification = generated.classification || fast.classification;
 
     await deps.insertReply(ownerId, {
       id: replyId,
@@ -451,9 +520,11 @@ export async function syncGmailRepliesForOwner(
       body: clampStr(bodyText || snippet, 16000),
       received_at: receivedAt,
       classification,
-      summary: snippet.slice(0, 240) || "Prospect replied.",
-      recommended_action: isOptOut ? "Unsubscribe and keep stopped." : "Review and answer in Conversations.",
-      draft_reply: null,
+      summary: generated.summary || snippet.slice(0, 240) || "Prospect replied.",
+      recommended_action:
+        generated.recommendedAction ||
+        (isOptOut ? "Unsubscribe and keep stopped." : "Review and answer in Conversations."),
+      draft_reply: generated.suggestedReply || null,
       handled: false,
       created_at: nowIso,
       updated_at: nowIso,

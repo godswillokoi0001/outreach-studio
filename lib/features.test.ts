@@ -5450,20 +5450,20 @@ test("open tracking ignores the sender, prefetchers, scanners and immediate hits
     decideOpen({
       cookieNames: [],
       headers,
-      sentAt: new Date(Date.now() - 120_000).toISOString(),
+      sentAt: new Date(Date.now() - 10 * 60_000).toISOString(),
       senderIpHash: senderHash,
       requestIpHash: senderHash,
     }).reason,
     "same_ip",
   );
 
-  // A real recipient, two minutes later, from another IP: record it.
+  // A real recipient, after the grace window, from another IP: record it.
   assert.equal(
     decideOpen({
       cookieNames: [],
       headers,
       userAgent: "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15",
-      sentAt: new Date(Date.now() - 120_000).toISOString(),
+      sentAt: new Date(Date.now() - 10 * 60_000).toISOString(),
       senderIpHash: senderHash,
       requestIpHash: hashSenderIp("198.51.100.7"),
     }).record,
@@ -13033,7 +13033,7 @@ test("scheduled planning steps past minutes the queue already holds", async () =
   assert.equal(instants[0], new Date(now.getTime() + 2 * 60_000).toISOString());
 });
 
-test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and the first 60s", async () => {
+test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and the first 5 minutes", async () => {
   const {
     decideOpen,
     hashSenderIp,
@@ -13042,13 +13042,13 @@ test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and t
     OPEN_PIXEL_HEADERS,
   } = await import("./tracking-guard");
 
-  assert.equal(IMMEDIATE_OPEN_GRACE_MS, 60_000);
+  assert.equal(IMMEDIATE_OPEN_GRACE_MS, 5 * 60_000);
   assert.equal(Buffer.from(OPEN_PIXEL_GIF_BASE64, "base64").length, 43);
   assert.equal(OPEN_PIXEL_HEADERS["Content-Type"], "image/gif");
   assert.match(OPEN_PIXEL_HEADERS["Cache-Control"], /no-store/);
 
   const headers = { get: () => null };
-  const sentAt = new Date(Date.now() - 59_000).toISOString();
+  const sentAt = new Date(Date.now() - 4 * 60_000).toISOString();
   assert.deepEqual(
     decideOpen({ cookieNames: [], headers, userAgent: "Mozilla/5.0", sentAt }),
     { record: false, reason: "too_soon" },
@@ -13058,7 +13058,7 @@ test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and t
       cookieNames: [],
       headers,
       userAgent: "Mozilla/5.0",
-      sentAt: new Date(Date.now() - 61_000).toISOString(),
+      sentAt: new Date(Date.now() - 6 * 60_000).toISOString(),
     }).record,
     true,
   );
@@ -13067,7 +13067,7 @@ test("open tracking returns a 43-byte GIF and ignores self-opens, scanners and t
       cookieNames: [],
       headers,
       userAgent: "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
-      sentAt: new Date(Date.now() - 61_000).toISOString(),
+      sentAt: new Date(Date.now() - 6 * 60_000).toISOString(),
     }).record,
     true,
   );
@@ -15118,7 +15118,7 @@ test("permanentlyDeleteMessages removes rows cleanly after cleaning refs, Studio
   }
 });
 
-test("open tracking GET handler enforces all anti-self-open layers and allows delayed external opens >= 60s", async () => {
+test("open tracking GET handler enforces all anti-self-open layers and allows delayed external opens after 5 minutes", async () => {
   const { __configureOpenTrackingDepsForTests } = await import("./open-tracking");
   const { GET: trackByIdGet } = await import("../app/api/track/open/[trackingId]/route");
   const { buildOpenPixelUrl } = await import("./outreach-utils");
@@ -15160,7 +15160,7 @@ test("open tracking GET handler enforces all anti-self-open layers and allows de
   );
 
   let recordedCount = 0;
-  let activeSentAt = new Date(Date.now() - 55_000).toISOString();
+  let activeSentAt = new Date(Date.now() - 2 * 60_000).toISOString();
   const senderActiveIp = "198.51.100.77";
   const senderActiveIpHash = hashSenderIp(senderActiveIp)!;
 
@@ -15190,7 +15190,7 @@ test("open tracking GET handler enforces all anti-self-open layers and allows de
       loadSenderIpHashes: async (ownerId) => (ownerId === "u1" ? [senderActiveIpHash] : []),
     });
 
-    // 1. Hit within 60s grace window -> ignored, returns 43-byte GIF
+    // 1. Hit within 5-minute grace window (owner self-check) -> ignored, returns 43-byte GIF
     const earlyReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
       headers: { "user-agent": "Mozilla/5.0 (compatible; GoogleImageProxy)" },
     });
@@ -15200,8 +15200,8 @@ test("open tracking GET handler enforces all anti-self-open layers and allows de
     assert.equal((await earlyRes.arrayBuffer()).byteLength, 43);
     assert.equal(recordedCount, 0);
 
-    // Move past 60s window
-    activeSentAt = new Date(Date.now() - 65_000).toISOString();
+    // Move past 5-minute window
+    activeSentAt = new Date(Date.now() - 6 * 60_000).toISOString();
 
     // 2. Hit carrying owner's session cookie -> ignored as sender_session
     const cookieReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
@@ -15233,7 +15233,7 @@ test("open tracking GET handler enforces all anti-self-open layers and allows de
     await trackByIdGet(sameIpReq, { params: Promise.resolve({ trackingId: "trk-uuid-123" }) });
     assert.equal(recordedCount, 0);
 
-    // 5. Real external delayed prospect open >= 60s via Gmail GoogleImageProxy -> recorded!
+    // 5. Real external delayed prospect open after grace via Gmail GoogleImageProxy -> recorded!
     const realReq = new NextRequest("https://www.knowrevo.site/api/track/open/trk-uuid-123", {
       headers: { "user-agent": "Mozilla/5.0 (Windows NT 5.1) via ggpht.com GoogleImageProxy" },
     });
@@ -15378,6 +15378,9 @@ test("syncGmailRepliesForOwner emits email_replied alert, cancels queued followu
     assert.equal(res.bouncesDetected, 1);
     assert.equal(bounceCount, 1);
     assert.equal(insertedReplies.length, 1);
+    // Suggested reply must exist immediately after sync (was draft_reply: null).
+    assert.equal(typeof insertedReplies[0]?.draft_reply, "string");
+    assert.ok(String(insertedReplies[0]?.draft_reply).trim().length > 20);
     assert.deepEqual(cancelledCalls, [["m_fu1"]]);
     assert.equal(auditLogs.length, 1);
     assert.equal(auditLogs[0]?.action, "email_replied");

@@ -6,6 +6,8 @@ import {
   AUTH_COOKIE_PATTERN,
   clientIpFromHeaders,
   hashSenderIp,
+  hashUserAgent,
+  recordActiveOwnerFingerprint,
   recordActiveSenderIpHash,
 } from "./tracking-guard";
 
@@ -90,6 +92,14 @@ export async function verifyRequest(req: NextRequest): Promise<AuthUser> {
   const cacheKey = authCacheKey(token);
   const cachedAuth = authCache.get(cacheKey);
   if (cachedAuth && cachedAuth.expires > Date.now()) {
+    // Still refresh the owner self-open fingerprint on cache hits, so the
+    // sender's current IP/browser is always excluded from open tracking.
+    const ipHash = hashSenderIp(clientIpFromHeaders(req.headers));
+    if (ipHash) {
+      const uaHash = hashUserAgent(req.headers.get("user-agent"));
+      recordActiveOwnerFingerprint(cachedAuth.user.ownerId, ipHash, uaHash);
+      void persistActiveSenderIpHash(cachedAuth.user.ownerId, ipHash, uaHash).catch(() => undefined);
+    }
     return cachedAuth.user;
   }
   if (cachedAuth) authCache.delete(cacheKey);
@@ -119,8 +129,10 @@ export async function verifyRequest(req: NextRequest): Promise<AuthUser> {
   // Record active hashed sender IP (24h TTL) to block non-proxy self-opens.
   const requestIpHash = hashSenderIp(clientIpFromHeaders(req.headers));
   if (requestIpHash) {
+    const uaHash = hashUserAgent(req.headers.get("user-agent"));
     recordActiveSenderIpHash(ownerId, requestIpHash);
-    void persistActiveSenderIpHash(ownerId, requestIpHash).catch(() => undefined);
+    recordActiveOwnerFingerprint(ownerId, requestIpHash, uaHash);
+    void persistActiveSenderIpHash(ownerId, requestIpHash, uaHash).catch(() => undefined);
   }
 
   // Enforce suspension immediately across every authenticated route.
