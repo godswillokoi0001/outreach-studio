@@ -91,6 +91,7 @@ import {
   type BulkApproveScope,
 } from "@/lib/approval";
 import { isVerifiedSent } from "@/lib/send-counts";
+import { dailyCapState, sentTodayUtcCount, settingsDailyCap } from "@/lib/daily-cap";
 import { isFailureUnfixable, readFailureDiagnosisFromMessage } from "@/lib/send-failure";
 import { diagnoseHeldMessage, summarizeHeld, type HeldDiagnosis } from "@/lib/held-diagnosis";
 import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-rerun-client";
@@ -375,7 +376,8 @@ export default function ReviewPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [emailFooter, setEmailFooter] = useState("");
   const [loading, setLoading] = useState(true);
-  const [dailyCap, setDailyCap] = useState(200);
+  const [dailyCap, setDailyCap] = useState<number | null>(null);
+  const [capResult, setCapResult] = useState<{ sentToday: number; dailyCap: number; nextEligibleAt: string | null; day: string } | null>(null);
   const [schedulePlan, setSchedulePlan] = useState<{
     ids: string[];
     summary: string;
@@ -414,7 +416,7 @@ export default function ReviewPage() {
       setCampaigns(c);
       setLeads(l);
       setMessages(m);
-      setDailyCap(settings.daily_limit ?? 200);
+      setDailyCap(settingsDailyCap(settings.daily_limit));
       // Sidebar badge + held counts re-verify after every approve/check
       // reload, instead of waiting for the badge poll.
       window.dispatchEvent(new Event("os:counts-refresh"));
@@ -439,7 +441,7 @@ export default function ReviewPage() {
         setLeads(l);
         setMessages(m);
         setEmailFooter(settings.email_footer ?? "");
-        setDailyCap(settings.daily_limit ?? 200);
+        setDailyCap(settingsDailyCap(settings.daily_limit));
         setLoading(false);
       },
       (err) => {
@@ -878,14 +880,40 @@ export default function ReviewPage() {
     () => inCampaign.filter((m) => clockMs > 0 && m.status === "scheduled" && m.scheduled_for && new Date(m.scheduled_for).getTime() <= clockMs),
     [clockMs, inCampaign],
   );
+  const sentTodayLocal = useMemo(
+    () => (clockMs > 0 ? sentTodayUtcCount(messages, clockMs) : 0),
+    [clockMs, messages],
+  );
+  const capState = useMemo(() => {
+    const todayKey = clockMs > 0 ? new Date(clockMs).toISOString().slice(0, 10) : "";
+    const resultToday = capResult && capResult.day === todayKey ? capResult : null;
+    return dailyCapState({
+      sentToday: Math.max(sentTodayLocal, resultToday?.sentToday ?? 0),
+      dailyCap: resultToday?.dailyCap ?? dailyCap,
+      scheduled: initialMessages,
+      nowMs: clockMs,
+    });
+  }, [capResult, clockMs, dailyCap, initialMessages, sentTodayLocal]);
   const lastDueFlushAt = useRef(0);
   useEffect(() => {
-    if (loading || dueScheduled.length === 0 || document.visibilityState !== "visible") return;
+    if (loading || capState.reached || dueScheduled.length === 0 || document.visibilityState !== "visible") return;
     const now = Date.now();
     if (now - lastDueFlushAt.current < 90_000) return;
     lastDueFlushAt.current = now;
-    void processDueScheduledSends(user.uid, { limit: 8 }).then(() => void reload()).catch((err) => setError(errorMessage(err)));
-  }, [dueScheduled.length, loading, reload, user.uid]);
+    void processDueScheduledSends(user.uid, { limit: 8 })
+      .then((result) => {
+        if (result.dailyCapReached && result.dailyCap) {
+          setCapResult({
+            sentToday: result.sentToday ?? result.dailyCap,
+            dailyCap: result.dailyCap,
+            nextEligibleAt: result.nextEligibleAt ?? result.nextDueAt,
+            day: new Date().toISOString().slice(0, 10),
+          });
+        }
+        return reload();
+      })
+      .catch((err) => setError(errorMessage(err)));
+  }, [capState.reached, dueScheduled.length, loading, reload, user.uid]);
 
   const nextBatchIds = useMemo(
     () =>
@@ -1420,7 +1448,7 @@ export default function ReviewPage() {
         kind: message.kind,
         step: message.step,
       })),
-      capacity: { usedToday: 0, dailyCap },
+      capacity: { usedToday: capState.sentToday, dailyCap: capState.dailyCap },
       bookedSlots: initialMessages
         .filter((m) => m.status === "scheduled" && m.scheduled_for)
         .map((m) => m.scheduled_for),
@@ -1431,7 +1459,7 @@ export default function ReviewPage() {
       nextAt: plan.nextAt,
       summary: describeScheduleBatch({
         plan,
-        dailyCap,
+        dailyCap: capState.dailyCap,
         requested: targets.length,
         excludedCount: selection.excluded.length,
       }),
@@ -2723,12 +2751,14 @@ export default function ReviewPage() {
             {tab === "scheduled" && counts.scheduled > 0 && (
               <div className="row" style={noticeStrip(dueScheduled.length > 0 ? "warn" : "neutral")}>
                 <span className="tiny muted">
-                  {dueScheduled.length > 0 ? (
+                  {capState.reached ? (
+                    <strong style={{ color: "var(--bad)" }}>{capState.banner} </strong>
+                  ) : dueScheduled.length > 0 ? (
                     <strong style={{ color: "var(--bad)" }}>
                       {dueScheduled.length} due now ·{" "}
                     </strong>
                   ) : null}
-                  {counts.scheduled} scheduled, one minute apart · up to {dailyCap} a day
+                  {counts.scheduled} scheduled, one minute apart{capState.reached ? "" : ` · ${capState.banner}`}
                 </span>
                 <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                   <button
@@ -2745,14 +2775,23 @@ export default function ReviewPage() {
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"
-                      disabled={busy !== null}
+                      disabled={busy !== null || capState.reached}
+                      title={capState.reached ? capState.banner : undefined}
                       onClick={() => {
-                        if (busy !== null) return;
+                        if (busy !== null || capState.reached) return;
                         lastDueFlushAt.current = Date.now();
                         setBusy("send_due");
                         setError(null);
                         void processDueScheduledSends(user.uid, { limit: 5 })
                           .then(async (result) => {
+                            if (result.dailyCapReached && result.dailyCap) {
+                              setCapResult({
+                                sentToday: result.sentToday ?? result.dailyCap,
+                                dailyCap: result.dailyCap,
+                                nextEligibleAt: result.nextEligibleAt ?? result.nextDueAt,
+                                day: new Date().toISOString().slice(0, 10),
+                              });
+                            }
                             await reload();
                             if (result.sentCount > 0) {
                               toast.success(
@@ -2775,7 +2814,7 @@ export default function ReviewPage() {
                           .finally(() => setBusy(null));
                       }}
                     >
-                      {busy === "send_due" ? "Sending due…" : `Send due now (${dueScheduled.length})`}
+                      {busy === "send_due" ? "Sending due…" : capState.reached ? "Daily cap reached" : `Send due now (${dueScheduled.length})`}
                     </button>
                   )}
                 </div>
