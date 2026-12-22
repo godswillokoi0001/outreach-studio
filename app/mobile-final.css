@@ -339,3 +339,93 @@
   .stat-value { font-size: 20px; }
   .btn { font-size: 13px; }
 }
+
+/* ==========================================================================
+   Round 2 (2026-12-22): overlapping / overfloating layers.
+   Measured at 390x844 with every floating layer visible at once:
+   FAB x toast 48x44, FAB x savebar 48x48, agent-mini off-screen left
+   (x=-2) over the tab bar, signal x toast, and an open action menu
+   running to x=554 (off the right edge). One bottom-stack order now:
+   tab bar (0-56) -> FAB + toasts clear of it -> agent chip above ->
+   signals under the header. Menus become bottom sheets. One z scale:
+   header 40, tabbar 45, fab 46, toast 65, signal 66, agent-mini 67,
+   menu sheet 90, menu sheet (nav) 95, modal/drawer 100, confirm 110,
+   ai-block 120, agent dock 130.
+   ========================================================================== */
+
+@media (max-width: 1023px) {
+  .m-header { z-index: 40; }
+  .m-tabbar { z-index: 45; }
+  body .operator-fab { z-index: 46; }
+
+  /* Toasts sit beside the FAB column, never on top of it. */
+  body .toast-stack {
+    left: 12px; right: 72px; bottom: calc(68px + env(safe-area-inset-bottom));
+    align-items: stretch; z-index: 65; max-width: none;
+  }
+  body .toast { width: 100%; padding: 12px 14px; }
+
+  /* Open/reply signals live under the header, away from toasts + FAB. */
+  body .signal-stack {
+    inset: calc(134px + env(safe-area-inset-top)) 12px auto 12px;
+    align-items: stretch; z-index: 66;
+  }
+  body .signal-toast { width: 100%; }
+
+  /* Operator progress chip: full-width row above FAB/toast slot,
+     never off-screen, never over the tab bar. */
+  body .agent-mini {
+    left: 12px; right: 12px; top: calc(62px + env(safe-area-inset-top)); bottom: auto;
+    max-width: none; z-index: 67; padding: 8px 10px; min-height: 48px;
+  }
+
+  /* Sticky bars clear the sticky header above and the FAB below. */
+  body .bulk-bar, body .selection-bar, body .review-selection-bar {
+    position: sticky; top: calc(62px + env(safe-area-inset-top)); z-index: 30;
+  }
+  body .st-savebar { bottom: calc(68px + env(safe-area-inset-bottom)); margin-right: 60px; z-index: 44; }
+
+  /* One z scale for overlays; FAB/tab bar step aside under them. */
+  body .modal-backdrop, body .slide-over-backdrop { z-index: 100; }
+  body .confirm-backdrop { z-index: 110; }
+  body .ai-block-backdrop { z-index: 120; }
+  body .m-sheet-backdrop { z-index: 94; }
+  body .m-sheet { z-index: 95; }
+  body .agent-dock { z-index: 130; }
+  body:has(.action-menu, .menu-panel) .operator-fab,
+  body:has(.modal-backdrop, .slide-over-backdrop, .confirm-backdrop,
+           .ai-block-backdrop, .m-sheet, .agent-dock) .operator-fab,
+  body:has(.modal-backdrop, .slide-over-backdrop, .confirm-backdrop,
+           .ai-block-backdrop, .agent-dock) .m-tabbar {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  /* Menus are bottom sheets: anchored to the viewport, so a trigger in
+     a left grid cell can never push the panel off the right edge or
+     get clipped by a card. Above the tab bar, below modals. */
+  body .action-menu, body .menu-panel, body .theme-menu, body .geo-pop {
+    position: fixed; left: 12px; right: 12px; top: auto;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    width: auto; min-width: 0; max-width: none;
+    max-height: min(62dvh, calc(100dvh - 140px));
+    overflow-y: auto; z-index: 90; border-radius: 14px; padding: 8px;
+    box-shadow: var(--shadow-menu);
+  }
+  body .menu-wrap, body .action-layer, body .action-more, body .action-split {
+    z-index: auto;
+  }
+  /* Cards no longer create competing stacking contexts over menus. */
+  body .card, body .table-wrap { z-index: auto; }
+
+  /* Drawer/modal decision bars: solid, above scrolling copy, and the
+     sheet content gets clearance so the last row is never hidden. */
+  body .review-drawer-actions, body .slide-over-foot { z-index: 6; }
+  body .ai-block-modal, body .confirm-modal {
+    width: calc(100vw - 24px); max-height: calc(100dvh - 32px);
+  }
+  .ai-block-actions .btn, .confirm-actions .btn {
+    flex: 1 1 auto; justify-content: center; min-height: 44px;
+  }
+}

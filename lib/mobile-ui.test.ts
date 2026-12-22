@@ -37,3 +37,22 @@ test("campaigns, settings and drawers stack full-width on phones", () => {
   assert.match(css, /body \.modal, body \.dialog, body \.slide-over, body \.drawer, body \.review-drawer/);
   assert.match(css, /height: 100dvh/);
 });
+
+test("round2: floating layers have one bottom-stack order, no FAB collisions", () => {
+  assert.match(css, /\.toast-stack \{[^}]*right: 72px; bottom: calc\(68px/);
+  assert.match(css, /\.agent-mini \{[^}]*top: calc\(62px/);
+  assert.match(css, /\.signal-stack \{[^}]*inset: calc\(134px/);
+  assert.match(css, /\.st-savebar \{ bottom: calc\(68px[^}]*margin-right: 60px/);
+});
+
+test("round2: menus are viewport bottom sheets, never off the right edge", () => {
+  assert.match(css, /\.action-menu, body \.menu-panel[^}]*position: fixed; left: 12px; right: 12px/);
+  assert.match(css, /bottom: calc\(64px \+ env\(safe-area-inset-bottom\)\)/);
+});
+
+test("round2: one overlay z scale, FAB/tabbar hide under modals", () => {
+  assert.match(css, /\.modal-backdrop, body \.slide-over-backdrop \{ z-index: 100; \}/);
+  assert.match(css, /\.ai-block-backdrop \{ z-index: 120; \}/);
+  assert.match(css, /body:has\(\.action-menu, \.menu-panel\) \.operator-fab/);
+  assert.match(css, /\.bulk-bar, body \.selection-bar[^}]*top: calc\(62px/);
+});
