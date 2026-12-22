@@ -1421,6 +1421,9 @@ export default function ReviewPage() {
         step: message.step,
       })),
       capacity: { usedToday: 0, dailyCap },
+      bookedSlots: initialMessages
+        .filter((m) => m.status === "scheduled" && m.scheduled_for)
+        .map((m) => m.scheduled_for),
     });
     setSchedulePlan({
       ids: selection.ids,

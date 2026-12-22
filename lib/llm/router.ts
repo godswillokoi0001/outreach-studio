@@ -123,6 +123,7 @@ export function clearRouterStateForTests(): void {
   keyModelCooldowns.clear();
   googleGroundingBlockedKeys.clear();
   latencyEwma.clear();
+  outcomeEwma.clear();
   quarantinedModels.clear();
 }
 
@@ -131,6 +132,27 @@ export function clearRouterStateForTests(): void {
  * slow must lose to a fast one, not keep winning on seat name alone.
  */
 const latencyEwma = new Map<string, number>();
+/**
+ * Observed outcome EWMA per (key, model). Admin showed Google #1 at 18%
+ * success while Cerebras sat at #8 with 100%: seat/tier scoring alone kept
+ * retrying the failing provider first after each short cooldown. Outcomes
+ * now move ranking — a repeatedly failing model sinks behind a proven one,
+ * and recovers as successes land. In-memory per instance; health status in
+ * DB remains the durable signal.
+ */
+const outcomeEwma = new Map<string, { ewma: number; samples: number }>();
+export function recordCandidateOutcome(keyId: string, modelId: string, ok: boolean): void {
+  const signature = `${keyId}:${modelId}`;
+  const prev = outcomeEwma.get(signature);
+  const value = ok ? 1 : 0;
+  outcomeEwma.set(signature, {
+    ewma: prev === undefined ? value : prev.ewma * 0.7 + value * 0.3,
+    samples: (prev?.samples ?? 0) + 1,
+  });
+}
+export function getCandidateOutcome(keyId: string, modelId: string): { ewma: number; samples: number } | null {
+  return outcomeEwma.get(`${keyId}:${modelId}`) ?? null;
+}
 
 export function recordCandidateLatency(keyId: string, modelId: string, latencyMs: number): void {
   if (!Number.isFinite(latencyMs) || latencyMs <= 0) return;
@@ -352,6 +374,7 @@ export function isCandidateCoolingDown(key: AdminAiKeyRecord, modelId: string, n
 }
 
 export function recordCandidateSuccess(key: AdminAiKeyRecord, modelId: string): void {
+  recordCandidateOutcome(key.id, modelId, true);
   keyModelCooldowns.delete(`${key.id}:${modelId}`);
   if (key.healthStatus !== "healthy" || key.cooldownStep > 0 || key.cooldownUntil) {
     key.healthStatus = "healthy";
@@ -373,6 +396,7 @@ export function recordCandidateFailure(
   err: GatewayProviderError,
   now = Date.now(),
 ): { healthStatus: KeyHealthStatus; cooldownMs: number } {
+  recordCandidateOutcome(key.id, modelId, false);
   const errSummary = `${err.status}: ${err.message}`.slice(0, 260);
 
   // 401/403 -> key itself is invalid/rejected -> bench until credentials change
@@ -879,6 +903,12 @@ export function rankPoolCandidates(input: {
       if (observedLatency) {
         const divisor = input.taskType === "fast" ? 60 : 150;
         score -= Math.min(90, Math.round(observedLatency / divisor));
+      }
+
+      // 3c. Observed outcomes: proven success outranks repeated failure.
+      const outcome = outcomeEwma.get(`${key.id}:${model.id}`);
+      if (outcome && outcome.samples >= 3) {
+        score += Math.round((outcome.ewma - 0.5) * 360);
       }
 
       // 4. Task-seat alignment (smart / balanced / fast)

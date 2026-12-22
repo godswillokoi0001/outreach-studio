@@ -78,6 +78,20 @@ function dayKey(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
+/**
+ * Standard prime slot when no recipient timezone is known: next weekday
+ * 14:00 UTC (09:00 US Eastern / 15:00 Lagos). Unknown location must never
+ * mean "now + 5 minutes" — that sent follow-ups at 4 AM Lagos because the
+ * initial email had itself gone out early.
+ */
+export function nextStandardPrimeMs(fromMs: number): number {
+  const d = new Date(fromMs);
+  d.setUTCHours(14, 0, 0, 0);
+  if (d.getTime() < fromMs) d.setUTCDate(d.getUTCDate() + 1);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() + 1);
+  return d.getTime();
+}
+
 function windowFor(profile: AudienceProfile, weekday: number) {
   return profile.windows.find((window) => window.days.includes(weekday)) ?? null;
 }
@@ -129,7 +143,7 @@ function reasonFor(entry: {
 }): { reason: string; localLabel: string | null } {
   if (!entry.timeZone) {
     return {
-      reason: "No location on file, so it goes out at the next safe moment.",
+      reason: "No location on file, so it goes at the next standard prime slot (14:00 UTC weekday).",
       localLabel: null,
     };
   }
@@ -176,6 +190,15 @@ export function planEmailSchedule(input: {
   if (respectCap && input.capacity.usedToday > 0) {
     usedPerDay.set(todayUtc, input.capacity.usedToday);
   }
+  // Already-scheduled mail counts against the cap on ITS day. Seeding only
+  // "sent today" let separate batches stack 41 emails on a 25/day cap.
+  if (respectCap) {
+    for (const minute of bookedMinutes) {
+      const key = dayKey(new Date(minute * MINUTE_MS));
+      if (key === todayUtc && input.capacity.usedToday > 0) continue;
+      usedPerDay.set(key, (usedPerDay.get(key) ?? 0) + 1);
+    }
+  }
   const takenPerWindow = new Map<string, number>();
   const entries: SchedulePlanEntry[] = [];
   let rolledToNextDay = 0;
@@ -186,9 +209,9 @@ export function planEmailSchedule(input: {
     const timeZone = resolved?.timeZone ?? null;
 
     if (!timeZone) {
-      // No invented timezone: use the sender's next sensible slot (now + 5 min),
-      // stepping past any minute the queue already holds.
-      let atMs = nowMs + 5 * MINUTE_MS;
+      // No invented timezone: next standard prime slot, stepping past any
+      // minute the queue already holds. Never "now + 5" at night.
+      let atMs = nextStandardPrimeMs(nowMs);
       for (
         let guard = 0;
         guard < 600 &&
@@ -203,7 +226,7 @@ export function planEmailSchedule(input: {
         id: candidate.id,
         scheduledFor: new Date(atMs).toISOString(),
         timeZone: null,
-        reason: "No location on file, so it goes out at the next safe moment.",
+        reason: "No location on file, so it goes at the next standard prime slot (14:00 UTC weekday).",
         localLabel: null,
       });
       continue;
@@ -296,17 +319,21 @@ export function snapFollowupToPrimeWindow(input: {
   campaign?: CampaignLike | null;
   earliestDueMs: number;
   now?: Date;
+  /** Timezone the initial email was scheduled in, when lead/campaign lack one. */
+  fallbackTimeZone?: string | null;
 }): FollowupSnap {
   const nowMs = (input.now ?? new Date()).getTime();
   const fromMs = Math.max(input.earliestDueMs, nowMs);
-  const resolved = resolveLeadTimezoneDetail(input.lead, input.campaign);
+  const resolved =
+    resolveLeadTimezoneDetail(input.lead, input.campaign) ??
+    (input.fallbackTimeZone ? { timeZone: input.fallbackTimeZone } : null);
   const profile = classifyAudienceSchedule(input.lead, input.campaign);
 
   if (!resolved) {
     return {
-      scheduledFor: new Date(fromMs + 5 * MINUTE_MS).toISOString(),
+      scheduledFor: new Date(nextStandardPrimeMs(fromMs)).toISOString(),
       timeZone: null,
-      reason: "Follow-up due — no location on file, so it goes at the next safe moment.",
+      reason: "Follow-up due — no location on file, so it goes at the next standard prime slot (14:00 UTC weekday).",
     };
   }
 
