@@ -191,9 +191,16 @@ function describeApiError(parsed: unknown): string | null {
 /** Last ETag + body per GET path, for conditional (304) re-reads. */
 const etagCache = new Map<string, { etag: string; parsed: unknown }>();
 
+export function rowsFromDataResponse(data: unknown): Record<string, unknown>[] {
+  if (!data || typeof data !== "object") return [];
+  const rows = (data as { rows?: unknown }).rows;
+  return Array.isArray(rows) ? (rows as Record<string, unknown>[]) : [];
+}
+
 async function api<T>(
   path: string,
   init?: RequestInit & { timeoutMs?: number | null },
+  retriedUnconditional = false,
 ): Promise<T> {
   const token = await getAccessToken();
   if (!token) throw new Error("Sign in with Google to continue.");
@@ -207,7 +214,7 @@ async function api<T>(
     callerSignal ?? undefined,
   );
   const isGet = !requestInit.method || requestInit.method === "GET";
-  const conditional = isGet ? etagCache.get(path) : undefined;
+  const conditional = isGet && !retriedUnconditional ? etagCache.get(path) : undefined;
   let res: Response;
   try {
     res = await fetch(path, {
@@ -237,6 +244,15 @@ async function api<T>(
     parsed = text ? JSON.parse(text) : null;
   } catch {
     parsed = null;
+  }
+  if (isGet && res.ok && (parsed === null || typeof parsed !== "object")) {
+    // A 200 with an empty/non-JSON body (truncated list response, stale
+    // conditional cache) used to flow through as `null` and crash every
+    // list screen with "Cannot read properties of null (reading 'rows')".
+    // Never cache it; retry once without If-None-Match, then fail readably.
+    etagCache.delete(path);
+    if (!retriedUnconditional) return api<T>(path, init, true);
+    throw new Error("The workspace returned an empty response. Please retry in a moment.");
   }
   if (isGet && res.ok) {
     const etag = res.headers.get("etag");
@@ -378,7 +394,7 @@ async function readRowsPage(
     total?: number | null;
     hasMore?: boolean;
   }>(`/api/data?${params.toString()}`, { timeoutMs: options?.timeoutMs });
-  const rows = data.rows ?? [];
+  const rows = rowsFromDataResponse(data);
   return {
     rows,
     total: typeof data.total === "number" ? data.total : null,
@@ -419,7 +435,7 @@ async function readRows(table: string, options?: ReadOptions): Promise<Record<st
 export async function fetchOwnerAggregates(): Promise<OwnerAggregates | null> {
   try {
     const data = await api<{ aggregates?: OwnerAggregates }>("/api/data?aggregates=1");
-    return data.aggregates ?? null;
+    return data?.aggregates ?? null;
   } catch {
     return null;
   }
@@ -485,7 +501,7 @@ export async function countDocs(
   if (options?.handled !== undefined) params.set("handled", options.handled ? "1" : "0");
   try {
     const data = await api<{ count?: number }>(`/api/data?${params.toString()}`);
-    return typeof data.count === "number" ? data.count : 0;
+    return typeof data?.count === "number" ? data.count : 0;
   } catch {
     return 0;
   }
@@ -501,7 +517,7 @@ export async function getDoc(ref: DocumentReference): Promise<DocumentSnapshot> 
     const data = await api<{ row?: Record<string, unknown> | null }>(
       `/api/data?table=${encodeURIComponent(ref.table)}&id=${encodeURIComponent(ref.id)}`,
     );
-    row = data.row ?? null;
+    row = data?.row ?? null;
     rowCache.set(key, { rows: row ? [row] : [], at: Date.now() });
   }
   return {

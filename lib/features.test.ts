@@ -15444,10 +15444,10 @@ test("ensureNextAutoFollowUp chains Initial -> FU1..FU5 (+1,+3,+5,+7,+14d), snap
     updated_at: "2026-12-04T15:00:00Z",
   };
 
-  // Chain FU1 (+1d snapped past Sat/Sun/Mon -> Tue Dec 8), FU2 (+3d), FU3 (+5d), FU4 (+7d), FU5 (+14d)
+  // Chain FU1..FU5 at 1,3,5,7,14 days after the FIRST email (gaps 1,2,2,2,7)
   const history: Message[] = [initialMsg];
   const generatedBodies: string[] = [];
-  const expectedGaps = [1, 3, 5, 7, 14];
+  const expectedGaps = [1, 2, 2, 2, 7];
   let prevSentMs = Date.parse(initialMsg.sent_at!);
 
   for (let fuIdx = 0; fuIdx < 5; fuIdx += 1) {

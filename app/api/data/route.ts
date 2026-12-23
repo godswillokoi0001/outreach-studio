@@ -400,7 +400,7 @@ export async function GET(req: NextRequest) {
 
     // Probe-cache: unchanged table → cached body, ~100 bytes of egress
     // instead of the full list. Signature mismatch/age falls through.
-    const cacheKey = `${user.ownerId}|${table}|${id ?? "list"}|${columns}|${params.get("order") ?? ""}|${window.limit}|${window.offset}|${includeInternal ? 1 : 0}`;
+    const cacheKey = `${user.ownerId}|${table}|${id ?? "list"}|${columns}|${params.get("order") ?? ""}|${window.limit}|${window.offset}|${includeInternal ? 1 : 0}|${params.get("exclude_category_prefix") ?? ""}`;
     const signature = await probeTableSignature(table, user.ownerId, id, includeInternal);
     if (signature) {
       const cached = listCache.get(cacheKey, signature);

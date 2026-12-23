@@ -314,6 +314,17 @@ export interface FollowupSnap {
  * Snap a due follow-up forward into the prospect's next prime window. A due
  * date alone would land at 2 AM or on a church's Sunday; this never does.
  */
+/** Owner-chosen Christmas hold: follow-ups due 24–26 Dec 2026 (prospect-local)
+ * move to Monday 28 Dec 2026, same local time, then prime-window snap applies
+ * (15:00 Lagos = 09:00 US Eastern morning). Initial emails are unaffected. */
+export function applyChristmasFollowUpHoldMs(fromMs: number, timeZone?: string | null): number {
+  const parts = zonedParts(new Date(fromMs), timeZone || "UTC");
+  if (parts.year === 2026 && parts.month === 12 && parts.day >= 24 && parts.day <= 26) {
+    return fromMs + (28 - parts.day) * 86_400_000;
+  }
+  return fromMs;
+}
+
 export function snapFollowupToPrimeWindow(input: {
   lead: LeadLike | null;
   campaign?: CampaignLike | null;
@@ -323,10 +334,13 @@ export function snapFollowupToPrimeWindow(input: {
   fallbackTimeZone?: string | null;
 }): FollowupSnap {
   const nowMs = (input.now ?? new Date()).getTime();
-  const fromMs = Math.max(input.earliestDueMs, nowMs);
   const resolved =
     resolveLeadTimezoneDetail(input.lead, input.campaign) ??
     (input.fallbackTimeZone ? { timeZone: input.fallbackTimeZone } : null);
+  const fromMs = applyChristmasFollowUpHoldMs(
+    Math.max(input.earliestDueMs, nowMs),
+    resolved?.timeZone ?? null,
+  );
   const profile = classifyAudienceSchedule(input.lead, input.campaign);
 
   if (!resolved) {

@@ -33,6 +33,7 @@ import {
   balanceRewritePronouns,
   deriveRewriteJobOutcome,
   enforceRewriteLength,
+  ensureOptOutFooter,
   filterReviewableMessageIds,
   rewriteContactBlocker,
   runDeterministicRewriteAudit,
@@ -1632,7 +1633,9 @@ Analysis steps: 1) populate analysis and chosenPattern with reasons tied to the 
       senderRole: snap.settings.sender_role,
     });
     candidateSubject = repairedDraft.subject;
-    candidateBody = repairedDraft.body;
+    candidateBody = snap.settings.include_opt_out_footer === true && message.kind !== "reply"
+      ? ensureOptOutFooter(repairedDraft.body)
+      : repairedDraft.body;
     haveCandidate = true;
     subjectOptions = Array.from(
       new Set(

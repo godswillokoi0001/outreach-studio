@@ -41,6 +41,7 @@ import {
   getAutopilotMission,
   getAutopilotMissionById,
   heartbeatAutopilotMission,
+  listQueuedAutopilotItems,
   listAutopilotMissions,
   listRunnableMissions,
   requeueAutopilotItem,
@@ -409,6 +410,119 @@ async function runRewriteMission(
   };
 }
 
+/** Promote a Gatekeeper-passed (hash-pinned) email per mission goal. */
+async function promotePassed(
+  item: AutopilotMissionItem,
+  mission: AutopilotMission,
+  ownerId: string,
+  name: string,
+): Promise<ItemOutcome> {
+  const client = supabaseServer;
+  if (!client || !item.message_id) throw new Error("The workspace database is not configured.");
+  const nowIso = new Date().toISOString();
+  if (mission.goal === "research_and_rewrite") {
+    const { error } = await client.from("messages")
+      .update({ status: "pending_approval", updated_at: nowIso } as never)
+      .eq("owner_id", ownerId).eq("id", item.message_id);
+    if (error) throw new Error(`Could not save the draft: ${error.message}`);
+    return { kind: "completed", repaired: true, summary: `Auto-repaired ${name} — passed Gatekeeper, waiting in Awaiting approval.` };
+  }
+  const { error: approveError } = await client.from("messages")
+    .update({ status: "approved", approved_at: nowIso, updated_at: nowIso } as never)
+    .eq("owner_id", ownerId).eq("id", item.message_id)
+    .eq("gatekeeper_status", "passed");
+  if (approveError) throw new Error(`Could not approve the email: ${approveError.message}`);
+  if (mission.goal === "full_to_approved") {
+    return { kind: "completed", repaired: true, summary: `Auto-repaired ${name} — passed Gatekeeper and moved to Approved.` };
+  }
+  const schedule = await scheduleEmailsForBestWindows(ownerId, {
+    messageIds: [item.message_id], statuses: ["approved"],
+  });
+  if (schedule.scheduled < 1) {
+    return { kind: "held", summary: `Approved ${name}, but it could not be scheduled yet: ${schedule.info}`, error: schedule.info };
+  }
+  return { kind: "completed", repaired: true, summary: `Auto-repaired ${name} — passed Gatekeeper and scheduled.` };
+}
+
+/**
+ * Deterministic greeting sweep over queued items BEFORE any AI stage and
+ * even while providers cool down: greeting-only blockers are repaired to
+ * "Hello team,", Gatekeeper-passed and promoted with zero AI calls, so a
+ * provider outage can never stall the whole mission at 0 of N again.
+ * Items with other blockers stay queued for research/rewrite.
+ */
+async function deterministicGreetingSweep(
+  mission: AutopilotMission,
+): Promise<{ mission: AutopilotMission; completed: number; held: number }> {
+  let current = mission;
+  let completed = 0;
+  let held = 0;
+  if (mission.goal === "research_only" || !supabaseServer) return { mission: current, completed, held };
+  const queued = await listQueuedAutopilotItems(mission.id, 24).catch(() => []);
+  const withMessage = queued.filter((item) => item.message_id);
+  if (withMessage.length === 0) return { mission: current, completed, held };
+  const repair = await repairGreetingBlockersBeforeApproval({
+    ownerId: mission.owner_id,
+    messageIds: withMessage.map((item) => item.message_id as string),
+  }).catch(() => null);
+  if (!repair || (repair.ready.length === 0 && repair.held.length === 0)) {
+    return { mission: current, completed, held };
+  }
+  const leadIds = Array.from(new Set(withMessage.map((i) => i.lead_id).filter(Boolean))) as string[];
+  const { data: leadRows } = leadIds.length
+    ? await supabaseServer.from("leads").select("*").eq("owner_id", mission.owner_id).in("id", leadIds)
+    : { data: [] as unknown[] };
+  const leads = new Map(((leadRows ?? []) as Record<string, unknown>[]).map((row) => [String(row.id ?? ""), row as unknown as Lead] as const));
+  for (const item of withMessage) {
+    const name = labelFor(item.lead_id ? leads.get(item.lead_id) ?? null : null, item.lead_id);
+    if (repair.ready.includes(item.message_id as string)) {
+      const outcome = await promotePassed(item, current, mission.owner_id, name).catch(
+        (error): ItemOutcome => ({ kind: "held", summary: `Held — ${name}: ${error instanceof Error ? error.message : String(error)}`, error: String(error) }),
+      );
+      if (outcome.kind === "completed") {
+        completed += 1;
+        await updateMissionItem(mission.owner_id, item.id, {
+          status: "completed", processingStartedAt: null, lastError: null,
+          outcome: outcome.summary, step: null, repairAttempts: 1,
+        });
+        const next = await updateMission(mission.owner_id, current, {
+          increment: { completed_items: 1, auto_repaired_items: 1 },
+          consecutiveFailures: 0, lastError: null,
+          activity: { text: outcome.summary, tone: "ok" },
+        });
+        if (next) current = next;
+      } else if (outcome.kind === "held") {
+        held += 1;
+        await updateMissionItem(mission.owner_id, item.id, {
+          status: "held", processingStartedAt: null, lastError: outcome.error,
+          outcome: outcome.summary, step: null,
+        });
+        const next = await updateMission(mission.owner_id, current, {
+          increment: { held_items: 1 },
+          activity: { text: outcome.summary, tone: "warn" },
+        });
+        if (next) current = next;
+      }
+    } else {
+      const heldEntry = repair.held.find((entry) => entry.id === item.message_id);
+      if (heldEntry) {
+        held += 1;
+        const reason = heldEntry.reasons[0] ?? "Recipient email could not be verified.";
+        await updateMissionItem(mission.owner_id, item.id, {
+          status: "held", processingStartedAt: null, lastError: reason,
+          outcome: `Held — ${name}: ${reason}`, step: null,
+        });
+        const next = await updateMission(mission.owner_id, current, {
+          increment: { held_items: 1 },
+          activity: { text: `Held — ${name}: ${reason}`, tone: "warn" },
+        });
+        if (next) current = next;
+      }
+    }
+  }
+  return { mission: current, completed, held };
+}
+
 async function releaseUnprocessed(ownerId: string, items: AutopilotMissionItem[]): Promise<void> {
   for (const item of items) {
     await requeueAutopilotItem(ownerId, item.id, {
@@ -491,6 +605,12 @@ export async function processAutopilotTick(input: {
   const ownerId = mission.owner_id;
   const now = Date.now();
 
+  // Deterministic greeting sweep first — including during provider
+  // cooldown, which previously returned before any item could progress.
+  const sweep = await deterministicGreetingSweep(mission).catch(() => null);
+  if (sweep) mission = sweep.mission;
+  const sweepDone = sweep ? sweep.completed + sweep.held : 0;
+
   // Wake up from a rate-limit nap when its window has passed.
   if (mission.status === "cooling_down") {
     const until = mission.paused_until ? Date.parse(mission.paused_until) : 0;
@@ -498,11 +618,20 @@ export async function processAutopilotTick(input: {
       // Heartbeat: the UI distinguishes "cooling down, driver alive" from
       // "waiting for the scheduler" by mission.updated_at.
       await heartbeatAutopilotMission(ownerId, mission.id);
+      const finishedSweep = sweepDone > 0 ? await maybeFinishMission(ownerId, mission) : null;
       return {
         ...empty,
         missions: [mission.id],
-        coolingDown: true,
-        message: "AI providers are cooling down — this mission resumes automatically.",
+        processed: sweepDone,
+        completed: sweep?.completed ?? 0,
+        held: sweep?.held ?? 0,
+        autoRepaired: sweep?.completed ?? 0,
+        coolingDown: !finishedSweep,
+        message: finishedSweep
+          ? finishedSweep.last_activity_log ?? "Mission complete."
+          : sweepDone > 0
+            ? `${sweepDone} greeting-blocked email(s) fixed without AI; the rest resume when providers recover.`
+            : "AI providers are cooling down — this mission resumes automatically.",
       };
     }
     const resumed = await updateMission(ownerId, mission, {

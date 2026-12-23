@@ -397,6 +397,24 @@ export async function claimItemsWithClient(
   return ((data ?? []) as Record<string, unknown>[]).map(mapItem);
 }
 
+/** Queued items for the deterministic greeting sweep (no claim needed:
+ * repair is idempotent and promote updates are owner/status scoped). */
+export async function listQueuedAutopilotItems(
+  missionId: string,
+  limit = 24,
+): Promise<AutopilotMissionItem[]> {
+  const client = requireClient();
+  const { data, error } = await client
+    .from("autopilot_mission_items")
+    .select("*")
+    .eq("mission_id", missionId)
+    .eq("status", "queued")
+    .order("created_at", { ascending: true })
+    .limit(limit);
+  if (error) return [];
+  return ((data ?? []) as Record<string, unknown>[]).map(mapItem);
+}
+
 export async function claimAutopilotItems(
   missionId: string,
   limit = 2,

@@ -19,7 +19,7 @@ test("opt-out footer toggle survives the browser API payload allowlist", () => {
 test("opt-out footer toggle survives reading stored settings back", () => {
   assert.equal(toSettings({ include_opt_out_footer: true }).include_opt_out_footer, true);
   assert.equal(toSettings({ include_opt_out_footer: false }).include_opt_out_footer, false);
-  assert.equal(toSettings({}).include_opt_out_footer, false);
+  assert.equal(toSettings({}).include_opt_out_footer, true, "missing opt-out setting defaults ON");
 });
 
 test("every Settings field survives normalize + API payload mapping", () => {

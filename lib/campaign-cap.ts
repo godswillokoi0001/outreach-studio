@@ -13,7 +13,7 @@ import { startOfUtcDayMs } from "./daily-cap";
  * ceiling (the AI planner is already told send_limit must never exceed it),
  * and a campaign may set itself lower, never higher.
  */
-export const DEFAULT_CAMPAIGN_DAILY_CAP = 50;
+export const DEFAULT_CAMPAIGN_DAILY_CAP = 200;
 
 export function clampCampaignCap(value: unknown): number | null {
   const parsed = Number(value);
