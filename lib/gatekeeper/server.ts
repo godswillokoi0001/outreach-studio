@@ -60,6 +60,10 @@ function mapMessageRow(row: Record<string, unknown>): GatekeeperMessageInput {
       row.gatekeeper_report && typeof row.gatekeeper_report === "object"
         ? (row.gatekeeper_report as GatekeeperReport)
         : null,
+    gatekeeper_status: row.gatekeeper_status ? String(row.gatekeeper_status) : null,
+    gatekeeper_verified_hash: row.gatekeeper_verified_hash
+      ? String(row.gatekeeper_verified_hash)
+      : null,
   };
 }
 
@@ -350,7 +354,10 @@ function deterministicGreetingCandidate(input: {
     website: lead.website ?? null,
     email: lead.email ?? null,
   });
-  if (!repair.changed) return null;
+  // Fixed-point sanitize/verify: protocol normalisation can change the
+  // sign-off/subject, and sanitising that result can change it again. The
+  // hash must pin the exact copy every later stage (approve, schedule, send)
+  // sees unchanged, so iterate until candidate === protocol-normalised copy.
   let candidate = sanitizeGatekeeperCopy({
     subject: message.subject ?? "",
     body: repair.body,
@@ -368,11 +375,22 @@ function deterministicGreetingCandidate(input: {
     senderRole,
     allowCallAsk: false,
   });
-  if (
-    !verdict.passed &&
-    (verdict.normalizedSubject !== candidate.subject || verdict.normalizedBody !== candidate.body)
-  ) {
-    candidate = { subject: verdict.normalizedSubject, body: verdict.normalizedBody };
+  for (let i = 0; i < 3; i += 1) {
+    if (
+      verdict.normalizedSubject === candidate.subject &&
+      verdict.normalizedBody === candidate.body
+    ) break;
+    const next = sanitizeGatekeeperCopy({
+      subject: verdict.normalizedSubject,
+      body: verdict.normalizedBody,
+      lead,
+      senderName,
+      senderCompany,
+      senderRole,
+    });
+    if (!next) break;
+    if (next.subject === candidate.subject && next.body === candidate.body) break;
+    candidate = next;
     verdict = verifyGatekeeperCopy({
       message: { ...message, subject: candidate.subject, body: candidate.body },
       lead,
@@ -382,6 +400,21 @@ function deterministicGreetingCandidate(input: {
       allowCallAsk: false,
     });
   }
+  const copyChanged =
+    candidate.subject !== (message.subject ?? "") || candidate.body !== (message.body ?? "");
+  const priorReasons = message.priorReport?.reasons ?? [];
+  const greetingOnlyPrior =
+    priorReasons.length > 0 && priorReasons.every((reason) => /greeting/i.test(reason));
+  const storedHash =
+    message.gatekeeper_verified_hash || message.priorReport?.verifiedContentHash || "";
+  const hashMismatch =
+    Boolean(storedHash) &&
+    storedHash !== contentHash(message.subject ?? "", message.body ?? "");
+  // A clean "Hello team," greeting with a stale held verdict / stale hash
+  // (manual or autofix edit after the verdict) must still re-verify here:
+  // returning null left bulk approve at 0/N with a hash mismatch forever.
+  // Unchanged copy with other prior blockers stays untouched for AI/human.
+  if (!repair.changed && !copyChanged && !greetingOnlyPrior && !hashMismatch) return null;
   return { candidate, verdict };
 }
 
@@ -515,7 +548,7 @@ export async function repairGreetingBlockersBeforeApproval(input: {
 
   // Bounded parallelism: a 66-email greeting-only bulk approval must finish
   // inside the approve route budget without 66 sequential round-trips.
-  const CONCURRENCY = 8;
+  const CONCURRENCY = 16;
   for (let i = 0; i < ids.length; i += CONCURRENCY) {
     await Promise.all(ids.slice(i, i + CONCURRENCY).map((id) => attempt(id).catch(() => undefined)));
   }

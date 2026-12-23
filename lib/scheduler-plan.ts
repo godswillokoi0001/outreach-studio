@@ -211,7 +211,7 @@ export function planEmailSchedule(input: {
     if (!timeZone) {
       // No invented timezone: next standard prime slot, stepping past any
       // minute the queue already holds. Never "now + 5" at night.
-      let atMs = nextStandardPrimeMs(nowMs);
+      let atMs = applyChristmasHoldMs(nextStandardPrimeMs(nowMs), null);
       for (
         let guard = 0;
         guard < 600 &&
@@ -226,13 +226,13 @@ export function planEmailSchedule(input: {
         id: candidate.id,
         scheduledFor: new Date(atMs).toISOString(),
         timeZone: null,
-        reason: "No location on file, so it goes at the next standard prime slot (14:00 UTC weekday).",
+        reason: "No location on file, so it goes at the next standard prime slot (14:00 UTC weekday), held over Christmas to Mon 28 Dec when due 24-26 Dec.",
         localLabel: null,
       });
       continue;
     }
 
-    let baseMs = baseInstant(profile, timeZone, nowMs);
+    let baseMs = applyChristmasHoldMs(baseInstant(profile, timeZone, nowMs), timeZone);
     let sequence = 0;
     let chosen: number | null = null;
     let rolled = false;
@@ -265,7 +265,7 @@ export function planEmailSchedule(input: {
       const nextBase = nextWindowAfter(profile, timeZone, baseMs);
       if (nextBase === null) break;
       if (dayKey(new Date(nextBase)) !== dayKey(new Date(baseMs))) rolled = true;
-      baseMs = nextBase;
+      baseMs = applyChristmasHoldMs(nextBase, timeZone);
       sequence = 0;
     }
 
@@ -273,10 +273,12 @@ export function planEmailSchedule(input: {
     // but it also must not land outside a prime window ("now + 2h" sent
     // mail at 4 AM recipient time). Take the next prime window after the
     // lookahead instead, stepping past any minute already booked.
-    let atMs =
+    let atMs = applyChristmasHoldMs(
       chosen ??
-      nextWindowAfter(profile, timeZone, nowMs + MAX_LOOKAHEAD_DAYS * 24 * 60 * MINUTE_MS) ??
-      nowMs + 2 * 60 * MINUTE_MS;
+        nextWindowAfter(profile, timeZone, nowMs + MAX_LOOKAHEAD_DAYS * 24 * 60 * MINUTE_MS) ??
+        nowMs + 2 * 60 * MINUTE_MS,
+      timeZone,
+    );
     if (chosen === null) {
       for (
         let guard = 0;
@@ -314,16 +316,18 @@ export interface FollowupSnap {
  * Snap a due follow-up forward into the prospect's next prime window. A due
  * date alone would land at 2 AM or on a church's Sunday; this never does.
  */
-/** Owner-chosen Christmas hold: follow-ups due 24–26 Dec 2026 (prospect-local)
- * move to Monday 28 Dec 2026, same local time, then prime-window snap applies
- * (15:00 Lagos = 09:00 US Eastern morning). Initial emails are unaffected. */
-export function applyChristmasFollowUpHoldMs(fromMs: number, timeZone?: string | null): number {
+/** Owner-chosen Christmas hold: initial AND follow-up emails due 24–26 Dec
+ * 2026 (prospect-local) move to Monday 28 Dec 2026, same local time, then
+ * prime-window snap applies (15:00 Lagos = 09:00 US Eastern morning). */
+export function applyChristmasHoldMs(fromMs: number, timeZone?: string | null): number {
   const parts = zonedParts(new Date(fromMs), timeZone || "UTC");
   if (parts.year === 2026 && parts.month === 12 && parts.day >= 24 && parts.day <= 26) {
     return fromMs + (28 - parts.day) * 86_400_000;
   }
   return fromMs;
 }
+
+export const applyChristmasFollowUpHoldMs = applyChristmasHoldMs;
 
 export function snapFollowupToPrimeWindow(input: {
   lead: LeadLike | null;

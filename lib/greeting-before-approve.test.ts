@@ -202,3 +202,32 @@ test("greeting repair is wired before approve eligibility and autopilot research
   const store = readFileSync(new URL("./store.ts", import.meta.url), "utf8");
   assert.match(store, /"\/api\/emails\/approve"[\s\S]{0,400}timeoutMs: 55_000/);
 });
+
+test("clean Hello team greeting with stale held verdict/hash re-verifies in bulk repair", async () => {
+  const { rows, leads } = fixture(66);
+  for (const row of rows.values()) {
+    row.body = body("Hello team,");
+    row.gatekeeper_verified_hash = "0".repeat(64);
+    row.gatekeeper_report = {
+      reasons: ["Greeting uses an unverified name (Pastor New) instead of the verified contact name."],
+      verifiedContentHash: "0".repeat(64),
+      autoFixAttempts: 3,
+      cantBeFixed: true,
+    };
+  }
+  const { server, auditCalls } = await configure(rows, leads);
+  try {
+    const result = await server.repairGreetingBlockersBeforeApproval({
+      ownerId: "owner-1",
+      messageIds: [...rows.keys()],
+    });
+    assert.equal(result.ready.length, 66, "bulk must not stay 0/66 on stale hash");
+    assert.equal(auditCalls(), 0);
+    for (const row of rows.values()) {
+      assert.equal(row.gatekeeper_status, "passed");
+      assert.equal(row.gatekeeper_verified_hash, contentHash(String(row.subject), String(row.body)));
+    }
+  } finally {
+    reset(server);
+  }
+});

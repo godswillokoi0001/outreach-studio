@@ -4,7 +4,7 @@ import test from "node:test";
 import { campaignDailyCap, DEFAULT_CAMPAIGN_DAILY_CAP } from "./campaign-cap";
 import { rowsFromDataResponse } from "./db-client";
 import { followUpGapDays, normalizeAutoFollowUpSettings } from "./followups/auto-sequence";
-import { applyChristmasFollowUpHoldMs, snapFollowupToPrimeWindow } from "./scheduler-plan";
+import { applyChristmasFollowUpHoldMs, planEmailSchedule, snapFollowupToPrimeWindow } from "./scheduler-plan";
 import { toSettings } from "./store";
 import { DEFAULT_SETTINGS } from "./types";
 
@@ -77,4 +77,25 @@ test("not-interested/opt-out replies suppress permanently on final classificatio
   assert.match(migration, /between 24 and 26/);
   assert.match(migration, /not_interested/);
   assert.match(migration, /update public\.scheduled_followups/);
+});
+
+test("Christmas hold: initial scheduling due 24-26 Dec moves to Mon 28 Dec prime", () => {
+  const plan = planEmailSchedule({
+    candidates: [{ id: "initial-1", lead: null, kind: "initial" }],
+    now: new Date(Date.UTC(2026, 11, 23, 18, 0)), // after Dec 23 standard prime
+    capacity: { usedToday: 0, dailyCap: 200 },
+  });
+  assert.equal(plan.entries[0].scheduledFor, "2026-12-28T14:00:00.000Z");
+});
+
+test("suppressions migration uses bare ON CONFLICT DO NOTHING", () => {
+  for (const name of [
+    "20270215000000_cap_optout_christmas_followups.sql",
+    "20270216000000_suppressions_conflict_christmas_initial.sql",
+  ]) {
+    const migration = read(`../supabase/migrations/${name}`);
+    assert.match(migration, /on conflict do nothing;/);
+    assert.doesNotMatch(migration, /on conflict \(id\) do nothing;/);
+    assert.match(migration, /kind = 'initial'|kind in \('initial', 'followup'\)/);
+  }
 });
