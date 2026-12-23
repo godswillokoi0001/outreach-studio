@@ -69,6 +69,15 @@ export const DEFAULT_AUTO_FOLLOWUP_SETTINGS: AutoFollowUpSettings = {
   cadenceDays: [1, 3, 5, 7, 14],
 };
 
+/** Gap before step N: cadence is days after the first email (1,3,5,7,14),
+ * so step gaps are 1,2,2,2,7 — adding the full cadence value after the
+ * latest send stretched the sequence to ~30 days. */
+export function followUpGapDays(cadenceDays: number[], step: number): number {
+  const at = cadenceDays[step - 1] ?? cadenceDays[cadenceDays.length - 1] ?? 14;
+  const prev = step > 1 ? cadenceDays[step - 2] ?? 0 : 0;
+  return Math.max(1, at - prev);
+}
+
 export const PAUSED_REASON_MARKER = "Paused by user";
 export const STOPPED_MANUAL_MARKER = "Stopped manually from Follow-ups";
 export const CANCELLED_MANUAL_MARKER = "Cancelled by user";
@@ -930,10 +939,7 @@ export async function ensureNextAutoFollowUp(
   ].sort((a, b) => (b.sentAt ?? "").localeCompare(a.sentAt ?? ""));
   const latestSent = sentTimestamps[0];
 
-  const gapDays =
-    autoSettings.cadenceDays[nextFollowUpNumber - 1] ??
-    autoSettings.cadenceDays[autoSettings.cadenceDays.length - 1] ??
-    3;
+  const gapDays = followUpGapDays(autoSettings.cadenceDays, nextFollowUpNumber);
   const baseMs = Date.parse(latestSent?.sentAt ?? input.parentMessage.sent_at ?? input.lead.last_contacted_at ?? "");
   const earliestDueMs = (Number.isFinite(baseMs) ? baseMs : now.getTime()) + gapDays * 86_400_000;
   const snap = snapFollowupToPrimeWindow({
@@ -1577,8 +1583,7 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
 
       const latestSent = sentList[sentList.length - 1];
       const baseMs = Date.parse(latestSent?.sent_at ?? initial.sent_at ?? "");
-      const gapDays =
-        autoSettings.cadenceDays[nextStep - 1] ?? autoSettings.cadenceDays[autoSettings.cadenceDays.length - 1] ?? 14;
+      const gapDays = followUpGapDays(autoSettings.cadenceDays, nextStep);
       const snap = snapFollowupToPrimeWindow({
         lead,
         campaign: null,

@@ -247,7 +247,7 @@ export function toSettings(data: Record<string, unknown>): Settings {
       ai_key_hint: String(data.ai_key_hint ?? ""),
       ai_providers: String(data.ai_providers ?? ""),
       ui_prefs: String(data.ui_prefs ?? ""),
-      include_opt_out_footer: data.include_opt_out_footer === true,
+      include_opt_out_footer: data.include_opt_out_footer === undefined || data.include_opt_out_footer === null ? DEFAULT_SETTINGS.include_opt_out_footer : data.include_opt_out_footer === true,
     };
 }
 

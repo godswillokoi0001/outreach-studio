@@ -320,6 +320,21 @@ function firstParagraph(body: string): string {
   return (rest.split(/\n\s*\n/)[0] ?? rest).slice(0, 400);
 }
 
+/** Append the opt-out line deterministically when the footer setting is ON:
+ * relying on the model to include it held otherwise-good drafts. */
+export function ensureOptOutFooter(body: string): string {
+  const text = String(body ?? "").trimEnd();
+  if (!text || OPTOUT_PHRASE_RE.test(text)) return text;
+  const ps = "P.S. If you'd rather not hear from me again, just reply STOP to opt out.";
+  // Before the sign-off: a PS after the signature makes canonical sign-off
+  // enforcement duplicate the closing.
+  const signOff = text.match(/\n\n(Best|Warmly|Thanks|Thank you|Regards|Kind regards|Cheers|Sincerely),?\n[^\n]{1,60}\s*$/i);
+  if (signOff && signOff.index !== undefined) {
+    return `${text.slice(0, signOff.index)}\n\n${ps}${text.slice(signOff.index)}`;
+  }
+  return `${text}\n\n${ps}`;
+}
+
 const OPTOUT_PHRASE_RE =
   /\b(?:opt[\s-]?out|unsubscribe|stop|no longer|prefer not|let me know if (?:not|you'?d rather)|say (?:no|stop)|drop me a no)\b/i;
 

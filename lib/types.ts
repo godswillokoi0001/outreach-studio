@@ -488,7 +488,7 @@ export interface Settings {
   ai_providers: string;
   /** JSON UI preferences (operator dock mode and panel position) for the account. */
   ui_prefs: string;
-  /** Optional opt-out line in cold email footer (default OFF per plain personal voice). */
+  /** Opt-out line in cold email footer (default ON; owner chose it on). */
   include_opt_out_footer?: boolean;
 }
 
@@ -501,7 +501,7 @@ export const DEFAULT_SETTINGS: Settings = {
   email_footer: "",
   email_template: "executive_clean",
   daily_limit: 200,
-  campaign_limit: 50,
+  campaign_limit: 200,
   interval_seconds: 45,
   send_window_start: 9,
   send_window_end: 17,
@@ -519,7 +519,7 @@ export const DEFAULT_SETTINGS: Settings = {
   ai_key_hint: "",
   ai_providers: "",
   ui_prefs: "",
-  include_opt_out_footer: false,
+  include_opt_out_footer: true,
 };
 
 export const LEAD_STATUS_LABELS: Record<string, string> = {

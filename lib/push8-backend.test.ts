@@ -16,7 +16,7 @@ test("campaign cap is the lower of campaign send_limit and Settings ceiling", ()
   assert.equal(campaignDailyCap({ campaignSendLimit: 10, settingsCampaignLimit: 50 }), 10);
   assert.equal(campaignDailyCap({ campaignSendLimit: null, settingsCampaignLimit: 50 }), 50);
   assert.equal(campaignDailyCap({ campaignSendLimit: 25, settingsCampaignLimit: null }), 25);
-  assert.equal(campaignDailyCap({}), 50);
+  assert.equal(campaignDailyCap({}), 200);
   assert.equal(campaignDailyCap({ campaignSendLimit: 9999, settingsCampaignLimit: 9999 }), 500);
 });
 

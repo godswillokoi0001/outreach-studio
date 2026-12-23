@@ -89,6 +89,7 @@ export interface ReplySyncDeps {
     nowIso: string,
   ) => Promise<number>;
   updateLeadStatus: (ownerId: string, leadId: string, status: string, nowIso: string) => Promise<void>;
+  upsertSuppression?: (ownerId: string, email: string, reason: string, nowIso: string) => Promise<void>;
   insertAuditLog: (ownerId: string, row: Record<string, unknown>) => Promise<void>;
   reconcileBounces: (ownerId: string, token: string, bounces: DetectedBounceNoticeInput[]) => Promise<void>;
   generateSuggestedReply?: (input: {
@@ -321,6 +322,16 @@ function defaultDeps(): ReplySyncDeps {
       if (!supabaseServer) return;
       await supabaseServer.from("audit_logs").insert({ owner_id: ownerId, ...row } as never);
     },
+    upsertSuppression: async (ownerId, email, reason, nowIso) => {
+      if (!supabaseServer || !email) return;
+      // Owner-scoped id: a bare sup_<email> id collides across owners and
+      // the upsert would steal another account's suppression row.
+      const supId = `sup_${ownerId.replace(/[^a-z0-9_-]/gi, "_").slice(0, 40)}_${email.replace(/[^a-z0-9_-]/g, "_").slice(0, 80)}`;
+      await supabaseServer.from("suppressions").upsert(
+        { id: supId, owner_id: ownerId, email, reason, updated_at: nowIso } as never,
+        { onConflict: "id" },
+      );
+    },
     reconcileBounces: async (ownerId, token, bounces) => {
       if (bounces.length === 0) return;
       const { reconcileSentMessagesWithGmail } = await import("./scheduler-server");
@@ -517,6 +528,12 @@ export async function syncGmailRepliesForOwner(
       };
     }
     const classification = generated.classification || fast.classification;
+    // Stop/suppress on the FINAL classification: an AI-classified
+    // unsubscribe/not-interested previously got no suppression (only the
+    // fast regex set isOptOut), so a future campaign could re-email them.
+    const finalClass = classification.toLowerCase();
+    const isNotInterested = finalClass === "not_interested" || fast.classification === "not_interested";
+    const stopPermanently = isOptOut || finalClass === "unsubscribe" || isNotInterested;
 
     await deps.insertReply(ownerId, {
       id: replyId,
@@ -572,13 +589,28 @@ export async function syncGmailRepliesForOwner(
         ownerId,
         matchedLead.id,
         full.threadId ?? null,
-        isOptOut ? "cancelled" : "stopped_replied",
-        isOptOut ? "Stopped automatically — prospect opted out" : "Stopped automatically — prospect replied",
+        stopPermanently ? "cancelled" : "stopped_replied",
+        isOptOut || finalClass === "unsubscribe"
+          ? "Stopped automatically — prospect opted out"
+          : isNotInterested
+            ? "Stopped automatically — prospect not interested"
+            : "Stopped automatically — prospect replied",
         nowIso,
       ).catch(() => 0);
     }
 
-    const nextStatus = isOptOut ? "unsubscribed" : "replied";
+    if (stopPermanently && deps.upsertSuppression) {
+      const addr = (fromEmail || matchedLead.email_norm || matchedLead.email || "").trim().toLowerCase();
+      if (addr) {
+        await deps.upsertSuppression(
+          ownerId,
+          addr,
+          isNotInterested && !isOptOut ? "Replied not interested — do not contact again" : "Opted out by reply",
+          nowIso,
+        ).catch(() => undefined);
+      }
+    }
+    const nextStatus = isOptOut || finalClass === "unsubscribe" ? "unsubscribed" : "replied";
     await deps.updateLeadStatus(ownerId, matchedLead.id, nextStatus, nowIso);
     matchedLead.status = nextStatus;
 
