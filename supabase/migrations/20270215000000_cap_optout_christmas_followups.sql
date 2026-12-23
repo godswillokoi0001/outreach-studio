@@ -50,25 +50,39 @@ where kind = 'followup'
   and extract(month from scheduled_for at time zone 'Africa/Lagos') = 12
   and extract(day from scheduled_for at time zone 'Africa/Lagos') between 24 and 26;
 
+-- Christmas hold for INITIAL emails too: scheduled initials due 24-26 Dec
+-- 2026 move to Mon 28 Dec 2026 at the same time of day.
+update public.messages
+set scheduled_for = scheduled_for
+      + ((28 - extract(day from scheduled_for at time zone 'Africa/Lagos')::int) || ' days')::interval,
+    schedule_reason = coalesce(schedule_reason, '') || ' Held over Christmas (24-26 Dec) to Mon 28 Dec morning by owner choice.',
+    updated_at = now()
+where kind = 'initial'
+  and status = 'scheduled'
+  and scheduled_for is not null
+  and extract(year from scheduled_for at time zone 'Africa/Lagos') = 2026
+  and extract(month from scheduled_for at time zone 'Africa/Lagos') = 12
+  and extract(day from scheduled_for at time zone 'Africa/Lagos') between 24 and 26;
+
 -- Not-interested / opt-out / bounce / reply cleanup: no scheduled follow-up
 -- may remain for a stopped prospect, and not-interested/opt-out addresses are
 -- suppressed permanently so future campaigns cannot re-email them.
 insert into public.suppressions (id, owner_id, email, reason)
-select 'sup_' || md5(owner_id || ':' || lower(email)), owner_id, lower(email),
+select distinct on (owner_id, lower(email)) 'sup_' || md5(owner_id || ':' || lower(email)), owner_id, lower(email),
        'Stopped prospect (unsubscribed/suppressed) — do not contact again'
 from public.leads
 where status in ('unsubscribed', 'suppressed') and email is not null and email <> ''
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.suppressions (id, owner_id, email, reason)
-select 'sup_' || md5(owner_id || ':' || lower(from_email)), owner_id, lower(from_email),
+select distinct on (owner_id, lower(from_email)) 'sup_' || md5(owner_id || ':' || lower(from_email)), owner_id, lower(from_email),
        case when lower(classification) = 'not_interested'
             then 'Replied not interested — do not contact again'
             else 'Opted out by reply' end
 from public.replies
 where lower(coalesce(classification, '')) in ('not_interested', 'unsubscribe')
   and from_email is not null and from_email <> ''
-on conflict (id) do nothing;
+on conflict do nothing;
 
 update public.scheduled_followups f
 set status = case when l.status = 'replied' then 'stopped_replied'

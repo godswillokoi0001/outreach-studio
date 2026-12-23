@@ -136,6 +136,8 @@ export interface GatekeeperMessageInput {
   to_email?: string | null;
   /** Report stored before this check, for sticky fields (spam, attempts). */
   priorReport?: GatekeeperReport | null;
+  gatekeeper_status?: string | null;
+  gatekeeper_verified_hash?: string | null;
 }
 
 export interface GatekeeperDeterministicResult {

@@ -38,7 +38,7 @@ export class ApprovalError extends Error {
 const MESSAGE_COLUMNS =
   "id, lead_id, campaign_id, step, kind, subject, body, status, gatekeeper_status";
 const LEAD_COLUMNS =
-  "id, business, email, email_norm, status, score, score_reason, research, research_at, research_ok, contact_name, website";
+  "id, business, email, email_norm, status, score, score_reason, research, research_at, research_ok, contact_name, contact_name_verified, contact_name_evidence, role, website, email_verified, email_source, email_evidence_url, email_verified_at, do_not_contact";
 const PAGE = 1000;
 const MAX_IDS = 2000;
 

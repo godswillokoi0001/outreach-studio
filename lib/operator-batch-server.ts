@@ -114,7 +114,7 @@ export async function setOperatorMessageStatuses(input: {
     const { data: leadRows } = await supabaseServer
       .from("leads")
       .select(
-        "id, owner_id, business, contact_name, role, email, email_norm, website, status, score, research, research_at, research_ok, do_not_contact, email_verified, email_source, email_evidence_url, email_verified_at",
+        "id, owner_id, business, contact_name, contact_name_verified, contact_name_evidence, role, email, email_norm, website, status, score, research, research_at, research_ok, do_not_contact, email_verified, email_source, email_evidence_url, email_verified_at",
       )
       .eq("owner_id", input.ownerId)
       .in("id", part);
