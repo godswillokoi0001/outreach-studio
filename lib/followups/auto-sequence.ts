@@ -1677,7 +1677,11 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
     for (const f of followUps) {
       if (f.status !== "scheduled" || !f.scheduled_for) continue;
       const dueMs = Date.parse(f.scheduled_for);
-      if (!Number.isFinite(dueMs) || dueMs <= now.getTime()) continue;
+      // Never move an imminent promise: a follow-up due within 24h keeps
+      // its slot even if it sits outside the prime window (e.g. the
+      // Christmas-held Mon 28 Dec 15:00 batch, Monday not being a church
+      // prime day, was being snapped to Tuesday before it could send).
+      if (!Number.isFinite(dueMs) || dueMs <= now.getTime() + 24 * 60 * 60 * 1000) continue;
       const lead = leadById.get(f.lead_id);
       if (!lead) continue;
       const initial = (initialsByLead.get(lead.id) ?? [])[0];
