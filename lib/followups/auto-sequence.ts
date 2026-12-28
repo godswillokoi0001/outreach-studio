@@ -1642,7 +1642,9 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
   // send lane Gatekeeper-rechecks the repaired copy before dispatch.
   {
     const leadById = new Map(leads.map((l) => [l.id, l]));
+    let greetingRepairs = 0;
     for (const f of followUps) {
+      if (greetingRepairs >= 8) break;
       if (f.status !== "scheduled" || !f.body) continue;
       const lead = leadById.get(f.lead_id);
       if (!lead) continue;
@@ -1655,6 +1657,7 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
         email: lead.email,
       });
       if (repairedBody === f.body) continue;
+      greetingRepairs += 1;
       const { data: updated, error: repairError } = await supabaseServer
         .from("scheduled_followups")
         .update({ body: repairedBody, updated_at: now.toISOString() } as never)
@@ -1674,10 +1677,16 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
   // concurrent claim/reschedule always wins and nothing moves earlier.
   if (autoSettings.autoFollowUpEnabled) {
     const leadById = new Map(leads.map((l) => [l.id, l]));
+    let snapRepairs = 0;
     for (const f of followUps) {
+      if (snapRepairs >= 8) break;
       if (f.status !== "scheduled" || !f.scheduled_for) continue;
       const dueMs = Date.parse(f.scheduled_for);
-      if (!Number.isFinite(dueMs) || dueMs <= now.getTime()) continue;
+      // Never move an imminent promise: a follow-up due within 24h keeps
+      // its slot even if it sits outside the prime window (e.g. the
+      // Christmas-held Mon 28 Dec 15:00 batch, Monday not being a church
+      // prime day, was being snapped to Tuesday before it could send).
+      if (!Number.isFinite(dueMs) || dueMs <= now.getTime() + 24 * 60 * 60 * 1000) continue;
       const lead = leadById.get(f.lead_id);
       if (!lead) continue;
       const initial = (initialsByLead.get(lead.id) ?? [])[0];
@@ -1692,6 +1701,7 @@ export async function buildAutoFollowUpsView(ownerId: string): Promise<AutoFollo
       if (!Number.isFinite(snapMs) || snapMs <= dueMs) continue;
       const others = bookedSlots.filter((slot) => slot !== f.scheduled_for);
       const repairedFor = avoidSlotCollision(snap.scheduledFor, others);
+      snapRepairs += 1;
       const { data: updated, error: repairError } = await supabaseServer
         .from("scheduled_followups")
         .update({

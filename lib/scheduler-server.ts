@@ -3683,15 +3683,23 @@ export async function processScheduledBatch(
       summary.skippedReason = "no_due_messages";
       return summary;
     }
-  } else {
-    const probe = options.deps?.hasDueWork
-      ? await options.deps.hasDueWork(now, options.ownerId)
-      : await hasDueScheduledWork(now, options.ownerId);
-    if (!probe.anyDue) {
-      summary.skippedReason = "no_due_items";
-      return summary;
-    }
   }
+  // Probe both lanes up front so the batch limit can be split fairly.
+  // Previously initials claimed the whole limit and follow-ups only got
+  // the remainder, so a due initial queue starved follow-ups forever
+  // (28 Dec: 49 initials sent, 124 due follow-ups sent 0).
+  const probe = options.deps?.hasDueWork
+    ? await options.deps.hasDueWork(now, options.ownerId)
+    : options.deps?.hasDue
+      ? { initialDue: true, followupsDue: true, anyDue: true }
+      : await hasDueScheduledWork(now, options.ownerId);
+  if (!probe.anyDue) {
+    summary.skippedReason = "no_due_items";
+    return summary;
+  }
+  const followUpReserve =
+    probe.initialDue && probe.followupsDue && limit > 1 ? Math.ceil(limit / 2) : 0;
+  const initialLimit = Math.max(1, limit - followUpReserve);
 
   const syncedOwners = new Set<string>();
   const syncPerOwner = async (ownerId: string, laneSummary: WorkerSummary) => {
@@ -3724,7 +3732,7 @@ export async function processScheduledBatch(
   const followUpLaneFn = options.deps?.runFollowUpLane ?? processDueFollowUps;
 
   const initialSummary = await initialLaneFn({
-    limit,
+    limit: initialLimit,
     now,
     ownerId: options.ownerId,
     sessionAccessToken: options.sessionAccessToken,
@@ -3737,7 +3745,11 @@ export async function processScheduledBatch(
     },
   });
 
-  const remainingForFollowUps = Math.max(0, limit - initialSummary.claimed);
+  const remainingForFollowUps = Math.max(
+    followUpReserve,
+    limit - initialSummary.claimed,
+    probe.followupsDue && !probe.initialDue ? limit : 0,
+  );
   const followupsSummary =
     remainingForFollowUps > 0
       ? await followUpLaneFn({
