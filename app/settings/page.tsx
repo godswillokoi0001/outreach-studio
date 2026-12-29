@@ -956,7 +956,7 @@ export default function SettingsPage() {
               </span>
               {dirty && <span className="tiny">Unsaved — use Save settings below.</span>}
             </div>
-            {form.email_footer.trim() && (
+            {(form.email_footer.trim() || form.include_opt_out_footer) && (
               <div>
                 <div className="tiny strong" style={{ marginBottom: 6 }}>
                   Preview
@@ -967,6 +967,7 @@ export default function SettingsPage() {
                     __html: buildOutgoingEmailHtml({
                       body: "Hi there,\n\nA short note about your business goes here.",
                       footer: form.email_footer,
+                      includeOptOutFooter: form.include_opt_out_footer === true,
                       template: form.email_template,
                       appUrl: typeof window !== "undefined" ? window.location.origin : "",
                       senderName: form.sender_name,

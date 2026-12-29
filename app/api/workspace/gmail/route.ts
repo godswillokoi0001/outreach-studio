@@ -652,6 +652,7 @@ export async function POST(req: NextRequest) {
         // Free-form signature text is treated as footer copy, then rendered as
         // clean text links (never an icon or an SVG) by the template renderer.
         footer: [accountFooter, accountSignature].filter(Boolean).join("\n\n"),
+        includeOptOutFooter: linkedKind !== "reply" && accountSettings?.include_opt_out_footer === true,
         template,
         appUrl: publicOrigin,
         senderName,
