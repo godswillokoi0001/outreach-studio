@@ -1637,6 +1637,7 @@ export async function sendWithGmail(input: {
   const templateInput = {
     body: finalBody,
     footer: [settings.email_footer, settings.signature].filter(Boolean).join("\n\n"),
+    includeOptOutFooter: settings.include_opt_out_footer === true,
     template: normalizeEmailTemplate(settings.email_template),
     appUrl: origin,
     senderName: settings.sender_name,
@@ -2447,6 +2448,7 @@ export async function sendFollowUpWithGmail(input: {
   const templateInput = {
     body: exactBody,
     footer: [settings.email_footer, settings.signature].filter(Boolean).join("\n\n"),
+    includeOptOutFooter: settings.include_opt_out_footer === true,
     template: normalizeEmailTemplate(settings.email_template),
     appUrl: origin,
     senderName: settings.sender_name,

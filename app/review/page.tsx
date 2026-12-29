@@ -99,6 +99,7 @@ import { runFixAndRerunFailed, type FixAndRerunLiveState } from "@/lib/fix-and-r
 import { scheduleApprovedWithAutoFix, type ScheduleApprovedLiveState } from "@/lib/schedule-approved-client";
 import { FixAndRerunReport } from "@/components/ui/FixAndRerunReport";
 import { formatEmailHtml, stripTrackingPixels } from "@/lib/email-format";
+import { OPT_OUT_FOOTER_LINE, hasOptOutLine } from "@/lib/email-template";
 import {
   buildLiveKnowledgeDigest,
   cancelScheduledMessages,
@@ -382,6 +383,7 @@ export default function ReviewPage() {
   const [leads, setLeads] = useState<Lead[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [emailFooter, setEmailFooter] = useState("");
+  const [includeOptOutFooter, setIncludeOptOutFooter] = useState(false);
   const [loading, setLoading] = useState(true);
   const [dailyCap, setDailyCap] = useState<number | null>(null);
   const [capResult, setCapResult] = useState<{ sentToday: number; dailyCap: number; nextEligibleAt: string | null; day: string } | null>(null);
@@ -448,6 +450,7 @@ export default function ReviewPage() {
         setLeads(l);
         setMessages(m);
         setEmailFooter(settings.email_footer ?? "");
+        setIncludeOptOutFooter(settings.include_opt_out_footer === true);
         setDailyCap(settingsDailyCap(settings.daily_limit));
         setLoading(false);
       },
@@ -4048,12 +4051,12 @@ export default function ReviewPage() {
 
                 <EmailBodyEditor value={drawerGate?.readOnly ? review.body ?? "" : body} onChange={setBody} minHeight={260} readOnly={Boolean(drawerGate?.readOnly)} />
 
-                {emailFooter.trim() && (
+                {(emailFooter.trim() || includeOptOutFooter) && (
                   <div className="footer-preview">
                     <div className="tiny strong" style={{ marginBottom: 6 }}>
                       Footer added when this is sent
                     </div>
-                    <div dangerouslySetInnerHTML={{ __html: formatEmailHtml(emailFooter) }} />
+                    <div dangerouslySetInnerHTML={{ __html: formatEmailHtml([emailFooter.trim(), includeOptOutFooter && !hasOptOutLine(`${body}\n${emailFooter}`) ? OPT_OUT_FOOTER_LINE : ""].filter(Boolean).join("\n\n")) }} />
                   </div>
                 )}
 

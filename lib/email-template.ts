@@ -96,9 +96,18 @@ export function renderSignatureLinksHtml(links: SignatureLink[], _appUrl = ""): 
   )}</div>`;
 }
 
+export const OPT_OUT_FOOTER_LINE = "Reply stop and I won't follow up.";
+
+/** True when copy already carries a recognisable opt-out instruction. */
+export function hasOptOutLine(text: string): boolean {
+  return /(?:reply\s+[\"']?stop\b|\bunsubscribe\b|\bopt[ -]?out\b|rather not hear from me|won't follow up|will not follow up)/i.test(text ?? "");
+}
+
 export interface OutgoingEmailInput {
   body: string;
   footer?: string;
+  /** Append the canonical opt-out line at dispatch, even with no custom footer. */
+  includeOptOutFooter?: boolean;
   template?: EmailTemplateStyle | string;
   appUrl?: string;
   senderName?: string;
@@ -145,11 +154,14 @@ export function buildOutgoingEmailHtml(input: OutgoingEmailInput): string {
   const links = signatureLinksFromText(input.footer ?? "");
   const bodyHtml = formatEmailHtml(stripDuplicateSignOff(input.body ?? "", input.senderName));
   const signature = renderSignature(input, links, appUrl);
+  const optOut = input.includeOptOutFooter && !hasOptOutLine(input.body ?? "")
+    ? `<p style="margin:18px 0 0;font-size:13px;line-height:1.6;color:#5f6b73;">${escapeEmailHtml(OPT_OUT_FOOTER_LINE)}</p>`
+    : "";
 
   return `<!doctype html><html><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /></head>
 <body style="margin:0;padding:0;background:#ffffff;">
 <div style="max-width:600px;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.6;color:#1F2937;">
-${bodyHtml}${signature}
+${bodyHtml}${signature}${optOut}
 </div>
 </body></html>`;
 }
@@ -207,6 +219,9 @@ export function buildOutgoingEmailText(input: OutgoingEmailInput): string {
     Boolean((input.senderName ?? "").trim()) &&
     bodyEndsWithSenderName(body, { fullName: input.senderName });
   const footerText = alreadySigned ? stripDuplicateIdentityFromFooter(footer, input) : footer;
-  const combined = footerText ? `${body}\n\n${plainTextFooter(footerText)}` : body;
+  let combined = footerText ? `${body}\n\n${plainTextFooter(footerText)}` : body;
+  if (input.includeOptOutFooter && !hasOptOutLine(combined)) {
+    combined = combined ? `${combined}\n\n${OPT_OUT_FOOTER_LINE}` : OPT_OUT_FOOTER_LINE;
+  }
   return formatEmailText(combined);
 }
