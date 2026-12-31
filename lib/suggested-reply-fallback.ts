@@ -52,6 +52,9 @@ export function fallbackSuggestedReply(input: SuggestedReplyInput): string {
   if (context?.kind === "auto_reply") {
     return `${hi}\n\n[Wait — do not send this yet. This was an automated acknowledgement, not a person replying. Replying now would pitch into a machine; wait for a human response.]\n\nThank you for confirming receipt. I'll wait to hear from the team.${bye}`;
   }
+  if (context?.kind === "not_interested") {
+    return `${hi}\n\nThank you for replying and letting me know. I completely understand, and I'll close the loop on my end and won't follow up. If things change down the road, you're welcome to reach out any time.${bye}`;
+  }
   if (context?.kind === "job_application") {
     return `${hi}\n\nThank you for getting in touch, and for your interest in joining the team. I'm not the right person for hiring decisions, so I can't promise anything on that front — but I appreciate you reaching out, and I wish you well with your application.${bye}`;
   }

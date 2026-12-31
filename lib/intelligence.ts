@@ -4,6 +4,7 @@ import { getActiveOwnerAiContext } from "./ai/context";
 import { addBusinessDaysIso, mapReplyClassMeta, type ReplyClassCode, type ReplySequenceAction } from "./guardrails";
 import { LLMGateway } from "./llm/gateway";
 import { cleanEmailText } from "./outreach-utils";
+import { classifyReplyContext } from "./reply-context";
 import { findDeepContactsForProspect, type DeepContactProfile } from "./search/contactFinder";
 import {
   isGuessedAddress,
@@ -90,6 +91,24 @@ export async function analyseReplyServer(
   model?: string,
   options?: { ownerId?: string; threadMessages?: Message[] },
 ): Promise<ReplyAnalysis> {
+  // Deterministic decline guard: negation ("no interest", "already have a
+  // website") is never left to an AI keyword reading. R7 = STOP.
+  const decline = classifyReplyContext({ body: replyText });
+  if (decline?.kind === "not_interested") {
+    const first = (settings.sender_name || "").trim().split(/\s+/)[0];
+    const suggested = `Hello,\n\nThank you for replying and letting me know. I completely understand, and I'll close the loop on my end and won't follow up. If things change down the road, you're welcome to reach out any time.${first ? `\n\nBest,\n${first}` : ""}`;
+    return {
+      reply_class: "R7",
+      sequence_action: "STOP",
+      snooze_until: null,
+      suggested_reply: suggested,
+      classification: "not_interested",
+      summary: decline.summary,
+      recommended_action: decline.recommendedAction,
+      draft_reply: suggested,
+      suppress: false,
+    };
+  }
   const orchestrated = await buildOrchestratedSystemPrompt({
     workflow: "handle_reply",
     ownerId: options?.ownerId ?? lead.ownerId ?? null,
