@@ -56,6 +56,8 @@ export interface ReplySyncLead {
   id: string;
   business: string | null;
   contact_name: string | null;
+  contact_name_verified?: boolean;
+  contact_name_evidence?: { quote?: string } | null;
   email: string | null;
   email_norm: string | null;
   status: string;
@@ -221,13 +223,15 @@ function defaultDeps(): ReplySyncDeps {
       if (!supabaseServer) return [];
       const { data } = await supabaseServer
         .from("leads")
-        .select("id, business, contact_name, email, email_norm, status")
+        .select("id, business, contact_name, contact_name_verified, contact_name_evidence, email, email_norm, status")
         .eq("owner_id", ownerId)
         .limit(5000);
       return ((data ?? []) as Row[]).map((r) => ({
         id: str(r.id),
         business: r.business ? str(r.business) : null,
         contact_name: r.contact_name ? str(r.contact_name) : null,
+        contact_name_verified: r.contact_name_verified === true,
+        contact_name_evidence: (r.contact_name_evidence as { quote?: string } | null) ?? null,
         email: r.email ? str(r.email) : null,
         email_norm: r.email_norm ? str(r.email_norm) : null,
         status: str(r.status) || "new",
@@ -506,6 +510,7 @@ export async function syncGmailRepliesForOwner(
               body: bodyText || snippet,
               business: matchedLead.business,
               contactName: matchedLead.contact_name,
+              contactNameVerified: matchedLead.contact_name_verified === true && Boolean(matchedLead.contact_name_evidence?.quote?.trim()),
             }),
             classification: fast.classification,
             summary: null,
@@ -520,6 +525,7 @@ export async function syncGmailRepliesForOwner(
           body: bodyText || snippet,
           business: matchedLead.business,
           contactName: matchedLead.contact_name,
+              contactNameVerified: matchedLead.contact_name_verified === true && Boolean(matchedLead.contact_name_evidence?.quote?.trim()),
         }),
         classification: fast.classification,
         summary: null,
