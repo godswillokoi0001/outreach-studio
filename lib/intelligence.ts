@@ -5,6 +5,7 @@ import { addBusinessDaysIso, mapReplyClassMeta, type ReplyClassCode, type ReplyS
 import { LLMGateway } from "./llm/gateway";
 import { cleanEmailText } from "./outreach-utils";
 import { classifyReplyContext } from "./reply-context";
+import { sanitizeSuggestedReply } from "./suggested-reply-fallback";
 import { findDeepContactsForProspect, type DeepContactProfile } from "./search/contactFinder";
 import {
   isGuessedAddress,
@@ -81,7 +82,8 @@ Strict Output Rules:
 3. For R5 (OOO): set snooze_until to Return Date + 2 business days (YYYY-MM-DD) and set suggested_reply = "" (empty string).
 4. For R1: use Hormozi's A-C-A framework (Acknowledge, Compliment, Ask 2-3 micro-questions max) on the same thread.
 5. For R3: use Chris Voss Tactical Empathy (Label calmly + calibrated What/How question or Phase-1 scope adjustment; never slash price arbitrarily or argue).
-6. Never fabricate pricing or deliverables not in USER_OFFER / Knowledge Base. Strip/omit any {{...}} placeholders — ZERO raw tags allowed.`;
+6. Suggested reply must continue the thread naturally: do not restart with "Hi/Hello <name>" unless the prospect name is explicitly verified in the prompt; never greet a pronoun/fragment/label, and never call the business "Verified Google listing" or another provenance descriptor. Answer their actual question/decline; do not assume enthusiasm.
+7. Never fabricate pricing or deliverables not in USER_OFFER / Knowledge Base. Strip/omit any {{...}} placeholders — ZERO raw tags allowed.`;
 
 export async function analyseReplyServer(
   replyText: string,
@@ -96,7 +98,7 @@ export async function analyseReplyServer(
   const decline = classifyReplyContext({ body: replyText });
   if (decline?.kind === "not_interested") {
     const first = (settings.sender_name || "").trim().split(/\s+/)[0];
-    const suggested = `Hello,\n\nThank you for replying and letting me know. I completely understand, and I'll close the loop on my end and won't follow up. If things change down the road, you're welcome to reach out any time.${first ? `\n\nBest,\n${first}` : ""}`;
+    const suggested = `Thank you for replying and letting me know. I completely understand, and I'll close the loop on my end and won't follow up. If things change down the road, you're welcome to reach out any time.${first ? `\n\nBest,\n${first}` : ""}`;
     return {
       reply_class: "R7",
       sequence_action: "STOP",
@@ -127,7 +129,7 @@ export async function analyseReplyServer(
     )
     .join("\n\n---\n\n");
 
-  const user = `PROSPECT: ${lead.business ?? "unknown business"} (contact: ${lead.contact_name ?? "unknown"}; role: ${lead.role ?? "unknown"}; industry: ${lead.industry ?? "unknown"}; email: ${lead.email ?? "unknown"})
+  const user = `PROSPECT: ${lead.business ?? "unknown business"} (contact: ${lead.contact_name_verified && lead.contact_name_evidence?.quote ? lead.contact_name : "unverified — do not greet by name"}; role: ${lead.role ?? "unknown"}; industry: ${lead.industry ?? "unknown"}; email: ${lead.email ?? "unknown"})
 SENDER IDENTITY: ${settings.sender_name || "the sender"}${settings.sender_role ? `, ${settings.sender_role}` : ""}${settings.sender_company ? ` at ${settings.sender_company}` : ""}
 
 ${threadHistory ? `PRIOR CONVERSATION THREAD\n${threadHistory}\n\n` : ""}LATEST INCOMING REPLY RECEIVED
@@ -168,7 +170,18 @@ Run Workflow C (handle_reply) and return JSON with reply_class, sequence_action,
   const cleanedReply =
     validClass === "R5"
       ? ""
-      : cleanEmailText(stripUnresolvedPlaceholders(String(raw.suggested_reply ?? "")));
+      : sanitizeSuggestedReply(
+          cleanEmailText(stripUnresolvedPlaceholders(String(raw.suggested_reply ?? ""))),
+          {
+            classification: mapped.legacy_classification,
+            body: replyText,
+            business: lead.business,
+            contactName: lead.contact_name,
+            contactNameVerified:
+              lead.contact_name_verified === true && Boolean(lead.contact_name_evidence?.quote?.trim()),
+            senderName: settings.sender_name,
+          },
+        );
 
   return {
     reply_class: validClass,

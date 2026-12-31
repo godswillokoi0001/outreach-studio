@@ -58,7 +58,7 @@ import type { ReplyAnalysis } from "./intelligence";
 import type { Campaign, Lead, Message, QualificationResult, ResearchResult } from "./types";
 import { statusAfterQualification } from "./qualification";
 import { hasVerifiedEmail } from "./email-gate";
-import { fallbackSuggestedReply } from "./suggested-reply-fallback";
+import { fallbackSuggestedReply, sanitizeSuggestedReply } from "./suggested-reply-fallback";
 import { assessResearchCompleteness } from "./research-completeness";
 import { hasCompleteResearch, researchQueueDiagnostics, sortResearchQueue } from "./research-batch";
 import { buildResearchLeadPatch } from "./research-persist";
@@ -1467,12 +1467,18 @@ export async function runSyncBatch(uid: string, limit = 15): Promise<BatchResult
         summary: analysis.summary,
         recommended_action: `${actionTag} ${analysis.recommended_action}`.trim(),
         draft_reply:
-          (analysis.suggested_reply || analysis.draft_reply || "").trim() ||
+          sanitizeSuggestedReply((analysis.suggested_reply || analysis.draft_reply || "").trim(), {
+            classification: analysis.classification, body: full.body || full.snippet,
+            business: matchedLead.business, contactName: matchedLead.contact_name,
+            contactNameVerified: matchedLead.contact_name_verified === true && Boolean(matchedLead.contact_name_evidence?.quote?.trim()),
+            senderName: settings.sender_name,
+          }) ||
           fallbackSuggestedReply({
             classification: analysis.classification,
             body: full.body || full.snippet,
             business: matchedLead.business,
             contactName: matchedLead.contact_name,
+            contactNameVerified: matchedLead.contact_name_verified === true && Boolean(matchedLead.contact_name_evidence?.quote?.trim()),
             senderName: settings.sender_name,
           }),
       });

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { handleApiError } from "@/lib/api-helpers";
 import { verifyRequest } from "@/lib/server-auth";
 import { supabaseServer, getSupabaseSettingsServer } from "@/lib/supabase-server";
-import { generateSuggestedReplyServer } from "@/lib/suggested-reply";
+import { generateSuggestedReplyServer, suggestedReplyNeedsRegeneration } from "@/lib/suggested-reply";
 import { classifyReplyContext } from "@/lib/reply-context";
 import type { Lead, Message } from "@/lib/types";
 
@@ -49,7 +49,7 @@ export async function POST(req: NextRequest) {
       body: String(reply.body ?? reply.snippet ?? ""),
       classification: typeof reply.classification === "string" ? reply.classification : null,
     });
-    if (existing && !body.force && !context) {
+    if (existing && !body.force && !context && !suggestedReplyNeedsRegeneration(existing, {})) {
       return NextResponse.json({ suggestedReply: existing, source: "existing" });
     }
 
@@ -58,7 +58,7 @@ export async function POST(req: NextRequest) {
       leadId
         ? supabaseServer
             .from("leads")
-            .select("id, business, contact_name, email, email_norm, status, industry, role")
+            .select("id, business, contact_name, contact_name_verified, contact_name_evidence, email, email_norm, status, industry, role")
             .eq("owner_id", user.ownerId)
             .eq("id", leadId)
             .maybeSingle()

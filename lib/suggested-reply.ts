@@ -4,10 +4,10 @@
  * guarantees a usable suggestion when providers are unavailable.
  */
 import { DEFAULT_SETTINGS, type Lead, type Message, type Settings } from "./types";
-import { fallbackSuggestedReply } from "./suggested-reply-fallback";
+import { fallbackSuggestedReply, sanitizeSuggestedReply, type SuggestedReplyInput } from "./suggested-reply-fallback";
 import { classifyReplyContext } from "./reply-context";
 
-export { fallbackSuggestedReply } from "./suggested-reply-fallback";
+export { fallbackSuggestedReply, sanitizeSuggestedReply, suggestedReplyNeedsRegeneration } from "./suggested-reply-fallback";
 export type { SuggestedReplyInput } from "./suggested-reply-fallback";
 
 export interface GeneratedSuggestedReply {
@@ -16,6 +16,10 @@ export interface GeneratedSuggestedReply {
   summary: string | null;
   recommendedAction: string | null;
   source: "ai" | "fallback";
+}
+
+function replyInput(input: {classification?: string|null; subject?: string|null; replyText: string; lead: Partial<Lead>; settings: Settings}): SuggestedReplyInput {
+  return { classification: input.classification, subject: input.subject, body: input.replyText, business: input.lead.business, contactName: input.lead.contact_name, contactNameVerified: input.lead.contact_name_verified === true && Boolean(input.lead.contact_name_evidence?.quote?.trim()), senderName: input.settings.sender_name };
 }
 
 /**
@@ -35,14 +39,7 @@ export async function generateSuggestedReplyServer(input: {
 }): Promise<GeneratedSuggestedReply> {
   const settings = input.settings ?? { ...DEFAULT_SETTINGS };
   const fallback = (): GeneratedSuggestedReply => ({
-    suggestedReply: fallbackSuggestedReply({
-      classification: input.classification,
-      subject: input.subject,
-      body: input.replyText,
-      business: input.lead.business,
-      contactName: input.lead.contact_name,
-      senderName: settings.sender_name,
-    }),
+    suggestedReply: fallbackSuggestedReply(replyInput({classification:input.classification,subject:input.subject,replyText:input.replyText,lead:input.lead,settings})),
     classification: input.classification ?? "other",
     summary: null,
     recommendedAction: null,
@@ -59,14 +56,7 @@ export async function generateSuggestedReplyServer(input: {
   });
   if (context) {
     return {
-      suggestedReply: fallbackSuggestedReply({
-        classification: context.kind,
-        subject: input.subject,
-        body: input.replyText,
-        business: input.lead.business,
-        contactName: input.lead.contact_name,
-        senderName: settings.sender_name,
-      }),
+      suggestedReply: fallbackSuggestedReply(replyInput({classification:context.kind,subject:input.subject,replyText:input.replyText,lead:input.lead,settings})),
       classification: context.kind,
       summary: context.summary,
       recommendedAction: context.recommendedAction,
@@ -93,7 +83,7 @@ export async function generateSuggestedReplyServer(input: {
         setTimeout(() => reject(new Error("suggested reply AI timed out")), timeoutMs),
       ),
     ]);
-    const suggested = (analysis.suggested_reply || analysis.draft_reply || "").trim();
+    const suggested = sanitizeSuggestedReply((analysis.suggested_reply || analysis.draft_reply || "").trim(), replyInput({classification:analysis.classification,subject:input.subject,replyText:input.replyText,lead:input.lead,settings}));
     if (!suggested) return fallback();
     return {
       suggestedReply: suggested,

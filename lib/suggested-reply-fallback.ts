@@ -1,4 +1,5 @@
 // Pure deterministic suggested-reply fallback (client-safe, no server imports).
+import { cleanOrgDisplayName, sanitizeContactName } from "./contact-name";
 import { classifyReplyContext } from "./reply-context";
 
 export interface SuggestedReplyInput {
@@ -7,21 +8,34 @@ export interface SuggestedReplyInput {
   subject?: string | null;
   business?: string | null;
   contactName?: string | null;
+  /** Only a name verified with evidence may be greeted. */
+  contactNameVerified?: boolean | null;
   senderName?: string | null;
 }
 
-function firstName(contactName?: string | null): string | null {
-  const clean = (contactName ?? "")
-    .replace(/^(pastor|rev\.?|reverend|dr\.?|mr\.?|mrs\.?|ms\.?)\s+/i, "")
-    .trim();
-  const first = clean.split(/\s+/)[0]?.replace(/[^A-Za-z'-]/g, "");
-  if (!first || /^(team|office|info|admin|church|unknown)$/i.test(first)) return null;
+// Pronouns, sentence fragments and scraped labels are never people. "He"
+// came from an unverified fragment and was greeted as though it were a name.
+const NON_PERSON_TOKENS = new Set([
+  "he", "she", "they", "we", "you", "it", "this", "that", "these", "those",
+  "the", "a", "an", "and", "but", "or", "if", "when", "what", "who", "why",
+  "how", "yes", "no", "thanks", "thank", "hello", "hi", "dear", "team",
+  "office", "info", "admin", "church", "unknown", "verified", "google",
+  "listing", "pastor", "reverend", "rev", "dr", "mr", "mrs", "ms",
+]);
+
+export function verifiedReplyFirstName(input: SuggestedReplyInput): string | null {
+  if (input.contactNameVerified !== true) return null;
+  const clean = sanitizeContactName(input.contactName, { companyName: input.business }).name;
+  const first = clean?.split(/\s+/)[0]?.replace(/[^A-Za-z'-]/g, "") ?? "";
+  if (first.length < 3 || NON_PERSON_TOKENS.has(first.toLowerCase())) return null;
   return first.charAt(0).toUpperCase() + first.slice(1);
 }
 
-function greeting(input: SuggestedReplyInput): string {
-  const name = firstName(input.contactName);
-  return name ? `Hi ${name},` : "Hello,";
+function opening(input: SuggestedReplyInput, sentence: string): string {
+  const name = verifiedReplyFirstName(input);
+  // A reply continues a conversation; it does not restart with a cold
+  // greeting. Only a verified person gets named, otherwise start naturally.
+  return name ? `Hi ${name},\n\n${sentence}` : sentence;
 }
 
 function signOff(senderName?: string | null): string {
@@ -29,17 +43,61 @@ function signOff(senderName?: string | null): string {
   return name ? `\n\nBest,\n${name}` : "\n\nBest regards";
 }
 
-/** Deterministic fallback: warm, specific to the reply class, invents nothing. */
+function cleanBusiness(input: SuggestedReplyInput): string | null {
+  // "Verified Google listing" is provenance, not an organisation. Other
+  // labels/domains are likewise omitted rather than turned into copy.
+  return cleanOrgDisplayName(input.business);
+}
+
+/**
+ * Make an AI/stored suggestion safe to show: remove an unverified or fragment
+ * greeting and never let a provenance label pose as the business. The rest
+ * of a good contextual reply is preserved.
+ */
+export function sanitizeSuggestedReply(text: string, input: SuggestedReplyInput): string {
+  let out = String(text ?? "").trim();
+  if (!out) return out;
+  const verified = verifiedReplyFirstName(input);
+  const greeting = out.match(/^(?:hi|hello|hey|dear)\s+([^,\n!]{1,60})[,!]\s*/i);
+  if (greeting) {
+    const greeted = greeting[1].trim().replace(/^(?:pastor|rev\.?|reverend|dr\.?|mr\.?|mrs\.?|ms\.?)\s+/i, "");
+    if (!verified || greeted.toLowerCase() !== verified.toLowerCase()) {
+      out = out.slice(greeting[0].length).trimStart();
+      out = out.charAt(0).toUpperCase() + out.slice(1);
+    }
+  } else if (/^(?:hi|hello|hey|dear)[,!]\s*/i.test(out)) {
+    out = out.replace(/^(?:hi|hello|hey|dear)[,!]\s*/i, "");
+    out = out.charAt(0).toUpperCase() + out.slice(1);
+  }
+  const business = cleanBusiness(input);
+  if (!business) {
+    out = out
+      .replace(/\s+for\s+(?:a\s+)?verified google listing\b/gi, "")
+      .replace(/\bverified google listing\b/gi, "your church")
+      .replace(/\s+for\s+(?:a\s+)?google listing\b/gi, "");
+  }
+  return out.trim();
+}
+
+export function suggestedReplyNeedsRegeneration(
+  text: string | null | undefined,
+  input: SuggestedReplyInput,
+): boolean {
+  const draft = String(text ?? "").trim();
+  if (!draft) return true;
+  return sanitizeSuggestedReply(draft, input) !== draft;
+}
+
+/** Deterministic fallback: natural continuation, invents nothing. */
 export function fallbackSuggestedReply(input: SuggestedReplyInput): string {
   const cls = (input.classification ?? "other").toLowerCase();
-  const hi = greeting(input);
   const bye = signOff(input.senderName);
-  const business = (input.business ?? "").trim();
+  const business = cleanBusiness(input);
   const forBusiness = business ? ` for ${business}` : "";
+  const body = String(input.body ?? "");
+  const asksQuestion = /\?/.test(body);
+  const say = (sentence: string) => `${opening(input, sentence)}${bye}`;
 
-  // Context wins over the stored classification: an out-of-office notice, a
-  // machine auto-reply, or a job application must never receive a pitch,
-  // even if it was misclassified as "interested" upstream.
   const context = classifyReplyContext({
     subject: input.subject,
     body: input.body,
@@ -47,37 +105,44 @@ export function fallbackSuggestedReply(input: SuggestedReplyInput): string {
   });
   if (context?.kind === "out_of_office") {
     const when = context.returnDate ? ` after ${context.returnDate}` : " once they are back";
-    return `${hi}\n\n[Wait — do not send this yet. This was an out-of-office auto-reply, so nobody has read your email. Follow up${when} instead.]\n\nThank you for the update. I'll follow up${when} — no need to reply to this in the meantime. Hope you have a good break.${bye}`;
+    return say(`[Wait — do not send this yet. This was an out-of-office auto-reply, so nobody has read your email. Follow up${when} instead.]\n\nThank you for the update. I'll follow up${when} — no need to reply to this in the meantime. Hope you have a good break.`);
   }
   if (context?.kind === "auto_reply") {
-    return `${hi}\n\n[Wait — do not send this yet. This was an automated acknowledgement, not a person replying. Replying now would pitch into a machine; wait for a human response.]\n\nThank you for confirming receipt. I'll wait to hear from the team.${bye}`;
+    return say("[Wait — do not send this yet. This was an automated acknowledgement, not a person replying. Replying now would pitch into a machine; wait for a human response.]\n\nThank you for confirming receipt. I'll wait to hear from the team.");
   }
   if (context?.kind === "not_interested") {
-    return `${hi}\n\nThank you for replying and letting me know. I completely understand, and I'll close the loop on my end and won't follow up. If things change down the road, you're welcome to reach out any time.${bye}`;
+    return say("Thank you for replying and letting me know. I completely understand, and I'll close the loop on my end and won't follow up. If things change down the road, you're welcome to reach out any time.");
   }
   if (context?.kind === "job_application") {
-    return `${hi}\n\nThank you for getting in touch, and for your interest in joining the team. I'm not the right person for hiring decisions, so I can't promise anything on that front — but I appreciate you reaching out, and I wish you well with your application.${bye}`;
+    return say("Thank you for getting in touch, and for your interest in joining the team. I'm not the right person for hiring decisions, so I can't promise anything on that front — but I appreciate you reaching out, and I wish you well with your application.");
   }
 
   switch (cls) {
     case "unsubscribe":
-      return `${hi}\n\nUnderstood — I've removed you from our list, so you won't hear from us again. Sorry for the interruption, and thank you for letting me know.${bye}`;
+      return say("Understood — I've removed you from our list, so you won't hear from us again. Sorry for the interruption, and thank you for letting me know.");
     case "not_interested":
-      return `${hi}\n\nThank you for replying and letting me know. I completely understand, and I'll close the loop on my end. If things change down the road, you're welcome to reach out any time.${bye}`;
+      return say("Thank you for replying and letting me know. I completely understand, and I'll close the loop on my end and won't follow up. If things change down the road, you're welcome to reach out any time.");
     case "out_of_office":
-      return `${hi}\n\nThank you for the update. I'll follow up after you're back — no need to reply to this in the meantime. Hope you have a good break.${bye}`;
+      return say("Thank you for the update. I'll follow up after you're back — no need to reply to this in the meantime. Hope you have a good break.");
     case "pricing":
-      return `${hi}\n\nThank you for asking. The right figure depends on what you'd like included${forBusiness}, and I don't want to quote you something inaccurate. Could you tell me a little about what you have in mind — for example, whether it's a refresh of the current site or something new? Once I understand that, I'll send a clear breakdown with no obligation.${bye}`;
+      return say(`Thank you for asking. The right figure depends on what you'd like included${forBusiness}, and I don't want to quote you something inaccurate. Could you tell me a little about what you have in mind — for example, whether it's a refresh of the current site or something new? Once I understand that, I'll send a clear breakdown with no obligation.`);
     case "referral":
-      return `${hi}\n\nThank you for pointing me in the right direction — I really appreciate it. Would you be comfortable introducing us, or is it better if I reach out directly and mention you suggested it?${bye}`;
+      return say("Thank you for pointing me in the right direction — I really appreciate it. Would you be comfortable introducing us, or is it better if I reach out directly and mention you suggested it?");
     case "objection":
-      return `${hi}\n\nThank you for being honest with me — that helps. Can I ask what the main concern is on your side? If it's timing or budget, I'm happy to suggest a smaller first step; and if it's simply not a fit, I'll understand completely.${bye}`;
+      return say("Thank you for being honest with me — that helps. Can I ask what the main concern is on your side? If it's timing or budget, I'm happy to suggest a smaller first step; and if it's simply not a fit, I'll understand completely.");
     case "interested":
-      return `${hi}\n\nThank you for getting back to me — I'm glad it caught your eye. Would it help if I put together a quick homepage concept${forBusiness} so you can see what I have in mind? No cost and no obligation — just something concrete to react to.${bye}`;
+      return say(
+        asksQuestion
+          ? "Thanks for replying. Happy to answer that properly rather than guess — could you tell me a little more about what you'd like to know first?"
+          : "Thanks for replying. I can send over a simple homepage idea if you'd like to see what I have in mind. Just say yes and I'll put it together.",
+      );
     case "more_info":
-      return `${hi}\n\nThank you for replying. Happy to share more — what would be most useful for you first: examples of similar work, what the process looks like, or a quick concept${forBusiness} so you can see the direction?${bye}`;
+      return say("Thanks for replying. What would be most useful first: examples of similar work, how the process works, or a simple homepage idea so you can see the direction?");
     default:
-      return `${hi}\n\nThank you for getting back to me. I appreciate you taking the time to reply. Could you tell me a little more about what would be most helpful from here, and I'll take it from there?${bye}`;
+      return say(
+        asksQuestion
+          ? "Thanks for replying. I want to answer that properly — could you tell me a little more about what you have in mind?"
+          : "Thanks for replying. Could you tell me a little more about what would be most helpful from here?",
+      );
   }
 }
-

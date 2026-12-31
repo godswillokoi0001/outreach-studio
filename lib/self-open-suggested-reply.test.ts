@@ -147,6 +147,7 @@ test("fallback suggested reply exists for every class and fabricates no price", 
       classification,
       business: "Grace Fellowship",
       contactName: "Pastor Mark",
+      contactNameVerified: true,
       senderName: "Godswill",
     });
     assert.ok(text.trim().length > 40, classification);
