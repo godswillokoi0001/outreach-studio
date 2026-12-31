@@ -7,7 +7,7 @@
 // a sales follow-up. This classifier runs BEFORE any AI suggestion so a
 // misclassified "interested" can never turn one of these into a pitch.
 
-export type ReplyContextKind = "out_of_office" | "auto_reply" | "job_application";
+export type ReplyContextKind = "out_of_office" | "auto_reply" | "job_application" | "not_interested";
 
 export interface ReplyContext {
   kind: ReplyContextKind;
@@ -65,6 +65,39 @@ const JOB_APPLICATION_PATTERNS: RegExp[] = [
   /\bconsider me for (?:the|a|any) (?:position|role|job|vacancy|opening)\b/i,
   /\bseeking (?:a )?(?:position|role|job|employment|work) (?:at|with|in)\b/i,
 ];
+
+// Clear human declines. Negation is the whole meaning here: "no interest"
+// must never be read as interest merely because it contains that word, and
+// "we already have a website" is a closed door, not curiosity. These run
+// deterministically before any AI/fast keyword classification.
+const DECLINE_PATTERNS: RegExp[] = [
+  /\bno interest\b/i,
+  /\bnot (?:really )?interested\b/i,
+  /\bno thank(?:s| you)\b/i,
+  /\b(?:we|i)(?:'re| are| am)? (?:all set|good|fine|happy with (?:our|the) (?:current )?(?:website|site|provider|setup))\b/i,
+  /\b(?:we|i) (?:already )?have (?:a|our|an existing|a new) (?:website|site|web designer|developer|provider)\b/i,
+  /\balready have (?:a|our) (?:website|site)\b/i,
+  /\b(?:we|i) (?:do not|don't|dont) need (?:a|any|this|your|a new)? ?(?:website|site|redesign|help|services)?\b/i,
+  /\bno need (?:for|thanks|thank you)\b/i,
+  /\bnot (?:looking|in the market) for\b/i,
+  /\bplease (?:do not|don't|dont) (?:contact|email|follow up)\b/i,
+];
+
+// A decline followed by a genuine opening ("not interested in a call, but
+// please send the concept / what would it cost?") is not a closed door.
+const DECLINE_REOPENING = /\b(?:but|however|although)\b[^.!?]{0,120}\b(?:send|share|show|tell me more|interested in|price|pricing|cost|quote|call me|let'?s talk)\b/i;
+
+function unquotedReplyText(subject: string, body: string): string {
+  const lines = body.split(/\r?\n/);
+  const kept: string[] = [];
+  for (const line of lines) {
+    if (/^\s*>/.test(line)) continue;
+    if (/^\s*on .+ wrote:\s*$/i.test(line)) break;
+    if (/^\s*-{2,}\s*(?:original message|forwarded message)\s*-{2,}/i.test(line)) break;
+    kept.push(line);
+  }
+  return `${subject}\n${kept.join("\n")}`.trim();
+}
 
 function extractReturnDate(text: string): string | null {
   const match =
@@ -127,6 +160,21 @@ export function classifyReplyContext(input: {
     };
   }
 
+  const humanText = unquotedReplyText(input.subject ?? "", input.body ?? "");
+  if (
+    (DECLINE_PATTERNS.some((pattern) => pattern.test(humanText)) || stored === "not_interested") &&
+    !DECLINE_REOPENING.test(humanText)
+  ) {
+    return {
+      kind: "not_interested",
+      noPitch: true,
+      returnDate: null,
+      summary: "They declined — not interested. This is not a positive reply.",
+      recommendedAction:
+        "Stop follow-ups for this prospect. Thank them briefly and close the loop; do not pitch again.",
+    };
+  }
+
   if (JOB_APPLICATION_PATTERNS.some((pattern) => pattern.test(text)) || stored === "job_application") {
     return {
       kind: "job_application",
@@ -158,6 +206,9 @@ export function replySuggestionNeedsContextRegeneration(input: {
   if (stored !== context.kind) return true;
   const draft = (input.draftReply ?? "").trim();
   if (!draft) return true;
+  if (context.kind === "not_interested") {
+    return !/close the loop|won't follow up|will not follow up/i.test(draft);
+  }
   if (context.kind === "job_application") {
     return !/not the right person for hiring|wish you well with your application/i.test(draft);
   }
